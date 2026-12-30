@@ -1,4 +1,5 @@
-import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { claudeMcpPromptServer, currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { CODEX_BOX_RULE, codexBoxTop, codexRuledBoxPrompt } from "./codex-pane-patterns.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudePostureFlag, codexPostureArg } from "../adapters/yolo-mode.js";
 import { operationalLaunchArg } from "../adapters/kernel-authority.js";
@@ -531,11 +532,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is waiting for workspace trust approval before the session can become interactive.",
       };
     }
-    if (currentClaudeMcpMenu(paneContent) || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+    // Whether a project's MCP server runs is the person's choice: OpenRig never answers this prompt. The prompt for one
+    // server names it, so the reason does too.
+    const mcpPrompt = currentClaudeMcpMenu(paneContent);
+    if (mcpPrompt || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+      const server = mcpPrompt ? claudeMcpPromptServer(mcpPrompt) : null;
       return {
         status: "inconclusive",
         code: "mcp_gate",
-        detail: "Claude is waiting for project MCP server approval before the session can become interactive.",
+        detail: server
+          ? `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`
+          : "Claude is waiting for project MCP server approval before the session can become interactive.",
       };
     }
     const loginRefusal = currentClaudeLoginRefusal(paneContent);
@@ -1191,11 +1198,14 @@ function currentCodexAuthRefusal(paneContent: string, paneCommand: string): bool
   if (!lines[end]!.trimEnd().endsWith(".") && CLOSING_PUNCTUATION_ROW.test(lines[end + 1] ?? "")) end++;
   const after = lines.slice(end + 1);
   let inputAt = -1;
-  for (let i = after.length - 1; i >= 0 && inputAt < 0; i--) if (CODEX_INPUT_ROW.test(after[i]!)) inputAt = i;
+  for (let i = after.length - 1; i >= 0 && inputAt < 0; i--) {
+    if (CODEX_BOX_RULE.test(after[i]!)) inputAt = codexRuledBoxPrompt(after, i);
+    else if (CODEX_INPUT_ROW.test(after[i]!)) inputAt = i;
+  }
   const below = inputAt < 0 ? [] : after.slice(inputAt + 1);
   const composer = inputAt >= 0 && hasCodexComposer(after[inputAt]!)
     && below.some(isCodexModelFooterLine) && !below.some((line) => CODEX_MESSAGE_ROW.test(line));
-  const rows = (composer ? after.slice(0, inputAt) : after).filter((line) => line.trim() !== "");
+  const rows = (composer ? after.slice(0, codexBoxTop(after, inputAt)) : after).filter((line) => line.trim() !== "");
   if (rows.length === 0) return true;
   return !composer && rows.length === 1 && SHELL_COMMANDS.has(paneCommand)
     && !CODEX_MESSAGE_ROW.test(rows[0]!) && SHELL_PROMPT_END.test(rows[0]!);

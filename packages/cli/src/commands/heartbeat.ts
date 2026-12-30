@@ -244,10 +244,12 @@ export function classifyQueueEntry(
     return null;
   }
 
-  const checkoutAt = firstStateTransitionTimestamp(entry.body, "in-progress")
+  const checkoutAt = currentCheckoutTimestamp(entry.body)
     ?? cleanNullable(entry.meta["ts-created"]);
   const checkoutAgeSeconds = ageSeconds(checkoutAt, opts.now);
-  const lastProof = latestProof(entry.body, opts.now);
+  const proof = latestProof(entry.body, opts.now);
+  const checkout = checkoutAt ? parseTimestamp(checkoutAt) : null;
+  const lastProof = proof && (!checkout || parseTimestamp(proof.at)!.getTime() >= checkout.getTime()) ? proof : null;
 
   let executionState: HeartbeatExecutionState;
   if (lastProof && lastProof.ageSeconds <= opts.heartbeatSeconds) {
@@ -336,10 +338,19 @@ function normalizeState(state: string): string {
   return state.trim().toLowerCase().replace(/_/g, "-");
 }
 
-function firstStateTransitionTimestamp(body: string, state: string): string | null {
-  const pattern = new RegExp(`(${TIMESTAMP_PATTERN})\\s*[-\u2014]\\s*${escapeRegex(state).replace("-", "[- ]")}`, "gi");
-  const matches = Array.from(body.matchAll(pattern)).map((match) => match[1]!.replace("~", ""));
-  return matches.length > 0 ? matches[0]! : null;
+function currentCheckoutTimestamp(body: string): string | null {
+  const pattern = new RegExp(`(${TIMESTAMP_PATTERN})\\s*[-\u2014]\\s*(in[- ]progress|pending|blocked[- ]on|blocked|deferred|parked|done|handed[- ]off|canceled|failed|denied)\\b`, "gi");
+  const transitions = Array.from(body.matchAll(pattern)).map((match) => ({
+    at: match[1]!.replace("~", ""), state: normalizeState(match[2]!.replace(/ /g, "-")),
+  })).filter((transition) => parseTimestamp(transition.at) !== null)
+    .sort((a, b) => parseTimestamp(a.at)!.getTime() - parseTimestamp(b.at)!.getTime());
+  let checkout: string | null = null;
+  for (const transition of transitions) {
+    // Proof notes may repeat in-progress; only leaving that state ends a checkout.
+    if (transition.state === "in-progress") checkout ??= transition.at;
+    else checkout = null;
+  }
+  return checkout;
 }
 
 function latestProof(body: string, now: Date): HeartbeatProof | null {
@@ -512,15 +523,15 @@ function printHumanHeartbeat(result: HeartbeatResult): void {
 function defaultSend(session: string, text: string): Promise<{ ok: boolean; message: string }> {
   return new Promise((resolve) => {
     execFile("rig", ["send", session, text], { timeout: 10_000 }, (error, stdout, stderr) => {
-      if (error) {
-        resolve({ ok: false, message: (stderr || error.message).trim() });
-      } else {
-        resolve({ ok: true, message: stdout.trim() || "sent" });
-      }
+      resolve(nudgeSendResult(error, stdout, stderr));
     });
   });
 }
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A nudge's result from its `rig send`. A nonzero exit is not sent: a refusal, a message recorded or held for the seat
+ *  ("Retained, not delivered", which prints only its result line), or an unconfirmed effect. Its message is what the send
+ *  printed about it, its error lines first, rather than the command line that ran. */
+export function nudgeSendResult(error: Error | null, stdout: string, stderr: string): { ok: boolean; message: string } {
+  if (error) return { ok: false, message: (stderr.trim() || stdout.trim() || error.message).trim() };
+  return { ok: true, message: stdout.trim() || "sent" };
 }

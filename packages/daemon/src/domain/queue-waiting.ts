@@ -11,6 +11,8 @@ import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { genuineRelayOf } from "./return-route.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
@@ -102,6 +104,16 @@ export class WaitingStatements {
   }
 }
 
+/** #5310: whether a stored row is OpenRig's own relay to a person's conversation (genuineRelayOf, on its stored tags). */
+function isRelayRow(row: { qitem_id: string; source_session: string; tags: string | null }): boolean {
+  if (!row.tags) return false;
+  try {
+    const tags: unknown = JSON.parse(row.tags);
+    return Array.isArray(tags) && tags.every((tag) => typeof tag === "string")
+      && genuineRelayOf({ qitemId: row.qitem_id, sourceSession: row.source_session, tags }, OPENRIG_SENDER) !== null;
+  } catch { return false; }
+}
+
 /** Whether a row's stored tags (a JSON array, or null) carry every one of `wanted`. */
 function hasTags(tags: string | null, wanted: string[]): boolean {
   if (!tags) return false;
@@ -168,12 +180,28 @@ export interface NetworkWait {
   observedAt: string;
 }
 
+/** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
+ *  restart starts every such wait `unknown` / `unchecked` until the next check. `unknown` never carries a state: it says
+ *  why the item's state isn't known now, and what was last seen of it. */
+export interface RemoteBlockerObservation {
+  status: "observed" | "unknown";
+  reason?: "unreachable" | "auth-failed" | "remote-error" | "missing" | "host-unresolved" | "unchecked";
+  state: string | null;
+  owner: string | null;
+  lastObservedState: string | null;
+  observedAt: string | null;
+  checkedAt: string | null;
+  nextCheckAt: string | null;
+}
+
+export type RemoteBlockerView = { hostId: string; qitemId: string } & Omit<RemoteBlockerObservation, "owner">;
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait; remote?: RemoteBlockerView } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;
@@ -241,6 +269,11 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     if (isNetworkInstructionsNotice(row)) {
       view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
         mechanism: "none (OpenRig's standing instructions for a network: information to read, not work; no timed sweep)" };
+    }
+    // #5310: so is OpenRig's relay to a person's conversation: it's read on their next turn, and it retires once its work ends.
+    if (isRelayRow(row)) {
+      view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
+        mechanism: "none (OpenRig's relay to a person's conversation: read on their next turn, and retired once its work ends; no timed sweep)" };
     }
   }
   if (row.state === "blocked") {

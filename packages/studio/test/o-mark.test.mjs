@@ -21,6 +21,8 @@ test("the kit's mark: a real ICO (32 and 16), PNGs at 180, 192 and 512, the SVG 
   assert.match(MARK_SVG, /fill="#ffb84d"/, "the amber O");
   const m = JSON.parse(markManifest());
   assert.equal(m.name, "OpenRig"); assert.equal(m.short_name, "OpenRig"); assert.equal(m.start_url, "/");
+  assert.deepEqual(m.display_override, ["minimal-ui", "standalone"], "falls back through minimal-ui before standalone");
+  assert.equal(m.display, "standalone", "the fallback for a browser that honors neither override entry");
   assert.deepEqual(m.icons.map((i) => [i.src, i.sizes]), [["/icon-192.png", "192x192"], ["/icon-512.png", "512x512"]]);
   for (const i of m.icons) assert.ok(MARK_FILES[i.src], `${i.src} is served`);
   for (const href of [...MARK_HEAD.matchAll(/href="([^"]+)"/g)].map((x) => x[1])) assert.ok(MARK_FILES[href] || href === "/manifest.webmanifest", href);

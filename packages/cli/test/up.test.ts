@@ -9,6 +9,9 @@ import { formatRemoteUpFailure, upCommand } from "../src/commands/up.js";
 import { DaemonClient } from "../src/client.js";
 import { LOG_FILE, STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { bootstrapFailureResponse } from "../../daemon/src/routes/bootstrap-failure-response.js";
+
+const bootstrapServiceError = "Service boot failed: compose exited 1; inherited Compose project demo retained.";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -76,6 +79,24 @@ describe("Up CLI", () => {
 
       if (req.url === "/api/up" && req.method === "POST") {
         const parsed = JSON.parse(body);
+        if (String(parsed.sourceRef).includes("older-service-failure")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "service_boot_failed", rigResult: "failed", error: "Service boot failed",
+            keptDown: [{ logicalId: "dev.worker", reason: "deliberately stopped, not started", restoreCommand: "rig launch demo dev.worker" }],
+            warnings: ["Earlier restore warning"],
+          }));
+          return;
+        }
+        if (String(parsed.sourceRef).includes("fresh-service-boot")) {
+          const failure = bootstrapFailureResponse({
+            runId: "fresh-service-failure", status: "failed",
+            stages: [{ stage: "import_rig", status: "failed", detail: { code: "service_boot_failed" } }],
+            errors: [bootstrapServiceError], warnings: [],
+          }, "apply");
+          res.writeHead(failure.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(failure.body));
+          return;
+        }
         if (String(parsed.sourceRef).includes("reinstall-cause")) {
           const code = String(parsed.sourceRef).match(/reinstall-cause-([\w]+)\.rigbundle$/)?.[1];
           res.writeHead(code ? 400 : 500, { "Content-Type": "application/json" });
@@ -152,6 +173,20 @@ describe("Up CLI", () => {
     expect(malformed.join("\n")).not.toContain("[object Object]");
   });
 
+  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s displays only service-eligible held-seat actions on its own host", code => {
+    const text = formatRemoteUpFailure("build-host", { error: "HTTP 400", data: {
+      error: "Restore failed", code,
+      keptDown: [null, { logicalId: 12 }, { logicalId: "dev.worker", reason: "deliberately stopped, not started",
+        restoreCommand: "rig launch demo dev.worker" }, { logicalId: "dev.never", reason: "unclaimed, not started" }],
+    } }).join("\n");
+    expect(text).toContain("dev.worker: deliberately stopped, not started");
+    if (code === "service_boot_failed") expect(text).not.toContain("rig launch");
+    else expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
+    expect(text).toContain("dev.never: unclaimed, not started");
+    expect(text).not.toContain("[object Object]");
+    expect(text).not.toContain("undefined");
+  });
+
   it("help positions managed apps as first-class launch targets", () => {
     const logs: string[] = [];
     const cmd = makeCmd().commands.find((c) => c.name() === "up")!;
@@ -226,6 +261,31 @@ describe("Up CLI", () => {
   });
 
   // T12: Failure -> exit 2
+  it("does not recommend an older daemon's held-seat command after service failure", async () => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/older-service-failure.yaml",
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("dev.worker: deliberately stopped, not started");
+    expect(logs.join("\n")).not.toContain("rig launch");
+    expect(logs.join("\n")).toContain("Earlier restore warning");
+  });
+
+  it.each([false, true])("fresh bootstrap service failure preserves its error and launch context (json=%s)", async json => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/fresh-service-boot.yaml", ...(json ? ["--json"] : []),
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.startsWith("{")) ?? "{}")).toMatchObject({
+        runId: "fresh-service-failure", status: "failed", code: "service_boot_failed", errors: [bootstrapServiceError],
+      });
+    } else {
+      expect(logs.join("\n")).toContain(`Up failed: ${bootstrapServiceError}`);
+      expect(logs.join("\n")).not.toContain("Restore failed");
+    }
+  });
+
   it("failure response returns exit 2", async () => {
     const failServer = http.createServer((_, res) => {
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -289,8 +349,8 @@ describe("Up CLI", () => {
     expect(exitCode).toBe(2);
   });
 
-  // T13: Relative path resolved to absolute before sending
-  it("resolves relative path to absolute in POST body", async () => {
+  // T13: Relative path resolved to absolute before sending. A Windows-style path with no extension is a path, not a rig name.
+  it.each(["relative/spec.yaml", "rigs\\demo"])("resolves relative path %s to absolute in POST body", async (source) => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
     server.removeAllListeners("request");
@@ -307,16 +367,18 @@ describe("Up CLI", () => {
       res.writeHead(404).end();
     });
 
-    await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "relative/spec.yaml"]);
-    });
+    try {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "up", source]);
+      });
 
-    // sourceRef must be an absolute path, not the raw relative input
-    expect(lastBody.sourceRef).toMatch(/^\//);
-    expect((lastBody.sourceRef as string).endsWith("relative/spec.yaml")).toBe(true);
-
-    server.removeAllListeners("request");
-    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+      // sourceRef must be the absolute path, not the raw relative input
+      expect(nodePath.isAbsolute(lastBody.sourceRef as string)).toBe(true);
+      expect(lastBody.sourceRef).toBe(nodePath.resolve(source));
+    } finally {
+      server.removeAllListeners("request");
+      for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+    }
   });
 
   it("up from .rigbundle defaults targetRoot to current working directory", async () => {
@@ -1873,6 +1935,112 @@ describe("Up CLI", () => {
     const output = logs.join("\n");
     expect(output).toContain("Restoring from manual snapshot (kind=manual); no auto-pre-down snapshot available.");
     expect(output).toContain('Rig "manual-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic snapshot as automatic, not manual, when the restore falls back to it", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "fresh-launch" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic fresh-launch snapshot (kind=fresh-launch); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic auto-periodic snapshot once as automatic, not twice", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "auto-periodic" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic periodic snapshot (kind=auto-periodic); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names a snapshot of a kind it doesn't know by that kind, not as automatic", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "backup" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the snapshot of kind backup (kind=backup); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).not.toContain("automatic");
+    expect(output).toContain('Rig "auto-only-rig" restored');
     expect(exitCode).toBeUndefined();
   });
 

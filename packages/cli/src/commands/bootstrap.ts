@@ -51,7 +51,7 @@ export function bootstrapCommand(depsOverride?: StatusDeps): Command {
       const { client, local } = target;
 
       // Library name resolution: if spec looks like a name (not a path), check library
-      const isPath = spec.includes("/") || /\.(ya?ml|rigbundle)$/i.test(spec);
+      const isPath = /[\\/]/.test(spec) || /\.(ya?ml|rigbundle)$/i.test(spec);
       // Resolve caller paths only for the local daemon. Explicit URLs (even loopback
       // tunnels), stateless targets and catalog sources keep daemon-side addressing.
       let sourceRef = isPath && local ? nodePath.resolve(spec) : spec;

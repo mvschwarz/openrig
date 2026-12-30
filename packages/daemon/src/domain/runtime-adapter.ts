@@ -39,6 +39,8 @@ export interface NodeBinding extends Binding {
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
+  roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
@@ -341,8 +343,10 @@ export interface RuntimeAdapter {
   refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
-   * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
-  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>): Promise<StartupDeliveryResult>;
+   * The adapter still owns file reads, ordering, provisioning and required/optional errors. An adapter that types a file
+   * itself awaits `beforeTyping` first, each time; it throws when that file is held, and nothing is typed then. */
+  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult>;
 
   /**
    * Launch the harness (claude/codex/terminal) inside the tmux session.

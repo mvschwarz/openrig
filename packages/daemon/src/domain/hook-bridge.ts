@@ -16,7 +16,7 @@ import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import type Database from "better-sqlite3";
-import { OutboxHandler } from "./outbox-handler.js";
+import { OutboxHandler, WAKE_INTENT_PREFIX } from "./outbox-handler.js";
 import type { RigEvent } from "./types.js";
 import type { AdmissionInput } from "./seat-delivery-guard.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
@@ -64,6 +64,10 @@ interface SeatState {
   arm: Arm | null; lastArmId: string | null; pendingLatest: PendingHookEvent | null;
   turn: Turn | null; turnGeneration: string | null; turnSince: number;
   wakes: number; expiredAt: number | null; wakePrompt: boolean;
+  /** The turn reads unknown only because a SessionStart armed while OpenRig's startup of the seat was pending. A prompt ends
+   *  it (the startup input started a real turn); a startup that ends with no prompt (an exact resume types none) leaves the
+   *  seat idle at that SessionStart after all. */
+  startupHeld?: boolean;
 }
 
 /** What the bridge recorded for a queued message, in its outbox row's guard_delivery. */
@@ -75,6 +79,9 @@ interface BridgeReceipt {
   /** An automatic delivery (a queue wake that wasn't sent explicitly): a rig's delivery drain holds it, as it holds the
    *  typed path's. A direct send isn't automatic, and passes a drain as a typed direct send does. */
   automatic?: boolean;
+  /** Any queue wake, explicit (drain-exempt) ones too: its row's wake ladder sends it again, so a typed fallback that wrote
+   *  nothing doesn't keep it. */
+  queueWake?: boolean;
   /** OpenRig's automatic retry of a message held for a draft (#3991): a drain holds it too, as its pass does on the typed
    *  path. It isn't a queue wake, so it doesn't end when a queue row is claimed, closed or moved. */
   heldRetry?: boolean;
@@ -85,7 +92,7 @@ interface BridgeReceipt {
   ackedAt?: string;
 }
 interface QueuedRow { outboxId: string; body: string; senderSession: string; sessionName: string; auditPointer: string | null; queuedAt: string;
-  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; heldRetry: boolean }
+  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; queueWake: boolean; heldRetry: boolean }
 
 export type HookBridgeEvent = Extract<RigEvent, { type: `transport.hook_bridge_${string}` }>;
 
@@ -263,7 +270,8 @@ export class HookBridge {
     const outbox = new OutboxHandler(this.db);
     const queuedAt = new Date(this.now()).toISOString();
     const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt, ...(opts.admission ? { admission: opts.admission } : {}),
-      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.retryAdmission ? { heldRetry: true } : {}) };
+      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.queueWake ? { queueWake: true } : {}),
+      ...(opts.retryAdmission ? { heldRetry: true } : {}) };
     // An id already settled (delivered, failed, held elsewhere) isn't queued again, and isn't reported queued: null, and
     // nothing changed, so the send takes the path a reused id takes without the bridge.
     const settled = this.db.prepare("SELECT 1 FROM outbox_entries WHERE outbox_id = ? AND delivery_state NOT IN ('pending', 'sending')");
@@ -294,7 +302,9 @@ export class HookBridge {
       const receipt = JSON.parse(r.guard_delivery) as BridgeReceipt;
       return { outboxId: r.outbox_id, body: r.body, senderSession: r.sender_session, sessionName: r.destination_session, auditPointer: r.audit_pointer, queuedAt: receipt.queuedAt,
         occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
-        heldRetry: receipt.heldRetry === true };
+        // A queue wake queued before receipts said so (an explicit, drain-exempt one has neither flag) is still a wake: its
+        // durable id says so.
+        queueWake: receipt.queueWake === true || receipt.automatic === true || r.outbox_id.startsWith(WAKE_INTENT_PREFIX), heldRetry: receipt.heldRetry === true };
     });
   }
 
@@ -396,6 +406,20 @@ export class HookBridge {
     return released;
   }
 
+  /** A message handed back for typing (releaseForTyping) whose typed send wrote nothing because the seat's tmux server didn't
+   *  answer goes back to the bridge's queue as it was queued, under the same id: it's the bridge's again, delivered once at a
+   *  turn boundary or by a later typed fallback with every check. Only while the typed send still holds it (sending, with no
+   *  queue marker); false when anything else settled or took it. */
+  requeue(nodeId: string, sessionName: string, row: QueuedRow, reason: string): boolean {
+    const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt: row.queuedAt,
+      ...(row.admission ? { admission: row.admission } : {}), ...(row.automatic ? { automatic: true } : {}), ...(row.queueWake ? { queueWake: true } : {}),
+      ...(row.heldRetry ? { heldRetry: true } : {}) };
+    const requeued = this.db.prepare(`UPDATE outbox_entries SET guard_delivery = ?
+      WHERE outbox_id = ? AND delivery_state = 'sending' AND guard_delivery IS NULL`).run(JSON.stringify(receipt), row.outboxId).changes === 1;
+    if (requeued) this.deps.emit?.({ type: "transport.hook_bridge_fallback", nodeId, sessionName, outboxIds: [row.outboxId], reason: `kept for the bridge: ${reason}` });
+    return requeued;
+  }
+
   /** A queued message whose occupant is gone isn't typed into the seat's new one: it ends not delivered, and says why. */
   abandon(nodeId: string, sessionName: string, outboxId: string, reason: string): boolean {
     const ended = this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'failed',
@@ -426,7 +450,7 @@ export class HookBridge {
     const previous = this.seats.get(input.nodeId);
     const seat = this.seat(input.nodeId);
     // Pending metadata alone is not an observed predecessor turn or a live predecessor waiter.
-    if (!previous) seat.turn = null;
+    if (!previous) { seat.turn = null; seat.startupHeld = false; }
     seat.pendingLatest = { generation: input.generation, event: input.event, armId: input.armId };
   }
 
@@ -438,7 +462,7 @@ export class HookBridge {
     if (!seat || !pending || pending.generation !== generation) return "unobserved";
     if (pending.event === "prompt") {
       if (seat.turnGeneration !== generation) {
-        seat.turn = "unknown"; seat.turnGeneration = generation; seat.turnSince = this.now(); seat.wakePrompt = false;
+        seat.turn = "unknown"; seat.turnGeneration = generation; seat.turnSince = this.now(); seat.wakePrompt = false; seat.startupHeld = false;
       }
       return "superseded";
     }
@@ -463,7 +487,12 @@ export class HookBridge {
     // turn for that generation; otherwise its first turn is unknown until a real Stop/StopFailure boundary.
     if (!(input.pendingOrder && input.generation !== null && seat.turnGeneration === input.generation)) {
       const observedBoundary = !input.pendingOrder || (input.pendingOrder === "latest" && input.hookEvent !== "SessionStart");
-      seat.turn = boundary && observedBoundary ? "idle" : "unknown";
+      // A fresh seat's SessionStart comes before OpenRig types its startup input: the seat isn't idle while that startup is
+      // pending, so nothing queued is handed over beside or inside the startup prompt. It goes at the startup turn's Stop
+      // (or typed, past the turn bound, as any unknown turn).
+      const startupPending = input.hookEvent === "SessionStart" && this.startupPending(input.nodeId);
+      seat.turn = boundary && observedBoundary && !startupPending ? "idle" : "unknown";
+      seat.startupHeld = boundary && observedBoundary && startupPending;
       seat.turnGeneration = input.generation;
       seat.turnSince = now;
       seat.wakePrompt = false;
@@ -475,6 +504,27 @@ export class HookBridge {
     this.deps.emit?.({ type: "transport.hook_bridge_armed", nodeId: input.nodeId, sessionName: input.sessionName, armId, hookEvent: input.hookEvent, generation: input.generation,
       ...(input.pendingOrder ? { pendingOrder: input.pendingOrder } : {}) });
     return { armId };
+  }
+
+  /** Whether OpenRig's startup of this node is under way: its latest startup event is `node.startup_pending` (the startup
+   *  orchestrator's own, emitted before it types the seat's first input; ready or failed follows). None recorded, or one
+   *  that can't be read, isn't. */
+  private startupPending(nodeId: string): boolean {
+    return this.latestStartup(nodeId)?.type === "node.startup_pending";
+  }
+
+  /** Whether the node's latest startup is ready and says it typed nothing into the seat (`inputSent: false`). */
+  private startupEndedWithoutInput(nodeId: string): boolean {
+    const latest = this.latestStartup(nodeId);
+    if (latest?.type !== "node.startup_ready") return false;
+    try { return (JSON.parse(latest.payload) as { inputSent?: unknown }).inputSent === false; } catch { return false; }
+  }
+
+  private latestStartup(nodeId: string): { type: string; payload: string } | undefined {
+    try {
+      return this.db.prepare(`SELECT type, payload FROM events WHERE node_id = ?
+        AND type IN ('node.startup_pending', 'node.startup_ready', 'node.startup_failed') ORDER BY seq DESC LIMIT 1`).get(nodeId) as { type: string; payload: string } | undefined;
+    } catch { return undefined; }
   }
 
   /** #3766: an in-place restart is about to stop the seat's Claude: its waiter's arm ends here, in memory (the persisted
@@ -493,6 +543,7 @@ export class HookBridge {
     if (seat.wakePrompt && seat.turn === "woken" && seat.turnGeneration === turnGeneration) { seat.wakePrompt = false; return; }
     seat.turnGeneration = turnGeneration;
     seat.wakePrompt = false;
+    seat.startupHeld = false;
     seat.turn = "user";
     seat.turnSince = this.now();
   }
@@ -520,6 +571,10 @@ export class HookBridge {
         "the seat's typing guard held it after its waiter took it; it may or may not have reached the seat, and the bridge doesn't resend it");
       return { action: "wait" };
     }
+    // Held only until the startup positively typed nothing: an exact resume replays no startup input, so it begins no turn and
+    // the seat is idle at its SessionStart. A startup that typed input (its prompt report may be late or lost), failed, or
+    // doesn't say keeps the wait for that turn's Stop, with the turn bound behind it.
+    if (seat.startupHeld && seat.turn === "unknown" && this.startupEndedWithoutInput(nodeId)) { seat.turn = "idle"; seat.startupHeld = false; }
     if (seat.turn !== "idle") return { action: "wait" };
     const deliverable: QueuedRow[] = [];
     for (const row of this.current(nodeId)) {
@@ -588,6 +643,7 @@ export class HookBridge {
     const hookEvent = seat.arm?.hookEvent ?? "unknown";
     if (seat.arm?.armId === armId) seat.arm = null;
     seat.turn = "woken";
+    seat.startupHeld = false;
     seat.turnGeneration = generation;
     seat.turnSince = this.now();
     seat.wakePrompt = true;

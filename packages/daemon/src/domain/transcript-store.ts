@@ -127,7 +127,7 @@ const TAIL_CHUNK_SIZE = 16 * 1024;
  * Handles UTF-8 multibyte characters at chunk boundaries by adjusting
  * the read offset to avoid splitting characters.
  */
-function readTailChunked(filePath: string, rawLines: number): string | null {
+function readTailChunked(filePath: string, rawLines: number): { text: string; complete: boolean } | null {
   const fd = openSync(filePath, "r");
   try {
     const stat = fstatSync(fd);
@@ -173,7 +173,7 @@ function readTailChunked(filePath: string, rawLines: number): string | null {
     const lines = chunks.reverse().join("").split("\n");
     if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
     const tail = lines.slice(-rawLines);
-    return tail.join("\n");
+    return { text: tail.join("\n"), complete: offset === 0 && lines.length <= rawLines };
   } finally {
     closeSync(fd);
   }
@@ -343,8 +343,8 @@ export class TranscriptStore {
         const rawTail = readTailChunked(filePath, lines * rawMultiplier);
         if (rawTail === null) return "";
 
-        const cleanedTail = this.cleanupTailLines(rawTail, lines);
-        if (cleanedTail.length >= lines || rawMultiplier >= MAX_MULTIPLIER) {
+        const cleanedTail = this.cleanupTailLines(rawTail.text, lines);
+        if (rawTail.complete || cleanedTail.length >= lines || rawMultiplier >= MAX_MULTIPLIER) {
           const finalTail = cleanedTail.slice(-lines);
           return finalTail.length > 0 ? finalTail.join("\n") + "\n" : "";
         }

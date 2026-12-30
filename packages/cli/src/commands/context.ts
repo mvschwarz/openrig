@@ -48,6 +48,8 @@ import { resolveRecapSeat, type RigSeat } from "../recap-seat.js";
 import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
 import { reconstructionCommand } from "./context-reconstruction.js";
+import { addContextCheckCommands } from "./context-check.js";
+import { addCraftRefreshCommand } from "./context-craft-refresh.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -255,6 +257,9 @@ Examples:
   rig context work-install --runtime claude-code
   rig context trace --rig factory --seat orch-lead --name LEARNED.md
   rig context trace --rig factory --pod dev --seat dev-qa --name LEARNED.md
+  rig context seat dev-qa@factory
+  rig context check --rig factory
+  rig context repair apply <id>
 `);
 
   cmd.addCommand(reconstructionCommand());
@@ -1079,6 +1084,11 @@ Examples:
         process.exitCode = 1;
       }
     });
+
+  // What a seat was told, the gaps in it, and the repairs a person accepts. Reads, plus one accepted line change to a
+  // context source file; nothing is sent to a seat.
+  addContextCheckCommands(cmd, () => getClient());
+  addCraftRefreshCommand(cmd, () => getClient());
 
   return cmd;
 }
