@@ -671,7 +671,7 @@ ${worlds}`);
           profile: "work-guided", pieces: [{ text: "work-world for claude via work-guided on release/01-work" }],
         });
         expect(profileRequests().filter(request => request.ref === "work-world")).toEqual([
-          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", workSource: "workspace", mission: "release", slice: "01-work" },
+          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", mission: "release", slice: "01-work" },
         ]);
       } finally {
         if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
@@ -740,7 +740,7 @@ install:
         // The System World's guided profile retries the legacy work first, then falls back here (no seat).
         expect(requests.filter((request) => request.ref === "world-public")).toEqual([
           { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", project: "home", mission: "home-m", slice: "01-s" },
-          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", workSource: "workspace", mission: "home-m", slice: "01-s" },
+          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", mission: "home-m", slice: "01-s" },
           { ref: "world-public", situation: "fresh", runtime: "claude" },
         ]);
       } finally {

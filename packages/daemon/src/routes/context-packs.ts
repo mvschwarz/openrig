@@ -31,7 +31,7 @@ import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-set
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
 import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
-import { catalogRigClaims, ProjectReadError, projectMissionsRoot, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { ProjectReadError, projectMissionsRoot, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { insideProject } from "../domain/workspace/project-read.js";
 
 interface ComposeBody {
@@ -398,15 +398,11 @@ export function contextPacksRoutes(): Hono {
       }];
       workMeta.set("profile-seat-learned", { altitude: "seat", source: "default" });
     }
-    // Work-install can pin the workspace independently of its seat's rig binding.
-    // Otherwise an explicit project or unique rig binding selects the catalog.
+    // Only an explicit project selects the catalog. Rig/seat grant seat context;
+    // project-less requests keep the established workspace.slices_root meaning.
     const mission = c.req.query("mission");
     const slice = c.req.query("slice");
     const project = c.req.query("project");
-    const workSource = c.req.query("workSource");
-    if (workSource !== undefined && (workSource !== "workspace" || project !== undefined)) {
-      return c.json({ error: "invalid_work_source", message: "workSource must be workspace and cannot be combined with project" }, 400);
-    }
     if (project !== undefined && !SEGMENT.test(project)) {
       return c.json({ error: "invalid_project_param", message: "project must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
     }
@@ -431,50 +427,34 @@ export function contextPacksRoutes(): Hono {
       const atom = atoms.find(atom => atom.id === id);
       return atom && ["project", "mission"].includes(sourceKindForAddress(atom.address));
     })) ?? false;
-    if (mission !== undefined && (!selectedProfile || requiresWorkContext || usesWorkTreeAtoms)) {
+    if (mission !== undefined && (project === undefined || !selectedProfile || requiresWorkContext || usesWorkTreeAtoms)) {
       const settings = new SettingsStore();
       const slicesRoot = String(settings.resolveOne("workspace.slices_root").value);
       const workspaceRoot = String(settings.resolveOne("workspace.root").value);
-      const catalogPath = String(settings.resolveOne("workspace.catalog_path").value);
       let selected: { id: string; root: string } | null;
       let projectManifest: { id?: unknown; metadata?: { id?: unknown }; missions?: { root?: unknown };
         install?: { intent?: unknown; context?: unknown } } | null;
       let projectRoot: string;
       try {
-        const rigProjects = workSource !== "workspace" && project === undefined && rig
-          ? [...catalogRigClaims(catalogPath, warnings).claims].filter(([, rigs]) => rigs.includes(rig))
-          : [];
-        let projectId = project ?? (rigProjects.length === 1 ? rigProjects[0]![0] : undefined);
-        for (;;) {
-          try {
-            selected = projectId === undefined ? null : selectCatalogProject(catalogPath, projectId);
-            projectRoot = selected?.root ?? workspaceRoot;
-            const projectManifestPath = join(projectRoot, "project.yaml");
-            projectManifest = null;
-            if ((selected !== null || project !== undefined || slice !== undefined) && existsSync(projectManifestPath)) {
-              try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
-              catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
-            }
-            const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
-            if (declaredId && (selected?.id ?? project) && declaredId !== (selected?.id ?? project)) {
-              throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
-            }
-            if (project !== undefined && !selected && declaredId !== project) {
-              throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
-            }
-            const missionsRoot = selected || project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
-            if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
-            roots.mission = join(missionsRoot, mission);
-            if ((selected || project !== undefined) && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
-            break;
-          } catch (err) {
-            if (project !== undefined || projectId === undefined) throw err;
-            const code = err instanceof ProjectReadError ? err.code : "project_source_unavailable";
-            warnings.push(`Implicit project '${projectId}': ${code}: ${(err as Error).message}; composing from workspace.slices_root.`);
-            // Resolve the legacy workspace once, including its own manifest when needed.
-            projectId = undefined;
-          }
+        selected = project === undefined ? null : selectCatalogProject(String(settings.resolveOne("workspace.catalog_path").value), project);
+        projectRoot = selected?.root ?? workspaceRoot;
+        const projectManifestPath = join(projectRoot, "project.yaml");
+        projectManifest = null;
+        if (project !== undefined && existsSync(projectManifestPath)) {
+          try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
+          catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
         }
+        const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
+        if (project !== undefined && declaredId && declaredId !== project) {
+          throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
+        }
+        if (project !== undefined && !selected && declaredId !== project) {
+          throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
+        }
+        const missionsRoot = project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
+        if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
+        roots.mission = join(missionsRoot, mission);
+        if (project !== undefined && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
       } catch (err) {
         return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
       }
@@ -504,6 +484,13 @@ export function contextPacksRoutes(): Hono {
           }, 422);
         }
         roots.project = projectRoot;
+        // Keep the project-less validation order: fresh/layout refusals precede
+        // optional workspace enrichment, as they do for the legacy request.
+        const workspaceManifestPath = join(projectRoot, "project.yaml");
+        if (project === undefined && existsSync(workspaceManifestPath)) {
+          try { projectManifest = parseYaml(readFileSync(workspaceManifestPath, "utf-8")); }
+          catch (err) { return c.json({ error: "project_source_unavailable", message: `${workspaceManifestPath}: ${(err as Error).message}` }, 422); }
+        }
         const maxOrder = atoms.reduce((max, atom) => Math.max(max, atom.order), Number.MIN_SAFE_INTEGER);
         const idPrefix = selectedProfile ? "profile" : "legacy-default";
         let projectIntent = "SPEC.md";

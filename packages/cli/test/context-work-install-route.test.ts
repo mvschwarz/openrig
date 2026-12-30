@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contextCommand } from "../src/commands/context.js";
+import { walkCommand } from "../src/commands/walk.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
@@ -66,6 +67,9 @@ skills: []
   library.scan();
   const app = new Hono();
   app.onError(jsonBodyErrorHandler);
+  const sent: unknown[] = [];
+  app.get("/api/sessions/:seat/generation-record", c => c.json({ error: "fixture_no_record" }, 404));
+  app.post("/api/transport/send", async c => { sent.push(await c.req.json()); return c.json({ ok: true }); });
   app.use("/api/context-packs/library/by-ref/profile", async (c, next) => {
     if (responseFault === "work-text500" && c.req.query("project") !== undefined) throw new Error("fixture profile failure");
     if (responseFault === "all-text200") return c.text("fixture unreadable success", 200);
@@ -108,18 +112,18 @@ skills: []
     } as unknown as LifecycleDeps,
     clientFactory: () => client,
   };
-  const run = async (args: string[]): Promise<Run> => {
+  const run = async (args: string[], walk = false): Promise<Run> => {
     const logs: string[] = [], errors: string[] = [], savedExit = process.exitCode;
     const out = vi.spyOn(console, "log").mockImplementation((...values) => { logs.push(values.map(String).join(" ")); });
     const err = vi.spyOn(console, "error").mockImplementation((...values) => { errors.push(values.map(String).join(" ")); });
     process.exitCode = undefined;
     try {
-      await contextCommand(deps).exitOverride().parseAsync(args, { from: "user" });
+      await (walk ? walkCommand(deps) : contextCommand(deps)).exitOverride().parseAsync(args, { from: "user" });
       return { logs, errors, exitCode: process.exitCode };
     } finally { process.exitCode = savedExit; out.mockRestore(); err.mockRestore(); }
   };
   return {
-    app, requests, profileCalls, wireReplies, home, workspace, project, mission, slice, run,
+    app, sent, requests, profileCalls, wireReplies, home, workspace, project, mission, slice, run,
     work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", projectId] : [])]),
   };
 }
@@ -145,11 +149,78 @@ function bindRigElsewhere(f: ReturnType<typeof fixture>, projectId: string, matc
 }
 
 describe("work-install through the real profile route", () => {
-  it.each(["workSource=unknown", "workSource=workspace&project=selected"])("rejects ambiguous or unknown work sources: %s", async query => {
+  it.each(["not fresh", "moved slices root"])("preserves the project-less library-only profile refusal: %s", async fault => {
+    const f = fixture({ inside: true, complete: true, movedSlicesRoot: fault === "moved slices root" });
+    writeFileSync(join(f.home, "context", "packs", "world", "manifest.yaml"), `name: route-world
+version: "1"
+taxonomy: world
+files: [{ path: world.md, role: world }]
+atoms:
+  - { id: world, address: world.md, taxonomy: world, situations: [fresh, handover], purpose: depth, order: 1, priority: core }
+profiles:
+  - { id: library-only, situations: [fresh, handover], runtimes: [codex], phases: [{ id: world, atoms: [world] }] }
+`);
+    const response = await f.app.request(`/api/context-packs/library/by-ref/profile?ref=packs/world&situation=${fault === "not fresh" ? "handover" : "fresh"}&runtime=codex&profile=library-only&mission=release&slice=01-work`);
+    expect(response.status).toBe(fault === "not fresh" ? 400 : 422);
+    expect(await response.json()).toMatchObject({ error: fault === "not fresh" ? "legacy_default_fresh_only" : "legacy_workspace_required" });
+  });
+
+  it("gives a named error for malformed workspace project.yaml", async () => {
     const f = fixture({ inside: true, complete: true });
-    const response = await f.app.request(`/api/context-packs/library/by-ref/profile?ref=packs/world&situation=fresh&runtime=codex&profile=work&mission=release&slice=01-work&${query}`);
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "invalid_work_source" });
+    writeFileSync(join(f.project, "project.yaml"), "install: [\n");
+    const response = await f.app.request("/api/context-packs/library/by-ref/profile?ref=packs/world&situation=fresh&runtime=codex&profile=work&mission=release&slice=01-work");
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: "project_source_unavailable" });
+  });
+
+  describe.each(["profile", "walk"])("workspace compatibility through %s", caller => {
+    const args = caller === "profile"
+      ? ["profile", "packs/world", "--situation", "fresh", "--runtime", "codex", "--profile", "work", "--rig", "walk", "--seat", "driver", "--mission", "release", "--slice", "01-work", "--json"]
+      : ["recipient@fixture", "--through-profile", "packs/world", "--situation", "fresh", "--runtime", "codex", "--profile", "work", "--rig", "walk", "--seat-grant", "driver", "--mission", "release", "--slice", "01-work", "--pace", "0ms", "--json"];
+
+    it.each(["missing mission", "missing slice", "missing progress"])("preserves workspace-only work with %s in the bound project", async fault => {
+      const f = fixture({ inside: true, complete: true, realClient: true });
+      const other = bindRigElsewhere(f, "selected", true), otherMission = join(other, "missions", "release");
+      const missing = fault === "missing mission" ? otherMission : fault === "missing slice"
+        ? join(otherMission, "slices", "01-work") : join(otherMission, "PROGRESS.md");
+      rmSync(missing, { recursive: true });
+      const result = await f.run(args, caller === "walk");
+      expect(result.exitCode, result.errors.join("\n")).toBeUndefined();
+      if (caller === "profile") {
+        expect(JSON.parse(result.logs.join(""))).toMatchObject({ pieces: expect.arrayContaining([
+          expect.objectContaining({ text: "# Selected project", provenance: expect.objectContaining({ realPath: join(f.project, "SPEC.md") }) }),
+          expect.objectContaining({ text: "# Selected mission", provenance: expect.objectContaining({ realPath: join(f.mission, "SPEC.md") }) }),
+          expect.objectContaining({ text: "# Selected slice", provenance: expect.objectContaining({ realPath: join(f.slice, "SPEC.md") }) }),
+        ]) });
+      } else {
+        expect(f.sent).toEqual(expect.arrayContaining([
+          expect.objectContaining({ text: "# Selected project" }), expect.objectContaining({ text: "# Selected mission" }),
+          expect.objectContaining({ text: "# Selected slice" }),
+        ]));
+        expect(JSON.stringify(f.sent)).not.toContain("# Other");
+      }
+    });
+
+    if (caller === "profile") it("keeps an explicit project strict when its mission is missing", async () => {
+      const f = fixture({ inside: true, complete: true, realClient: true });
+      const other = bindRigElsewhere(f, "selected", false);
+      const explicit = await f.run([...args, "--project", "other"]);
+      expect(explicit.exitCode).toBe(1);
+      expect(explicit.errors.join("\n")).toContain(other);
+      expect(explicit.errors.join("\n")).not.toContain("WARNING Implicit project");
+    });
+
+    it("keeps the workspace error even when the rig's project is missing its mission too", async () => {
+      const f = fixture({ inside: true, complete: true, realClient: true });
+      bindRigElsewhere(f, "selected", false);
+      rmSync(join(f.mission, "SPEC.md"));
+      const result = await f.run(args, caller === "walk");
+      expect(result.exitCode).toBe(1);
+      expect(result.errors).toContainEqual(expect.stringContaining(join(f.mission, "SPEC.md")));
+      expect(result.errors.join("\n")).not.toContain("Implicit project");
+      expect(f.sent).toEqual([]);
+      expect(f.wireReplies.at(-1)?.body).toContain(join(f.mission, "SPEC.md"));
+    });
   });
 
   it("keeps the selected workspace error instead of delivering the rig's matching work", async () => {
@@ -200,7 +271,7 @@ describe("work-install through the real profile route", () => {
     });
   });
 
-  it("direct profile still infers the rig's project and warns when that project cannot be used", async () => {
+  it("direct profile without project always keeps the workspace, including when the rig project has matching work", async () => {
     const f = fixture({ inside: true, complete: true, realClient: true });
     const other = bindRigElsewhere(f, "selected", true);
     const args = ["profile", "packs/world", "--situation", "fresh", "--runtime", "codex", "--profile", "work",
@@ -208,8 +279,8 @@ describe("work-install through the real profile route", () => {
     const inferred = await f.run(args);
     expect(inferred.exitCode, inferred.errors.join("\n")).toBeUndefined();
     expect(JSON.parse(inferred.logs.join(""))).toMatchObject({ pieces: expect.arrayContaining([
-      expect.objectContaining({ text: "# Other project" }), expect.objectContaining({ text: "# Other mission" }),
-      expect.objectContaining({ text: "# Other slice" }),
+      expect.objectContaining({ text: "# Selected project" }), expect.objectContaining({ text: "# Selected mission" }),
+      expect.objectContaining({ text: "# Selected slice" }),
     ]) });
     rmSync(other, { recursive: true });
     const fallback = await f.run(args);
@@ -219,7 +290,7 @@ describe("work-install through the real profile route", () => {
         expect.objectContaining({ text: "# Selected project" }), expect.objectContaining({ text: "# Selected mission" }),
         expect.objectContaining({ text: "# Selected slice" }),
       ]),
-      warnings: expect.arrayContaining([expect.stringMatching(/Implicit project 'other'.*project_root_missing.*workspace\.slices_root/)]),
+      warnings: [],
     });
   });
 

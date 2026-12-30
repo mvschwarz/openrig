@@ -779,7 +779,7 @@ Examples:
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
-    .option("--project <id>", "Catalog project for mission/slice context (otherwise selected only by a unique rig binding)")
+    .option("--project <id>", "Catalog project for mission/slice context")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
     .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
