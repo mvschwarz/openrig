@@ -56,7 +56,7 @@ const LIFECYCLE_READ_FLAGS = {
   "seat handover": { read: "--dry-run", flags: ["--recover", "--json"] },
   "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--recap", "--json"] },
   "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--all-rigs", "--detach", "--json"] },
-  "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty"] },
+  "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty", "--guided"] },
   "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel", "--rearm"] },
 };
 
