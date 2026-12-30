@@ -4263,7 +4263,10 @@ export class SessionTransport {
 
   private async sendUnguarded(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     sessionName = physicalSessionName(this.db, sessionName);
-    let preVerifyContent: string | null = null;
+    // Assigned in capturePreVerify (a closure), so its type is stated rather than narrowed from null.
+    let preVerifyContent = null as string | null;
+    // A recovery below that submits OpenRig's own earlier text puts it in the pane after the verify baseline was read.
+    let verifyBaselineStale = false;
     const sessionMeta = this.getSessionMeta(sessionName);
     let checkedIdentity: ExpectedConversation | undefined;
     let originalCheck: Awaited<ReturnType<typeof resolveExpectedConversation>> | undefined;
@@ -4476,6 +4479,7 @@ export class SessionTransport {
         }
         this.ownLeftovers.delete(nodeId);
         ownLeftoverSubmitted = true;
+        verifyBaselineStale = true;
         return true;
       } finally {
         watch?.stop();
@@ -4960,7 +4964,7 @@ export class SessionTransport {
     const inputBoxRuntime = opts?.verify && (runtime === "claude-code" || runtime === "codex") && this.inputBoxSettingOn()
       ? runtime : null;
 
-    if (opts?.verify) {
+    const capturePreVerify = async () => {
       const captureSeq = observed ? nextCaptureSeq++ : 0;
       try {
         preVerifyContent = await this.runStage(
@@ -4973,7 +4977,8 @@ export class SessionTransport {
         preVerifyContent = null;
         if (observed) observed.pre = { state: "unavailable", cause: "capture_error", capturedAt: this.now().toISOString(), captureSeq };
       }
-    }
+    };
+    if (opts?.verify) await capturePreVerify();
 
     // GHOST-STAGE (h): delivered-at latency. At the WRITE moment (after any idle-wait), stamp how long
     // the message waited since it was composed (opts.stampISO). appendDeliveredSegment flags ONLY a
@@ -5145,6 +5150,9 @@ export class SessionTransport {
       }
       throw error;
     };
+    // A recovery above submitted OpenRig's own earlier text: the baseline is read again now, so what that submission put in
+    // the pane isn't counted as this message's arrival.
+    if (opts?.verify && verifyBaselineStale) await capturePreVerify();
     let inputReceived: PreparedInput | undefined;
     if (runtime === "omp-tui" && !promptOverride) {
       try {
@@ -5584,7 +5592,8 @@ export class SessionTransport {
    *  as a person's draft. `staged` false forgets it (a new startup paste). Recovery keeps #14's checks: the box must show
    *  exactly this text (or Claude's collapsed label for it), for the same occupant, with no terminal typing since the paste. */
   noteStartupInput(nodeId: string, text: string, pastedAt: number, staged: boolean): void {
-    if (staged) this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt });
+    // Unsettled: no reading has shown whether its text is still in the box, so a box that can't be read keeps it OpenRig's.
+    if (staged) this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt, unsettled: true });
     else this.ownLeftovers.delete(nodeId);
   }
 

@@ -200,6 +200,41 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(second.warning ?? "").not.toContain("transport.draft_delivery is deliver");
   });
 
+  // A seat's startup text left staged in the box is OpenRig's until a reading settles whether it's still there: a first
+  // read of the box that fails doesn't drop it, so a later send still submits it on its own, never joined to the new message.
+  it("startup text left staged stays OpenRig's through a box read that fails, and is submitted on its own", async () => {
+    const s = seat();
+    const STARTUP = "OpenRig startup text for this seat.";
+    const nodeId = (db.prepare("SELECT node_id FROM sessions WHERE session_name = ?").get(SEAT) as { node_id: string }).node_id;
+    s.state.composer = STARTUP;
+    s.transport.noteStartupInput(nodeId, STARTUP, Date.now() - 1_000, true);
+    let failed = false;
+    s.at.capture = (lines) => { if (lines === 200 && !failed) { failed = true; throw new Error("the pane couldn't be read"); } };
+    await send(s, SHORT, undefined, () => true);
+    if (!s.submitted.includes(SHORT)) await send(s, SHORT, undefined, () => true);
+    expect(failed).toBe(true);
+    expect(s.submitted).toContain(STARTUP);
+    expect(s.submitted.some((t) => t.includes(STARTUP) && t.includes(SHORT)), "never joined to the new message").toBe(false);
+  });
+
+  // A verified send compares the pane before and after its paste. OpenRig's own earlier text, submitted by the recovery
+  // first, is in the pane after the baseline the send first read, so the baseline is read again before the paste.
+  it("a verified send reads its baseline again after submitting OpenRig's own earlier text, before its paste", async () => {
+    const s = seat({ lost: 3 });
+    await send(s, SHORT, undefined, () => true);
+    const order: string[] = [];
+    s.at.capture = (lines) => { if (lines === 30) order.push("baseline"); };
+    s.at.enter = () => order.push("enter");
+    const pasted = s.tmux.sendText as unknown as { mock: { calls: unknown[] } };
+    const before = pasted.mock.calls.length;
+    vi.mocked(s.tmux.sendText).mockImplementationOnce(async (_t: string, text: string) => { order.push("paste"); s.state.composer += text; return { ok: true as const }; });
+    await send(s, "Reply with the single word EPSILON.", { verify: true }, () => true);
+    expect(pasted.mock.calls.length).toBeGreaterThan(before);
+    const firstEnter = order.indexOf("enter"), paste = order.indexOf("paste");
+    expect(firstEnter).toBeGreaterThanOrEqual(0);
+    expect(order.slice(firstEnter, paste)).toContain("baseline");
+  });
+
   it("a person's draft under refuse is still refused, with nothing typed, and the refusal says it may be OpenRig's message", async () => {
     const s = seat({ draft: "I am still typing a message" });
     const result = await send(s, "hello", undefined, () => false);
