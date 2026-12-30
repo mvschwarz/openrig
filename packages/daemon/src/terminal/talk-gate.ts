@@ -178,6 +178,11 @@ export class TalkGate {
     const at = Number.isInteger(t.at) && t.at! >= 0 && t.at! <= t.text.length ? t.at : null;
     return { text: String(t.text), at };
   }
+  /** Nothing in the composer after its cursor (as read before this frame): a Ctrl-U there leaves it empty. False when that can't be read. */
+  private async nothingAfterCursor(): Promise<boolean> {
+    const r = await this.composerRead();
+    return r !== null && r.at !== null && r.text.slice(r.at).trim() === "";
+  }
   private async composer(): Promise<string | null> {
     const r = await this.composerRead();
     return r === null ? null : r.text.trim();
@@ -278,6 +283,9 @@ export class TalkGate {
     // A clear earlier in this frame (Ctrl-U) empties the composer after the screen was read, so a Ctrl-C after it is judged on an empty
     // composer (CodeRabbit on #5770: C-u then C-c quit an idle Codex). The clear is proof only while the line is still known empty at the
     // Ctrl-C: typing after it, a move or history (the line is unknown) or an Enter ends it, and an unknown line is never taken as empty.
+    // Ctrl-U deletes from the cursor back to the line's start, so it empties the composer only when nothing is after the cursor: known from
+    // the composer as read, with this frame's typing before the cursor (typing never moves what's after it). Where the cursor isn't known,
+    // or this frame moved it, the composer isn't known empty, and the Ctrl-C after it is judged as it was (CodeRabbit on #5770: cursor 0).
     let clearedHere = false;
     const emptiedNow = () => clearedHere && line === "";
     const startsLine = async () => (line === null && unknownHere) || (line === null && tail !== "" ? false : this.startsLine(line));
@@ -298,7 +306,12 @@ export class TalkGate {
         const quits = await this.ctrlCQuits(emptiedNow()); if (quits) return { ok: false, why: "leave", key: quits };
         ctrlCHere = true;
       }
-      if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; clearedHere = true; continue; }
+      if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) {
+        // A Ctrl-C that passed clears the whole draft; a Ctrl-U only what's before the cursor.
+        const ctrlU = k === "C-u" || ch === "\x15";
+        clearedHere = ctrlU ? !unknownHere && await this.nothingAfterCursor() : true;
+        line = ""; held = false; continue;
+      }
       // Esc: the Escape key, or a lone ESC as text. An escape sequence (an arrow, Home) moves through the line.
       if (k === "Escape" || (ch === "\x1b" && i === tokens.length - 1)) { held = false; unknown(); continue; }
       if (held) {

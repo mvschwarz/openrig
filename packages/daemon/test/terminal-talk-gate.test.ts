@@ -260,7 +260,8 @@ describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinar
   const codex = (input: string) => ["• Ran tests", "", `› ${input}`, "", "  ? for shortcuts"].join("\n");
   it("a Ctrl-U then a Ctrl-C in one frame on a Codex draft: held back while the line is still known empty at the Ctrl-C", async () => {
     // CodeRabbit on #5770: Ctrl-U cleared the draft, then the Ctrl-C was checked against the draft the screen still showed, and quit Codex.
-    const draft = () => new TalkGate({ ...probe({ fg: "codex", screen: codex("draft words") }), composer: async () => "draft words" });
+    // The composer as Codex's reader gives it: its text and where its cursor is (here at the end, where typing leaves it).
+    const draft = (at: number | null = 11) => new TalkGate({ ...probe({ fg: "codex", screen: codex("draft words") }), composer: async () => (at === null ? "draft words" : { text: "draft words", at }) });
     expect(await draft().admit({ type: "keys", keys: ["C-u", "C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
     expect(await draft().admit({ type: "text", text: "\x15\x03" })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
     // Typed then deleted after the clear: still known empty, still held.
@@ -273,6 +274,13 @@ describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinar
     expect(await draft().admit({ type: "keys", keys: ["C-u", "h", "i", "Enter", "C-c"] })).toEqual({ ok: true });
     // A Ctrl-C alone on that draft still passes: it clears the draft, and Codex stays.
     expect(await draft().admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Ctrl-U deletes only from the cursor back to the line's start (CodeRabbit on #5770): with the cursor at 0 the draft stays, so the Ctrl-C
+    // after it clears that draft and passes. Text after the cursor, typed before it in this frame, changes nothing after it.
+    expect(await draft(0).admit({ type: "keys", keys: ["C-u", "C-c"] })).toEqual({ ok: true });
+    expect(await draft(5).admit({ type: "keys", keys: ["x", "C-u", "C-c"] })).toEqual({ ok: true }, "' words' is still after the cursor");
+    // A cursor that can't be read: not known empty, so the Ctrl-C is judged as it was, and passes on a draft (an unknown composer is never
+    // taken as empty).
+    expect(await draft(null).admit({ type: "keys", keys: ["C-u", "C-c"] })).toEqual({ ok: true });
     // Named limit: a Backspace on a line this viewer didn't type (here a one-character draft from before Talk), then a Ctrl-C in the same
     // frame, is judged on the screen read before the frame, so it passes. Studio sends one key per frame, which reads the screen after it.
     const b = new TalkGate({ ...probe({ fg: "codex", screen: codex("x") }), composer: async () => "x" });
