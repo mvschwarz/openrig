@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { createHost, attachHost, loadConfig, PUBLIC_WORDS, FUNNEL_MARKER } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, PUBLIC_WORDS, FUNNEL_MARKER } from "../server/host.mjs";
 import { previewService } from "../server/preview-service.mjs";
 import { PREVIEW_WORDS } from "../server/preview-gateway.mjs";
 
@@ -115,4 +115,15 @@ test("the UI's config keeps the previews slot list Core writes from the environm
     fs.writeFileSync(f, JSON.stringify({ port: 24440, previews: [24491] }));
     assert.equal(loadConfig(f, { HOME: dir }, { log: () => {} }).previews, null, "anything but an object is no list");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a door can name its sign-in cookies (kept from every preview); anything but a short list of cookie names refuses to start", async (t) => {
+  const dir = tmp("preview-door-cookies-"); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const door = (cookies) => { const f = path.join(dir, `d${crypto.randomBytes(4).toString("hex")}.mjs`);
+    fs.writeFileSync(f, `export default () => ({ admission: { http() {}, upgrade() {} }, ${cookies === undefined ? "" : `cookies: ${JSON.stringify(cookies)}`} });`); fs.chmodSync(f, 0o644); return f; };
+  const check = (f) => f;
+  assert.deepEqual((await loadDoor(door(["s", "__Host-sid"]), {}, { check })).cookies, ["s", "__Host-sid"]);
+  assert.deepEqual((await loadDoor(door(undefined), {}, { check })).cookies, []);
+  for (const bad of ["s", [""], ["a b"], ["s;x"], [1], Array.from({ length: 33 }, (_, i) => `c${i}`)])
+    await assert.rejects(loadDoor(door(bad), {}, { check }), /cookies must be a list of up to 32 cookie names/);
 });

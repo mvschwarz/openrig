@@ -73,6 +73,7 @@ export default async function install(ctx) {
       },
     },
     close() {},
+    cookies: ["my_session"],   // optional: your sign-in cookies' names (see Previews behind a door)
   };
 }
 ```
@@ -156,6 +157,13 @@ ending a preview at a sign-out would need a list of ended sign-ins that the slot
 gives one (your door's name for it, which your tunnel brings to the slot's port), else at the slot's loopback address or
 the owner's Tailscale Serve address for its port. From one of your `origins` with none of those, Apps says that previews
 open only on the computer that runs them.
+
+A browser sends one host name's cookies to every port on it, so when a slot shares a host name with your door (the owner's
+Serve name, say), your sign-in cookie reaches the slot too. List its names in `cookies` (up to 32): a preview's app is never
+sent a cookie of those names, and its own cookie of one of them never reaches the browser, so it can't take, overwrite or clear
+yours. Cloudflare Access's and oauth2-proxy's cookies are kept back the same way without being listed. A slot also refuses
+service workers, and a browser that last opened another preview in a slot gets that slot's storage cleared on the way in, so
+nothing one preview left behind runs for the next.
 
 ### No shell Terminal behind a door
 
