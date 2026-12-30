@@ -90,6 +90,43 @@ describe("installStudioApp", () => {
     expect(seen).toEqual([[source, "--enable"], [source, "--enable", "--force"]]);
   });
 
+  // The SDK's words when the app is one Studio already ships: they name --keep-local, an option this command doesn't have.
+  const shippedRefusal = "\ninstall failed, previous state restored: An extension replaces a shipped app/provider of the same name. Use --keep-local to keep the workspace's version; the shipped one stays in the current generation.\n";
+
+  it("an app that ships with Studio: the refusal says how to turn it on in studio.json, never an option the command doesn't have", async () => {
+    const workspace = studio();
+    for (const [id, name] of [["files", "Files"], ["observatory", "Observatory"], ["herdr", "Herdr"]]) {
+      const source = appFolder({ id, name });
+      const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: shippedRefusal });
+      const error = await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(e => e);
+      expect(error).toBeInstanceOf(StudioAppRefused);
+      expect(error.message).toBe(`${name} ships with Studio: add its id, "${id}", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`);
+      expect(error.message).not.toMatch(/--keep-local|--replace|--force|unknown option/);
+    }
+  });
+
+  it("an app that ships with Studio, with --replace: the same advice, since replacing gives the same refusal", async () => {
+    const workspace = studio(), source = appFolder({ id: "observatory", name: "Observatory" });
+    const seen: string[][] = [];
+    const run: RunInstaller = async (_i, args) => { seen.push(args); return { code: 1, stdout: "", stderr: shippedRefusal }; };
+    const error = await installStudioApp({ workspace, source, replace: true, run, sleep: noSleep }).catch(e => e);
+    expect(seen).toEqual([[source, "--enable", "--force"]]);
+    expect(error).toBeInstanceOf(StudioAppRefused);
+    expect(error.message).toBe(`Observatory ships with Studio: add its id, "observatory", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`);
+    expect(error.message).not.toMatch(/--keep-local|--replace|--force|unknown option/);
+  });
+
+  it("an app that doesn't ship with Studio keeps the installer's other refusals as they were", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
+    const staged = "install failed, previous state restored: A release is staged. Activate it or roll it back before relinking extensions.";
+    const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: `\n${staged}\n` });
+    for (const replace of [false, true]) {
+      const error = await installStudioApp({ workspace, source, replace, run, sleep: noSleep }).catch(e => e);
+      expect(error).toBeInstanceOf(StudioAppRefused);
+      expect(error.message).toBe(staged);
+    }
+  });
+
   it("an active report whose missing list left this app out is a failed start, with the runtime's own words; a provider conflict isn't", async () => {
     const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
     const report = (missing: string[]) => async () => {
