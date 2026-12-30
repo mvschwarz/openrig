@@ -18,7 +18,7 @@ import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHand
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
-import { HELD_SENDER_NOTICE_PREFIX } from "./outbox-handler.js";
+import { HELD_SENDER_NOTICE_PREFIX, WITHHELD_INPUT_NOTICE_START } from "./outbox-handler.js";
 import { readWakeOutcome } from "./connection-contract.js";
 import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 // S01 (OPR.0.5.5.1) — WAKE OR ESCALATE ON BATONS. A handoff whose wake fails must never
@@ -990,7 +990,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     };
 
     for (const { qitem_id } of [...batonRows, ...parkedOwnerFailureRows]) {
-      const row = deps.queueRepo.getById(qitem_id);
+      // The ladder reads the row's own fields, never its waiting view, and that view costs a per-destination attempt
+      // read for each row: with thousands of rows owed to one seat, a tick spent most of its time building views it threw away.
+      const row = deps.queueRepo.getById(qitem_id, { waiting: false });
       if (!row || deliveryHeld(deps.queueRepo, row) || recoversEscalationNotice(deps, row)) continue;
       // #48: a created row is here only for its held escalation, so anything else, and correspondence or a decision for a
       // person (as in the stuck sweep), keeps its own path before any park or wake.
@@ -1106,7 +1108,12 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
 
       // Escalation phase (past the cap, or the F1 direct path). Grouped per destination
       // regardless of due-ness so the aggregate refresh rides every detection pass.
-      const reason =
+      // OpenRig's own paste standing in the destination's input with its Enter withheld is named, with its ids and what
+      // the input last showed, as the stuck sweep's finding names it: for a row whose wake is that paste or is held behind it.
+      const behindPaste = row.lastNudgeResult === DRAFT_HELD_WAKE_RESULT
+        || (row.lastNudgeResult?.startsWith("indeterminate:") === true && row.lastNudgeResult.includes(WITHHELD_INPUT_NOTICE_START));
+      const withheldPaste = behindPaste ? deps.queueRepo.withheldPasteFinding?.(row.destinationSession)?.text : undefined;
+      const held =
         (createdHeld || idleRetried) && mode === "failed"
           ? `held by ${row.destinationSession}'s draft-aware guard for ${minutesSince(row.tsCreated, now)} min (${view.attempts} retries): each try stopped before typing anything (a draft, a prompt, a seat that wasn't ready, or input it couldn't read or reach)`
           : mode === "failed"
@@ -1116,6 +1123,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
             : readWakeOutcome(row.lastNudgeResult)?.route === null
               ? `wake outcome unknown (unrecognised result "${row.lastNudgeResult!.slice(0, 80)}") with no pickup evidence over ${minutesSince(row.tsCreated, now)} min`
               : `unconfirmed delivery with no pickup evidence over ${minutesSince(row.tsCreated, now)} min`;
+      const reason = withheldPaste ? `${held}; ${withheldPaste}` : held;
       if (hasConsumedEscalationHop(deps.db, row.qitemId)) {
         if (!due || suspended) continue;
         const consumedReason = `${reason}; escalates_to one-hop delivery already used; existing fallback retained`;

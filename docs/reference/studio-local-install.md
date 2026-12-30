@@ -6,11 +6,29 @@ Studio keeps loopback Host checks and checks write Origins; it does not admit ar
 
 With the web UI enabled, OpenRig’s normal local web entry opens the managed Studio page. Core’s API keeps its existing endpoint. The UI host and SDK supervisor start and stop with the daemon. The classic UI, OpenRig's older web UI, is at `http://127.0.0.1:<daemon port>/classic/`, for a browser on this machine only; see [Moving from the classic UI](classic-ui-migration.md).
 
-Studio configuration, registered extensions and data live under `OPENRIG_HOME/studio`, or the existing `OPENRIG_STUDIO_DIR` selection. Updates use the SDK’s managed workspace and preserve owner settings and data. Code remains in the installed OpenRig package: Studio's page and its server ship inside `@openrig/cli`, and so does the Studio SDK that runs Studio's apps, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.5`).
+Studio configuration, registered extensions and data live under `OPENRIG_HOME/studio`, or the existing `OPENRIG_STUDIO_DIR` selection. Updates use the SDK’s managed workspace and preserve owner settings and data. Code remains in the installed OpenRig package: Studio's page and its server ship inside `@openrig/cli`, and so does the Studio SDK that runs Studio's apps, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`).
 
 ## No sign-in door
 
-Studio has no sign-in in this release. If `studio.environment_file` is set, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
+By default Studio has no sign-in: it answers only this computer. To put your own admission in front of it, such as a sign-in, set `studio.environment_file` to a JSON file that names a door, a server hooks module that Studio's UI and its SDK both load (the Studio package's `server/door.md` describes the file and the module). Core reads and checks the file at every Studio start. If it can't be read or fails a check, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Fix the file, or clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
+
+## Turning off the Press
+
+Studio schedules each team's daily post, the front page and the workstream journals as reminders registered by `openrig-studio`. To turn
+that off and keep it off:
+
+```bash
+rig config set press.enabled false
+rig daemon stop && rig daemon start
+```
+
+The setting is read at every Studio start (`OPENRIG_PRESS_ENABLED` sets it too); the default is `true`. With `false`, Studio registers
+no Press reminder and stops the active ones `openrig-studio` registered, recording why; `rig watchdog list --all` still shows them.
+Reminders you, a seat or anyone else registered keep running, as do another Studio's (those naming a different `--config`). Turning it
+back on and restarting sets the reminders up again, without duplicates; one you stopped yourself with no reason stays off.
+
+Turning Studio itself off (`ui.enabled false`) stops no reminder and removes no one: change `press.enabled` while Studio is on if you
+want the reminders stopped.
 
 ## What Studio needs
 

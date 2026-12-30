@@ -150,6 +150,23 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);
   });
 
+  it("never follows a redirect from Studio: a door's sign-in elsewhere never receives OpenRig's key or the seat", async () => {
+    const elsewhere: Array<{ key?: string | string[]; seat?: string | string[] }> = [];
+    const signin = http.createServer((req, res) => { elsewhere.push({ key: req.headers["x-openrig-daemon-key"], seat: req.headers["x-openrig-session"] }); res.writeHead(200); res.end("{}"); });
+    const signinPort = await new Promise<number>((r) => signin.listen(0, "127.0.0.1", () => r((signin.address() as { port: number }).port)));
+    cleanups.push(() => signin.close());
+    // Studio behind a door that answers with a redirect to its sign-in, on another origin.
+    const studio = http.createServer((_req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${signinPort}/signin` }); res.end(); });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const app = createApp(fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } }));
+    const r = await app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST", headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(502);
+    expect(((await r.json()) as { why: string }).why).toMatch(/sent the agent's request elsewhere/);
+    expect(elsewhere).toEqual([]);
+  });
+
   it("rig studio's route refuses a runtime switch's retired or not-yet-committed occupant, as the seat's queue writes do", async () => {
     let reached = 0;
     const studio = http.createServer((req, res) => {
@@ -240,6 +257,126 @@ describe("web UI default off (ui.enabled)", () => {
     const missing = await app.request(url, { method: "POST" });
     expect(missing.status).toBe(404);
     expect(await missing.json()).toEqual({ error: "studio_extension_recovery_failed", message: 'This Studio has no provider extension named "example".' });
+  });
+
+  it("adds an app with the owner's token, passing only absolute folders, and answers the Studio's report", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN }); const app = createApp(deps);
+    const seen: Array<{ source: string; provider?: string }> = [];
+    deps.installStudioApp = async (source, opts) => { seen.push({ source, ...opts }); return { id: "releases", name: "Releases", state: "active", output: "" }; };
+    const url = "http://127.0.0.1/api/studio/apps/install";
+    const post = (body: unknown, auth = true) => app.request(url, { method: "POST",
+      headers: { "content-type": "application/json", ...(auth ? { Authorization: `Bearer ${TOKEN}` } : {}) }, body: JSON.stringify(body) });
+    expect((await post({ source: "/apps/releases" }, false)).status).toBe(401);
+    for (const body of [{}, { source: "apps/releases" }, { source: "/apps/a\0b" }, { source: "/apps/releases", provider: "provider" }]) {
+      const refused = await post(body);
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).error).toBe("invalid_app_source");
+    }
+    expect(seen).toEqual([]);
+    const added = await post({ source: "/apps/releases", provider: "/apps/releases-provider" });
+    expect(added.status).toBe(200);
+    expect(await added.json()).toEqual({ id: "releases", name: "Releases", state: "active", output: "" });
+    expect(seen).toEqual([{ source: "/apps/releases", provider: "/apps/releases-provider" }]);
+    expect((await post({ source: "/apps/releases", replace: true })).status).toBe(200);
+    expect((await post({ source: "/apps/releases", replace: "yes" })).status).toBe(200);
+    expect(seen.slice(1)).toEqual([{ source: "/apps/releases", replace: true }, { source: "/apps/releases" }]);
+  });
+
+  it("adding an app: an unconfigured Studio, the installer's refusal verbatim, and other failures", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const post = () => app.request("http://127.0.0.1/api/studio/apps/install", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ source: "/apps/releases" }) });
+    expect((await post()).status).toBe(503);
+    deps.installStudioApp = async () => { throw Object.assign(new Error("app.json: entry \"dist/app.js\" does not exist"), { name: "StudioAppRefused" }); };
+    const refused = await post();
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toEqual({ error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+    deps.installStudioApp = async () => { throw new Error("This Studio has no SDK installer"); };
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    expect((await failed.json()).error).toBe("studio_app_install_failed");
+    // Stopped partway: its own code, never a refusal (the app may be partly added).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The installer was stopped after 120 seconds before it finished."), { name: "StudioAppStopped" }); };
+    const stopped = await post();
+    expect(stopped.status).toBe(500);
+    expect(await stopped.json()).toEqual({ error: "installer_stopped", message: "The installer was stopped after 120 seconds before it finished." });
+    // Copied but not enabled: its own code, never a refusal (the files are in the Studio).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The app was installed but could not be enabled."), { name: "StudioAppPartial" }); };
+    const partial = await post();
+    expect(partial.status).toBe(409);
+    expect(await partial.json()).toEqual({ error: "app_partly_added", message: "The app was installed but could not be enabled." });
+  });
+
+  it("lists the apps the Studio ships and turns one on, with the owner's token, passing only a plain id", async () => {
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN }); const app = createApp(deps);
+    const seen: string[] = [];
+    deps.shippedStudioApps = () => [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }];
+    let restarted: (v: { id: string; name: string; state: "active" }) => void = () => {};
+    const asked: unknown[] = [];
+    deps.enableStudioApp = async (id, opts) => { seen.push(id); asked.push(opts); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
+    const auth = { Authorization: `Bearer ${TOKEN}` };
+    expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(401);
+    const listed = await app.request("http://127.0.0.1/api/studio/apps/shipped", { headers: auth });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ apps: [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }] });
+    const post = (body: unknown, withAuth = true) => app.request("http://127.0.0.1/api/studio/apps/enable", { method: "POST",
+      headers: { "content-type": "application/json", ...(withAuth ? auth : {}) }, body: JSON.stringify(body) });
+    expect((await post({ id: "observatory" }, false)).status).toBe(401);
+    for (const body of [{}, { id: "" }, { id: "../observatory" }, { id: "observatory/x" }, { id: 7 }, { id: "observatory", wait: "no" }]) {
+      const refused = await post(body);
+      expect(refused.status, JSON.stringify(body)).toBe(400);
+      expect(["invalid_app_id", "invalid_request"]).toContain((await refused.json()).error);
+    }
+    expect(seen).toEqual([]);
+    // The CLI's way: it waits for the Studio's restart and gets the runtime's report.
+    const waiting = post({ id: "observatory" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    restarted({ id: "observatory", name: "Observatory", state: "active" });
+    const on = await waiting;
+    expect(on.status).toBe(200);
+    expect(await on.json()).toEqual({ id: "observatory", name: "Observatory", state: "active" });
+    // The Studio host's way: 202 as soon as it's checked, since it restarts with the Studio.
+    const accepted = await post({ id: "observatory", wait: false });
+    expect(accepted.status).toBe(202);
+    expect(await accepted.json()).toEqual({ id: "observatory", name: "Observatory", state: "restarting" });
+    expect(seen).toEqual(["observatory", "observatory"]);
+    // The host's ask restarts a moment after it's answered, so the answer reaches the page before the host stops; the CLI's starts at once.
+    expect(asked).toEqual([undefined, { startAfterMs: 1_000 }]);
+    // Already on: the runtime's own report on it, even to a background ask (here it's on but failing), never an assumed "active".
+    const report = { id: "files", name: "Files", state: "failed" as const, error: "files: surface entry missing (files.html)", already: true as const };
+    deps.enableStudioApp = async (id) => ({ app: { id, name: "Files", on: true }, done: Promise.resolve(report) });
+    const already = await post({ id: "files", wait: false });
+    expect(already.status).toBe(200);
+    expect(await already.json()).toEqual(report);
+  });
+
+  it("turning an app on: an unconfigured Studio, one it doesn't ship, no installed release, and other failures", async () => {
+    const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
+    const post = () => app.request("http://127.0.0.1/api/studio/apps/enable", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "herdr" }) });
+    expect((await post()).status).toBe(503);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(503);
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("This Studio doesn't ship an app called herdr. It ships: files, observatory."), { name: "StudioAppNotShipped" }); };
+    const notShipped = await post();
+    expect(notShipped.status).toBe(404);
+    expect(await notShipped.json()).toEqual({ error: "app_not_shipped", message: "This Studio doesn't ship an app called herdr. It ships: files, observatory." });
+    deps.enableStudioApp = async (id) => ({ app: { id, name: "Herdr", on: false }, done: Promise.reject(new Error("studio.json's profileKeep isn't a list, so nothing was changed.")) });
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "studio_app_enable_failed", message: "studio.json's profileKeep isn't a list, so nothing was changed." });
+    // Refusals before anything stops: a page missing from the release, and a restart this platform can't do safely.
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Herdr can't be turned on here: its page isn't in this Studio's release. Nothing was changed."), { name: "StudioAppIncomplete" }); };
+    const incomplete = await post();
+    expect(incomplete.status).toBe(409);
+    expect((await incomplete.json()).error).toBe("app_incomplete");
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Turning Herdr on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed."), { name: "StudioRestartUnsupported" }); };
+    const unsupported = await post();
+    expect(unsupported.status).toBe(409);
+    expect((await unsupported.json()).error).toBe("restart_unsupported");
+    deps.shippedStudioApps = () => null;
+    const none = await app.request("http://127.0.0.1/api/studio/apps/shipped");
+    expect(none.status).toBe(409);
+    expect((await none.json()).error).toBe("no_studio_release");
   });
 
   it("reports the owned Studio startup state while Core remains healthy", async () => {
