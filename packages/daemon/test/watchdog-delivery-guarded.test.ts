@@ -968,6 +968,51 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
     return { f, s, wdRows, parkWith, notes, operatorReminder, tick };
   }
 
+  // A park's timer is a periodic-reminder job a park armed; an ordinary periodic reminder isn't one. The park record says so
+  // even after its row leaves the park, so a stale park timer stays a park timer (owed only while its rows are parked).
+  it("tells a queue park's timer from an ordinary periodic reminder, by the park's own record", async () => {
+    const { s, parkWith, operatorReminder } = queueOnly();
+    const parked = await parkWith("wait", { wakeAfterSeconds: 600 });
+    const ordinary = operatorReminder();
+    expect(s.repo.isParkWakeJob(parked.jobId)).toBe(true);
+    expect(s.repo.isParkWakeJob(ordinary.jobId)).toBe(false);
+    s.repo.update({ qitemId: parked.qitemId, actorSession: seat, state: "pending", transitionNote: "back" } as never);
+    expect(s.repo.isParkWakeJob(parked.jobId)).toBe(true);
+  });
+
+  // An operator's own recurring reminder that a row was attached to (--wake-watchdog) isn't a park timer, during the
+  // attachment or after the row leaves its park: then it's the operator's recurring duty again. Fired for a standby seat
+  // after the attachment ended, it resumes the seat and is delivered; a stale generated timer still doesn't resume it.
+  it("an operator reminder once attached to a park resumes a standby seat after the row leaves it", async () => {
+    const { s, parkWith, operatorReminder } = queueOnly();
+    const job = operatorReminder();
+    const attached = await parkWith("bound to the operator's reminder", { wakeWatchdogId: job.jobId });
+    expect(s.repo.isParkWakeJob(job.jobId)).toBe(false);
+    s.repo.update({ qitemId: attached.qitemId, actorSession: seat, state: "in-progress", transitionNote: "resumed" } as never);
+    expect(s.repo.isParkWakeJob(job.jobId)).toBe(false);
+    const generated = await parkWith("its own timer", { wakeAfterSeconds: 600 });
+    s.repo.update({ qitemId: generated.qitemId, actorSession: seat, state: "in-progress", transitionNote: "resumed" } as never);
+    const fire = async (jobId: string) => {
+      const typed: string[] = [];
+      const owedAtResume: boolean[] = [];
+      const deliver = makeWatchdogDeliver({
+        sessionTransport: { send: async (session: string) => { typed.push(session); return { ok: true, sessionName: session, sent: true }; } },
+        // As the real cold starter: a standby seat is resumed only while the work is owed.
+        wakeStandby: (_target: string, owed: () => boolean) => { const isOwed = owed(); owedAtResume.push(isOwed); return isOwed ? Promise.resolve(true) : undefined; },
+        resolveParkedRows: ({ jobId: id, targetSession }: { jobId: string; targetSession: string }) => s.repo.parkedRowsOwnedBy(id, targetSession),
+        isParkWakeJob: (id: string) => s.repo.isParkWakeJob(id),
+        wakeReceiverFor: () => null,
+      } as never);
+      const result = await deliver({ targetSession: seat, message: "check your rows" }, { jobId, policy: "periodic-reminder", occurrenceId: `occ-${jobId}` });
+      return { result, typed, owedAtResume };
+    };
+    const operator = await fire(job.jobId);
+    expect(operator.owedAtResume).toEqual([true]);
+    expect(operator.result).toMatchObject({ status: "ok" });
+    expect(operator.typed).toEqual([seat]);
+    expect((await fire(generated.jobId)).owedAtResume).toEqual([false]);
+  });
+
   it("a park timer is noted on its own parked row, alone or in a digest, with no second row and nothing typed", async () => {
     const { f, s, wdRows, notes, tick } = queueOnly();
     const a = await s.park("A's wait");

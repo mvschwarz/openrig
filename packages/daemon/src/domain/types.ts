@@ -203,7 +203,8 @@ export type RigEvent =
   // S5 (OPR.0.5.4.7) — seat-lifecycle audit trail: the three supported seat verbs each persist
   // their mutation with actor + reason in the same transaction as the mutation itself.
   | { type: "node.terminal_policy_changed"; rigId: string; nodeId: string; scope: "seat" | "rig_default"; config: unknown; actor: string; reason: string }
-  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
+  /** `to: null`: the saved model was cleared (`rig seat set-model --clear`). */
+  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.cwd_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
   | { type: "node.launch_wrapper_changed"; rigId: string; nodeId: string; logicalId: string; from: string[] | null; to: string[] | null; reason: string; operator: string | null }
   | { type: "seat.runtime_home_recorded"; rigId: string; nodeId: string; logicalId: string; runtime: string; from: string | null; to: string;
@@ -477,6 +478,9 @@ export type RigEvent =
   | { type: "watchdog.job_registered"; jobId: string; policy: string; targetSession: string; registeredBy: string }
   | { type: "watchdog.job_stopped"; jobId: string; reason: string }
   | { type: "watchdog.job_updated"; jobId: string; changed: string[] }
+  // #5132: an operator paused a job, or a pause ended (by hand, or at its --until).
+  | { type: "watchdog.job_paused"; jobId: string; pausedUntil: string | null; reason: string | null }
+  | { type: "watchdog.job_resumed"; jobId: string; trigger: "operator" | "until"; nextDueAt: string | null }
   // PL-004 Phase D: daemon-native Workflow Runtime events. Step closure
   // and next-qitem projection are emitted within the SAME daemon
   // transaction (transactional-scribe contract). Subscribers see the
@@ -895,6 +899,9 @@ export interface SeatIdentityVerdict {
   /** The specific reason for a non-verified verdict. Null for `verified`. */
   reason:
     | "process_identity_mismatch"
+    /** A mismatch whose foreground is a shell that also passed the two-sample idle-shell proof a launch uses
+     *  (verifyPaneIdleShell): the agent exited into its shell, a crash say. */
+    | "agent_exited_to_shell"
     | "process_identity_ambiguous"
     | "process_identity_unconfirmed"
     | "pane_ambiguous"
@@ -1049,6 +1056,9 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** This session's own startup failure's error, when that failure is the node's newest startup event and the start failed or
+   *  needs attention; null otherwise. Unlike latestError, never an earlier session's. */
+  startupError?: string | null;
   /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
   sessionStartedAt?: string | null;
   /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
@@ -1175,7 +1185,11 @@ export interface NodeInventoryEntry {
    *  is no longer pending. It shows a stored shell observation; delivery checks the target again and applies its runtime's
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** not_verified: a shell in the foreground, one sample. exited: that shell also passed the two-sample idle-shell proof
+   *  (agent_exited_to_shell), so the agent exited into it; adopted when the seat's session was adopted (origin=claimed),
+   *  which rig seat stop refuses. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
    *  isn't proven. The current session's harness launch recorded that it couldn't prove the requested conversation
    *  (a later ready event without proof doesn't end that), and no proof of that conversation ordered after it followed:
@@ -2016,6 +2030,7 @@ export type ContextUnknownReason =
   | "session_mismatch"
   | "stale_generation"
   | "ownership_unknown"
+  | "credential_unavailable"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */
@@ -2047,6 +2062,8 @@ export interface ContextUsage {
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
   source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
+  /** Set when a non-runner harness filed the reading through a context-report credential. */
+  reporter?: "harness";
   /** Claude: of the model's full context window, on every Claude Code version; null when a 2.1.336+ sample lacks the
    *  token fields to derive it. */
   usedPercentage: number | null;

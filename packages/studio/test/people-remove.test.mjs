@@ -13,7 +13,7 @@ import people, { machineList, peopleTpl, PWORDS, goneAlready, PEOPLE_POLL_MS } f
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 
 /** A host over Core's people (`humans`), with the removeHuman stand-in (`refuse`: what Core says instead of removing). */
-async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @type {any} */ ({})) {
+async function host(t, { humans, refuse = "", cfgMore = {}, dir = "", door = null } = /** @type {any} */ ({})) {
   const dataDir = dir || fs.mkdtempSync(path.join(os.tmpdir(), "people-remove-")); if (!dir) t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const removed = [], registry = { state: "available" };
   // A read held back (holdNext): Core answers with the people as they were when it was asked, delivered once released. started resolves when
@@ -36,8 +36,11 @@ async function host(t, { humans, refuse = "", cfgMore = {}, dir = "" } = /** @ty
     if (refuse) throw new Error(refuse);
     removed.push(id); humans.splice(humans.findIndex((h) => h.entityId === id), 1);
   };
-  const cfg = { port: 0, dataDir, daemon: "http://daemon.invalid", owner: { name: "Rosa" }, roots: {}, apps: [], origins: [], ...cfgMore };
-  const h = await createHost(cfg, { fetchImpl, removeHuman, addHuman: async () => {} });
+  const cfg = { port: 0, dataDir, daemon: "http://daemon.invalid", owner: { name: "Rosa" }, roots: {}, apps: [], origins: [], ...cfgMore, ...(door ? { door: "door.mjs" } : {}) };
+  // door: a principal every request is admitted with (a door in front of this Studio, as a hooks module would give it).
+  const doorOpt = door ? async () => ({ file: "door.mjs", describe: "a test door", close: () => {},
+    admission: { http: (/** @type {any} */ _req, /** @type {any} */ _res, /** @type {any} */ next) => next(door), upgrade: (/** @type {any} */ _req, /** @type {any} */ _s, /** @type {any} */ _h, /** @type {any} */ next) => next(door) } }) : null;
+  const h = await createHost(cfg, { fetchImpl, removeHuman, addHuman: async () => {}, ...(doorOpt ? { door: doorOpt } : {}) });
   const s = attachHost(http.createServer(), h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close());
   cfg.port = /** @type {any} */ (s.address()).port;
   const origin = `http://127.0.0.1:${cfg.port}`, headers = {};
@@ -140,6 +143,16 @@ test("removing the person the config names: nobody is 'you' afterwards until a p
   const info = await h.info();
   assert.equal(info.person ?? null, null);
   assert.equal(info.choosable, true, "nobody is you: Viewing as is offered, with Rosa in it");
+});
+
+test("behind a door, removing the configured person never says the configured customer acts now: behind a door it never does", async (t) => {
+  // A visitor the door admitted with no person (an email nobody here has) removes the person the config names; the configured customer
+  // is still listed, but behind a door who acts is the admitted person or no one, never the configured customer.
+  const h = await host(t, { humans: two(), cfgMore: { person: "sam", customer: "rosa@external" }, door: { email: "visitor@example.com" } });
+  const r = await h.remove("sam");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.said, `${REMOVE_WORDS.done("Sam")} ${REMOVE_WORDS.wasConfigured("Sam")}`);
+  assert.doesNotMatch(r.body.said, /Rosa/, "never 'acts as Rosa'");
 });
 
 test("one person and nobody else: they're you and there's nothing to choose, as before", async (t) => {

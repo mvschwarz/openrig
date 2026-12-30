@@ -49,6 +49,7 @@ import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
 import { reconstructionCommand } from "./context-reconstruction.js";
 import { addContextCheckCommands } from "./context-check.js";
+import { addCraftRefreshCommand } from "./context-craft-refresh.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -1087,6 +1088,7 @@ Examples:
   // What a seat was told, the gaps in it, and the repairs a person accepts. Reads, plus one accepted line change to a
   // context source file; nothing is sent to a seat.
   addContextCheckCommands(cmd, () => getClient());
+  addCraftRefreshCommand(cmd, () => getClient());
 
   return cmd;
 }
