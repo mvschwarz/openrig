@@ -15,6 +15,8 @@ sends that participant runs on your seat, under your accounts, and the result go
   machine's id, its location. For example, the seat `dev-lead@acme` on the machine `host-1a2b3c4d` is
   `dev-lead@acme@host-1a2b3c4d`. It's the same address `rig send` uses for that seat from another machine, so there's
   no second name to choose. `@<network id>` is added only to leave a network, and crossing networks isn't supported yet.
+  The form from before 0.8.2, `@n-<network id or handle>`, is retired: an address that still uses it is refused, and the
+  words say it's the old form and name `@<network id>`, the form to use.
 - **The name rule:** a seat's name on a network has exactly one dash, between its pod and its member, and each of those
   is lowercase letters and digits only. Its rig is letters, digits, dashes and underscores. A seat that breaks the rule
   can't join; `connect` says which part breaks it. Renaming that part in its rig spec and launching the rig again makes
@@ -26,8 +28,10 @@ sends that participant runs on your seat, under your accounts, and the result go
   show it as waiting for the hub's ids, and it takes and sends no work. Through the account, the account's answer gives
   them. With `--hub`, the connector learns them from the hub's first team read.
 - **Held seats:** a seat connected before 0.8.2 whose name breaks the rule is held. Its binding, connection, work and
-  history are kept, it takes no network work, and `rig network status` shows why. Renaming it in its rig spec, then
-  `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
+  history are kept, it takes no network work, and `rig network status` shows why. The same holds for a seat whose name
+  stops keeping the rule later, for example one attached again under another session name; a request is checked when
+  it's recorded and again right before it goes to the hub, so one that's already recorded waits. Renaming it in its rig
+  spec, then `rig down` and `rig up`, makes a new seat on a new node, with no binding. Carry the held binding to it:
 
   ```bash
   rig network connect <new seat> --binding <held binding id>
@@ -210,6 +214,25 @@ rig network unenroll <network>
   binding with the same remedy.
 - To join that network again, enroll with a new code from its page.
 
+### Invite a person to the network
+
+```bash
+rig network invite "<their name>" [--agent <kind>] [--network <network>] [--id <invitation-id>]
+```
+
+`invite` asks the account for an invitation to this computer's network, from the person who enrolled it, and prints a link.
+- OpenRig never mails it: give the person the link yourself. Opening it accepts nothing. They sign in, see what joining
+  means, and choose Join, which makes them a member of the network.
+- `--agent` names the agent they'll bring: `claude`, `chatgpt`, `gemini`, `grok`, `mistral`, `claude-code` or `codex`.
+  After joining, they go straight to connecting it.
+- The link works once and lasts 7 days. Cancel or resend it on the network's People page.
+- `--id` is your own id for the invitation. The same id gives the same link again. Left out, `invite` makes a new one
+  and prints it, also when the request fails, in a command that asks for the same invitation again. An id whose
+  invitation was used, cancelled or has expired says so, and gives no link.
+- The account refuses an invitation when the person who enrolled this computer is no longer in the network, or when
+  the network already has 25 invitations waiting. It says which.
+- With several enrollments, `--network` chooses one, as for `connect`.
+
 ## Connect with a hub URL and a token
 
 ```bash
@@ -218,6 +241,17 @@ rig network connect <seat> --hub <url> --as <pod-seat@rig@location> --token-file
 
 - `--as` is the address the hub assigned the participant, and the token file holds its bearer. It must be the seat's
   own name at this machine's id; any other address is refused, with the one it should be.
+- `connect` checks the URL as the binding does first: plain http without `--allow-http` is refused before anything is
+  sent, so the token never goes to it. Then it contacts the hub once and saves the binding, whatever that contact found.
+  When the contact didn't go as a hub's does, `connect` says the binding is saved but not connected, and gives the exact
+  problem:
+  - the hub couldn't be reached right then, answered with a server error, or asked to wait (408 or 429). The connector
+    keeps trying.
+  - the answer wasn't a hub's first answer: a redirect, a 4xx other than 408 or 429, an answer without MCP (a web page,
+    say), an MCP error (which `connect` quotes), or no `rig_team`. Check the URL with whoever runs the network.
+  - the hub refused the token. Ask for a new one.
+  To correct a wrong URL or token, run `rig network disconnect <seat>` and connect again. `rig network status` shows
+  whether the binding connects.
 - The binding waits for the hub's ids (see Addresses and connections) until the connector's first pass reads them.
 - The binding follows the seat's node, so a relaunched seat keeps it. A rename in the rig spec makes a new node, so a
   new seat with no binding.
@@ -246,6 +280,9 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
 
 - **A retry, a restart, a rename or the owner's Reconnect gives nothing again;** a later binding, another connection or
   another network gets its own notice.
+- **A binding carried to another seat** (`rig network connect <seat> --binding <id>`) gives that seat its own notice on
+  its next pass, then closes the one it gave the seat it left, with a note naming the new one. That old notice was
+  addressed to the old seat's name, so a later seat that takes the name doesn't find it beside its own.
 - **When a binding ends, its open notice is closed** as canceled, with a note that its connection ended: on
   `rig network disconnect`, when the hub refuses a hub-URL binding's key, or when the account can't keep the seat. A
   later binding for the seat gets its own notice, on the same connection too. A binding waiting for its owner's
@@ -310,7 +347,7 @@ instead, writing each `'` in it as `'\''`.
 
 ### A file with an answer
 
-On a hub whose `rig_queue_update` declares `attachments`, the seat can send one image back with its answer, and the
+On a hub whose `rig_queue_update` declares `attachments`, the seat can send one file back with its answer, and the
 requester reads it with the request. Each request the connector brings the seat says how.
 - **Name the file on the close:** add `--evidence-ref <absolute path>` to the close above. The connector reads that one
   file and sends it in the close's `attachments`. Nothing else on this machine is sent, and the model never carries the
@@ -321,20 +358,22 @@ requester reads it with the request. Each request the connector brings the seat 
   evidence update doesn't change what the close chose, and a retry sends the same file. An item closed before this
   version sends none.
 - **Which files can go:**
-  - one PNG, JPEG, GIF or WebP image, up to 2 MiB;
-  - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default). A writer
-    whose evidence roots were recorded (a scoped grant) attaches only from those.
+  - one file, up to 2 MiB: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a
+    sound (WAV, MP3 or M4A), told by its name's extension;
+  - inside one of this OpenRig's shared roots (`rig config get files.allowlist`; the workspace root by default), or a
+    file the network brought this seat, sent on from where it was saved. A writer whose evidence roots were recorded (a
+    scoped grant) attaches only from those.
   - It's read the way Slack reads an item's evidence: one open, no link followed out of a root, and the size checked
     before the read. Copy a file into a shared root first if it lives elsewhere.
-- **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not an image, too
-  large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
-  holds the answer back, or any other answer. The connector checks the file's type by its first bytes before sending
-  it, as `rig_artifact_read` does, so a text file named `.png` is kept back with its reason. The hub checks the type
+- **The answer goes whatever becomes of the file.** A file that can't go (outside the shared roots, not a kind listed
+  above, too large, missing, or refused by the hub), a hub that doesn't take files, or a hub whose tool list can't be read never
+  holds the answer back, or any other answer. A file named as a picture has its type checked by its first bytes
+  before it's sent, as `rig_artifact_read` does, so a text file named `.png` is kept back with its reason. The hub checks the type
   again and keeps its own limits.
 - **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
-  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image that could have gone
-  (readable, an image by its bytes, inside the shared roots and under the cap) gets that note.
+  go, in the hub's words when the hub refused it. On a hub that doesn't take files, only a file that could have gone
+  (readable, a kind listed above, inside the shared roots and under the cap) gets that note.
 - **The requester hears why a file didn't come:** on a hub that takes files, when the file the close names won't go,
   the answer the hub item carries ends with one line saying why, with the file's name only, never its path. For
   example, "chart.png didn't go: it couldn't be read on <the network's name for this computer>. The answer went without
@@ -345,7 +384,7 @@ requester reads it with the request. Each request the connector brings the seat 
   line about the file, even if the seat was given that hub's older words when the request arrived, because what a hub
   offered then isn't kept per item.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice. If the file is gone or changed by
-  then (unreadable, no longer an image, or other bytes), the seat's note says what the hub lists under its name and that
+  then (unreadable, no longer a picture its name says it is, or other bytes), the seat's note says what the hub lists under its name and that
   this OpenRig couldn't check that it's the file it sent, whether or not the hub's tool list can be read on the retry.
 - A close that changes while a pass waits on the hub (reopened and closed again, even with the same words and file path)
   isn't sent. The next pass sends the close as it stands, with its own file. A note added after the close isn't a change.
@@ -372,6 +411,29 @@ the writer meant; an absolute path has no such choice. A file whose bytes aren't
   too.
 - The derived id makes the queue item unique, not the work's outside effects. Anything your agent did outside OpenRig
   before a crash is neither undone nor deduplicated.
+- **These background lists hold a daemon stop only briefly.** Each time the daemon starts, it sends each enrollment's
+  list to the account again, and the account's answer brings each binding's address, connection and network up to
+  date. A pass sends the list first for a seat whose name has changed since its enrollment's last list. When the
+  daemon's shutdown reaches its network connector step:
+  - A list still waiting behind another change to the same list has sent nothing yet, so it ends at once.
+  - A list already waiting for the account gets a few seconds to finish: 3 seconds, shared by all such lists, or less
+    when the daemon's shutdown has less than 5 seconds of its time left. An answer that arrives within that time is
+    stored before the step ends.
+  - Then a list still waiting is closed, and nothing the account answers after that is stored. The daemon's log names
+    each enrollment that was cut short, for example
+    `[network] network connector: an enrollment's identities couldn't be sent again at start: <enrollment> (<network>): This daemon is stopping, so this list was cut short: nothing the account answered was stored here, and the daemon's next start sends the list again.`
+    For a seat whose name changed, the same words follow its binding's line. The next start sends the list again.
+  - An answer that the account sent but this daemon never stored is lost. Most of what it carried comes again with the
+    next list. A new key doesn't: the account gives one only after its owner's Reconnect, for a carried held seat, or
+    for a seat revived under its earlier name, and only once. If such an answer is lost, the binding is left without a
+    usable key. One that still holds its earlier key may look connected, and `rig network status` may not show the loss,
+    until the account refuses that key. It stays so until its owner presses Disconnect and then Reconnect for it on the
+    account page and you run `rig network connect <seat>` or restart the daemon. The same happens when any answer is lost
+    to a network drop or a crash.
+  - The cutoff is that connector step, not the moment the stop begins: an answer that arrives during the shutdown steps
+    before it is still stored.
+  - Only these two lists are cut short. A `connect`, `disconnect` or carry that's waiting on the account isn't, and the
+    daemon's other shutdown steps and its overall shutdown limit are unchanged.
 
 ## Send a request from a bound seat
 
@@ -380,8 +442,13 @@ the hub as the seat's participant, so the agent never holds the participant's to
 
 ```bash
 rig network peers [binding-or-seat] [--json]
-rig network request <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--json]
+rig network request <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--file <absolute path>] [--json]
 ```
+
+`--file` sends one file with the request: the same kinds and 2 MiB cap as a file with an answer (above), inside one of
+this OpenRig's shared roots. A file that can't go stops the request, and nothing is sent. Files that arrive with a
+request, or come back with an answer, are saved on this machine and listed on the queue item by their paths, under
+"Files with this request" or "Files with the answer"; a file that didn't come is listed with why.
 
 The binding defaults to your own seat. A peer is its address on your network, `pod-seat@rig@location`, or a short form
 of it; use the full address when a short form matches more than one peer. To select a binding explicitly, put
@@ -467,7 +534,10 @@ agent that takes the address later never receives it:
   being reached still stops it.
 - **The local item's text shows the hub URL with its query and fragment hidden,** as `rig network status` does, since either
   can carry a credential.
-- **What `request` returns:** the local item, the hub item, its continuation id when recorded, and a state.
+- **What `request` returns:** the local item, the hub item, its continuation id when recorded, and a state. `--json` adds
+  `localState`, the local item's state as recorded now (`done`, `failed` or `canceled` once the request has closed), and,
+  when the continuation was handed on (a carry hands a released one to the seat the binding moved to),
+  `continuationSuccessorQitemId`, the task to resume from now. The printed words say the same.
   - `sent`: the hub confirmed the item.
   - `unknown`: the create timed out or its answer was lost. The connector looks for the hub item by its id on its next
     pass, and creates it there under the same id if it's missing.
@@ -490,7 +560,9 @@ never creates it again from its old peer name:
 - **Can't be read:** its outcome is unknown, and it's checked again by the same id.
 - **Not found, and never confirmed:** no confirmation was recorded and the hub has no item under the saved id. That
   doesn't prove nobody received it, but its recipient can't be confirmed, so it's held and never sent again from here.
-  Its words say what works:
+  This is also what happens to a request made on 0.8.1 after its hub was updated, which never reached the hub: after the
+  upgrade it isn't replayed. The words go, whole, on the request item and on its waiting task (the continuation), which
+  stays blocked on the request until the person acts. Its words say what works:
   - **Send the work as a new, separate request,** with a new id, to a current full address:
     `rig network request <binding> <pod-seat@rig@location> --id <new-request-id> --body-file <file>`. Retries of that
     request keep its new id. The held request's own id doesn't send it: with another address it's refused
@@ -552,7 +624,10 @@ close before dispatch can mean nothing was sent. A missing result is unknown, no
 Disconnected, revoked or unreadable hub requests remain open and unknown.
 
 The task belongs to the bound local seat recorded when the request was made, even if a different caller selected
-that binding. Ordinary handover at the same address keeps it; a later rename or pod move does not readdress it.
+that binding. Ordinary handover at the same address keeps it; a later rename or pod move does not readdress it. Carrying
+the binding to the seat a rename made takes the task there. A task still blocked while its request is unsettled moves
+in place and keeps its id, so a retry still names it as `continuationQitemId`. Any other is handed on to a new task at
+that seat, and a retry names that new task as `continuationSuccessorQitemId`.
 Existing stop, standby, input and capacity rules still govern delivery. An external MCP conversation is not
 promised a wake.
 

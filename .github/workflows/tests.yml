@@ -8,7 +8,8 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    # A release branch (release-<version>) is pushed at its cut: it runs every job below on exactly that commit.
+    branches: [main, 'release-*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -119,8 +120,9 @@ jobs:
           SUITE
 
   package-tests:
-    if: ${{ github.event_name != 'push' }}
-    # tui, ui and studio run on Ubuntu under the linux-seat-environment confinement on every push. The daemon and cli
+    if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-') }}
+    # tui, ui and studio run on Ubuntu under the linux-seat-environment confinement for a pull request, a manual run and a
+    # release-branch push (not an ordinary main push). The daemon and cli
     # suites run on macOS, the platform OpenRig runs on, in macos-package-tests.yml, for a head a maintainer
     # approved; they keep the same `package-tests (<package>)` check names.
     # The explicit name keeps each check as `package-tests (<package>)`.
@@ -163,7 +165,7 @@ jobs:
           SUITE
 
   daemon-ubuntu-shard:
-    if: ${{ github.event_name != 'push' }}
+    if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-') }}
     # Six parallel shards of the full daemon suite on Ubuntu, beside `package-tests (daemon)` on macOS
     # (macos-package-tests.yml), which is unchanged. Confinement and Vitest settings match the unsharded job.
     # `daemon-ubuntu` below merges every shard, verifies exact partition completeness, pass integrity and
@@ -228,7 +230,7 @@ jobs:
           overwrite: true
 
   daemon-ubuntu:
-    if: ${{ !cancelled() && github.event_name != 'push' }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-')) }}
     needs: daemon-ubuntu-shard
     # Merges all 6 Ubuntu daemon shards into one vitest.json report, enforces fail-closed pass integrity,
     # exact partition completeness (zero missing or duplicate files) and recorded test-interval non-overlap

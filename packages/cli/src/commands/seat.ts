@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -109,7 +110,8 @@ interface SeatStatusResponse {
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
-  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
@@ -149,6 +151,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -392,6 +397,11 @@ function printHuman(status: SeatStatusResponse): void {
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
+  if (agent?.state === "exited") {
+    console.log(`Agent: exited: the pane holds an idle ${agent.command} with nothing running in it (identity check at `
+      + `${agent.observedAt}). ${status.origin === "claimed" ? adoptedExitedText(status.seat_ref)
+        : exitedRecoveryText({ seat: status.seat_ref, rig: status.rig_name, logicalId: status.logical_id })}`);
+  }
   if (agent?.state === "not_verified") {
     console.log(`Agent: not verified: the pane's foreground is ${agent.command}, not a verified ${status.runtime ?? "agent"} agent `
       + `(identity check at ${agent.observedAt}). It may have exited to its shell, or run behind a wrapper; rig capture `
@@ -663,6 +673,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
@@ -2271,7 +2287,10 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; an unverifiable file gives complete:false and a warning but doesn't
+change launchable, since execution also warns and proceeds. Unknown tmux state gives
+unknown eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"

@@ -13,7 +13,7 @@ const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", l
 const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { messages: [] }] };
 const node = (seat, logicalId) => ({ rigName: "team", logicalId, canonicalSessionName: seat, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running" });
 
-function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatLaunch = [200, { ok: true }] } = {}) {
+function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatBlockers = [], seatLaunch = [200, { ok: true }] } = {}) {
   const writes = [];
   let stopped = false;   // tokens: [before the stop, after the relaunch] for build.qa's resume token (Core's native conversation)
   const fetchImpl = async (u, init = {}) => {
@@ -24,7 +24,7 @@ function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { sta
     if (path === "/api/rigs/rig-1/nodes" && method === "GET") return new Response(JSON.stringify([node("lead@team", "lead.orch"), { ...node("dev-qa@team", "build.qa"), ...(tokens ? { resumeToken: tokens[stopped ? 1 : 0] } : {}) }]), { status: 200 });
     if (path.startsWith("/api/seat/stop/")) { stopped = true; return new Response(JSON.stringify(stop[1]), { status: stop[0] }); }
     if (path === "/api/rigs/rig-1/launch-plan") return new Response(JSON.stringify({ nodes: [{ logicalId: "build.qa", intendedAction: intended }, { logicalId: "lead.orch", intendedAction: "leave-attached" }] }), { status: 200 });
-    if (path.startsWith("/api/seat/launch-plan/")) return new Response(JSON.stringify({ ok: true, launchable: seatLaunchable, ...(recapCore ? { recap: { available: true, runtime: "codex" } } : {}) }), { status: 200 });
+    if (path.startsWith("/api/seat/launch-plan/")) return new Response(JSON.stringify({ ok: true, launchable: seatLaunchable, blockers: seatBlockers, ...(recapCore ? { recap: { available: true, runtime: "codex" } } : {}) }), { status: 200 });
     if (path.startsWith("/api/seat/launch/")) { if (seatLaunch === "hang") throw new Error("timed out"); return new Response(JSON.stringify(seatLaunch[1]), { status: seatLaunch[0] }); }
     if (path.endsWith("/launch")) return new Response(JSON.stringify(launch[1]), { status: launch[0] });
     if (method === "DELETE") return removeWork && !p.includes("fallback=") ? new Response(JSON.stringify({ error: "active_qitems", qitems: Array.from({ length: removeWork }, (_, i) => `q${i}`) }), { status: 409 }) : new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -184,9 +184,10 @@ test("a launch Core calls 'resumed' that came back in a different conversation (
 });
 
 test("Start a new session: refused by Core's preview, nothing is launched; failed after the stop, it says it stopped; no answer is no answer", async (t) => {
-  const refused = core({ seatLaunchable: false }), p1 = await serve(t, refused);
+  const refused = core({ seatLaunchable: false, seatBlockers: [{ code: "startup_file_missing", message: "Restore agent.md before starting." }] }), p1 = await serve(t, refused);
   const r1 = (await p1("dev-qa@team", "restart", { fresh: true })).body;
   assert.equal(r1.ok, false); assert.equal(r1.stopped, undefined, "nothing was stopped");
+  assert.equal(r1.why, "Restore agent.md before starting.", "the person gets Core's own blocker reason");
   assert.deepEqual(refused.writes.map((w) => w.p), ["/api/seat/launch-plan/dev-qa%40team"], "only the preview; no launch");
   const failed = core({ seatLaunch: [409, { ok: false, message: "the seat needs a decision" }] }), p2 = await serve(t, failed);
   const r2 = (await p2("dev-qa@team", "restart", { fresh: true })).body;

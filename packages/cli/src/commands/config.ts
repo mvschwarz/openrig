@@ -139,8 +139,8 @@ Keys:
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
-  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
-                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
+  studio.environment_file  a JSON file that puts a door (a server hooks module) in front of Studio; a file that fails
+                         its checks keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log
@@ -206,7 +206,8 @@ Keys:
                          If the scoped boundary is unavailable, launch continues with its previous environment and a diagnostic.
   terminal.fixed_geometry  use 90x27 web geometry while subscribed (default off; other viewers share the pinned size)
   terminal.status_bar    show the inner tmux status bar on launch (default off)
-  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required)
+  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required). Unset, a new home
+                         whose first kernel boot finds another home's seats on that server isolates itself
   terminal.history_limit rows of tmux scrollback per pane in the ~/.tmux.conf block rig setup writes (2000-1000000; default 10000).
                          To keep more: rig config set terminal.history_limit 50000, then rig setup. A running tmux server keeps
                          its old limit until it restarts or you run tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only

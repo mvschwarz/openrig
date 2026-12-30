@@ -58,6 +58,9 @@ function seat(): string {
   const node = deps.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
   const session = `dev-impl@${rigName}`;
   deps.sessionRegistry.registerSession(node.id, session);
+  // Bound to its tmux session, as the reminders' receiver check (the queue wake's) requires: an address nothing is bound
+  // to has no receiver, and nothing is typed there.
+  deps.sessionRegistry.updateBinding(node.id, { tmuxSession: session });
   return session;
 }
 
