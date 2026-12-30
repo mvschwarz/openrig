@@ -56,6 +56,36 @@ export function readSeatWake(db: Database.Database, nodeId: string, standby: Sta
   return { wakeState: "wake_failed", wakeReason: wakeFailureReason(row.last_outcome), wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
 }
 
+/** How long a standby wake may run before its seat's waiting work counts as undelivered (the stuck sweep). A resume
+ *  normally takes seconds to a couple of minutes; past this the wake has overrun and is reported like a failed one. */
+export const STANDBY_WAKE_WINDOW_MS = 10 * 60_000;
+
+/** The seat a destination names, read for the stuck sweep: whether it's standby now, and its wake. Null when unknown. */
+export function seatWakeForSession(db: Database.Database, sessionName: string): { standby: boolean; wake: SeatWake } | null {
+  try {
+    const nodeId = nodeForSession(db, sessionName);
+    if (!nodeId) return null;
+    const standby = readStandbyStop(db, nodeId);
+    return { standby: standby !== null, wake: readSeatWake(db, nodeId, standby) };
+  } catch {
+    return null;
+  }
+}
+
+/** Edge 7: a seat waking normally isn't a seat that couldn't be woken. True when the row's wake is (or was) the seat's
+ *  ordinary wake: the seat is waking inside the wake window, or it has woken since the row's last wake attempt. A wake that
+ *  failed, one that overran the window, and an asleep seat with no wake under way still count. */
+export function wakingNormally(db: Database.Database, row: { destinationSession: string; lastNudgeAttempt?: string | null; tsCreated: string }, now: Date): boolean {
+  const seat = seatWakeForSession(db, row.destinationSession);
+  if (!seat) return false;
+  const { wake } = seat;
+  if (seat.standby) {
+    return wake.wakeState === "waking" && !!wake.wakeStartedAt && now.getTime() - Date.parse(wake.wakeStartedAt) <= STANDBY_WAKE_WINDOW_MS;
+  }
+  const attempt = row.lastNudgeAttempt ?? row.tsCreated;
+  return !!wake.lastWokeAt && Date.parse(wake.lastWokeAt) >= Date.parse(attempt) && now.getTime() - Date.parse(wake.lastWokeAt) <= STANDBY_WAKE_WINDOW_MS;
+}
+
 function wakeFailureReason(outcome: string): string {
   if (outcome === "fresh_primed") return "the seat's conversation couldn't be resumed, and it wasn't replaced with a new one";
   if (outcome === "already_running") return "the launch reported the seat already running, but its standby stop is still the latest";

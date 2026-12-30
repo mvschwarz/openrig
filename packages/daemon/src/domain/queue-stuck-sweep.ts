@@ -1,3 +1,4 @@
+import { wakingNormally } from "./standby-send.js";
 import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consumer.js";
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, isUntouchedGeneratedTitle, recoveryTag } from "./queue-recovery.js";
@@ -1578,6 +1579,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
       // checked again on a later pass.
       if (!humanNotice && listeningNow(row.destinationSession)) return null;
+      // Edge 7: a seat the reaper put to sleep that's waking inside its wake window, or that woke after this row's wake
+      // attempt, is a normal wake, not an owner that couldn't be woken. A failed or overrun wake is still reported.
+      if (!humanNotice && wakingNormally(deps.db, row, now)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.
