@@ -42,10 +42,11 @@ const STOPPED = "This daemon is stopping, so this list was cut short: nothing th
 // The words the product sets, from the one function that makes them, so a wording change can't split the two. They fit the 500 characters
 // a binding's last error keeps, whole (the merge with main found them cut mid-word).
 const NO_KEY = noKeyWords("dev-a@lab");
-it("the no-key words fit the stored last error whole, and with a long seat name the way back still does", () => {
+it("the no-key words fit the stored last error whole, and with the longest seat name allowed (128) the way back still does", () => {
   expect(NO_KEY.length).toBeLessThanOrEqual(500);
-  const long = noKeyWords(`${"a".repeat(60)}@${"b".repeat(20)}`).slice(0, 500);
-  expect(long).toContain("then runs that command again.");
+  const longest = noKeyWords(`${"a".repeat(100)}@${"b".repeat(27)}`);
+  expect(longest.indexOf("then runs that command again.") + "then runs that command again.".length).toBeLessThanOrEqual(500);
+  expect(longest.slice(0, 500)).toContain(`Run rig network connect ${"a".repeat(100)}@${"b".repeat(27)} to ask`);
 });
 const WAIT = { timeout: 5_000, interval: 10 };
 /** How long the real-HTTP stop may take: its 200 ms grace and the abort, far inside the daemon's budget. */

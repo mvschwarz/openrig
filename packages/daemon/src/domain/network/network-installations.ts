@@ -186,19 +186,20 @@ export function awaitingReconnectWords(local: string, why: string): string {
   return `${why} It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${local} (or restart this daemon) and it takes its new key.`;
 }
 
-/** The way out when the account gives no new key for a binding's connection: run connect again, which asks the account for
- *  a fresh key (`rekey`); an account that doesn't give one then needs its owner's Disconnect and Reconnect on the account
- *  page, under the name that page shows. */
 /** A binding the account still lists but gave no new key, after the network refused its last one: what it is, how to recover, then what's
- *  kept. It's stored as the binding's last error, which keeps 500 characters (recordError), so it names the seat twice, not three times, and
- *  the way back comes before the reassurance: with a long seat name only the end of the reassurance can be cut, never the step. */
+ *  kept. It's stored as the binding's last error, which keeps 500 characters (recordError), so the seat is named once, in the command
+ *  (`rig network status` lists the seat beside it), and the way back comes before the reassurance: with a seat name of any allowed length
+ *  (NETWORK_LOCAL_MAX, 128), the step ends by character 447, and only the reassurance can be cut. */
 export function noKeyWords(local: string): string {
-  return `${local} takes no network work here: the network refused its last key, and the account's answer gave no new one. `
+  return `This connection takes no network work here: the network refused its last key, and the account's answer gave no new one. `
     + `Run rig network connect ${local} to ask the account for a new key. If it still has none, its owner disconnects and reconnects it on the `
     + `account page, under the name shown there, then runs that command again. OpenRig keeps it listed, with its connection, work and history, `
     + `and takes a new key when the account gives one.`;
 }
 
+/** The way out when the account gives no new key for a binding's connection: run connect again, which asks the account for
+ *  a fresh key (`rekey`); an account that doesn't give one then needs its owner's Disconnect and Reconnect on the account
+ *  page, under the name that page shows. */
 export function noKeyRemedy(local: string): string {
   return `Run rig network connect ${local}: it asks the account for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${local} again.`;
 }
