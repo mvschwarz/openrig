@@ -101,6 +101,12 @@ test("a post or page with a commit id, a test count or a command flag isn't writ
     band('<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details>')), "front-page", press);
   assert.equal(listed.invalid, undefined, `the list's words aren't the page's: ${listed.invalid}`);
   assert.ok(listed.file && fs.existsSync(listed.file), "the page is filed");
+  // The writer may wrap the list in a block of their own: the list inside it is still the records, and the block's own words still checked.
+  const wrapped = (inner) => filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    band(`<details class="more"><summary>More</summary>${inner}<details data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details></details>`)), "front-page", press);
+  const nested = wrapped("<p>The night's work.</p>");
+  assert.equal(nested.invalid, undefined, `a list inside a block of the writer's is still exempt: ${nested.invalid}`);
+  assert.ok((wrapped("<p>Merged 3f2a9c1e.</p>").invalid ?? []).some((w) => /commit id/.test(w)), "the outer block's own words are still checked");
   // Only the real mark: "data-finished" as text in a story's own <details> (a quoted value) is the writer's prose, and checked.
   for (const spoof of ['<details title="data-finished">', "<details class='x' data-title=\"data-finished\">", '<details data-finishedish>']) {
     const prose = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },

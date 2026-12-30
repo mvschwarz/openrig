@@ -59,12 +59,23 @@ const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").
   return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
 /** How many finished things the band lists by name before "and N more". */
 export const FINISHED_LISTED = 30;
-/** A <details> block and its opening tag's attributes, for finding the band's generated list of what finished (figuresHtml's
+/** A <details> tag, opening (with its attributes) or closing, for finding the band's generated list of what finished (figuresHtml's
  *  <details data-finished>). The mark must be a real attribute: text in a quoted value (title="data-finished") isn't one. */
-const DETAILS_BLOCK = /<details\b([^>]*)>[\s\S]*?<\/details>/gi;
+const DETAILS_TAG = /<(\/?)details\b([^>]*)>/gi;
 const isFinishedList = (/** @type {string} */ attrs) => /(?:^|\s)data-finished(?=[\s=/]|$)/.test(attrs.replace(/"[^"]*"|'[^']*'/g, '""'));
-/** The page without the band's list of what finished. */
-const withoutFinishedList = (/** @type {string} */ html) => String(html).replace(DETAILS_BLOCK, (all, attrs) => (isFinishedList(attrs) ? " " : all));
+/** The page without the band's list of what finished: each marked <details> up to its own close (blocks nest, so it's found by depth),
+ *  wherever it sits, inside a block of the writer's too; everything else stays, to be checked. */
+const withoutFinishedList = (/** @type {string} */ html) => {
+  const text = String(html); let out = "", from = 0, depth = 0, start = -1;
+  for (const m of text.matchAll(DETAILS_TAG)) {
+    const at = m.index ?? 0;
+    if (start < 0) { if (!m[1] && isFinishedList(m[2])) { out += text.slice(from, at) + " "; start = at; depth = 1; } continue; }
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) { from = at + m[0].length; start = -1; }
+  }
+  // A list never closed isn't the generated one (it always closes): what follows its mark stays, and is checked.
+  return start < 0 ? out + text.slice(from) : out + text.slice(start);
+};
 /** The line under the band's figures: what they count, and over how many hours (the band's own: 24, or 23 or 25 on a clock change, or
  *  more for a page written after its time). */
 export const FIGURES_FROM = (/** @type {number} */ hours) => `Counted from this computer's own work records, for these ${hours} hours.`;
