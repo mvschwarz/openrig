@@ -74,3 +74,16 @@ describe("rotateGrant", () => {
     expect(readGrants(file)).toEqual([]);
   });
 });
+
+describe("readGrants on a token file that can't be used", () => {
+  it("names the file and what's wrong, for invalid JSON and for a path that isn't a file", () => {
+    const file = freshFile();
+    fs.writeFileSync(file, "");
+    expect(() => readGrants(file)).toThrow(`${file} isn't valid JSON (Unexpected end of JSON input). Fix it, or remove it and add the grants again with rig mcp token add.`);
+    fs.writeFileSync(file, '{ "principals": [], }');
+    expect(() => readGrants(file)).toThrow(new RegExp(`^${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} isn't valid JSON \\(`));
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    expect(() => readGrants(file)).toThrow(`${file} can't be read (EISDIR). It must be the token file rig mcp token add writes.`);
+  });
+});
