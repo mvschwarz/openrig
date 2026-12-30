@@ -109,6 +109,10 @@ export interface SetupDeps {
 }
 
 const ROUTER_LINE_KEY = "skills.router_line.enabled";
+/** The unanswered router line's ask, for the installing agent (forPerson says it to a person). */
+const ROUTER_LINE_ASK = "Show the person the line and files below, then save their answer.";
+/** The dry run's Ghostty line on macOS with no --ghostty or --no-ghostty (forPerson says it to a person). */
+const GHOSTTY_DRY_RUN_OFFER = "Dry run: the installing agent offers Ghostty once; only Yes installs it.";
 
 function readRouterLineAnswer(store: Pick<ConfigStore, "resolveWithSource">): Pick<RouterLinePreview, "answer" | "by"> {
   try {
@@ -156,7 +160,7 @@ function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRu
   const answer = readRouterLineAnswer(store);
   const step: SetupStep = answer.answer === "unasked" || answer.answer === "unreadable"
     ? { id: "router_line", status: "skipped",
-        message: `${answer.answer === "unreadable" ? "The saved answer couldn't be read, so" : "Not answered, so"} it isn't a yes: OpenRig doesn't add the line. Show the person the line and files below, then save their answer.`,
+        message: `${answer.answer === "unreadable" ? "The saved answer couldn't be read, so" : "Not answered, so"} it isn't a yes: OpenRig doesn't add the line. ${ROUTER_LINE_ASK}`,
         fixHint: "rig setup --router-line yes, or rig setup --router-line no" }
     : { id: "router_line", status: dryRun ? "skipped" : "pass",
         message: `${dryRun ? "Dry run: " : ""}${answer.by === "environment" ? "From the environment (OPENRIG_SKILLS_ROUTER_LINE_ENABLED), not a saved answer" : "Saved answer"}: ${answer.answer}.` };
@@ -581,7 +585,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
         : id === "ghostty_install" ? (platform !== "darwin" ? "The Ghostty offer is for macOS."
           : opts.ghostty === false ? "Ghostty declined (--no-ghostty)."
           : opts.ghostty === true ? "Dry run: Ghostty installation would be attempted."
-          : "Dry run: the installing agent offers Ghostty once; only Yes installs it.")
+          : GHOSTTY_DRY_RUN_OFFER)
         : id === "herdr_install" ? HERDR_DRY_RUN
         : platform !== "darwin" ? NON_DARWIN_DRY_RUN_SKIPS[id] : undefined;
       steps.push({ id, status: "skipped", message: platformSkip ?? `Dry run: ${id} would be attempted.` });
@@ -1075,8 +1079,8 @@ async function askYesNo(question: string): Promise<boolean> {
  * Who reads setup's output, as far as setup can tell:
  * - an agent: a coding agent's own environment marker (Claude Code's CLAUDECODE, Codex's CODEX_SANDBOX*, an OpenRig seat's
  *   OPENRIG_NODE_ID or OPENRIG_SESSION_NAME, each already relied on elsewhere in OpenRig);
- * - a person: a terminal with none of those;
- * - unknown: anything else (output piped, an agent this list doesn't know).
+ * - a person: a terminal with none of those markers;
+ * - unknown: output that isn't a terminal and carries none of them.
  * A person gets the plain next step and none of the installing agent's blocks; an agent gets today's output unchanged; unknown gets
  * both, so a person's line is never hidden.
  */
@@ -1087,10 +1091,42 @@ export function setupReader(env: NodeJS.ProcessEnv, isTTY: boolean | undefined):
   return isTTY === true ? "person" : "unknown";
 }
 
-/** A step as a person by hand reads it: the Ghostty offer an installing agent asks ("Installing agent: ask once, …") said to them. */
-export function forPerson(step: SetupStep): SetupStep {
+/** The choices a person gave setup that another run should keep. */
+export interface SetupChoices { full?: boolean; herdr?: boolean; providers?: readonly SetupProvider[]; policy?: string; spec?: string }
+
+/** A word as the person can paste it into a shell: as it is when it's plain, else in single quotes. */
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/**
+ * `rig setup` again with the person's own choices and `extra`: running it doesn't undo what they chose (a --no-herdr, their
+ * --providers), as a bare `rig setup --ghostty` would. The router line, once answered, is saved, so it isn't repeated.
+ */
+export function setupAgain(choices: SetupChoices, extra: string): string {
+  const kept = [
+    ...(choices.full ? ["--full"] : []),
+    ...(choices.herdr === false ? ["--no-herdr"] : []),
+    ...(choices.providers?.length ? ["--providers", choices.providers.join(",")] : []),
+    ...(choices.policy !== undefined ? ["--policy", shellWord(choices.policy)] : []),
+    ...(choices.spec !== undefined ? ["--spec", shellWord(choices.spec)] : []),
+  ];
+  return ["rig setup", ...kept, extra].join(" ");
+}
+
+/**
+ * A step as a person by hand reads it, said to them, where setup's words are for the installing agent: the Ghostty offer it asks
+ * ("Installing agent: ask once, …", and the dry run's "the installing agent offers Ghostty once"), the router line it shows them
+ * ("Show the person the line …"), and a provider "the person chose". The commands keep the person's own choices (setupAgain).
+ */
+export function forPerson(step: SetupStep, choices: SetupChoices = {}): SetupStep {
+  const ghostty = `Ghostty, for the OpenRig view, isn't installed: ${setupAgain(choices, "--ghostty")} installs it, ${setupAgain(choices, "--no-ghostty")} skips it.`;
   if (step.id === "ghostty_install" && step.status === "skipped" && step.message.startsWith("Installing agent:"))
-    return { ...step, message: "Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.", fixHint: undefined };
+    return { ...step, message: ghostty, fixHint: undefined };
+  if (step.id === "ghostty_install" && step.status === "skipped" && step.message === GHOSTTY_DRY_RUN_OFFER)
+    return { ...step, message: `Dry run: ${ghostty}` };
+  if (step.id === "router_line" && step.message.endsWith(ROUTER_LINE_ASK))
+    return { ...step, message: `${step.message.slice(0, -ROUTER_LINE_ASK.length)}Read the line and the files below, then answer with one of the two commands after Fix.` };
+  if (/_install$/.test(step.id) && step.message.startsWith("Not selected: the person chose "))
+    return { ...step, message: step.message.replace("Not selected: the person chose ", "Not selected: you chose ") };
   return step;
 }
 
@@ -1286,10 +1322,13 @@ tmux scrollback:
 
       // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
       const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
-      for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step) : step)).flatMap(setupStepLines)) console.log(line);
+      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, providers, policy: opts.policy, spec: opts.spec };
+      for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step, choices) : step)).flatMap(setupStepLines)) console.log(line);
       if (!providers) {
-        console.log("\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
-        console.log("  for example rig setup --providers claude; the other then reads not selected instead of failed.");
+        console.log(reader === "person"
+          ? "\n  Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
+          : "\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
+        console.log(`  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`);
       }
 
       // OPR.0.3.3.04.2 (AC-1): the canonical ordered golden path. `rig setup` is

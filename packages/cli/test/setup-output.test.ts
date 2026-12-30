@@ -305,13 +305,14 @@ describe("setup's whole run: the router line beside other options, --json progre
 // A person who sets OpenRig up by hand (a terminal, no agent marker) ends on one plain next step, with none of the installing agent's
 // blocks; an agent's output is unchanged; when setup can't tell who reads, both.
 describe("setup's ending, by who reads it", () => {
-  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined): Promise<string> => {
+  const unasked = { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: () => {} } as unknown as SetupDeps["routerLineStore"];
+  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined, flags: string[] = []): Promise<string> => {
     process.exitCode = undefined;
     vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
-    const deps = { ...fixture(false), env, isTTY };
-    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup"]);
+    const deps = { ...fixture(false), env, isTTY, routerLineStore: unasked };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
     return logs.join("\n");
   };
 
@@ -325,6 +326,29 @@ describe("setup's ending, by who reads it", () => {
     expect(text).toContain("Setup complete.");
     // The Ghostty offer (macOS), said to the person.
     expect(text).toContain("Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
+  });
+
+  it("a person by hand: every step is said to them, and a command to run again keeps the choices they gave (--no-herdr, --providers)", async () => {
+    const text = await run({}, true, ["--no-herdr", "--providers", "claude"]);
+    expect(text).toContain("Ghostty, for the OpenRig view, isn't installed: rig setup --no-herdr --providers claude --ghostty installs it, rig setup --no-herdr --providers claude --no-ghostty skips it.");
+    expect(text).not.toMatch(/rig setup --(?:no-)?ghostty\b/);   // never the bare command, which brings back Herdr and both providers
+    expect(text).toContain("Not selected: you chose Claude Code (--providers), so Codex is not installed here.");
+    expect(text).toContain("Read the line and the files below, then answer with one of the two commands after Fix.");
+    expect(text).not.toMatch(/the person|installing agent/i);
+  });
+
+  it("a person's dry run on macOS: the Ghostty offer said to them; with no --providers, the providers hint too", async () => {
+    const text = await run({}, true, ["--dry-run"]);
+    expect(text).toContain("Dry run: Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
+    expect(text).toContain("If you use only one, pass it,");
+    expect(text).not.toMatch(/the person|installing agent/i);
+  });
+
+  it("an agent's dry run and unanswered router line: unchanged, addressed to the installing agent", async () => {
+    const text = await run({ CLAUDECODE: "1" }, true, ["--dry-run"]);
+    expect(text).toContain("Dry run: the installing agent offers Ghostty once; only Yes installs it.");
+    expect(text).toContain("Show the person the line and files below, then save their answer.");
+    expect(text).toContain("If the person chose one, pass it,");
   });
 
   for (const [name, env] of [["Claude Code", { CLAUDECODE: "1" }], ["Codex", { CODEX_SANDBOX: "seatbelt" }], ["an OpenRig seat", { OPENRIG_NODE_ID: "n1" }]] as const) {
