@@ -175,6 +175,14 @@ export class StandbySends {
       return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress", outboxIds: [outboxId],
         error: `This delivery ID is being sent to ${sessionName} now; this retry changed nothing. Check it with: rig seat held-messages ${sessionName}` };
     }
+    // A retry of a message the guard refused for good (held, its kept tag withdrawn): it was attempted, wasn't typed and
+    // won't be, so the answer says so rather than "kept".
+    if (existing?.deliveryState === "retained" && !existing.tags?.includes(STANDBY_WAKE_HELD_TAG)) {
+      const why = (this.deps.db.prepare("SELECT json_extract(guard_delivery, '$.result.reason') AS reason FROM outbox_entries WHERE outbox_id = ?")
+        .get(outboxId) as { reason: string | null } | undefined)?.reason;
+      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted", outboxIds: [outboxId],
+        error: `This delivery ID's message was attempted and can't be typed into ${sessionName}${why ? ` (${why})` : ""}; it wasn't sent and won't be. It stays held, readable with: rig seat held-messages ${sessionName}` };
+    }
     try {
       // A kept message is never folded into the sender's other held messages, so none of them counts as room for it:
       // the seat's quota is checked against what's actually held. A retry of an ID already held is the same message.
