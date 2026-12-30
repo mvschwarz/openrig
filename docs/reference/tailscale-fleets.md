@@ -200,6 +200,10 @@ Not yet run over Tailscale. There are two ways, from the machine that reads the 
       has the token does both; that shell needs the daemon's other settings too, since it replaces the
       environment recorded before. Without it, Studio says the machine "needs an operator token before it
       can be linked". [Writing a daemon client](daemon-http-clients.md) says which routes check it.
+      Once it's set, a caller of those routes without it gets 401: a machine's host entry for this one
+      made without a token (give it one, `rig host add ... --bearer-file <file>`), and `rig` run from a
+      shell without the variable. To remove the token, unset `OPENRIG_AUTH_BEARER_TOKEN` where the daemon
+      starts and restart it: an empty value still checks.
     - **One registered person to approve:** a person OpenRig on that machine knows, added with
       `rig gateway human add` (its `--help` has the flags). Without one, Studio says "Nobody on <name>
       is set up to approve a link". When several people are registered there, one must be the default:
@@ -238,8 +242,12 @@ tailnet would have cut both. What was done instead keeps the old way in place du
   ```
   ```
   tailscale --socket=$HOME/.tailscale-second/sock up --auth-key=file:<key file> --hostname=<name> --timeout=60s
-  tailscale --socket=$HOME/.tailscale-second/sock serve --bg --tcp=7433 tcp://127.0.0.1:7433
+  tailscale --socket=$HOME/.tailscale-second/sock serve --bg --tcp=7433 tcp://127.0.0.1:<port>
   ```
+  - `<key file>` must be readable by that user: step 2's `/root/ts-key` isn't. Copy the key into the
+    user's own private file instead (`ssh <server> 'install -D -m 600 /dev/stdin $HOME/.tailscale-second/key' < ./ts-key`),
+    and remove it after joining.
+  - `<port>` is the port OpenRig listens on there (7433 unless it was set otherwise).
   - A userspace Tailscale makes no network interface, so OpenRig can't listen on its address. It passes
     each connection to the same port on 127.0.0.1 instead (step 3), as the Serve line above also does.
 - **Started by hand, it doesn't survive a reboot.** In the real move it became a systemd user service,
@@ -263,8 +271,12 @@ tailnet would have cut both. What was done instead keeps the old way in place du
     old tailnet. So a request sent to the new tailnet name can be refused as `untrusted_host` when it
     doesn't carry the machine's operator token: the pairing request, and every request of a link made
     with `rig host add`. A paired link carries the token afterwards, so its name isn't checked again.
-  - Link by the new 100.x address, or allow the name on that machine and restart OpenRig:
-    `rig config set daemon.allowed_hosts <name>,<name>.<tailnet>.ts.net`.
+  - Link by the new 100.x address, or allow the name on that machine and restart OpenRig.
+    `rig config set` replaces the saved list, so read it first (`rig config get daemon.allowed_hosts`)
+    and set it again with those names plus the new ones:
+    `rig config set daemon.allowed_hosts <saved names>,<name>,<name>.<tailnet>.ts.net`.
+    If the daemon starts with `OPENRIG_ALLOWED_HOSTS` set (even empty), that value is used instead of
+    the saved list: add the names there.
   - `rig host doctor` shows which you need.
 
 ## OpenRig in a container
