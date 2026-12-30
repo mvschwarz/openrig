@@ -940,7 +940,7 @@ configured, currently intended, registered and active tools, including the TUI/R
 
 ### Private Claude compaction files
 
-Exclude `.openrig/compaction/` from build contexts, folder sync and archives unless you intend
+Exclude `.openrig/compaction` from build contexts, folder sync and archives unless you intend
 to share its contents. By default, the launch project's folder holds restore maps under `preparation/`,
 transcript extracts under `packets/`, copied restore instructions and full saved hook messages.
 These files can contain private text or credentials. They can also grow large: a long session's
@@ -953,7 +953,7 @@ For a project at the root or nested below the copied folder, use the appropriate
 - **Docker:** add this line to `.dockerignore` at the build-context root:
 
   ```text
-  **/.openrig/compaction/
+  **/.openrig/compaction
   ```
 
   A Dockerfile-specific ignore file takes precedence over the root file; add the rule there
@@ -962,7 +962,7 @@ For a project at the root or nested below the copied folder, use the appropriate
 - **rsync:** exclude the directory and its descendants at any depth:
 
   ```sh
-  rsync -a --exclude='**/.openrig/compaction/***' project/ destination/
+  rsync -a --exclude='.openrig/compaction' project/ destination/
   ```
 
   See [rsync's pattern-matching rules](https://download.samba.org/pub/rsync/rsync.1#PATTERN_MATCHING_RULES).

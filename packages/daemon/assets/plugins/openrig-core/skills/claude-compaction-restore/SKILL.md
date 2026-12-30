@@ -123,7 +123,7 @@ You are about to lose every connection you have built. Spend this turn making th
    folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, where `<seat>` is the part
    of your session name before `@` (not your logical id), derived from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
    time you write in the map. Do not estimate times**: an estimated time can land before events it describes.
-   Transcript extracts, copied instructions and saved hook text in `.openrig/compaction/` can contain
+   Transcript extracts, copied instructions and saved hook text in the project's `.openrig/compaction` can contain
    private text or credentials and grow large. Git ignore does not exclude this folder from Docker builds,
    sync or archives; configure those tools' exclusions. For the person, see
    `$OPENRIG_HOME/reference/agent-startup-guide.md`, section “Private Claude compaction files”.
