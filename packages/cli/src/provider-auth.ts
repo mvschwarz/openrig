@@ -4,7 +4,8 @@ import { parse as parseToml } from "smol-toml";
 import { resolveCodexHome } from "./lib/codex-auth.js";
 
 export interface ProviderAuthDeps {
-  exec: (cmd: string, opts?: { timeoutMs?: number }) => string;
+  /** forceKill: end the command with SIGKILL at its timeout (an interactive shell ignores the default SIGTERM). */
+  exec: (cmd: string, opts?: { timeoutMs?: number; forceKill?: boolean }) => string;
   readFile: (path: string) => string | null;
   env?: NodeJS.ProcessEnv;
 }
@@ -75,7 +76,9 @@ function askNewTerminal(deps: ProviderAuthDeps, env: NodeJS.ProcessEnv): NewTerm
   let out = "";
   try {
     // exec: the login shell replaces sh, so the timeout's signal reaches it on any /bin/sh.
-    out = String(deps.exec(`exec ${shell} -lic 'claude auth status; echo ${mark}=$?' </dev/null`, { timeoutMs: LOGIN_SHELL_MS }) ?? "");
+    // claude's own output goes nowhere (only the status line is read), so the shell is the one thing holding the pipe; at the timeout it's
+    // killed outright, since an interactive shell ignores SIGTERM: a startup file that never ends, or a claude that hangs, still ends here.
+    out = String(deps.exec(`exec ${shell} -lic 'claude auth status >/dev/null 2>&1; echo ${mark}=$?' </dev/null`, { timeoutMs: LOGIN_SHELL_MS, forceKill: true }) ?? "");
   } catch (err) {
     // execSync's error: a timeout is ETIMEDOUT with its signal; otherwise what the command printed before the shell exited.
     const e = err as { code?: unknown; stdout?: unknown };
@@ -93,9 +96,9 @@ const insideClaudeFix = (said: Exclude<NewTerminal, "signed-in">): string => {
   const login = "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
   const token = "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs";
   if (said === "not-signed-in") return "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
-    + `${token}. In your own terminal, add \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` to your shell's startup file (such as ~/.bashrc or ~/.zshrc), then run \`rig setup\` again. ${login}`;
+    + `${token}. In your own terminal, add \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it), then run \`rig setup\` again. ${login}`;
   if (said === "timed-out") return "Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
-    + `so whether it's signed in there isn't known. ${token}: in your own terminal, check that your shell's startup file (such as ~/.bashrc or ~/.zshrc) has `
+    + `so whether it's signed in there isn't known. ${token}: in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it) has `
     + `\`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\`, then run \`rig setup\` there. ${login}`;
   return `Claude Code isn't signed in here. ${token}: run \`rig setup\` from your own terminal instead, after adding \`export CLAUDE_CODE_OAUTH_TOKEN=<your token>\` `
     + `to your shell's startup file if it isn't there, so your team's agents get it too. ${login}`;

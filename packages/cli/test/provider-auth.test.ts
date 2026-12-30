@@ -56,7 +56,7 @@ describe("selectCodexProviderAuth", () => {
 // Claude Code (which never passes CLAUDE_CODE_OAUTH_TOKEN to the commands it runs) ran rig setup. So a sign-in check that fails here
 // asks once more through the person's login shell, as a new terminal would, and passes when that finds the sign-in.
 describe("claude_auth through the login shell", () => {
-  const calls: Array<{ cmd: string; opts?: { timeoutMs?: number } }> = [];
+  const calls: Array<{ cmd: string; opts?: { timeoutMs?: number; forceKill?: boolean } }> = [];
   // What execSync throws: a command that ran and exited non-zero carries its status; a timeout carries ETIMEDOUT and the signal, no status;
   // a shell that couldn't start carries its spawn error's code.
   const failed = (fields: Record<string, unknown>) => Object.assign(new Error("Command failed: claude auth status"), fields);
@@ -67,7 +67,7 @@ describe("claude_auth through the login shell", () => {
   const markOf = (cmd: string) => /echo (openrig-claude-status-[0-9a-f]{16})=\$\?/.exec(cmd)?.[1] ?? "";
   const shellDeps = (env: NodeJS.ProcessEnv, loginShellSignedIn: boolean, loginShellFails: Record<string, unknown> = NOT_SIGNED_IN) => {
     calls.length = 0;
-    return deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number }) => {
+    return deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number; forceKill?: boolean }) => {
       calls.push({ cmd, ...(opts ? { opts } : {}) });
       if (cmd === "claude auth status") throw failed(NOT_SIGNED_IN);
       if (loginShellSignedIn) return `Logged in\n${markOf(cmd)}=0\n`;
@@ -75,10 +75,11 @@ describe("claude_auth through the login shell", () => {
       throw failed(loginShellFails);
     } });
   };
-  const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${shell.replace(/\//g, "\\/")} -lic 'claude auth status; echo openrig-claude-status-[0-9a-f]{16}=\\$\\?' </dev/null$`);
+  const reEscape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${reEscape(shell)} -lic 'claude auth status >/dev/null 2>&1; echo openrig-claude-status-[0-9a-f]{16}=\\$\\?' </dev/null$`);
   const LOGIN_WORDS = "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
     + "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs. In your own terminal, add "
-    + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (such as ~/.bashrc or ~/.zshrc), then run `rig setup` again. "
+    + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it), then run `rig setup` again. "
     + "Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.";
   it("a token in the shell's startup files: passes, and says that's where the team's agents get it", () => {
     const check = checkClaudeAuth(shellDeps({ CLAUDECODE: "1", SHELL: "/bin/bash" }, true), true);
@@ -86,6 +87,7 @@ describe("claude_auth through the login shell", () => {
       message: "Claude Code is signed in for new terminals on this machine (your shell's startup files sign it in), which is where your team's agents start." });
     expect(calls[0]?.cmd).toBe("claude auth status"); expect(calls[1]?.cmd).toMatch(NEW_TERMINAL("/bin/bash")); expect(calls).toHaveLength(2);
     expect(calls[1]?.opts?.timeoutMs).toBe(15_000);
+    expect(calls[1]?.opts?.forceKill).toBe(true);   // an interactive shell ignores the timeout's SIGTERM
   });
   it("outside Claude Code too: a terminal that isn't signed in but whose new terminals are passes the same way", () => {
     expect(checkClaudeAuth(shellDeps({ SHELL: "/usr/bin/zsh" }, true), true).status).toBe("pass");
@@ -116,7 +118,7 @@ describe("claude_auth through the login shell", () => {
     expect(check.status).toBe("fail");
     expect(check.fix).toBe("Claude Code isn't signed in here. A new terminal on this machine, which is where your team's agents start, didn't answer in 15 s, "
       + "so whether it's signed in there isn't known. If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs: "
-      + "in your own terminal, check that your shell's startup file (such as ~/.bashrc or ~/.zshrc) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
+      + "in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, ~/.bash_profile, or ~/.bashrc only if ~/.bash_profile sources it) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
       + "then run `rig setup` there. Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.");
     expect(check.fix).not.toMatch(/or in a new terminal/);
   });
@@ -222,17 +224,20 @@ const REAL_SHELLS = [
 ].filter((s) => existsSync(s.shell));
 
 describe.skipIf(REAL_SHELLS.length === 0).each(REAL_SHELLS)("claude_auth through a real login shell, $shell (disposable home, fake claude)", ({ shell, first, last, env: shellEnv }) => {
-  const setup = (startup: string) => {
+  // cap: a shorter bound than the check's 15 s, for the cases that must hit it. claude: what the stand-in does after it logs its run.
+  const setup = (startup: string, { cap = 0, claude = `[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && exit 0\nexit 1\n` } = {}) => {
     const dir = mkdtempSync(path.join(tmpdir(), "rig-authshell-")), bin = path.join(dir, "bin"), log = path.join(dir, "claude.log");
     mkdirSync(bin);
     // Signed in only where the startup file exported the token (as a new terminal would), else "not logged in" (exit 1).
-    writeFileSync(path.join(bin, "claude"), `#!/bin/sh\necho ran >> "${log}"\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && exit 0\nexit 1\n`);
+    writeFileSync(path.join(bin, "claude"), `#!/bin/sh\necho ran >> "${log}"\n${claude}`);
     chmodSync(path.join(bin, "claude"), 0o755);
     const onPath = `export PATH="${bin}:$PATH"\n`;
     if (first === last) writeFileSync(path.join(dir, first), startup + onPath);
     else { writeFileSync(path.join(dir, first), startup); writeFileSync(path.join(dir, last), onPath); }
     const env = { HOME: dir, ...shellEnv(dir), SHELL: shell, CLAUDECODE: "1", PATH: `${bin}:/usr/bin:/bin` };
-    const real = deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number }) => execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], env, timeout: opts?.timeoutMs ?? 30_000 }) });
+    // The same options setup's and doctor's runners give execSync, forceKill included.
+    const real = deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number; forceKill?: boolean }) => execSync(cmd, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], env,
+      timeout: cap || (opts?.timeoutMs ?? 30_000), ...(opts?.forceKill ? { killSignal: "SIGKILL" as const } : {}) }) });
     const runs = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0);
     return { check: () => checkClaudeAuth(real, true), runs, done: () => rmSync(dir, { recursive: true, force: true }) };
   };
@@ -251,5 +256,15 @@ describe.skipIf(REAL_SHELLS.length === 0).each(REAL_SHELLS)("claude_auth through
   it("a startup file that exits 1 before the command: claude never ran there, so nothing is claimed (never 'not signed in')", () => {
     const s = setup("exit 1\n");
     try { const c = s.check(); expect(c.fix).not.toMatch(/or in a new terminal/); expect(c.fix).toMatch(/run `rig setup` from your own terminal instead/); expect(s.runs()).toBe(1); } finally { s.done(); }
+  });
+  // An interactive shell ignores SIGTERM, the timeout's default: the check kills it outright, so a startup file that never ends, or a claude
+  // that hangs, still ends at the bound (here 800 ms in place of 15 s) and says it didn't answer, never blocking setup or doctor.
+  it("a startup file that never finishes: the new terminal is ended at its bound, and the check says it didn't answer", () => {
+    const s = setup("while :; do :; done\n", { cap: 800 });
+    try { const t0 = Date.now(), c = s.check(); expect(Date.now() - t0).toBeLessThan(5_000); expect(c.status).toBe("fail"); expect(c.fix).toMatch(/didn't answer in 15 s/); expect(s.runs()).toBe(1); } finally { s.done(); }
+  });
+  it("a claude that hangs in the new terminal: ended at the bound too, since only the shell holds the output", () => {
+    const s = setup("", { cap: 800, claude: "sleep 30\n" });
+    try { const t0 = Date.now(), c = s.check(); expect(Date.now() - t0).toBeLessThan(5_000); expect(c.fix).toMatch(/didn't answer in 15 s/); } finally { s.done(); }
   });
 });

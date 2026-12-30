@@ -87,7 +87,7 @@ export interface RouterLinePreview {
 }
 
 export interface SetupDeps {
-  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
+  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) => string;
   readFile: (path: string) => string | null;
   writeFile: (path: string, content: string) => void;
   exists: (path: string) => boolean;
@@ -299,10 +299,12 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
 
 export function defaultDeps(): SetupDeps {
   return {
-    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) =>
+    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) =>
       execSync(cmd, {
         encoding: "utf-8",
         timeout: opts?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+        // An interactive shell ignores the timeout's default SIGTERM (the Claude check's new terminal): it asks to be killed outright.
+        ...(opts?.forceKill ? { killSignal: "SIGKILL" as const } : {}),
         ...(opts?.env ? { env: opts.env } : {}),
         stdio: ["pipe", "pipe", "pipe"],
       }),
