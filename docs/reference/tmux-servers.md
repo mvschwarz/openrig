@@ -371,7 +371,9 @@ aren't on the daemon's server (their processes run elsewhere), or finds another 
 session under a seat's name, `rig status` names them under its `Kernel:` line, and this
 home's transcripts leave that home's sessions out. `rig capture` and input by those
 names still reach the other home's sessions; restart the daemon from inside the seats'
-own tmux server, or with `TMUX` set to it.
+own tmux server, or with `TMUX` set to it. While any of this home's seats still run on
+the daemon's current server, that restart keeps the current server, as above, so stop
+those seats first.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the

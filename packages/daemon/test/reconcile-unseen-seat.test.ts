@@ -293,7 +293,8 @@ describe("rig status: this home's seats that aren't on the daemon's tmux server"
       otherHome: [{ sessionName: "infra-alpha@pair", home: "/homes/b" }],
     }, "/tmp/tmux-1000/openrig-b")).toBe("At this daemon's start, this home's seat infra-alpha@pair wasn't on its tmux server "
       + "(/tmp/tmux-1000/openrig-b), though its process still ran: it's probably on another tmux server, which this daemon doesn't "
-      + "reach. Restart the daemon from inside that tmux server, or with TMUX set to it. The session infra-alpha@pair on this "
+      + "reach. Restart the daemon from inside that tmux server, or with TMUX set to it; while any of this home's seats still run on "
+      + "this daemon's tmux server, a restart keeps it, so stop those seats first. The session infra-alpha@pair on this "
       + "daemon's tmux server was started by another OpenRig home (/homes/b): rig capture and input by that name reach the other "
       + "home's seat, not this home's, and this home's transcripts leave it out.");
   });
@@ -303,7 +304,8 @@ describe("rig status: this home's seats that aren't on the daemon's tmux server"
     expect(startupServerMismatchNote({ unseen: names.map((sessionName) => ({ sessionName })), otherHome: [] }))
       .toBe("At this daemon's start, 5 of this home's seats (a@k, b@k, c@k and 2 more) weren't on its tmux server, though their "
         + "processes still ran: they're probably on another tmux server, which this daemon doesn't reach. Restart the daemon "
-        + "from inside that tmux server, or with TMUX set to it.");
+        + "from inside that tmux server, or with TMUX set to it; while any of this home's seats still run on this daemon's tmux "
+        + "server, a restart keeps it, so stop those seats first.");
     expect(startupServerMismatchNote({ unseen: [], otherHome: [{ sessionName: "a@k", home: "/h/1" }, { sessionName: "b@k", home: "/h/2" }] }))
       .toBe("The sessions a@k, b@k on this daemon's tmux server were started by another OpenRig home (/h/1, /h/2): rig capture "
         + "and input by those names reach the other home's seats, not this home's, and this home's transcripts leave them out.");

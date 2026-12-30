@@ -382,7 +382,8 @@ export function startupServerMismatchNote(found: {
     parts.push(`At this daemon's start, ${one ? `this home's seat ${unseen[0]} wasn't` : `${unseen.length} of this home's seats (${list(unseen)}) weren't`} `
       + `on its tmux server${socket ? ` (${socket})` : ""}, though ${one ? "its process" : "their processes"} still ran: `
       + `${one ? "it's" : "they're"} probably on another tmux server, which this daemon doesn't reach. Restart the daemon from `
-      + "inside that tmux server, or with TMUX set to it.");
+      + "inside that tmux server, or with TMUX set to it; while any of this home's seats still run on this daemon's tmux server, "
+      + "a restart keeps it, so stop those seats first.");
   }
   const other = [...new Map(found.otherHome.map((o) => [o.sessionName, o])).values()];
   if (other.length) {
