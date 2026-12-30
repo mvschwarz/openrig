@@ -213,7 +213,10 @@ export const closedOnHubWords = (hubWords: string): string =>
  * local item (the end of its hand-on chain) closes as canceled with the hub's closing words, and its receipt settles as closed on
  * the hub, which status shows (networkClosedElsewhere). A failed read changes nothing; it's read again on the next pass.
  */
-async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean): Promise<number> {
+// live: the credential is still the one this pass started with (a read that fails after it changed surfaces); inBudget: this pass still has
+// time for these reads. Only live() decides a rethrow: past the budget the loop just stops, so a transient read failure late in the pass is
+// skipped as before and the pass goes on to report.
+async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean, inBudget: () => boolean = () => true): Promise<number> {
   const rows = deps.db.prepare(`SELECT r.hub_qitem_id, r.local_qitem_id FROM network_receipts r JOIN queue_items q ON q.qitem_id = r.local_qitem_id
       WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NULL AND q.state IN ('pending', 'in-progress', 'blocked', 'handed-off')
       ORDER BY COALESCE(r.checked_at, ''), r.created_at`).all(binding.id) as Array<{ hub_qitem_id: string; local_qitem_id: string }>;
@@ -224,7 +227,7 @@ async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, 
   const from = after ? rows.findIndex((row) => row.hub_qitem_id === after) + 1 : 0;
   for (const row of [...rows.slice(from), ...rows.slice(0, from)]) {
     if (heldNow.has(row.hub_qitem_id)) continue;
-    if (reads >= CLOSED_ON_HUB_READS || !live()) break;
+    if (reads >= CLOSED_ON_HUB_READS || !live() || !inBudget()) break;
     const local = deps.queueRepo.getById(row.local_qitem_id);
     const end = local ? (local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local) : null;
     if (!end || FINAL.has(end.state)) continue;
@@ -498,7 +501,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     // Then work taken here that its hub item closed first (closedOnHub): after new work, so intake always has its share, and in its own
     // slice of the pass, so the report below keeps its time.
-    if (heldReadAll && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNowAll, () => live() && used() < timeoutMs * CLOSED_SHARE);
+    if (heldReadAll && live()) result.closedOnHub = await closedOnHub(deps, binding, hub, heldNowAll, live, () => used() < timeoutMs * CLOSED_SHARE);
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
     if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
@@ -1599,6 +1602,7 @@ export class NetworkConnectorService {
       this.activeBindings = active;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
       for (const id of [...this.readySignals.keys()]) if (!active.some((b) => b.id === id)) this.readySignals.delete(id);
+      for (const id of [...closedOnHubCursor.keys()]) if (!active.some((b) => b.id === id)) closedOnHubCursor.delete(id);
       for (const binding of active) {
         if (this.stopped) break;
         const due = this.due.get(binding.id);

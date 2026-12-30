@@ -2714,6 +2714,32 @@ describe("network connector", () => {
       hub.duringShow = null;
     });
 
+    it("a hub read that fails after the closure share is skipped, as before: the pass still reports what finished here", async () => {
+      const b = bind();
+      for (let i = 0; i < 20; i++) hub.add(`hub-late-${i}`);
+      hub.add("hub-finished");
+      await pass(b.id);
+      const finished = runs("hub-finished")[0]!;
+      repo.claim({ qitemId: finished.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: finished.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Finished here." });
+      for (let i = 0; i < 20; i++) hub.items.get(`hub-late-${i}`)!.state = "blocked";
+      // Each closure read takes 100 ms on the pass's own clock (its wall clock, deps.now, which it counts too: no real waiting, so the
+      // timing holds on a busy machine). The first read to end past the closure share (65% of the 1 s pass) fails as a transient hub error.
+      let t = Date.now();
+      const clock = () => new Date(t), started = t;
+      let failed = false;
+      hub.duringShow = async (id: string) => {
+        if (!id.startsWith("hub-late-")) return;
+        t += 100;
+        if (!failed && t - started > 650) { failed = true; throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); }
+      };
+      const r = await runNetworkBindingPass({ ...deps, now: clock, passTimeoutMs: 1000 }, bindings.get(b.id)!);
+      hub.duringShow = null;
+      expect(failed).toBe(true);
+      expect(r.error).toBeUndefined();
+      expect(hub.items.get("hub-finished")).toMatchObject({ state: "done", resolution: "Finished here." });
+    });
+
     it("an item still held on the hub is never read for it, and a failed read changes nothing", async () => {
       const b = bind();
       hub.add("hub-held-still");
