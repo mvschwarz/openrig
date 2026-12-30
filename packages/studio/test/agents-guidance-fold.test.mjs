@@ -25,7 +25,7 @@ test("a seat's skill-changed notice is a guidance update; OpenRig's own stays it
 test("the line names the seat and the agent, quietly: never a count (a team's housekeeping, not news for the person)", () => {
   assert.equal(guidanceWords("ops-agent", "workshop-lead"), "ops-agent updated workshop-lead's guidance");
   assert.ok(WEB.includes('<div class="msg other event" data-guidance=${e.guidance.length}'), "muted like an OpenRig event");
-  assert.ok(WEB.includes('<details class="orig"><summary class="sub">${guidanceWords(e.by, a.name)}'), "still opens: the lead's replies stay readable");
+  assert.ok(WEB.includes('<details class="orig"><summary class="sub">${e.instructions ? instructionsWords(a.name) : guidanceWords(e.by, a.name)}'), "still opens: the lead's replies stay readable");
 });
 
 test("the conversation folds a run from ONE seat, closed, and dates it by its newest", () => {
