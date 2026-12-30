@@ -809,9 +809,9 @@ function senderQuery(target: QueueHostTarget): string {
 
 /** Query string for read-only `rig queue show`: combines remote sender identity with `allowShortId=1` for 6+ hex ids. */
 function showQuery(target: QueueHostTarget, qitemId: string): string {
-const base = senderQuery(target);
-if (!SHORT_ID_PATTERN.test(qitemId)) return base;
-return base ? `${base}&allowShortId=1` : "?allowShortId=1";  
+  const base = senderQuery(target);
+  if (!SHORT_ID_PATTERN.test(qitemId)) return base;
+  return base ? `${base}&allowShortId=1` : "?allowShortId=1";
 }
 
 async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
