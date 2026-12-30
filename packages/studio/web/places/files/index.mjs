@@ -38,12 +38,12 @@ export async function pairedRootOf(ctx, root, signal) {
 const machineName = (list, id) => (Array.isArray(list) ? list.find((m) => m?.id === id)?.name : null) ?? id;
 
 export const FWORDS = Object.freeze({
-  files: "Files", pinned: "Pinned", locations: "Locations", where: "Where",
+  files: "Files", pinned: "Pinned", machines: "Machines", where: "Where",
   name: "Name", changed: "Changed", size: "Size",
   pin: "Pin", pinnedOn: "Pinned", download: "Download",
   empty: "This folder is empty.", noFolders: "No folders are shared on this machine.",
   // No folders shared here while other machines are paired: Files reads only this machine, and the project files are on the others.
-  noFoldersFleet: (/** @type {string} */ here) => `${here} shares no folders. Your other machines' shared folders are listed under Locations.`,
+  noFoldersFleet: (/** @type {string} */ here) => `${here} shares no folders. Your other machines' shared folders are listed under Machines.`,
   // A paired machine's folders (places/machinefiles.mjs), read only through this Studio's own OpenRig.
   // "read only here" only where none of them takes changes (each folder's own writes, as that machine's Core lists it).
   machineFolders: (/** @type {number} */ n, anyWrites = false) => `${n} folder${n === 1 ? "" : "s"} shared${anyWrites ? "" : " · read only here"}`,
@@ -245,7 +245,7 @@ export function sidebarTpl(roots, route, ctx, fleet = /** @type {{ id: string, n
   return html`<nav class="or-tree fl-tree" aria-label=${FWORDS.files}>${pins.length ? html`<h3 class="or-tree-head">${FWORDS.pinned}</h3>${repeat(pins, (p) => `${p.root}:${p.path}`, (p) => row(0, {
       key: `pin:${p.root}:${p.path}`, href: ctx.href({ file: p }), ic: iconOf("pin"), label: html`<b>${p.path.split("/").pop() || p.root}</b>`,
       meta: p.path ? p.root : "", current: samePlace(p, at) ? "page" : "" }))}` : nothing}
-    <h3 class="or-tree-head">${FWORDS.locations}</h3>${row(0, { key: "here", href: "/files", ic: iconOf(here.ic), label: html`<b>${here.name}</b>${here.sub ? html` <span class="or-tree-sub">· ${here.sub}</span>` : nothing}`,
+    <h3 class="or-tree-head">${FWORDS.machines}</h3>${row(0, { key: "here", href: "/files", ic: iconOf(here.ic), label: html`<b>${here.name}</b>${here.sub ? html` <span class="or-tree-sub">· ${here.sub}</span>` : nothing}`,
       current: at.root ? "" : "page" })}${roots?.ok === false ? html`<p class="sub" style="padding:4px 5px 8px 22px">${roots.why}</p>`
       : repeat(list, (/** @type {any} */ r) => r.id, (/** @type {any} */ r) => row(1, { key: `root:${r.id}`, href: ctx.href({ file: { root: r.id, path: "" } }), ic: iconOf("files"), label: r.name ?? r.id,
         current: at.root === r.id ? (at.path ? "true" : "page") : "" }))}${
