@@ -121,7 +121,7 @@ describe.skipIf(!nativeAvailable)("an explicit tmux server survives an inherited
     expect(native(personal, ["has-session", "-t", `=${seat}`])).toBe("");
   });
 
-  // TMUX-RESTART: home A's daemon was first started inside a tmux session (here `personal`), then restarted from a plain
+  // A plain-shell restart: home A's daemon was first started inside a tmux session (here `personal`), then restarted from a plain
   // shell, so neither its environment nor the restart's names that server. Its capture, input and stop must still reach it.
   it("a home first started inside a tmux session and restarted from a plain shell still reads, types into and stops its own seat", async () => {
     const homeA = path.join(root, "a");

@@ -85,7 +85,7 @@ describe("durable tmux server selection", () => {
     expect(observer).toHaveBeenCalledTimes(2);
   });
 
-  // The other way round (TMUX-RESTART): a daemon first started inside a tmux session, as an agent that installs OpenRig does,
+  // The other way round: a daemon first started inside a tmux session, as an agent that installs OpenRig does,
   // then restarted from a plain shell. Without TMUX it would inherit the default server, where none of its seats are.
   it("keeps the tmux server it was first started inside when it restarts from a plain shell", async () => {
     await selectTmuxServer(options());
