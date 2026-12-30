@@ -177,7 +177,8 @@ test("the macOS daemon suite runs on main in batches, never for a pull request, 
   assert.deepEqual(Object.keys(doc.on).sort(), ["push", "workflow_dispatch"]);
   assert.deepEqual(doc.on.push, { branches: ["main"] });
   assert.equal(doc.concurrency["cancel-in-progress"], false);
-  assert.equal(doc.concurrency.queue, "single", "one waiting run, which each newer merge replaces");
+  // GitHub's default queue, `single`: one waiting run, which each newer merge replaces (`max` would keep them all).
+  assert.ok([undefined, "single"].includes(doc.concurrency.queue), doc.concurrency.queue);
   assert.doesNotMatch(doc.concurrency.group, /run_id|sha|run_number/, "one group for all of main's pushes, so they coalesce");
   const jobs = Object.entries(doc.jobs);
   assert.equal(jobs.length, 1);
