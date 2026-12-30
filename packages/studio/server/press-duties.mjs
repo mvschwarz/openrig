@@ -62,6 +62,7 @@ export const REGISTRAR = "openrig-studio";
 export const CHECK_EVERY_MS = 10 * 60_000;
 const PRESS_SPEC = /digests\.mjs draft (?:post|team|front-page|journal)(?![\w.-])/;
 const FRONT_SPEC = /digests\.mjs draft front-page(?![\w.-])/;
+const APP_SEAT_SPEC = /digests\.mjs draft (?:post|team|front-page)(?![\w.-])/;   // the duties a Studio app's own agent may hold from before it was left out
 const SETTLED_SPEC = /digests\.mjs draft (?:post|front-page|journal)(?![\w.-])/;   // the kinds the skill re-times to a day after each firing
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/, SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const esc = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -375,6 +376,8 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const said = new Map();
   /** The workstreams with a lead, as last settled (their ids): a change since (one retired, a lead taken off) re-checks their journal duties. */
   let ledSeen = /** @type {string | null} */ (null);
+  /** The app seats whose Studio duties were all stopped (their sorted list, as JSON), so a round with the same ones reads nothing more. */
+  let appSeen = /** @type {string | null} */ ("[]");   // no app seats: nothing of theirs to stop, and nothing read for it
   /** The stopped duties a person turned back on from Home (turnOn), by job id: those stops no longer keep a duty off. A stop made after
    *  that is a new job's and is kept as usual. */
   /** @type {Set<string>} */
@@ -617,6 +620,10 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     if (!nodes) { note("roster", "unread", "Core's roster couldn't be read; trying again at the next check"); return; }
     note("roster", "read", "");
     const { teams, unled } = podsOf(nodes);
+    // A Studio app's own agent is no team's seat. Studio's own post or front-page duty for it, registered before the Press left such seats
+    // out, would keep its daily turn, so it is stopped. Only Studio's own for this host; a seat's or a person's reminder for it stays.
+    const appSeats = new Set(nodes.filter((n) => n?.role === APP_AGENT_ROLE).map((n) => str(n.canonicalSessionName)).filter(Boolean));
+    const appSig = JSON.stringify([...appSeats].sort());
     for (const u of unled) note(`post:${u.rigId}\n${u.pod}`, "no-lead", `${u.pod}: its first seat isn't an agent and it has no ${u.pod}-lead seat, so no seat writes its post; no post duty`);
     // Only the kernel (or no team with a lead) yet: no post or front page to set up, but a workstream an Advisor leads still gets its journal.
     const front = teams.length ? frontWriterOf(nodes, str(cfg.lead)) : null;
@@ -636,10 +643,22 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     // registry that was read: an unread one says nothing about which workstreams are gone.
     const ledIds = reg?.ok ? new Set(led.map((x) => x.id)) : null;
     const ledSig = ledIds ? JSON.stringify(led.map((x) => `${x.id}\n${x.coordinator}`).sort()) : ledSeen;
-    if (!wanted.length && frontSettled() && !journalsWanted.length && ledSig === ledSeen) return;
+    if (!wanted.length && frontSettled() && !journalsWanted.length && ledSig === ledSeen && appSig === appSeen) return;
     let jobs = await duties();
     if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read, so nothing was registered; trying again at the next check"); return; }
     note("watchdog", "read", "");
+    if (appSig !== appSeen) {
+      let left = 0, any = false;
+      for (const j of jobs.filter((x) => ours(x) && (mineHere(x) || !x.specYaml.includes("--config ")) && appSeats.has(str(x.targetSession)) && APP_SEAT_SPEC.test(x.specYaml))) {
+        const why = `${j.targetSession} is a Studio app's own agent, which the Press leaves out`;
+        const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", why], { env: envAs(REGISTRAR, env) });
+        if (r.code !== 0) { left++; continue; }
+        any = true;
+        log(`studio-ui: Press duties: reminder ${j.jobId} for ${j.targetSession} was stopped: ${why}`);
+      }
+      if (!left) appSeen = appSig;
+      if (any) { jobs = await duties(); if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read again; trying at the next check"); return; } }
+    }
     let file = null, src = "";
     const skillReady = () => {
       if (file) return true;

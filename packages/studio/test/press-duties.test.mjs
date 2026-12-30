@@ -739,3 +739,26 @@ test("a team rig with one app seat stays a team; only the app seat is no team's"
   const MIXED = [node("01MIXED", "shop", "booking.lead"), node("01MIXED", "shop", "booking.dev"), node("01MIXED", "shop", "helper.lead", { role: APP_AGENT_ROLE })];
   assert.deepEqual(teamsOf(MIXED).map((t) => [t.pod, t.lead]), [["booking", "booking-lead@shop"]]);
 });
+
+test("Studio's own post and front-page duties for an app's own seat, registered before the Press left it out, are stopped; a person's own reminder for it stays", async () => {
+  const MIXED = [node("01MIXED", "shop", "booking.lead"), node("01MIXED", "shop", "booking.dev"), node("01MIXED", "shop", "helper.lead", { role: APP_AGENT_ROLE })];
+  const w = world({ jobs: [
+    { jobId: "wd-old-post", specYaml: `message: "node ${SKILL} draft post --pod helper"`, targetSession: "helper-lead@shop", registeredBySession: REGISTRAR },
+    { jobId: "wd-old-front", specYaml: `message: "node ${SKILL} draft front-page --tz UTC"`, targetSession: "helper-lead@shop", registeredBySession: REGISTRAR },
+    { jobId: "wd-person", specYaml: `message: "node ${SKILL} draft post --pod helper"`, targetSession: "helper-lead@shop", registeredBySession: "human-ada@kernel" },
+  ] });
+  w.stopFails.add("wd-old-front");
+  const { d } = make(w, { roster: [...KERNEL, ...MIXED] });
+  await d.check();
+  const active = () => w.active().map((j) => j.jobId);
+  assert.ok(!active().includes("wd-old-post"), "Studio's old post duty for the app seat is stopped");
+  assert.ok(active().includes("wd-old-front"), "a refused stop stays for now");
+  assert.ok(active().includes("wd-person"), "a person's own reminder is never Studio's to stop");
+  assert.match(w.jobs.find((j) => j.jobId === "wd-old-post").terminalReason, /helper-lead@shop is a Studio app's own agent/);
+  w.stopFails.delete("wd-old-front");
+  await d.check();   // not settled, so the next check tries again
+  assert.ok(!active().includes("wd-old-front"));
+  assert.ok(active().includes("wd-person"));
+  assert.ok(w.active().some((j) => j.registeredBySession === REGISTRAR && /draft post --pod booking/.test(j.specYaml)), "the rest of the rig is still a team with its post");
+  assert.ok(!w.active().some((j) => j.registeredBySession === REGISTRAR && j.targetSession === "helper-lead@shop"), "and nothing new for the app seat");
+});
