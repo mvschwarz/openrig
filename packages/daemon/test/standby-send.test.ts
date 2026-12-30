@@ -3,6 +3,9 @@ import type Database from "better-sqlite3";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { DraftAwareDelivery } from "../src/domain/draft-aware-delivery.js";
+import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { attachDraftHeldReoffer } from "../src/domain/draft-held-reoffer.js";
 import { HELD_QUOTA_COUNT, OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
@@ -252,6 +255,77 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(body.error).toContain("was already sent");
     expect(body.error).not.toContain("Nothing was sent");
     expect(typed).toHaveLength(1);
+  });
+
+  it("a kept message the transport positively didn't write stays kept, and a later pass types it", async () => {
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await send("not yet");
+    let refuse = true;
+    queue.attachTransport({ send: async (session: string, text: string, opts: Record<string, unknown>) => {
+      if (refuse) return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "target_runtime_not_running" };
+      typed.push({ session, text, opts });
+      outbox.finalizeDelivery((opts.committedOutboxIds as string[])[0]!, "delivered");
+      return { ok: true, sessionName: session, sent: true, verified: true, outcome: "delivered" };
+    }, deliveryTarget: () => null } as never);
+    wakeUp(); finish(true);
+    await vi.waitFor(async () => expect(await queue.deliverStandbyKeptMessages(SEAT)).toBe("held"));
+    expect(kept()[0]!.delivery_state).toBe("retained");
+    refuse = false;
+    expect(await queue.deliverStandbyKeptMessages(SEAT)).toBe("done");
+    expect(typed.map(t => t.text)).toEqual(["not yet"]);
+  });
+
+  it("a retry of a delivery ID whose send is under way changes nothing, so it's never typed twice", async () => {
+    await send("only once", { deliveryId: "d-2" });
+    outbox.reopenHeld("d-2"); outbox.claimForDelivery("d-2");   // the held pass has claimed it and is typing it
+    const response = await send("only once", { deliveryId: "d-2" });
+    expect(response.status).toBe(409);
+    expect((await response.json()).reason).toBe("delivery_in_progress");
+    expect(outbox.getById("d-2")?.deliveryState).toBe("sending");
+  });
+
+  it("the quota counts the sender's other held messages: a kept message is never folded into them", async () => {
+    for (let i = 0; i < HELD_QUOTA_COUNT - 1; i++) {
+      outbox.retain({ outboxId: `held-${i}`, senderSession: `other-${i}@team`, destinationSession: SEAT, body: "x" },
+        { nodeId: "worker", session: SEAT, occupant: null, pane: PANE }, false, { coalesce: false });
+    }
+    // The sender's own ordinary held message: it stays held beside a kept one, so it isn't room for it.
+    outbox.retain({ outboxId: "own-held", senderSession: SENDER, destinationSession: SEAT, body: "y" },
+      { nodeId: "worker", session: SEAT, occupant: null, pane: PANE });
+    const response = await send("one more");
+    expect(response.status).toBe(409);
+    expect((await response.json()).reason).toBe("retained_quota_full");
+    expect(outbox.retentionUsage("worker").count).toBe(HELD_QUOTA_COUNT);
+  });
+
+  it("lastWokeAt keeps the last real wake through a later attempt, and isn't a time the seat was only seen running", () => {
+    const stop = readStandbyStop(db, "worker")!;
+    db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,last_success_at,standby_stop_seq) VALUES ('worker',?,'launching',0,'2026-11-28T10:00:00.000Z',?)")
+      .run(new Date().toISOString(), stop.stopSeq);
+    expect(readSeatWake(db, "worker")).toMatchObject({ wakeState: "waking", lastWokeAt: "2026-11-28T10:00:00.000Z" });
+    db.prepare("UPDATE seat_cold_starts SET last_outcome = 'observed_running' WHERE node_id = 'worker'").run();
+    expect(readSeatWake(db, "worker").lastWokeAt).toBeUndefined();
+  });
+
+  it("a kept message claimed when the daemon stopped is uncertain at the next start, never typed again", async () => {
+    await send("mid-claim");
+    const id = kept()[0]!.outbox_id;
+    outbox.reopenHeld(id); outbox.claimForDelivery(id);
+    new DraftAwareDelivery(db, new SeatDeliveryGuard(db, () => null), async () => ({ ok: true }) as never).recover();
+    expect(outbox.getById(id)?.deliveryState).toBe("indeterminate");
+  });
+
+  it("the periodic offer offers kept messages too, though the seat's activity reading never changes", async () => {
+    let sweep: () => void = () => {};
+    const offered: string[] = [];
+    attachDraftHeldReoffer({ attachSweepCompleted: listener => { sweep = listener; }, paneActivity: () => undefined },
+      { draftHeldSeats: () => [], deliverDraftHeldMessagesOnIdle: async () => "done", draftHeldWakeSeats: () => [],
+        retryDraftHeldWakesOnIdle: async () => "done", standbyKeptSeats: () => queue.standbyKeptSeats(),
+        deliverStandbyKeptMessages: async session => { offered.push(session); return "done"; } } as never, () => "idle");
+    await send("kept");
+    sweep();
+    expect(offered).toEqual([SEAT]);
   });
 
   it("edge 6: the resumed conversation is the same session in the seat's history, not a new one", async () => {
