@@ -1857,7 +1857,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (terminalNotAnswering(n)) console.log(notAnsweringLine(n.canonicalSessionName ?? n.logicalId, n));
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
-    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost?.id));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
