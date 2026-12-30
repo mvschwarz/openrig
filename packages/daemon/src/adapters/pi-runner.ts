@@ -863,18 +863,34 @@ export interface RunnerIo {
   now(): string;
 }
 
-export function writePiRunnerSidecar(path: string, state: PiRunnerState): void {
+/** #5224: whether the sidecar is still this launch's. A missing or unreadable one counts as another's. */
+function sidecarIsOwn(path: string, state: PiRunnerState, files: Pick<typeof fs, "readFileSync">): boolean {
+  try {
+    const current = parsePiRunnerState(files.readFileSync(path, "utf8"));
+    return current !== null && current.launchId === state.launchId;
+  } catch {
+    return false;
+  }
+}
+
+/** `onlyOwn`, set once a stop has begun, leaves a newer launch's sidecar in place. */
+export function writePiRunnerSidecar(path: string, state: PiRunnerState, onlyOwn = false): void {
   const temporary = `${path}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
-  fs.renameSync(temporary, path);
+  if (onlyOwn && !sidecarIsOwn(path, state, fs)) fs.unlinkSync(temporary);
+  else fs.renameSync(temporary, path);
 }
 
 /** #5224: how long a stop waits for Pi's exit and the close of its output. Every known shutdown limit is above it. */
 export const PI_STOP_WAIT_MS = 5_000;
 
-type SidecarFiles = Pick<typeof fs, "openSync" | "writeFileSync" | "fsyncSync" | "closeSync" | "renameSync">;
+type SidecarFiles = Pick<typeof fs,
+  "openSync" | "writeFileSync" | "fsyncSync" | "closeSync" | "renameSync" | "readFileSync" | "unlinkSync">;
 
-/** #5224: the runner's last sidecar write. Synced before and after the rename, so it survives a power cut whole. */
+/**
+ * #5224: the runner's last sidecar write. Synced before and after the rename, so it survives a power cut whole.
+ * It leaves a sidecar that is no longer this launch's as it is.
+ */
 export function writePiRunnerFinalSidecar(path: string, state: PiRunnerState, files: SidecarFiles = fs): void {
   const temporary = `${path}.${process.pid}.tmp`;
   const file = files.openSync(temporary, "w", 0o600);
@@ -883,6 +899,10 @@ export function writePiRunnerFinalSidecar(path: string, state: PiRunnerState, fi
     files.fsyncSync(file);
   } finally {
     files.closeSync(file);
+  }
+  if (!sidecarIsOwn(path, state, files)) {
+    files.unlinkSync(temporary);
+    return;
   }
   files.renameSync(temporary, path);
   // Windows can't open a folder to sync it; the record is already in place there.
@@ -913,12 +933,15 @@ export interface PiStopDeps {
 /**
  * #5224: the Pi runner's stop. A signal, the end of pane input or Pi's own exit ends Pi's input, waits for Pi to exit
  * and its output to close (so everything it wrote has been read), and then writes `exited` and the final record as one
- * write. A repeated SIGTERM or a SIGINT ends the runner at once, and leaves no final record.
+ * write. A repeated SIGTERM or a SIGINT ends the runner at once: before that write it leaves no final record, and
+ * after it the record stays.
  */
 export function installPiStop(deps: PiStopDeps): void {
   let stopping = false;
   let terminated = false;
   let done = false;
+  /** The code the finished stop ends with. */
+  let endingWith: number | null = null;
   let outputClosed = false;
   let exit: { code: number | null; at: string } | null = null;
   let signal: string | null = null;
@@ -938,7 +961,8 @@ export function installPiStop(deps: PiStopDeps): void {
     deps.clock.clearTimeout(timer);
     write(withFinal);
     // A stop someone asked for is a clean exit; Pi exiting by itself keeps its code.
-    deps.end(code ?? (signal !== null ? 0 : exit?.code ?? 1), now);
+    endingWith = code ?? (signal !== null ? 0 : exit?.code ?? 1);
+    deps.end(endingWith, now);
   };
   const settle = () => { if (exit && outputClosed) finish(true); };
   const begin = (cause: string | null) => {
@@ -952,6 +976,8 @@ export function installPiStop(deps: PiStopDeps): void {
     timer = deps.clock.setTimeout(() => finish(false), deps.waitMs ?? PI_STOP_WAIT_MS);
   };
   const abort = () => {
+    // Finished but not yet exited: end now, and leave what was written.
+    if (endingWith !== null) return deps.end(endingWith, true);
     if (done) return;
     done = true;
     deps.clock.clearTimeout(timer);
@@ -973,6 +999,8 @@ export function installPiStop(deps: PiStopDeps): void {
   const exited = (code: number | null) => {
     if (exit || done) return;
     exit = { code, at: new Date().toISOString() };
+    // Pi's exit begins the stop, so whatever handling it writes is already checked.
+    deps.core.beginStop();
     deps.core.handlePiExit(code, { deferSidecar: true });
     begin(null);
     settle();
@@ -1322,7 +1350,8 @@ export class RunnerCore {
       return;
     }
     const id = typeof command.id === "string" ? command.id : `openrig-input-${++this.inputSequence}`;
-    this.openInputs.add(id);
+    // An abort starts no conversation: its answer counts for nothing. A prompt it stops is an input of its own.
+    if (command.type !== "abort") this.openInputs.add(id);
     this.io.sendRpc({ ...command, id });
   }
 
@@ -1359,6 +1388,7 @@ export class RunnerCore {
 
   /** A stop has begun: nothing held or queued is sent any more. */
   beginStop(): void { this.stopping = true; }
+  get isStopping(): boolean { return this.stopping; }
   /** Runner readiness is the sidecar's acknowledged get_state, not RPC transport ready. */
   isReady(): boolean { return this.ready; }
   /** A permanent reporting-authority refusal fences new managed dispatch, not person input or native work already in flight. */
@@ -3691,7 +3721,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     },
     writeSidecar: (state) => {
       try {
-        writePiRunnerSidecar(paths.runnerStatePath, withRecovery(state));
+        writePiRunnerSidecar(paths.runnerStatePath, withRecovery(state), core.isStopping);
       } catch { /* best-effort; adapter falls back to pane markers */ }
     },
     now: () => new Date().toISOString(),

@@ -6,7 +6,8 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  createRunnerInput, installPiStop, PI_STOP_WAIT_MS, RunnerCore, writePiRunnerFinalSidecar, type RunnerIo,
+  createRunnerInput, installPiStop, PI_STOP_WAIT_MS, RunnerCore, writePiRunnerFinalSidecar, writePiRunnerSidecar,
+  type RunnerIo,
 } from "../src/adapters/pi-runner.js";
 import type { PiRunnerState } from "../src/adapters/pi-runner-protocol.js";
 
@@ -75,14 +76,64 @@ describe("installPiStop", () => {
     expect(h.ends).toEqual([{ code: 0, now: false }]);
   });
 
-  it("leaves no wait running after a clean stop, and a later SIGTERM changes nothing", () => {
+  it("leaves no wait running after a clean stop, and a later SIGTERM ends at once", () => {
     const h = harness();
     h.signal("SIGTERM");
     h.piExits(143);
     h.closes();
     expect(h.pending()).toBe(0);
     h.signal("SIGTERM");
+    expect(h.ends).toEqual([{ code: 0, now: false }, { code: 0, now: true }]);
+  });
+
+  it.each(["SIGTERM", "SIGINT"])("after the record is written, a %s ends at once and keeps it", (second) => {
+    const h = harness();
+    h.signal("SIGTERM");
+    h.piExits(143);
+    h.closes();
+    h.signal(second);
+    expect(h.ends).toEqual([{ code: 0, now: false }, { code: 0, now: true }]);
+    expect(h.sidecars).toHaveLength(1);
+    expect(h.sidecars[0]!.final).toBeDefined();
+  });
+
+  it("ends a SIGINT after Pi's own exit with Pi's code", () => {
+    const h = harness();
+    h.piExits(3);
+    h.closes();
+    h.signal("SIGINT");
+    expect(h.ends).toEqual([{ code: 3, now: false }, { code: 3, now: true }]);
+  });
+
+  it("ignores hangups and the end of pane input once the record is written", () => {
+    const h = harness();
+    h.signal("SIGTERM");
+    h.piExits(143);
+    h.closes();
+    h.signal("SIGHUP");
+    h.input.emit("end");
+    h.input.emit("error", new Error("read EIO"));
     expect(h.ends).toEqual([{ code: 0, now: false }]);
+    expect(h.sidecars).toHaveLength(1);
+  });
+
+  it("ends at once on a second SIGTERM after the wait ran out", () => {
+    const h = harness();
+    h.signal("SIGTERM");
+    h.piExits(143);
+    h.timeOut();
+    h.signal("SIGTERM");
+    expect(h.ends).toEqual([{ code: 0, now: false }, { code: 0, now: true }]);
+    expect(h.finals()).toEqual([]);
+  });
+
+  it("counts the stop as begun while Pi's own exit is handled", () => {
+    const h = harness();
+    const handle = h.core.handlePiExit.bind(h.core);
+    let stopping: boolean | undefined;
+    h.core.handlePiExit = (code, options) => { stopping = h.core.isStopping; handle(code, options); };
+    h.piExits(0);
+    expect(stopping).toBe(true);
   });
 
   it.each([["end", "pane-input-end"], ["error", "pane-input-error"]])("stops on the pane input's %s alone", (event, cause) => {
@@ -284,6 +335,9 @@ describe("the pane editor's close, on a live pty", () => {
   });
 });
 
+const pending = (launchId: string) => JSON.stringify({ ready: false, launchId, updatedAt: "s" });
+const LAST: PiRunnerState = { ready: false, launchId: "launch-1", updatedAt: "t" };
+
 describe("writePiRunnerFinalSidecar", () => {
   const dirs: string[] = [];
   afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -292,22 +346,29 @@ describe("writePiRunnerFinalSidecar", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-final-"));
     dirs.push(dir);
     const target = path.join(dir, "runner-state.json");
+    fs.writeFileSync(target, pending("launch-1"));
     const steps: string[] = [];
-    writePiRunnerFinalSidecar(target, { ready: false, updatedAt: "t" }, {
+    writePiRunnerFinalSidecar(target, LAST, {
       ...fs,
       fsyncSync: (fd) => { steps.push(fs.fstatSync(fd).isDirectory() ? "sync folder" : "sync file"); fs.fsyncSync(fd); },
       renameSync: (from, to) => { steps.push("rename"); fs.renameSync(from, to); },
     });
-    expect(steps).toEqual(["sync file", "rename", "sync folder"]);
-    expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({ ready: false, updatedAt: "t" });
+    // Windows can't open a folder, so the code syncs none there.
+    expect(steps).toEqual(["sync file", "rename", ...(process.platform === "win32" ? [] : ["sync folder"])]);
+    expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual(LAST);
     expect(fs.readdirSync(dir)).toEqual(["runner-state.json"]);
   });
 
-  function target() {
+  function target(before: string | null = pending("launch-1")) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-final-"));
     dirs.push(dir);
-    return path.join(dir, "runner-state.json");
+    const file = path.join(dir, "runner-state.json");
+    if (before !== null) fs.writeFileSync(file, before);
+    return file;
   }
+  const beside = (file: string) => fs.readdirSync(path.dirname(file));
+  /** A newer launch's pending record: it differs in more than the launch id. */
+  const NEWER = JSON.stringify({ ready: false, launchId: "launch-2", updatedAt: "later", lastEntryId: "e-new" });
   function opened() {
     const fds: number[] = [];
     const openSync = ((...args: Parameters<typeof fs.openSync>) => { const fd = fs.openSync(...args); fds.push(fd); return fd; }) as typeof fs.openSync;
@@ -317,7 +378,7 @@ describe("writePiRunnerFinalSidecar", () => {
 
   it("closes the file and the folder it opened", () => {
     const files = opened();
-    writePiRunnerFinalSidecar(target(), { ready: false, updatedAt: "t" }, { ...fs, openSync: files.openSync });
+    writePiRunnerFinalSidecar(target(), LAST, { ...fs, openSync: files.openSync });
     expect(files.stillOpen()).toEqual([]);
   });
 
@@ -336,16 +397,64 @@ describe("writePiRunnerFinalSidecar", () => {
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     try {
       const file = target();
-      writePiRunnerFinalSidecar(file, { ready: false, updatedAt: "t" }, {
+      writePiRunnerFinalSidecar(file, LAST, {
         ...fs,
         openSync: ((path_: string, ...rest: [string, number?]) => {
           if (path_ === path.dirname(file)) throw new Error("EPERM");
           return fs.openSync(path_, ...rest);
         }) as typeof fs.openSync,
       });
-      expect(fs.existsSync(file)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(LAST);
     } finally {
       Object.defineProperty(process, "platform", platform);
     }
+  });
+
+  const NOT_OURS = [["another launch's", NEWER], ["an unreadable one", "{not json"], ["a missing one", null]] as const;
+
+  it.each(NOT_OURS)("leaves %s sidecar as it is, with no temporary file", (_name, before) => {
+    const file = target(before);
+    writePiRunnerFinalSidecar(file, LAST);
+    expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null).toBe(before);
+    expect(beside(file)).toEqual(before === null ? [] : ["runner-state.json"]);
+  });
+
+  it("leaves a newer launch's record that arrives while the temporary file is synced", () => {
+    const file = target();
+    writePiRunnerFinalSidecar(file, LAST, {
+      ...fs,
+      fsyncSync: (fd) => { if (!fs.fstatSync(fd).isDirectory()) fs.writeFileSync(file, NEWER); fs.fsyncSync(fd); },
+    });
+    expect(fs.readFileSync(file, "utf8")).toBe(NEWER);
+    expect(beside(file)).toEqual(["runner-state.json"]);
+  });
+
+  it.each(NOT_OURS)("makes an ordinary write during a stop leave %s sidecar as it is", (_name, before) => {
+    const file = target(before);
+    writePiRunnerSidecar(file, LAST, true);
+    expect(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null).toBe(before);
+    expect(beside(file)).toEqual(before === null ? [] : ["runner-state.json"]);
+  });
+
+  it("makes an ordinary write before any stop where there is no sidecar", () => {
+    const file = target(null);
+    writePiRunnerSidecar(file, LAST);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(LAST);
+  });
+
+  it("makes an ordinary write during a stop over its own launch's sidecar", () => {
+    const file = target();
+    writePiRunnerSidecar(file, LAST, true);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(LAST);
+  });
+
+  it("ends the whole stop with its usual code beside a newer launch's sidecar", () => {
+    const file = target(NEWER);
+    const h = harness((state) => writePiRunnerFinalSidecar(file, state));
+    h.signal("SIGTERM");
+    h.piExits(143);
+    h.closes();
+    expect(h.ends).toEqual([{ code: 0, now: false }]);
+    expect(fs.readFileSync(file, "utf8")).toBe(NEWER);
   });
 });

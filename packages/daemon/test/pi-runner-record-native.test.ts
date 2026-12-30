@@ -60,11 +60,13 @@ function startRunner(options: {
   runtime?: "omp"; preload?: (dir: string) => string; sidecar?: string; launchId?: string;
   args?: string[]; env?: Record<string, string>;
   /** "lingers": Pi outlives the end of its input. "leaves a child": Pi exits while a child of its own holds its output. */
-  pi?: "lingers" | "leaves a child" | "missing";
+  pi?: "lingers" | "leaves a child" | "missing" | "speaks last";
 } = {}) {
   const dir = temp(), bin = path.join(dir, "bin"), log = path.join(dir, "rpc.jsonl"), pidFile = path.join(dir, "agent.pid");
   const runtime = options.runtime ?? "pi";
   const holderFile = path.join(dir, "holder.pid");
+  const ending = path.join(dir, "ending"), speak = path.join(dir, "speak");
+  const entry = `console.log(JSON.stringify({type:'message_end',entryId:'e-last',message:{role:'assistant',content:[]}}));`;
   fs.mkdirSync(bin);
   if (options.pi !== "missing") fs.writeFileSync(path.join(bin, runtime), `#!${process.execPath}
 const fs=require('node:fs');
@@ -73,8 +75,10 @@ fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
 ${options.pi === "lingers" ? "setInterval(()=>{},1000);" : ""}
 ${options.pi === "leaves a child" ? `const holder=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','ignore'],detached:true});holder.unref();fs.writeFileSync(${JSON.stringify(holderFile)},String(holder.pid));` : ""}
 ${runtime === "omp" ? "console.log(JSON.stringify({type:'ready'}));" : ""}
+${options.pi === "speaks last" ? `process.stdin.on('end',()=>{fs.writeFileSync(${JSON.stringify(ending)},'x');const t=setInterval(()=>{if(!fs.existsSync(${JSON.stringify(speak)}))return;clearInterval(t);${entry}},20);});` : ""}
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
 const cmd=JSON.parse(line); fs.appendFileSync(${JSON.stringify(log)},line+'\\n');
+if(cmd.message==='speak') ${entry}
 console.log(JSON.stringify({type:'response',id:cmd.id,success:true,data:cmd.type==='get_state'?{sessionId:'offline',sessionFile:${JSON.stringify(path.join(dir, "session.jsonl"))},isStreaming:false,pendingMessageCount:0}:{disposition:'started'}}));
 });
 `, { mode: 0o700 });
@@ -112,7 +116,9 @@ console.log(JSON.stringify({type:'response',id:cmd.id,success:true,data:cmd.type
   const exited = () => wait(() => gone(child), () => output);
   const ready = async () => { await started(); await wait(() => sidecar()?.ready === true, () => output); };
   const agentPid = () => Number(fs.readFileSync(pidFile, "utf8"));
-  return { child, sidecarPath, sidecar, started, ready, agentPid, input, exited, commands, output: () => output };
+  const inputEnded = () => wait(() => fs.existsSync(ending), () => output);
+  const speakLast = () => fs.writeFileSync(speak, "x");
+  return { child, sidecarPath, sidecar, started, ready, agentPid, input, inputEnded, speakLast, exited, commands, output: () => output };
 }
 
 /** An earlier launch's record saying its conversation was never used. */
@@ -272,6 +278,39 @@ describe.skipIf(process.platform === "win32")("the Pi runner's stop, as the runn
     await run.exited();
     expect(run.child.exitCode, run.output()).toBe(0);
     expect(run.sidecar()!.final).toBeDefined();
+  }, 30_000);
+
+  it("leaves a newer launch's sidecar alone when Pi's last words arrive during the stop", async () => {
+    const run = startRunner({ sidecar: PENDING, pi: "speaks last" });
+    await run.ready();
+    await wait(() => run.sidecar()?.recovery !== undefined, run.output);
+    run.child.kill("SIGTERM");
+    await run.inputEnded();
+    const newer = JSON.stringify({ ready: false, launchId: "newer-launch", updatedAt: "2027-01-01T00:00:00Z" });
+    fs.writeFileSync(run.sidecarPath, newer);
+    run.speakLast();
+    await run.exited();
+    expect(fs.readFileSync(run.sidecarPath, "utf8"), run.output()).toBe(newer);
+    expect(fs.readdirSync(path.dirname(run.sidecarPath)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  }, 30_000);
+
+  it("writes the entry id of Pi's last words during the stop into its own sidecar, then final", async () => {
+    const run = startRunner({ sidecar: PENDING, pi: "speaks last" });
+    await run.ready();
+    run.child.kill("SIGTERM");
+    await run.inputEnded();
+    run.speakLast();
+    await run.exited();
+    expect(run.sidecar(), run.output()).toMatchObject({ lastEntryId: "e-last", final: { launchId: "new-launch" } });
+  }, 30_000);
+
+  it("writes a removed sidecar again while no stop has begun", async () => {
+    const run = startRunner({ sidecar: PENDING });
+    await run.ready();
+    await wait(() => run.sidecar()?.recovery !== undefined, run.output);
+    fs.rmSync(run.sidecarPath);
+    await run.input("speak");
+    await wait(() => run.sidecar()?.lastEntryId === "e-last", run.output);
   }, 30_000);
 
   it("ends at once on a repeated SIGTERM", async () => {

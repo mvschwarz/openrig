@@ -2721,6 +2721,27 @@ describe("the launch's conversation outcome", () => {
     });
   });
 
+  it.each([["answers it with success", true], ["ends before it answers", false]])(
+    "stays unused when the only input is an abort and Pi %s", (_name, answered) => {
+      const f = readyCore();
+      f.core.handleUserBlock("/abort");
+      expect(f.rpc.at(-1)).toEqual({ type: "abort", id: expect.any(String) });
+      if (answered) answer(f.core, lastId(f.rpc), { command: "abort", success: true });
+      expect(outcome(f.core)).toBe("unused");
+    });
+
+  it.each([
+    ["started", { success: true, data: { disposition: "started" } }, "used"],
+    ["queued", { success: true, data: { disposition: "queued" } }, "used"],
+    ["still open", null, "unknown"],
+  ])("keeps what a prompt that is %s says when an abort then succeeds", (_name, rest, expected) => {
+    const f = prompted();
+    if (rest) answer(f.core, f.id, rest);
+    f.core.handleUserBlock("/abort");
+    answer(f.core, lastId(f.rpc), { command: "abort", success: true });
+    expect(outcome(f.core)).toBe(expected);
+  });
+
   it("gives every input its own id", () => {
     const f = readyCore();
     f.core.handleUserBlock("hello");
