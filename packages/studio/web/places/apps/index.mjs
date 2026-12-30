@@ -50,8 +50,7 @@ export const AWORDS = Object.freeze({
 });
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 /** An agent as a person reads it: a kernel seat by its KERNEL-WORDS name ("Operator" for operator-agent@kernel), else its short name. */
-export const seatName = (/** @type {unknown} */ who) => (/@kernel$/.test(String(who ?? ""))
-  ? (([p]) => p.charAt(0).toUpperCase() + p.slice(1))(short(who).split("-")) : short(who));
+export const seatName = (/** @type {unknown} */ who) => kernelNameOf(String(who ?? "")) ?? short(who);
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.

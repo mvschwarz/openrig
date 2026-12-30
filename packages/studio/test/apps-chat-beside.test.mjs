@@ -178,3 +178,11 @@ test("on a phone the conversation's way back reads \u2039 <app name> in place of
   // The app's chat on a phone: just the agent's name; "Talk to" cut it to "TALK TO desig…", and the way back already names the app.
   assert.match(css, /@media \(max-width: 767px\)\{[\s\S]*?#studio #viewer\[data-peek\^="app-agent:"\] #viewer-title > \.lab\{display:none\}[\s\S]*?\n\}/, "a phone: the chat's title is the agent's name alone");
 });
+
+test("an agent's name in Talk to is the one the person knows: a kernel member by the kernel's own names, any other seat by its short name", async () => {
+  const { seatName } = await import("../web/places/apps/index.mjs");
+  assert.equal(seatName("queue-worker@kernel"), "Queue worker");
+  assert.equal(seatName("operator-agent@kernel"), "Operator");
+  assert.equal(seatName("advisor-lead@kernel"), "Advisor");
+  assert.equal(seatName("dev-build@starter"), "dev-build");
+});
