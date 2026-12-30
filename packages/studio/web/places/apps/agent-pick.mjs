@@ -53,7 +53,10 @@ export async function openPick(slot, a, ctx, signal, opts) {
   // The keyboard goes with the step: into it when it opens (its title), back to what opened it when it closes (Close, Escape, a pick
   // that keeps the page). Escape anywhere in the step closes it.
   const opener = /** @type {HTMLElement | null} */ (slot.ownerDocument?.activeElement ?? null);
-  const close = () => { render(nothing, slot); slot.removeEventListener("keydown", onKey); if (opener?.isConnected) opener.focus(); };
+  // A menu item that opened it is hidden once its menu closes: the keyboard goes back to that menu's own button instead.
+  const back = () => (opener?.isConnected && opener.offsetParent !== null ? opener
+    : /** @type {HTMLElement | null} */ (opener?.closest?.("details")?.querySelector("summary") ?? null));
+  const close = () => { render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
   const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
   slot.addEventListener("keydown", onKey);
   signal.addEventListener("abort", () => slot.removeEventListener("keydown", onKey), { once: true });

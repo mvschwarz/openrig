@@ -554,7 +554,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>` : nothing}${
+        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>`
+          : agentable ? html`<button role="menuitem" type="button" data-app-talk-menu data-app-talk-choose-menu>${AWORDS.talkChoose}</button>` : nothing}${
         agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
@@ -582,9 +583,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
         ctx.go(ctx.href(talk && seat ? { app: route.app, peek: { kind: "app-agent", ref: seat } } : { app: route.app }), { replace: true });
       } });
       const line = AGENT_LINE.get(a.id); AGENT_LINE.delete(a.id);
-      if (line) said.textContent = line;
+      // Just picked: the line says what moved, and the keyboard is back on the agent part (or, on a phone, the menu it was opened from).
+      if (line) {
+        said.textContent = line;
+        const back = /** @type {HTMLElement | null} */ (el.querySelector("[data-app-agent-open]"));
+        (back && back.offsetParent !== null ? back : /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary")))?.focus();
+      }
       el.querySelector("[data-app-agent-open]")?.addEventListener("click", () => opened(false));
       el.querySelector("[data-app-talk-choose]")?.addEventListener("click", () => opened(true));
+      el.querySelector("[data-app-talk-choose-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(true); });
       el.querySelector("[data-app-agent-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(false); });
     }
     const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
