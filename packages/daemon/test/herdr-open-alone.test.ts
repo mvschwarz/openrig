@@ -190,4 +190,21 @@ describe("an agent's own Open in Herdr: the edges", () => {
     const res = await svc.openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "check-a2@team", alone: true });
     expect(res).toMatchObject({ ok: true, focusedSeat: "check-a2@team" });
   });
+
+  it("an agent whose name starts with another's is never found in that other agent's own space", async () => {
+    const pair = [
+      { canonicalSessionName: "dev-impl@team", attachmentType: "tmux" as const, tmuxSession: "dev-impl@team", rigName: RIG, logicalId: "dev.impl" },
+      { canonicalSessionName: "dev-impl2@team", attachmentType: "tmux" as const, tmuxSession: "dev-impl2@team", rigName: RIG, logicalId: "dev.impl2" },
+    ];
+    const h = fakeHerdr([{ label: `seat:${RIG}/dev.impl`, panes: ["dev.impl"] }]);
+    const svc = service(h.transport);
+    (svc as any).deps.listRigSeats = (r: string) => (r === RIG ? pair : null);
+    const res = await svc.openView({ provider: "herdr", view: `rig:${RIG}`, focusSeat: "dev-impl2@team", alone: true });
+    // Not found there: dev.impl2 opens in a space of its own, and dev.impl's pane is never focused.
+    expect(res.focusedSeat).toBeUndefined();
+    // The only pane brought forward is dev.impl2's own, in the space just opened for it.
+    const focused = h.requests.filter((r) => r.method === "pane.focus").map((r) => h.panes.find((p) => p.pane_id === r.params["pane_id"])?.label);
+    expect(focused).not.toContain("dev.impl");
+    expect(h.workspaces.map((w) => w.label)).toContain(`seat:${RIG}/dev.impl2`);
+  });
 });

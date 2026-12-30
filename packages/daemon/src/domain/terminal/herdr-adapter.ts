@@ -669,7 +669,12 @@ export class HerdrAdapter implements TerminalProvider {
     const copy = copyOf(rigName), kernelCopy = copyOf(KERNEL_SPACE_LABEL);
     // The kernel's default space (`rig terminal open saved:kernel`) shows its seats too, under their role names.
     const kernelSpace = (label: string) => rigName === "kernel" && (label === KERNEL_SPACE_LABEL || kernelCopy.test(label));
-    const ours = (label: string) => label === rigName || copy.test(label) || label.startsWith(`seat:${rigId}/`) || label.startsWith(`seat:${rigName}/`) || kernelSpace(label);
+    // The agent's own space is the one labelled for exactly this agent (or a numbered copy of it), never another agent's whose name it
+    // starts: dev.impl2 is never found in dev.impl's space.
+    const lid = view.pages.flat().find((p) => p.seat === seat)?.label ?? "";
+    const ownLabels = lid ? [`seat:${rigId}/${lid}`, `seat:${rigName}/${lid}`] : [];
+    const own = (label: string) => ownLabels.some((o) => label === o || copyOf(o).test(label));
+    const ours = (label: string) => label === rigName || copy.test(label) || own(label) || kernelSpace(label);
     const spaces = (Array.isArray(list) ? list : []).filter((w): w is Record<string, unknown> => !!w && typeof w === "object"
       && typeof (w as Record<string, unknown>)["workspace_id"] === "string" && typeof (w as Record<string, unknown>)["label"] === "string"
       && ours((w as Record<string, unknown>)["label"] as string));
