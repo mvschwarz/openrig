@@ -461,7 +461,8 @@ const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
 ]);
 
-function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
   const arg = args[index]!, flag = arg.split("=", 1)[0]!;
   if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
   const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
@@ -953,7 +954,7 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
       let current: NativeProcessRow | undefined = row;
       while (current?.platform === "win32" && current.startedAt && !visited.has(current.pid)) {
         visited.add(current.pid); chain.push(current);
-        if (current.pid === panePid) { matches.push({ panePid, process: row, fingerprint: JSON.stringify(chain) }); break; }
+        if (current.pid === panePid) { matches.push({ panePid, paneStartedAt: root.startedAt, process: row, fingerprint: JSON.stringify(chain) }); break; }
         const parent = byPid.get(current.ppid);
         if (!parent?.startedAt || Date.parse(parent.startedAt) > Date.parse(current.startedAt)) break;
         current = parent;

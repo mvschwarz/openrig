@@ -11,7 +11,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { icon } from "../../kit/icons.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
-import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine } from "./locations.mjs";
+import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine, LWORDS } from "./locations.mjs";
 import { hereName } from "./machines.mjs";
 import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
@@ -143,7 +143,8 @@ export function answersTo(a, lead) {
 export function subline(a, { APP, machine = "" }) {
   const rig = rigOf(a), app = a?.about?.runtime || a?.app || "";
   // A machine's name as the Agents tree says it, its host in brackets kept: two machines can share a name (two "Computer 1").
-  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? rig : "", machine].filter(Boolean).join(" · ");
+  // The team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
+  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? LWORDS.team(rig) : "", machine].filter(Boolean).join(" · ");
 }
 /** The rig name a Hosted box gives its team: generic, never the team's own name. */
 export const HOSTED_RIG = "hosted";
@@ -184,7 +185,8 @@ export function crumbsOf(a, ctx) {
     // A Hosted box's generic rig ("hosted") isn't a name: the location before it already names the machine (it read:
     // "General team · OpenRig hosts › hosted › workshop"). Its pod keeps its link, scoped under that rig.
     // Once the location is "Hosted machine <n>", its generic rig reads as its team, as in the tree: "Hosted machine 1 › General team".
-    ...(rig && rig !== HOSTED_RIG ? [{ label: rig, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
+    // A team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
+    ...(rig && rig !== HOSTED_RIG ? [{ label: LWORDS.team(rig), href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
       : rig === HOSTED_RIG && place !== name ? [{ label: name, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }] : []),
     ...(rig && pod ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
   return html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol>${items.map((c) => html`<li class=${c.cls || nothing}><a href=${c.href}>${c.label}</a></li>`)}</ol></nav>`;
@@ -214,7 +216,7 @@ const paintNow = (/** @type {HTMLElement} */ el, /** @type {string} */ t) => ren
 export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {(() => void) | null} */ onState = null,
   /** @type {{ win?: any, paint?: (el: HTMLElement, t: string) => unknown, everyMs?: number }} */ { win = globalThis, paint = paintNow, everyMs = NOW_MS } = {}) {
   if (!el || !a?.capabilities?.conversation) return;
-  let cursor = "", said = "", timer = /** @type {any} */ (null);
+  let cursor = "", said = "", saidAt = "", timer = /** @type {any} */ (null);
   const draw = (/** @type {string} */ t) => paint(el, t);
   const read = async () => {
     if (signal.aborted || win.document?.visibilityState !== "visible") return;
@@ -234,9 +236,15 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
       moved = true;
     }
     if (moved) onState?.();
-    if (x.chat?.cursor) cursor = x.chat.cursor;
-    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a read with only upkeep keeps the line.
-    if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s) said = s; }
+    const was = cursor; if (x.chat?.cursor) cursor = x.chat.cursor;
+    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a later read with only upkeep keeps
+    // the line. The same messages sent again with their notices marked (the server's `<cursor>.m`) are a correction of that very read: what
+    // it now says replaces the line, even nothing (a reply the marked notice folds is no longer what the agent is doing). It corrects only
+    // a line that read set (saidAt): a line kept from an earlier read isn't about the messages being corrected.
+    if (x.chat?.changed && Array.isArray(x.chat.messages)) {
+      const s = saysOf(x.chat.messages).says;
+      if (s) { said = s; saidAt = cursor; } else if (cursor === `${was}.m` && saidAt === was) { said = ""; saidAt = cursor; }
+    }
     // Core's working summary is the agent's latest line, upkeep included (the one line OpenRig's
     // notices ask for), which would show before the real reply. An upkeep line keeps what it last said for the person (saysOf's rule).
     const w = x.working?.summary;
