@@ -161,7 +161,7 @@ describe("picking an app's agent moves its skill, and nothing else of the seat's
     const w = world();
     try {
       const calls: Array<{ text: string; opts: Record<string, unknown> }> = [];
-      let answer: Record<string, unknown> = { ok: true, outcome: "delivered" };
+      let answer: Record<string, unknown> = { ok: true, sent: true };
       const deps = appAgentDepsOf({ db: w.db, appSkills: () => null, sessionRegistry: { currentOccupantTenure: () => null },
         sessionTransport: { send: async (_s, text, opts) => { calls.push({ text, opts }); return answer; } } });
       expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(true);
@@ -170,7 +170,9 @@ describe("picking an app's agent moves its skill, and nothing else of the seat's
       expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(false);
       answer = { ok: true, outcome: "rendered-unconfirmed" };
       expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(true);
-      answer = { ok: true, outcome: "retained" };
+      answer = { ok: true, outcome: "retained", sent: false };
+      expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(false);
+      answer = { ok: true, sent: false };
       expect(await deps.reloadClaudePlugins!("dev-claude@studio")).toBe(false);
     } finally { w.db.close(); }
   });
