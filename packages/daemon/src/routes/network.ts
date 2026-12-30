@@ -7,11 +7,12 @@ import { directAddressProblem, networkLocalOf, NetworkInstallationStore, Renewed
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
+import type { AllowlistRoot } from "../domain/files/path-safety.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { conversationIssuedAddress, issuedReturnAddress, isConversationKeyTag } from "../domain/return-route.js";
-import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
+import { evidenceRefRootsFrom, fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { thisMachineDisplayName, thisMachineName } from "../domain/hosts/machine-name.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -199,7 +200,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const requestDeps = (c: Context) => {
     const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
     if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so no request can be recorded.", 503);
-    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect, installations: installations(c) };
+    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect, installations: installations(c),
+      // A request's file is read only inside the daemon's shared roots (files.allowlist), as an answer's is.
+      filesAllowlist: () => (c.get("filesAllowlist" as never) as AllowlistRoot[] | undefined) ?? [] };
   };
   router.get("/bindings/:id/peers", async (c) => {
     try {
@@ -222,6 +225,16 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        // A request to this seat's own person, with its questions and the tags it carries to the hub (a Studio's Approve).
+        // askPerson and questions always reach the request, so a bad value or questions without askPerson are refused there, never
+        // dropped. Tags go to the hub only with askPerson: on any other request, body.tags are the caller's conversation tags (above).
+        // mirrorOf (a local ask copied to the network) isn't read here yet: a request that names one goes as a plain askPerson.
+        ...(body.askPerson !== undefined ? { askPerson: body.askPerson } : {}),
+        ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
+        ...(body.askPerson === true ? { tags: body.tags } : {}),
+        // A scoped caller's file comes only from the roots its grant names, as its close's evidence does.
+        file: body.file, attachments: body.attachments, fileRoots: evidenceRefRootsFrom(c),
+        continuation: body.continuation,
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });

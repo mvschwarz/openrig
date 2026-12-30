@@ -362,6 +362,16 @@ describe("archive-only bundle behaviour", () => {
     expect(view.state === "generated" && view.writes.some(w => w.path.includes("extensions/hooks"))).toBe(false);
   });
 
+  it("names config.toml as where declared Codex tool hooks go (#5208)", () => {
+    const files = fixture("codex");
+    files.set("agents/worker/agent.yaml", files.get("agents/worker/agent.yaml")!.replace("runtime: claude-code, type: hooks", "runtime: codex, type: codex_tool_hooks"));
+    const view = inspect(files);
+    expect(view.state === "generated" && view.writes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ destinationBase: "codex_home", path: "config.toml", operation: "add declared PreToolUse and PostToolUse hooks" }),
+    ]));
+    expect(view.state === "generated" && view.writes.some(w => w.path.includes("extensions/hooks"))).toBe(false);
+  });
+
   it("lists service commands and version requirements without probing either", () => {
     const files = fixture();
     files.set("rig.yaml", files.get("rig.yaml")! + "services:\n  kind: compose\n  compose_file: compose.yaml\n  checkpoints:\n  - id: db\n    export_command: ./export-db.sh\n");
