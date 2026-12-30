@@ -198,6 +198,10 @@ export interface DaemonStatus {
    *  lockstep): "stopped" requires POSITIVE evidence (connection refused); a probe TIMEOUT or
    *  other non-refusal failure is "unverified" — never a down assertion. */
   state: "running" | "stopped" | "stale" | "unverified";
+  /** A running daemon that `rig daemon restart` may refuse to stop, sending no signal: this home has no record of it (only
+   *  its address answered), or this shell can't see its recorded process. A service manager that runs it, or a responder
+   *  shown to be this home's, still lets the restart go through. */
+  restartMayRefuse?: "no-record" | "pid-unseen";
   /** Home-resolution honesty: set when the resolved home lacks daemon state but a live sibling
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
@@ -2339,8 +2343,10 @@ export async function getDaemonStatus(
       // Match the port actually probed, not status's fallback when the URL omits a port.
       const probedPort = url.port ? Number(url.port) : url.protocol === "http:" ? 80 : url.protocol === "https:" ? 443 : undefined;
       const recorded = !("explicitRemote" in endpoint) && probedPort !== undefined && ev.pid !== undefined ? readState(deps) : null;
+      const noRecord = !("explicitRemote" in endpoint) && !readState(deps);
       return {
         state: "running", port: Number(url.port) || DEFAULT_PORT, host: url.hostname || DEFAULT_HOST, ...(url.protocol === "https:" ? { origin: url.origin } : {}),
+        ...(noRecord ? { restartMayRefuse: "no-record" as const } : {}),
         healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}),
         ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
@@ -2378,6 +2384,7 @@ export async function getDaemonStatus(
       const ev = await readHealthEvidence(res);
       return {
         state: "running",
+        restartMayRefuse: "no-record",
         port: configured.port,
         host: configured.host,
         healthy: ev.healthy,
@@ -2425,7 +2432,7 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
+      return { state: "running", restartMayRefuse: "pid-unseen", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
         ...(ev.listeners && (ev.pid === undefined || ev.pid === state.pid) ? { listeners: ev.listeners } : {}),
         ...(ev.version ? { version: ev.version } : {}), ...describedBearerChecks(state, ev.pid) };
     } catch (err) {

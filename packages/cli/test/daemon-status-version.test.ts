@@ -87,6 +87,17 @@ describe("rig daemon status — the running daemon's version beside the installe
     expect(lines[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running.");
   });
 
+  // Status reads the daemon as running in two cases where rig daemon restart may refuse to stop it, sending no signal: this
+  // shell can't see its recorded process, or this home has no record of it (only its address answered). The advice stays, and
+  // says it may refuse there and what to do then.
+  it("an older daemon a restart may refuse to stop: the advice says so, and what to do if it refuses", async () => {
+    const unseen = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration: async () => none, processLiveness: () => "unknown" }));
+    expect(unseen[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this shell can't see the daemon's process, so it stops it only through a service manager that runs it. If it refuses (nothing is stopped), run it from a shell that can see that process.");
+    const unrecorded = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration: async () => none,
+      readFile: vi.fn(() => null), exists: vi.fn(() => false) }));
+    expect(unrecorded[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this home has no record of the running daemon (only its address answered), so it stops it only once it's shown to be this home's. If it refuses (nothing is stopped), stop the daemon where it was started, then run `rig daemon start`.");
+  });
+
   // A restart through the OS manager starts what its unit or agent records. When whether that's this install couldn't be
   // read, the line names the restart without promising it finishes the upgrade, and what to run if it doesn't.
   it("an older daemon where a restart may not start the installed one: the restart, and what to run if the older one comes back", async () => {
@@ -253,6 +264,9 @@ describe("runningVersion and compareSemver", () => {
     expect(compareSemver("0.8.8-rc.2", "0.8.8-rc.10")).toBeLessThan(0);
     expect(compareSemver("0.8.8-rc.1", "0.8.8-rc")).toBeGreaterThan(0);
     expect(compareSemver("0.8.8-1", "0.8.8-rc")).toBeLessThan(0);
+    // Past Number's safe range, still exact.
+    expect(compareSemver("0.8.8-9007199254740992", "0.8.8-9007199254740993")).toBeLessThan(0);
+    expect(compareSemver("9007199254740993.0.0", "9007199254740992.0.0")).toBeGreaterThan(0);
     expect(compareSemver("0.8.8", "0.8.8")).toBe(0);
     expect(compareSemver("0.8.8+build.1", "0.8.8")).toBe(0);
     expect(compareSemver("0.8", "0.8.8")).toBeNull();

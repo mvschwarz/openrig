@@ -644,7 +644,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           const read = registration && !("unread" in registration) ? registration : undefined;
           // rig daemon restart refuses an OPENRIG_URL that names another daemon than this home's record: that one gets no restart advice.
           const local = interfaces !== undefined && !addressesAnotherDaemon(deps);
-          for (const line of runningVersionLines(status.version, { local, registration: read })) console.log(line);
+          for (const line of runningVersionLines(status.version, { local, registration: read, restartMayRefuse: status.restartMayRefuse })) console.log(line);
           for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);

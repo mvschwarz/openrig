@@ -36,10 +36,12 @@ export function runningVersion(daemon: DaemonBuild | undefined, installed: Insta
 /** Semver precedence: above 0 when `a` is the newer, 0 when they're equal (build metadata aside), null when either isn't
  *  a semantic version. */
 export function compareSemver(a: string, b: string): number | null {
+  // Exact integers: a numeric identifier past Number's safe range still orders right.
+  const byNumber = (m: string, n: string) => { const d = BigInt(m) - BigInt(n); return d > 0n ? 1 : d < 0n ? -1 : 0; };
   const x = SEMVER.exec(a);
   const y = SEMVER.exec(b);
   if (!x || !y) return null;
-  for (let i = 1; i <= 3; i++) if (Number(x[i]) !== Number(y[i])) return Number(x[i]) - Number(y[i]);
+  for (let i = 1; i <= 3; i++) if (byNumber(x[i]!, y[i]!) !== 0) return byNumber(x[i]!, y[i]!);
   const [xPre, yPre] = [x[4], y[4]];
   if (xPre === yPre) return 0;
   if (xPre === undefined) return 1;
@@ -48,7 +50,7 @@ export function compareSemver(a: string, b: string): number | null {
   for (let i = 0; i < Math.min(p.length, q.length); i++) {
     if (p[i] === q[i]) continue;
     const [pn, qn] = [/^\d+$/.test(p[i]!), /^\d+$/.test(q[i]!)];
-    if (pn && qn) return Number(p[i]) - Number(q[i]);
+    if (pn && qn) return byNumber(p[i]!, q[i]!);
     if (pn !== qn) return pn ? -1 : 1;
     return p[i]! < q[i]! ? -1 : 1;
   }
@@ -61,6 +63,15 @@ export interface FinishContext {
   local: boolean;
   /** This home's login registration (rig daemon startup), when it was read. */
   registration?: Pick<StartupRegistration, "manager" | "registered" | "matches">;
+  /** Status's reason a restart may refuse to stop this daemon (DaemonStatus.restartMayRefuse), when there is one. */
+  restartMayRefuse?: "no-record" | "pid-unseen";
+}
+
+/** What to do when `rig daemon restart` refuses to stop the daemon, said beside the restart advice when it may. */
+function ifRestartRefuses(reason: FinishContext["restartMayRefuse"]): string {
+  if (reason === "pid-unseen") return " It may refuse here: this shell can't see the daemon's process, so it stops it only through a service manager that runs it. If it refuses (nothing is stopped), run it from a shell that can see that process.";
+  if (reason === "no-record") return " It may refuse here: this home has no record of the running daemon (only its address answered), so it stops it only once it's shown to be this home's. If it refuses (nothing is stopped), stop the daemon where it was started, then run `rig daemon start`.";
+  return "";
 }
 
 /** The lines `rig daemon status` prints under a running daemon. Only a local daemon older than the installed version gets
@@ -79,7 +90,8 @@ export function runningVersionLines(daemon: DaemonBuild | undefined, context: Fi
   }
   if (order === null || order === 0) return [`  Version: the daemon runs ${version.daemon}; the installed version is ${version.installed}`];
   const behind = `  Version: the daemon runs ${version.daemon}, but the installed version is ${version.installed}: the daemon hasn't been restarted since the upgrade.`;
-  if (startsInstalled) return [behind, `  Finish the upgrade with: ${DAEMON_RESTART_HINT}; the seats keep running.`];
+  const refuses = ifRestartRefuses(context.restartMayRefuse);
+  if (startsInstalled) return [behind, `  Finish the upgrade with: ${DAEMON_RESTART_HINT}; the seats keep running.${refuses}`];
   // A registration that doesn't match this install would restart what it records, so `rig daemon startup on` updates it to
   // this install and restarts the daemon through it.
   const kind = registration?.manager === "launchd" ? "launchd agent" : "systemd user unit";
@@ -90,7 +102,7 @@ export function runningVersionLines(daemon: DaemonBuild | undefined, context: Fi
   // older one again, so the line names the restart without promising it finishes the upgrade, and what to run if it doesn't.
   const named = registration?.manager ? `this home's ${kind}` : "this home's login registration";
   return [behind, `  Restart it with: ${DAEMON_RESTART_HINT}; the seats keep running. Whether ${named} starts this install couldn't be read: `
-    + `if the daemon still runs ${version.daemon} after the restart, run \`rig daemon startup on\`, which updates it to this install and restarts the daemon through it.`];
+    + `if the daemon still runs ${version.daemon} after the restart, run \`rig daemon startup on\`, which updates it to this install and restarts the daemon through it.${refuses}`];
 }
 
 /** The line `rig daemon status` prints when the daemon isn't running. */
