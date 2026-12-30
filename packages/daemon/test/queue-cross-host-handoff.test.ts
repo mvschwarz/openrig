@@ -263,8 +263,8 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
       tags: ["gate:review", "mission:b", "slice:b1"] });
     expect([gated.status, moved.status]).toEqual([201, 201]);
     expect(forwarded).toEqual([
-      crossHostProvenanceTags(["gate:review", ...place]),
-      crossHostProvenanceTags(["gate:review", "mission:b", "slice:b1", "project:p"]),
+      crossHostProvenanceTags([...place, "gate:review"]),
+      crossHostProvenanceTags(["project:p", "gate:review", "mission:b", "slice:b1"]),
     ]);
   });
 

@@ -1375,7 +1375,8 @@ function placeLevel(tag: string): number {
 }
 
 /** The source's place tags a handoff with these tags keeps: those at levels above the highest level the tags name (all of
- *  them when they name none), each once. Every mission of a row filed under two is kept when missions are.
+ *  them when they name none), each once, where it last appears, so the newest place (placeTagOf) stays the source's.
+ *  Every mission of a row filed under two is kept when missions are.
  *  A row filed under two missions or more (a mission and the service carrying it out, as the workshapes contract allows) keeps them
  *  all when the caller names a mission too: a tag doesn't say which of them the new one replaces, so none is dropped, and the scope
  *  check names the kept ones so a wrong home can be removed. A row in one mission has it replaced, as before. */
@@ -1386,13 +1387,14 @@ export function inheritedPlaceTags(given: readonly string[], sourceTags: readonl
   const keepMissions = highest === 1 && missions.size > 1;
   return (sourceTags ?? []).filter((tag, index, all) => {
     const level = placeLevel(tag);
-    return level >= 0 && (level < highest || (keepMissions && level === 1)) && all.indexOf(tag) === index && !given.includes(tag);
+    return level >= 0 && (level < highest || (keepMissions && level === 1)) && all.lastIndexOf(tag) === index && !given.includes(tag);
   });
 }
 
-/** Whether these tags name a project, mission or slice. */
+/** Whether these tags name a project, mission or slice, read as the scope check reads them (current-work.ts
+ *  parseCreateScopeTags): an entry with commas is several tags, and each is trimmed. */
 export function namesPlace(tags: readonly string[] | null | undefined): boolean {
-  return !!tags?.some((tag) => PLACE_TAG.test(tag));
+  return !!tags?.some((tag) => tag.split(",").some((part) => PLACE_TAG.test(part.trim())));
 }
 
 /** The tag a forward from another host stamps with the forwarding host's own name (routes/queue.ts crossHostProvenanceTags). */
@@ -1404,13 +1406,15 @@ const FROM_HOST_TAG_PREFIX = "from-host:";
  *  it, and the source's place tags above it are kept (inheritedPlaceTags). So a new mission keeps the project and never
  *  sits beside an old slice, a new slice keeps the project and every mission, and a row in two missions keeps both beside a
  *  new one (inheritedPlaceTags says why). A kept place also keeps the source's
- *  from-host: tags, which say which host it was filed on; its cross-host tag, which marks a row that arrived, isn't kept. */
+ *  from-host: tags, which say which host it was filed on; its cross-host tag, which marks a row that arrived, isn't kept.
+ *  The kept tags come first and the caller's after them, as if added later: a reader takes the newest place (placeTagOf),
+ *  so a mission the caller names is the row's mission even beside two kept ones. */
 export function handoffSuccessorTags(given: string[] | null | undefined, sourceTags: string[] | null): string[] | null {
   if (given == null) return sourceTags;
   const place = inheritedPlaceTags(given, sourceTags);
   const filedOn = place.length === 0 ? [] : (sourceTags ?? [])
     .filter((tag, index, all) => tag.startsWith(FROM_HOST_TAG_PREFIX) && all.indexOf(tag) === index && !given.includes(tag));
-  return [...given, ...place, ...filedOn];
+  return [...place, ...filedOn, ...given];
 }
 
 /** The retained next owner must describe this closure, not a handoff before a reopen. */

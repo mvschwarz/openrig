@@ -20,6 +20,8 @@ import {
   classifyNudgeFailure,
   handoffSuccessorTags,
   hasLinkedSuccessor,
+  namesPlace,
+  placeTagOf,
 } from "../src/domain/queue-repository.js";
 import { DONE_CLOSURE_REASONS } from "@openrig/work-rules/hot-potato-enforcer";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
@@ -570,12 +572,12 @@ describe("QueueRepository", () => {
     });
 
     it("adds a gate tag and keeps the source's project, mission and slice", async () => {
-      expect((await handOn(place, ["gate:review"])).created.tags).toEqual(["gate:review", ...place]);
+      expect((await handOn(place, ["gate:review"])).created.tags).toEqual([...place, "gate:review"]);
     });
 
     it("replaces the source's other tags with the caller's and keeps its project, mission and slice", async () => {
       const { created } = await handOn(["needs:tests", ...place, "gate:qa"], ["review-round:2"]);
-      expect(created.tags).toEqual(["review-round:2", ...place]);
+      expect(created.tags).toEqual([...place, "review-round:2"]);
     });
 
     it("keeps only the place tags when the caller gives an empty list", async () => {
@@ -588,41 +590,53 @@ describe("QueueRepository", () => {
 
     it("lets a named mission replace the source's mission and slice and keeps its project", async () => {
       expect((await handOn(["needs:tests", ...place], ["gate:review", "mission:b"])).created.tags)
-        .toEqual(["gate:review", "mission:b", "project:p"]);
+        .toEqual(["project:p", "gate:review", "mission:b"]);
     });
 
     it("lets a named slice replace the source's slice and keeps its project and mission", async () => {
-      expect((await handOn(["needs:tests", ...place], ["slice:s2"])).created.tags).toEqual(["slice:s2", "project:p", "mission:m"]);
+      expect((await handOn(["needs:tests", ...place], ["slice:s2"])).created.tags).toEqual(["project:p", "mission:m", "slice:s2"]);
     });
 
     it("lets a named mission and slice replace the source's mission and slice by the higher level, and keeps its project", async () => {
       const tags = ["gate:review", "slice:b1", "mission:b"];
-      expect((await handOn(["needs:tests", ...place], tags)).created.tags).toEqual([...tags, "project:p"]);
+      expect((await handOn(["needs:tests", ...place], tags)).created.tags).toEqual(["project:p", ...tags]);
     });
 
-    it("keeps both missions of a source filed under two, once each, when the caller names no place", async () => {
+    it("keeps both missions of a source filed under two, once each where each last appears, when the caller names no place", async () => {
       const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
-      expect((await handOn([...twoHomes, "mission:build"], ["gate:review"])).created.tags).toEqual(["gate:review", ...twoHomes]);
+      // The source's newest mission is build (its last mission tag), and so is the successor's.
+      const source = [...twoHomes, "mission:build"];
+      const { created } = await handOn(source, ["gate:review"]);
+      expect(created.tags).toEqual(["project:p", "mission:service", "slice:s", "mission:build", "gate:review"]);
+      expect(placeTagOf(created.tags!, "mission:")).toBe(placeTagOf(source, "mission:"));
+      expect(placeTagOf(created.tags!, "mission:")).toBe("build");
     });
 
     it("keeps the source's from-host tag with a kept place, never its cross-host tag, and neither when a project is named", async () => {
       const arrived = ["cross-host", "from-host:h1", "mission:m"];
-      expect((await handOn(arrived, ["gate:review"])).created.tags).toEqual(["gate:review", "mission:m", "from-host:h1"]);
+      expect((await handOn(arrived, ["gate:review"])).created.tags).toEqual(["mission:m", "from-host:h1", "gate:review"]);
       expect((await handOn(arrived, ["project:q"])).created.tags).toEqual(["project:q"]);
     });
 
     it("keeps both missions of a source filed under two when the caller names only a slice", async () => {
       const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
-      expect((await handOn(twoHomes, ["slice:s2"])).created.tags).toEqual(["slice:s2", "project:p", "mission:build", "mission:service"]);
+      const { created } = await handOn(twoHomes, ["slice:s2"]);
+      expect(created.tags).toEqual(["project:p", "mission:build", "mission:service", "slice:s2"]);
+      expect(placeTagOf(created.tags!, "mission:")).toBe("service");
+      expect(placeTagOf(created.tags!, "slice:")).toBe("s2");
     });
 
     it("keeps every mission of a source filed under two when the caller names a mission, and drops the slice", async () => {
       const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
       // A new mission: neither home is dropped, since the tag can't say which one it replaces.
-      expect((await handOn(twoHomes, ["gate:review", "mission:next"])).created.tags)
-        .toEqual(["gate:review", "mission:next", "project:p", "mission:build", "mission:service"]);
-      // One of its own missions again: the other stays, and it isn't doubled.
-      expect((await handOn(twoHomes, ["mission:build"])).created.tags).toEqual(["mission:build", "project:p", "mission:service"]);
+      // The named one comes last, so it's the row's mission now.
+      const next = (await handOn(twoHomes, ["gate:review", "mission:next"])).created;
+      expect(next.tags).toEqual(["project:p", "mission:build", "mission:service", "gate:review", "mission:next"]);
+      expect(placeTagOf(next.tags!, "mission:")).toBe("next");
+      // One of its own missions again: the other stays, it isn't doubled, and the named one is the row's mission.
+      const again = (await handOn(twoHomes, ["mission:build"])).created;
+      expect(again.tags).toEqual(["project:p", "mission:service", "mission:build"]);
+      expect(placeTagOf(again.tags!, "mission:")).toBe("build");
     });
 
     it("keeps the lineage, the source's close toward the destination and the return route when the caller gives tags", async () => {
@@ -659,11 +673,27 @@ describe("QueueRepository", () => {
     expect(handoffSuccessorTags(["gate:review"], null)).toEqual(["gate:review"]);
     expect(handoffSuccessorTags(["project:q"], ["project:p", "mission:m", "slice:s"])).toEqual(["project:q"]);
     expect(handoffSuccessorTags(["mission:b", "slice:b1"], ["slice:s", "mission:m", "project:p", "project:p"]))
-      .toEqual(["mission:b", "slice:b1", "project:p"]);
-    expect(handoffSuccessorTags(["slice:s2"], ["mission:m"])).toEqual(["slice:s2", "mission:m"]);
-    // A row in two missions keeps both when a mission is named; a named project still replaces everything.
-    expect(handoffSuccessorTags(["mission:n"], ["mission:m", "mission:svc", "slice:s"])).toEqual(["mission:n", "mission:m", "mission:svc"]);
+      .toEqual(["project:p", "mission:b", "slice:b1"]);
+    expect(handoffSuccessorTags(["slice:s2"], ["mission:m"])).toEqual(["mission:m", "slice:s2"]);
+    // A row in two missions keeps both when a mission is named, and the named one is its mission; a named project still
+    // replaces everything.
+    const named = handoffSuccessorTags(["mission:n"], ["mission:m", "mission:svc", "slice:s"])!;
+    expect(named).toEqual(["mission:m", "mission:svc", "mission:n"]);
+    expect(placeTagOf(named, "mission:")).toBe("n");
     expect(handoffSuccessorTags(["project:q"], ["mission:m", "mission:svc"])).toEqual(["project:q"]);
+    // A repeated place tag is kept where it last appears, so the source's newest mission stays its newest.
+    const repeated = handoffSuccessorTags(["gate:review"], ["mission:build", "mission:service", "mission:build"])!;
+    expect(repeated).toEqual(["mission:service", "mission:build", "gate:review"]);
+    expect(placeTagOf(repeated, "mission:")).toBe("build");
+  });
+
+  it("reads a place in tags as the scope check does: comma-separated entries split, each trimmed", () => {
+    expect(namesPlace([" mission:missing "])).toBe(true);
+    expect(namesPlace(["gate:review,mission:missing"])).toBe(true);
+    expect(namesPlace(["gate:review, slice:s"])).toBe(true);
+    expect(namesPlace(["gate:review", "needs:tests, review-round:2"])).toBe(false);
+    expect(namesPlace([])).toBe(false);
+    expect(namesPlace(null)).toBe(false);
   });
 
   it("handoff refuses on already-terminal qitem", async () => {

@@ -528,7 +528,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     const data = handoffResponses[0]!.data;
     const created = data.created as { qitemId: string; tags: string[] | null };
     expect(handoffResponses[0]!.status).toBe(201);
-    expect(created.tags).toEqual(["gate:review", "mission:missing-mission", "project:alpha"]);
+    expect(created.tags).toEqual(["mission:missing-mission", "project:alpha", "gate:review"]);
     expect(source.daemon.deps.queueRepo.getById(created.qitemId)?.tags).toEqual(created.tags);
     expect(source.daemon.deps.queueRepo.getById(original.qitemId)?.state).toBe(closedState);
     const [advisory] = handoffScopeAdvisories(data);
@@ -538,6 +538,28 @@ describe("queue create scope advisories preserve admission and output", () => {
     expectHandoffJsonProjection(data);
   });
 
+  // The CLI splits and trims --tags itself; an API caller may send an entry with spaces or commas, which the scope check
+  // reads as a place too, so its provenance is the caller's.
+  it.each(handoffVerbs.flatMap(({ verb }) => [
+    { verb, tags: [" mission:missing-mission "] },
+    { verb, tags: ["gate:review,mission:missing-mission"] },
+  ]))("HTTP $verb scope says a place the caller sent as $tags came from the caller, not the source", async ({ verb, tags }) => {
+    const original = await seedHandoffSource(null);
+    const response = await source.app.request(`/api/queue/${encodeURIComponent(original.qitemId)}/${verb}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "writer@scope",
+        "X-OpenRig-CLI-Handoff-Scope-Advisory": "1" },
+      body: JSON.stringify({ toSession: "worker@scope", summary: "API tags", tags, nudge: false }),
+    });
+    const data = await response.json() as Record<string, unknown>;
+
+    expect(response.status).toBe(201);
+    const [advisory] = handoffScopeAdvisories(data);
+    expect(advisory).toMatchObject({ code: "unresolved_scope", message: expect.stringContaining("mission:missing-mission") });
+    expect(advisory?.message).toContain("came from explicit tags supplied on this handoff");
+    expect(advisory?.message).not.toContain("inherited from the source item");
+  });
+
   it.each(handoffVerbs)("queue handoff scope says which place tags a $verb naming a mission kept from the source", async ({ verb }) => {
     const original = await seedHandoffSource(["mission:release", "slice:SLICE.ONE", "project:alpha"]);
     await handoff(source.app, original.qitemId, verb, { json: true, tags: ["mission:missing-mission"] });
@@ -545,7 +567,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     const data = handoffResponses[0]!.data;
     const created = data.created as { qitemId: string; tags: string[] | null };
     expect(handoffResponses[0]!.status).toBe(201);
-    expect(created.tags).toEqual(["mission:missing-mission", "project:alpha"]);
+    expect(created.tags).toEqual(["project:alpha", "mission:missing-mission"]);
     const [advisory] = handoffScopeAdvisories(data);
     expect(advisory).toMatchObject({ code: "unresolved_scope", message: expect.stringContaining("mission:missing-mission") });
     expect(advisory?.message).toContain("came from explicit tags supplied on this handoff, with project:alpha kept from the source item");
@@ -559,7 +581,7 @@ describe("queue create scope advisories preserve admission and output", () => {
     const data = handoffResponses[0]!.data;
     const created = data.created as { qitemId: string; tags: string[] | null };
     expect(handoffResponses[0]!.status).toBe(201);
-    expect(created.tags).toEqual(["slice:SLICE.ONE", "mission:release", "mission:missing-mission", "project:alpha"]);
+    expect(created.tags).toEqual(["mission:release", "mission:missing-mission", "project:alpha", "slice:SLICE.ONE"]);
     const [advisory] = handoffScopeAdvisories(data);
     expect(advisory).toMatchObject({ code: "conflicting_scope", message: expect.stringContaining("mission:release, mission:missing-mission") });
     expect(advisory?.message).toContain("with mission:release, mission:missing-mission, project:alpha kept from the source item");
