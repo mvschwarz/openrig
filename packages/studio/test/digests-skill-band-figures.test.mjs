@@ -74,3 +74,15 @@ test("the band lists what finished, so its count can be checked, and says how ma
   assert.equal((big.match(/<li>Thing /g) || []).length, FINISHED_LISTED); assert.match(big, /<li class="more">and 3 more<\/li>/);
   assert.doesNotMatch(figuresHtml(figuresOf([], { from, until }), 0), /data-finished/, "nothing finished: no list");
 });
+
+test("the band's list credits a network answer to who answered it, in the request's own words", () => {
+  const rows = [
+    row("n1", "daemon@kernel", 1, { summary: "Answered: To requester of qitem-9 via network hub: Check the oven timer", closingTransition: { transitionNote: "Answered by baker@shop via network hub https://hub.example (hub item qitem-h1)." } }),
+    row("n2", "lead@kitchen", 2, { summary: "From cashier@front via network hub: Price the new loaf" }),
+    row("n3", "lead@kitchen", 3, { summary: "Bake the rye" }),
+  ];
+  const f = figuresOf(rows, { from, until });
+  assert.deepEqual(f.list.map((x) => [x.what, x.who]), [["Check the oven timer", "baker"], ["Price the new loaf", "lead"], ["Bake the rye", "lead"]]);
+  const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /const netWords =/, "one parser, press-pieces' own");
+});

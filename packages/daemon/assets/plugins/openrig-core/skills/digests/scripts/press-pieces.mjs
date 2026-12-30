@@ -43,14 +43,24 @@ export function figuresOf(rows, { from, until, place = null, partial = false, sk
   const linksIn = (/** @type {RegExp} */ re) => [...new Set(done.flatMap((r) => [r.evidenceRef, r.resolution, r.closingTransition?.transitionNote].filter((x) => typeof x === "string").flatMap((x) => x.match(re) ?? [])))];
   // What finished, so the count can be checked (a bare "4 things finished" can't be): each one's own words and who finished it, oldest first.
   const list = done.slice().sort((a, b) => Date.parse(a.tsUpdated) - Date.parse(b.tsUpdated))
-    .slice(0, FINISHED_LISTED).map((r) => ({ what: finishedWords(r.summary), who: String(r.destinationSession).split("@")[0], at: r.tsUpdated }));   // the page's 30; the rest are counted
+    .slice(0, FINISHED_LISTED).map((r) => { const net = netWords(r.summary);
+      return { what: finishedWords(net ? (net.summary ?? (net.from ? `A request from ${net.from}` : `A request to ${net.to}`)) : r.summary), who: String(finisherOf(r)).split("@")[0], at: r.tsUpdated }; });   // the page's 30; the rest are counted
   return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), list, ...(partial ? { partial: true } : {}) };
 }
+/** A network row's envelope ("From <address> via network hub: …", "To requester of … via network hub", "Answered: …"): who it came from or
+ *  went to, and its own words. Not a network row: null. One parser, for the team's draft and the band's list. */
+export const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
+  return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
+/** Who finished a row, for the band's list: an outbound network row closes on this machine's own daemon, so its finisher is the one its
+ *  closing note records ("Answered by <who> via network hub …"); every other row, the seat it was for. */
+const finisherOf = (/** @type {any} */ r) => /^(?:Answered|Canceled|Refused) by (\S+) via network hub\b/.exec(String(r?.closingTransition?.transitionNote ?? ""))?.[1] ?? r.destinationSession;
 /** A finished row's words for the band's list: its summary's first line, without row ids, at most 140 characters. */
 const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").split("\n")[0].replace(/\s*\(?\bqitem-[\w-]+\)?/g, "").replace(/\s+/g, " ").trim();
   return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
 /** How many finished things the band lists by name before "and N more". */
 export const FINISHED_LISTED = 30;
+/** The band's generated list of what finished (figuresHtml's <details data-finished>), as a page carries it. */
+const FINISHED_LIST = /<details\b[^>]*\bdata-finished\b[^>]*>[\s\S]*?<\/details>/gi;
 /** The line under the band's figures: what they count, and over how many hours (the band's own: 24, or 23 or 25 on a clock change, or
  *  more for a page written after its time). */
 export const FIGURES_FROM = (/** @type {number} */ hours) => `Counted from this computer's own work records, for these ${hours} hours.`;
@@ -291,7 +301,9 @@ export function filePage(pressDir, text, want, press) {
   const slug = want === "journal" ? h.workstream : null;
   if (want === "journal" && !(typeof slug === "string" && press.SLUG.test(slug))) return { invalid: ["a journal's header names its workstream (lowercase letters, digits and -)"] };
   if (!press.realDate(h.date)) return { invalid: ["its header's date must be a real date, YYYY-MM-DD"] };
-  const speak = speakGaps([["The page", pageWords(text)], ["Its title", h.title], ["Its summary", h.summary]]);
+  // The band's list of what finished quotes the rows' own words (a change id, a flag): it's the records, not the writer's prose, so the
+  // speak check reads the page without it.
+  const speak = speakGaps([["The page", pageWords(String(text).replace(FINISHED_LIST, " "))], ["Its title", h.title], ["Its summary", h.summary]]);
   if (speak.length) return { invalid: speak };
   // A page painted light with no dark version reads white in a dark Studio: fixed before it's written.
   const colours = colourGaps(text);
@@ -671,10 +683,9 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alo
   return reach(once, { port, socket, alone }, { retryAny: true });
 }
 
-/** The default local socket path (a Studio with a sign-in listens there when its config names none), else
- *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. The first that's there. */
+/** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
+ *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
 const DEFAULT_SOCKETS = () => [path.join(os.homedir(), ".studio-ui", "local.sock"), path.join(os.homedir(), ".openrig", "studio", "run", "local.sock")];
-const DEFAULT_SOCKET = () => DEFAULT_SOCKETS().find((p) => fs.existsSync(p)) ?? DEFAULT_SOCKETS()[0];
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
@@ -686,7 +697,10 @@ function reach(once, { port, socket, alone = false }, { retryAny = false } = {})
   // A write is sent again only when the socket couldn't be reached: one that timed out or reset may already have been made.
   const again = (/** @type {any} */ e) => (retryAny || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e));
   if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
-  const fallback = (/** @type {unknown} */ e) => (fs.existsSync(DEFAULT_SOCKET()) ? once({ socketPath: DEFAULT_SOCKET() }) : Promise.reject(e));
+  // Each default socket that's there, in order (the next only when the one before couldn't be reached, or for a read); neither answers:
+  // the port's own refusal, which says what happened, never a socket's error.
+  const fallback = (/** @type {unknown} */ e) => DEFAULT_SOCKETS().filter((p) => fs.existsSync(p)).reduce((tried, p) => tried.catch((x) => (x === e || retryAny || x?.code === "ENOENT" || x?.code === "ECONNREFUSED" ? once({ socketPath: p }) : Promise.reject(x))),
+    Promise.reject(e)).catch(() => Promise.reject(e));
   if (!port) return fallback(new Error("Studio's port isn't known"));
   // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
   // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you, when that socket can only be this Studio's.

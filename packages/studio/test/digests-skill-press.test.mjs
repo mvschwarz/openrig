@@ -93,6 +93,10 @@ test("a post or page with a commit id, a test count or a command flag isn't writ
   const dir = tmp();
   const bad = filePage(dir, page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" }, "<article data-story><h2>Today</h2><p>Merged 3f2a9c1e, 40 tests passed.</p></article>"), "front-page", press);
   assert.match(bad.invalid[0], /^The page has a commit id/); assert.equal(fs.existsSync(path.join(dir, DAY)), false, "nothing written");
+  // The band's list of what finished quotes the rows as they are: the records, not the writer's prose, so it isn't refused for them.
+  const listed = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    '<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details><article data-story><h2>Today</h2><p>Routing was fixed.</p></article>'), "front-page", press);
+  assert.ok(!(listed.invalid ?? []).some((w) => /commit id|command flag/.test(w)), `the list's words aren't the page's: ${listed.invalid}`);
 });
 
 test("filing a piece writes the next version and never over a published one; Studio's refusal writes nothing", { skip }, () => {

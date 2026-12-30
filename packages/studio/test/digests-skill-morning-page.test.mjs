@@ -75,6 +75,8 @@ else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { const tries 
 else if (a[0] === "queue" && a[1] === "list") out = fx.rows?.[val("--destination")] ?? [];
 else if (a[0] === "queue" && a[1] === "show") out = all.find((r) => r.qitemId === a[2]) ?? {};
 else if (a[0] === "queue" && a[1] === "transitions") out = [];
+else if (a[0] === "network" && a[1] === "status" && fx.network) out = { bindings: [{ id: "b1", state: "active" }] };
+else if (a[0] === "network" && a[1] === "peers" && fx.network) out = { team: { you: { defaultAdvisor: true } } };
 else { process.stderr.write("unexpected " + a.join(" ")); process.exit(1); }
 console.log(JSON.stringify(out));
 `, { mode: 0o700 });
@@ -721,4 +723,23 @@ test("a brief draft leaves out canceled work: neither counted nor taking a slot,
   // The list row's closure drops it before counting; the full read's drops it from the lines, and listed says what was written.
   assert.deepEqual([d.counts.total, d.counts.listed, d.lines.length], [41, 39, 39]);
   assert.match(d.notes.join(" "), /Only the 39 most telling of the 41 items are listed/);
+});
+
+// A machine whose Advisor is its network's default Advisor writes no front page here, yet the network's check doesn't carry this
+// machine's band: so the stand-down answer carries the draft, for the Advisor to write the network's page from.
+test("a network's default Advisor gets the stand-down with this machine's draft, and no local front-page time is kept", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  const rows = { "builder@demo": [row("row-2330", Z("2026-12-07T23:30:00"))] };
+  const fx = { network: true, whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(fp.standDown, true); assert.match(fp.why, /network's daily check/);
+  assert.equal(fp.band.to, "2026-12-08T07:00:00.000Z", "the band, as a local draft has it");
+  assert.ok(typeof fp.page === "string" && fp.page.includes("data-band"), "the starter page");
+  assert.ok(Array.isArray(fp.sinceLastPost), "the work since each team's last post");
+  assert.ok(!rig.calls().some((c) => c.startsWith("watchdog update")), "no local front-page time kept");
+  assert.equal(fs.existsSync(path.join(pressDir, D, "front-page.html")), false, "nothing written here");
 });

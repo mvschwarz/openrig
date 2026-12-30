@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -309,8 +309,6 @@ export const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recove
 // A network row's summary names its far end ("From <who> via network hub: <ask>", "To <who> via network hub: <words>"): the far end is
 // kept apart (from, to), so the summary is the ask or the words. A reply goes back to "requester of <its row>": that's the asker, and a
 // row id never goes on a page.
-const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
-  return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
 // A check the network schedules (an hourly look at a piece of work, say), not a person's or an agent's ask.
 const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-check-/.test(String(t)));
 
@@ -1024,10 +1022,13 @@ async function main(argv) {
     // A machine whose Advisor is its network's default Advisor writes no front page of its own: the network's one Press has it, written
     // from the network's daily check (the Advisor closes that check with the page). Connecting a machine creates no competing local Press.
     // Other seats' posts and journals stay here, as the edition's sources. Anything unreadable: the page is written here, as before.
-    if (what === "front-page" && verb === "draft" && networkBound()) {
-      const why = NETWORK_FRONT_PAGE;
-      if (flags.out) fs.writeFileSync(String(flags.out), `${JSON.stringify({ schema: SCHEMA, kind: "front-page", standDown: true, why }, null, 2)}\n`);
-      say(why);
+    // The network's daily check carries its project, changed work, notes and answers, not this machine's band: so the stand-down answer
+    // carries this machine's draft (its figures, Needs you, the work since each team's last post, its journals and posts) for the Advisor
+    // to write the network's page from. With no Press here to draft from, the stand-down alone.
+    const standDown = what === "front-page" && verb === "draft" && networkBound() ? NETWORK_FRONT_PAGE : null;
+    if (standDown && !(press && pf.dir)) {
+      if (flags.out) fs.writeFileSync(String(flags.out), `${JSON.stringify({ schema: SCHEMA, kind: "front-page", standDown: true, why: standDown }, null, 2)}\n`);
+      say(standDown);
       return;
     }
     if (what === "post" && verb === "draft") {
@@ -1160,6 +1161,8 @@ async function main(argv) {
       return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
     } catch { return null; } })();
     const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
+    // The network's page: this machine's draft, for the Advisor, and no local front-page time kept.
+    if (standDown) return say({ ...fp, standDown: true, why: standDown, ...(waiting.why ? { notes: [waiting.why] } : {}) });
     // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);

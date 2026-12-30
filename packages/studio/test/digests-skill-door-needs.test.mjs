@@ -27,6 +27,13 @@ test("a port behind a sign-in door (403) reads through Studio's local socket whe
   await assert.rejects(studioGet("/api/places/needs/items?layer=current", { port }), /Studio answered 403/, "not said: not alone");
   const got = await studioGet("/api/places/needs/items?layer=current", { port, alone: true });
   assert.deepEqual(got, { items: [{ title: "Connect a chat", path: "/api/places/needs/items?layer=current" }] });
+  // Both default sockets, in order: the first one's there but answers nothing (a stale file), so the second is read.
+  fs.mkdirSync(path.join(home, ".studio-ui"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".studio-ui", "local.sock"), "");
+  assert.deepEqual(await studioGet("/api/places/needs/items?layer=current", { port, alone: true }), got, "the second socket, after a dead first");
+  // Neither answers: the port's own refusal, never a socket's error.
+  await new Promise((r) => local.close(r));
+  await assert.rejects(studioGet("/api/places/needs/items?layer=current", { port, alone: true }), /Studio answered 403/, "neither socket: the port's refusal");
 });
 
 test("this user's Studio hosts are counted from the process list, even when flags name the Studio; none known is 0", async () => {

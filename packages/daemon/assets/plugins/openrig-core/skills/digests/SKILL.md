@@ -117,8 +117,9 @@ are its work in the whole band. Tell it the same way, so work nobody posted abou
 
 Read the draft's first answer before you write:
 - **`standDown`:** this machine's Advisor is its network's default Advisor, so it writes no front page of its own. The network's one Press has it,
-  written from the network's daily check: when that check comes to you, close it with the page, drawing on this machine's posts and
-  journals. Write nothing here.
+  written from the network's daily check: when that check comes to you, close it with the page. The check itself carries the network's
+  changed work, notes and answers, not this machine's band, so the draft still carries this machine's `page`, `figures`, `needs` and
+  `sinceLastPost`, its journals and posts: draw on them. Write nothing here.
 - **`already`:** today's front page is already written. Write a correction only if something in it is wrong; it keeps the earlier version.
   Before this morning's 07:00 it means the page before is written, and there's nothing to write now.
 - **`earlier`:** a page for this day was written before its 24 hours ended. Write the whole page now from the draft: it's filed as the

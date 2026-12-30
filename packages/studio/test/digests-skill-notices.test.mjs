@@ -30,7 +30,13 @@ test("only a machine whose seat is its network's default Advisor stands its fron
   assert.match(NETWORK_FRONT_PAGE, /network's daily check/);
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
-  assert.ok(src.indexOf('if (what === "front-page" && verb === "draft" && networkBound())') < src.indexOf('if (what === "post" && verb === "draft")'), "before any draft is made");
+  const guard = src.indexOf('const standDown = what === "front-page" && verb === "draft" && networkBound() ? NETWORK_FRONT_PAGE : null;');
+  const postDraft = src.indexOf('if (what === "post" && verb === "draft")'), carries = src.indexOf("if (standDown) return say({ ...fp, standDown: true, why: standDown");
+  const settle = src.indexOf("try { if (author) settleFrontPage(");
+  assert.ok(guard >= 0 && postDraft >= 0 && carries >= 0 && settle >= 0, "each piece is there");
+  assert.ok(guard < postDraft, "decided before any draft is made");
+  assert.ok(carries < settle, "the network's draft keeps no local front-page time");
   const skill = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/SKILL.md", import.meta.url), "utf8");
   assert.match(skill, /\*\*`standDown`:\*\* this machine's Advisor is its network's default Advisor/);
+  assert.match(skill, /the draft still carries this machine's `page`, `figures`, `needs` and\s+`sinceLastPost`/);
 });
