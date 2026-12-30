@@ -68,8 +68,9 @@ sends that participant runs on your seat, under your accounts, and the result go
     both commands. Nobody works the binding's network requests then: new ones wait, and the carry brings them to the new
     seat. A `rig down` and `rig up` with nothing renamed needs no carry: the seat launched again holds the same name, and
     its requests reach it.
-  - Carry right after the rename. A plain `rig network connect` with the old name is refused (`seat_not_current`): that
-    seat is removed or in an archived rig, and connecting it would make a participant nobody serves. Only a confirmed
+  - Carry right after the rename. A `rig network connect` with the old name, through the account or with `--hub`, is
+    refused (`seat_not_current`): that seat is removed or in an archived rig, and connecting it would make a participant
+    nobody serves. Only a confirmed
     removal or archive refuses; a stopped seat, or one whose state can't be read, connects as before. A name that's a
     current seat's again (rig down and up with nothing renamed) connects that seat.
   - A carry that the account didn't take says so and exits 1. If a carry was interrupted (the machine slept, or the daemon

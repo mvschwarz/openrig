@@ -5991,13 +5991,13 @@ describe("network connector", () => {
       });
 
       // Red before: connect under a seat's old name made a network
-      // agent in the archived rig that took requests nobody worked; a removed seat's leftover session did the same.
+      // agent in the archived rig that took requests nobody worked on; a removed seat's leftover session did the same.
       it("connect refuses only a seat confirmed removed or archived: the old name, a same-name relaunch, stopped, removed, archived and unknown", async () => {
         await store.enroll(bindings, { code: "code-1", site: "https://account.example" });
         const rigs = new RigRepository(db);
         const lab = rigs.listRigs().find((r) => r.name === "lab")!;
         const attempt = async (session: string) => {
-          try { const b = await store.connect(bindings, { session }); return { ok: true, session: b.localSession }; }
+          try { const b = await store.connect(bindings, { session }); return { ok: true, session: b.localSession, nodeId: b.nodeId }; }
           catch (e) { const err = e as NetworkBindingError; return { ok: false, code: err.code, status: err.status, message: err.message }; }
         };
         const refused = (session: string, gone: "removed" | "archived") => ({ ok: false, code: "seat_not_current", status: 409, message: goneSeatWords(session, gone) });
@@ -6007,16 +6007,19 @@ describe("network connector", () => {
         expect(await attempt(old.session)).toEqual(refused(old.session, "archived"));
         // 2. The same name launched again (rig down and up, nothing renamed): the name is the new rig's seat, which connects.
         const crew = rigs.createRig("crew");
-        seatIn(crew.id, "alex", "crew");
+        const before = seatIn(crew.id, "alex", "crew");
         rigs.archiveRig(crew.id);
         db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?)").run(crew.id);
         const again = seatIn(rigs.createRig("crew").id, "alex", "crew");
-        expect(await attempt(again.session)).toEqual({ ok: true, session: again.session });
+        expect(again.session).toBe(before.session);
+        // The binding follows the new rig's node, never the archived one that shares its name.
+        expect(await attempt(again.session)).toEqual({ ok: true, session: again.session, nodeId: again.nodeId });
+        expect(again.nodeId).not.toBe(before.nodeId);
         // 3. Stopped (rig down, not launched again): its rig isn't archived, so it connects as before.
         const ops = rigs.createRig("ops");
         const stopped = seatIn(ops.id, "sam", "ops");
         db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(stopped.nodeId);
-        expect(await attempt(stopped.session)).toEqual({ ok: true, session: stopped.session });
+        expect(await attempt(stopped.session)).toEqual({ ok: true, session: stopped.session, nodeId: stopped.nodeId });
         // 4. Removed: its node is gone and only a session row is left.
         const shrink = rigs.createRig("shrink");
         const removed = seatIn(shrink.id, "kim", "shrink");
@@ -6034,7 +6037,7 @@ describe("network connector", () => {
         const prepare = db.prepare.bind(db);
         const failing = (sql: string) => { if (sql.includes("SELECT archived_at AS archivedAt FROM rigs")) throw new Error("disk I/O error"); return prepare(sql); };
         (db as unknown as { prepare: typeof failing }).prepare = failing;
-        try { expect(await attempt(unknown.session)).toEqual({ ok: true, session: unknown.session }); }
+        try { expect(await attempt(unknown.session)).toEqual({ ok: true, session: unknown.session, nodeId: unknown.nodeId }); }
         finally { (db as unknown as { prepare: typeof prepare }).prepare = prepare; }
         // A refusal changes nothing: no binding for the refused seats.
         for (const s2 of [old.session, removed.session, archived.session]) expect(bindings.list().some((b) => b.localSession === s2)).toBe(false);

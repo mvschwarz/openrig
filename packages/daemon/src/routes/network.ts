@@ -1,9 +1,9 @@
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
+import { NetworkBindingError, NetworkBindingStore, seatGone } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
-import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
+import { directAddressProblem, goneSeatWords, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
@@ -108,9 +108,13 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
         return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
-      // The address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
+      // A seat confirmed removed or in an archived rig is refused as it is through the account; a stopped or unknown one connects.
+      // Then the address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
       const bindings = store(c);
-      const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
+      const seat = bindings.freeSeat(body.session);
+      const gone = seatGone(db(c), seat.nodeId);
+      if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
+      const problem = directAddressProblem(db(c), seat.nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
       return c.json(bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }

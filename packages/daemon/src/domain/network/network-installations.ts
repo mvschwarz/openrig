@@ -194,7 +194,7 @@ export function noKeyRemedy(local: string): string {
 /** Why a removed or archived seat isn't connected, and what to do instead. */
 export function goneSeatWords(session: string, gone: "removed" | "archived"): string {
   const why = gone === "removed" ? `${session} was removed here` : `${session} is in an archived rig here`;
-  return `${why}, so connecting it would make a network agent that takes requests nobody works. If you renamed it, connect the seat the rename made: rig network connect <new seat>. A binding it had moves with rig network connect <new seat> --binding <id> (rig network status lists it).`;
+  return `${why}, so connecting it would make a network agent that takes requests nobody works on. If you renamed it, connect the seat the rename made: rig network connect <new seat>. A binding it had moves with rig network connect <new seat> --binding <id> (rig network status lists it).`;
 }
 
 export function keyRefusedWords(local: string, why: string): string {
@@ -726,7 +726,7 @@ export class NetworkInstallationStore {
       const installation = this.choose(bindings, input.session, input.network);
       const seat = bindings.freeSeat(input.session);
       // A seat removed here, or in an archived rig (the name it had before a rename), would be a network agent that takes requests
-      // nobody works: refused, naming the way to its replacement. Only a confirmed removal or archive refuses; a stopped seat, or one
+      // nobody works on: refused, naming the way to its replacement. Only a confirmed removal or archive refuses; a stopped seat, or one
       // whose state can't be read, connects as before.
       const gone = seatGone(this.db, seat.nodeId);
       if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
