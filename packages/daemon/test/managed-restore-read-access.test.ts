@@ -32,6 +32,7 @@ function fixture(managed = false) {
     command: (args: string[], env: Record<string, string> = {}) =>
       `${Object.entries(env).map(([key, value]) => `${key}=${shellQuote(value)} `).join("")}claude ${args.map(shellQuote).join(" ")}`,
     assertCurrent: () => {},
+    warnings: [],
   })) } as unknown as ClaudeManagedLaunch;
   const adapter = new ClaudeCodeAdapter({ tmux, stateDir: home, sessionIdFactory: () => CHILD,
     ...(managed ? { claudeManagedLaunch } : {}),
@@ -72,6 +73,42 @@ function settings(command: string) {
   expect(args.filter(x => x === "--settings")).toHaveLength(1);
   return JSON.parse(args[args.indexOf("--settings") + 1]!);
 }
+
+it.each(
+  ["fresh", "fork", "resume", "continuation", "restart", "legacy", "legacy-continuation"].flatMap(kind =>
+    [false, true].flatMap(managed => ["unset", "absolute", "relative"].map(selection => ({ kind, managed, selection })))),
+)("$kind managed=$managed forwards only the daemon's explicit packet root ($selection)", async ({ kind, managed, selection }) => {
+  const f = fixture(managed);
+  const selected = selection === "unset" ? undefined : selection === "absolute" ? path.join(f.root, "selected packets") : "relative packet root";
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", selected);
+  const executable = path.join(f.root, "claude-env-fixture");
+  writeFileSync(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ root: process.env.OPENRIG_COMPACTION_OUT_ROOT ?? null, legacy: process.env.OPENRIG_COMPACTION_PACKET_ROOT ?? null }));\n`, { mode: 0o700 });
+  f.binding.claudeExecutable = executable;
+  const captured = { args: ["--permission-mode", "acceptEdits"], warnings: [] };
+  let command: string;
+  if (kind === "restart") {
+    const built = await f.adapter.buildRestartCommand(f.binding, { resumeToken: CHILD, executable, args: captured.args, configDir: null });
+    expect(built.ok).toBe(true); if (!built.ok) return;
+    command = built.command;
+  } else if (kind.startsWith("legacy")) {
+    const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, ...(managed ? { claudeManagedLaunch: f.claudeManagedLaunch } : {}) });
+    vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+    await resume.resume(SAVED, "claude_id", CHILD, f.cwd, "floor", undefined, managed ? "acceptEdits" : undefined, "node", undefined, undefined, false, true,
+      undefined, undefined, undefined, undefined, executable, undefined, undefined, kind === "legacy-continuation" ? captured : undefined);
+    command = f.commands.at(-1)!;
+  } else {
+    if (kind === "continuation") f.binding.claudeLaunch = captured;
+    expect((await f.adapter.launchHarness(f.binding, { name: SAVED,
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: PARENT } } : {}),
+      ...(kind === "resume" || kind === "continuation" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
+    command = f.commands.at(-1)!;
+  }
+  // The child has no inherited root and runs elsewhere: only the built launch can convey the daemon's setting.
+  const output = execFileSync("/bin/sh", ["-c", `claude() { ${shellQuote(executable)} "$@"; }; ${command}`], {
+    encoding: "utf8", cwd: f.cwd, env: { PATH: process.env.PATH, HOME: f.root },
+  });
+  expect(JSON.parse(output)).toEqual({ root: selected ? path.resolve(selected) : null, legacy: null });
+});
 
 it.each([
   { kind: "fresh", managed: false }, { kind: "fork", managed: false }, { kind: "resume", managed: false },

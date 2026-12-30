@@ -34,6 +34,7 @@ function saveError(error) {
 
 // Immutable owner-only files. Restore requests can reuse unchanged copies; hook deliveries keep their own UUID names.
 function saveFullText(base, text, { projectDir, reuse = false, fallbackToBase = true } = {}) {
+  // Validation is at selection time; these pathname-based writes do not guard later directory replacement.
   const local = projectCompactionDir(projectDir);
   const suffix = reuse ? crypto.createHash("sha256").update(text).digest("hex") : crypto.randomUUID();
   function writeAt(destination) {

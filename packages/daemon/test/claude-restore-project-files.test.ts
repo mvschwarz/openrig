@@ -14,6 +14,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of r
 
 function fixture(seat = "one@lab", root?: string) {
   root ??= fs.mkdtempSync(path.join(tmpdir(), "restore-project-"));
+  root = fs.realpathSync(root);
   roots.push(root);
   const project = path.join(root, "launch");
   const home = path.join(root, "home");
@@ -29,6 +30,77 @@ function fixture(seat = "one@lab", root?: string) {
 }
 
 const copies = (prompt: string): string[] => [...prompt.matchAll(/(?:at |file: )(.*?)\.context\.txt\./g)].map(m => `${m[1]}.context.txt`);
+
+it.each(["directory", "ignore"].flatMap(kind => [true, false].map(valid => ({ kind, valid }))))(
+  "rechecks a concurrent $kind creator once with the same checks (valid=$valid)", ({ kind, valid }) => {
+    const f = fixture();
+    const dir = path.join(f.project, ".openrig", "compaction");
+    const mkdir = fs.mkdirSync, write = fs.writeFileSync;
+    let conflicts = 0;
+    if (kind === "directory") {
+      vi.spyOn(fs, "mkdirSync").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(f.project, ".openrig") && conflicts++ === 0) {
+          if (valid) mkdir(file, ...args); else write(file, "not a directory");
+          throw Object.assign(new Error("fixture concurrent directory"), { code: "EEXIST" });
+        }
+        return mkdir(file, ...args);
+      });
+    } else {
+      vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(dir, ".gitignore") && conflicts++ === 0) {
+          write(file, valid ? "*\n" : "x\n");
+          throw Object.assign(new Error("fixture concurrent ignore"), { code: "EEXIST" });
+        }
+        return write(file, ...args);
+      });
+    }
+    expect(projectCompactionDir(f.project)).toBe(valid ? dir : null);
+    expect(conflicts).toBe(1);
+  },
+);
+
+it.each(["staging", "stream", "publish"].flatMap(stage => ["automatic", "env", "argument"].map(selection => ({ stage, selection }))))(
+  "packet $stage failure uses home only for automatic project output ($selection)", ({ stage, selection }) => {
+    const f = fixture();
+    const packets = path.join(f.project, ".openrig", "compaction", "packets");
+    const transcript = path.join(f.root, "transcript.jsonl");
+    fs.writeFileSync(transcript, JSON.stringify({ type: "user", sessionId: "full-drive-fixture", message: { role: "user", content: "COMPLETE_PACKET_CANARY" } }) + "\n");
+    const preload = path.join(f.root, "full-project.cjs");
+    fs.writeFileSync(preload, `const fs = require("node:fs"), path = require("node:path");
+const root = ${JSON.stringify(packets)}, stage = ${JSON.stringify(stage)};
+const fail = () => { throw Object.assign(new Error("fixture project drive full"), { code: "ENOSPC" }); };
+const mkdtemp = fs.mkdtempSync, open = fs.openSync, write = fs.writeFileSync, close = fs.closeSync, remove = fs.rmSync;
+const projectFds = new Set();
+fs.mkdtempSync = (prefix, ...args) => { if (stage === "staging" && path.dirname(prefix) === root && path.basename(prefix).startsWith(".partial-")) fail(); return mkdtemp(prefix, ...args); };
+fs.openSync = (file, ...args) => { const fd = open(file, ...args); if (String(file).startsWith(root + path.sep)) projectFds.add(fd); return fd; };
+fs.closeSync = fd => { projectFds.delete(fd); return close(fd); };
+fs.rmSync = (file, ...args) => { if (String(file).startsWith(root + path.sep) && projectFds.size) throw new Error("packet sinks must close before cleanup"); return remove(file, ...args); };
+fs.writeFileSync = (file, ...args) => {
+  if (stage === "stream" && projectFds.has(file)) { write(file, "partial"); fail(); }
+  if (stage === "publish" && String(file).startsWith(root + path.sep) && path.basename(String(file)) === "restore-summary.json") { write(file, "partial"); fail(); }
+  return write(file, ...args);
+};`);
+    const writer = fileURLToPath(new URL("../assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs", import.meta.url));
+    const run = spawnSync(process.execPath, ["--require", preload, writer, "--jsonl", transcript, "--json", ...(selection === "argument" ? ["--out", packets] : [])], {
+      encoding: "utf8", env: { ...process.env, OPENRIG_COMPACTION_OUT_ROOT: selection === "env" ? packets : undefined,
+        OPENRIG_HOME: f.home, OPENRIG_SEAT_PROJECT_DIR: f.project },
+    });
+    if (selection === "automatic") {
+      expect(run.status, run.stderr).toBe(0);
+      const output = JSON.parse(run.stdout).outputDir;
+      expect(path.dirname(output)).toBe(path.join(f.home, "run", "compaction-restore"));
+      expect(fs.readFileSync(path.join(output, "transcript.txt"), "utf8")).toContain("COMPLETE_PACKET_CANARY");
+      expect(run.stderr).toContain("retrying");
+      expect(run.stderr).toContain("home");
+    } else {
+      expect(run.status).not.toBe(0);
+      expect(run.stderr).toContain("fixture project drive full");
+      expect(fs.existsSync(path.join(f.home, "run", "compaction-restore"))).toBe(false);
+      expect(run.stderr).not.toContain("retrying");
+    }
+    expect(fs.readdirSync(packets)).toEqual([]);
+  },
+);
 
 it.skipIf(process.platform === "win32").each([
   ".openrig", ".openrig/compaction", ".openrig/compaction/packets", ".openrig/compaction/.gitignore",

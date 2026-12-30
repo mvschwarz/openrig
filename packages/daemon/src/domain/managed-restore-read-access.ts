@@ -98,9 +98,16 @@ export async function restoreSessionUserHome(terminal: { getSessionEnv?: (sessio
 }
 
 /** Explicit or home fallback packet root. New default packets live in the launch project; retain these grants for older
- *  pending packets and for users without a writable project. No launch environment override selects this root. */
+ *  pending packets and for users without a writable project. Only an explicit operator root is forwarded at launch. */
 export function compactionPacketRoot(openrigHome: string): string {
   return path.resolve(process.env.OPENRIG_COMPACTION_OUT_ROOT || path.join(openrigHome, "run", "compaction-restore"));
+}
+
+/** Forward an explicit daemon setting, resolved in the daemon's cwd as before. The project/home default is the writer's,
+ *  independent of the launch's current grants or whether its settings travel by value or by file. */
+export function compactionPacketLaunchEnv(): Record<string, string> {
+  const explicit = process.env.OPENRIG_COMPACTION_OUT_ROOT;
+  return explicit ? { OPENRIG_COMPACTION_OUT_ROOT: path.resolve(explicit) } : {};
 }
 
 /** Where restore packets went by default before they moved into the OpenRig home. With no OPENRIG_COMPACTION_OUT_ROOT, a
