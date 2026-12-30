@@ -25,7 +25,7 @@ test("a link check that never answers: the render finishes within its limit, and
 test("a check that answers in time still links as before", async () => {
   const ctx = { ...hung, api: async () => ({ ok: true, file: { root: "seed-labels", path: "label.md" } }) };
   const out = await markdown("Done: /home/ana/seed-labels/label.md", { ctx, pathLinks: true, resolveMs: 60 });
-  assert.match(out, /<a class="lnkin" href="\/files\/seed-labels\/label\.md">\/home\/ana\/seed-labels\/label\.md<\/a>/);
+  assert.match(out, /<a class="lnkin" href="\/files\/seed-labels\/label\.md">label\.md in Seed labels<\/a>/);
 });
 
 const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");

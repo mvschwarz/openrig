@@ -18,14 +18,14 @@ import { homedir } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolveFileReference } from "./file-reference.mjs";
+import { resolveFileReference, referenceKind } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
 import { inlinePage, INLINE_FILE_MAX, INLINE_PAGE_MAX } from "./places/lib/inline-page.mjs";
-import { workBookkeeping } from "./places/lib/housekeeping.mjs";
+import { workBookkeeping, conversationNotice } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
 import { needsNotesReminder } from "./needs-notes-reminder.mjs";
@@ -48,6 +48,7 @@ import { pressDir } from "./places/lib/press.mjs";
 import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
+import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
 import { kernelMember } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
@@ -331,7 +332,11 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The network module: which module file (under modules/) and which binding. The browser never names either.
     // false is kept as false: this Studio has no network, so it never discovers Core's bindings; anything else not a module is null.
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
-    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one.
+    // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
+    // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
+    door: doorOf(c.door),
+    // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one; the
+    // Terminal app is left out of the apps and /terminal/ answers that it isn't available here.
     noShell: c.noShell === true,
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
@@ -401,6 +406,137 @@ export function funnelExposure(funnel, ports) {
     return p.handler !== "http" || !markerHolds;
   });
 }
+
+// ---- The door ----
+// A deployment that admits people another way (a sign-in you run in front of a machine reached through a tunnel or proxy, or an optional sign-in on your own computer)
+// names a door: one ES module that follows the Studio SDK's server hooks contract (contract/server-hooks.md), and that Core hands the
+// SDK too (STUDIO_SERVER_HOOKS), so one module decides every request and upgrade on both. This host uses its admission seam only:
+// `install(ctx)` returns { admission: { http(req, res, next), upgrade(req, socket, head, next) }, close? }, and calls next(principal)
+// or answers itself. The rest of what install returns (transformShell, place, onHealth, child) is the SDK's and is ignored here.
+// Without a door none of this runs. See server/door.md.
+
+/** How long admission may take before the request is refused with 503 (it never passes on a timeout). */
+export const DOOR_TIMEOUT_MS = 2000;
+/** The door's path from config: an absolute path, or null when none is named. Anything else refuses to start. */
+export function doorOf(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string" || !path.isAbsolute(v)) throw new Error(`door must be an absolute path to a server hooks module (got ${JSON.stringify(v)}): refusing to start`);
+  return v;
+}
+/** The door's file, checked as Core checks it before start: a readable regular file (links resolved). The operator chose it on purpose,
+ *  so its owner and modes never stop the host: one another user owns, or one every user (or every user's folder) can write, is a warning,
+ *  said once through `warn`. Answers its real path; a file that can't be used throws. */
+export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs, warn = (/** @type {string} */ line) => console.warn(line) } = {}) {
+  const bad = (why) => { throw new Error(`the door ${file} ${why}: refusing to start`); };
+  let real; try { real = fsi.realpathSync(file); } catch { bad("can't be read"); }
+  const st = fsi.statSync(real);
+  if (!st.isFile()) bad("isn't a regular file");
+  // A file this process can't read (mode 000, say) would pass the checks above and then fail to load: refused here, as Core refuses it.
+  try { fsi.accessSync(real, fs.constants.R_OK); } catch { bad("can't be read"); }
+  const say = (why) => warn(`[studio] warning: the door ${file} ${why}`);
+  if (st.mode & 0o002) say("is writable by every user on this computer");
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) say("belongs to another user");
+  let dir = null; try { dir = fsi.statSync(path.dirname(real)); } catch { dir = null; }
+  if (dir && (dir.mode & 0o002) && !(dir.mode & 0o1000)) say("is in a folder every user on this computer can write");
+  return real;
+}
+/** Loads the door once: checks its file, imports it, calls its default export install(ctx) and checks the answer (admission.http and
+ *  admission.upgrade are functions, close is one if given). Any failure throws, so the host never runs without the door it was given. */
+export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
+  const real = check(file);
+  let mod; try { mod = await import(pathToFileURL(real).href); } catch (e) { throw new Error(`the door ${file} couldn't be loaded (${/** @type {any} */ (e)?.message ?? e}): refusing to start`); }
+  if (typeof mod.default !== "function") throw new Error(`the door ${file}: its default export must be install(ctx): refusing to start`);
+  const h = await mod.default(ctx);
+  if (!h || typeof h !== "object" || typeof h.admission?.http !== "function" || typeof h.admission?.upgrade !== "function") throw new Error(`the door ${file}: install() must return { admission: { http, upgrade } }: refusing to start`);
+  if (h.close != null && typeof h.close !== "function") throw new Error(`the door ${file}: close must be a function: refusing to start`);
+  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}) };
+}
+/** A principal is any object (the SDK's isPrincipal): next(), next(null) or a non-object admits no one. */
+export const isPrincipal = (p) => p !== null && typeof p === "object";
+/** The registered Core person a principal names, for acting as them: its `person` (a Core person id, the people list's entityId shape;
+ *  optional), or null. The door maps its own sign-in to a person; this host only checks the id is registered. */
+export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= 160 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
+/** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
+export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
+const DOOR_WORDS = { 403: "This machine isn't open to you.", 503: "This machine's sign-in isn't answering just now. Try again in a moment." };
+const doorRefusal = (req, res, code) => {
+  res.setHeader("x-openrig-refused", "door");
+  return isPageLoad(req) ? page(res, code, DOOR_WORDS[code]) : json(res, code, { ok: false, why: DOOR_WORDS[code], reason: code === 403 ? "door_refused" : "door_unavailable" });
+};
+/** Asks the door about one request. Resolves the principal when admission calls next(principal); null when it answered the request
+ *  itself (a redirect, a 401...), or when this host refused: next() without a principal is 403; a throw, a rejection or no answer in
+ *  `ms` is 503. Never admits on a failure. */
+export function admitHttp(door, req, res, ms = DOOR_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; clearTimeout(timer); res.off("close", gone); resolve(v); };
+    const gone = () => done(null);   // admission answered (or the client went away)
+    const refuse = (code) => {
+      if (settled) return;
+      if (!res.headersSent && !res.writableEnded) { try { doorRefusal(req, res, code); } catch { res.destroy(); } }
+      done(null);
+    };
+    // Out of time: refused, unless admission has already begun its own answer, which is then its to finish.
+    const timer = setTimeout(() => (res.headersSent ? done(null) : refuse(503)), ms);
+    res.once("close", gone);
+    Promise.resolve().then(() => door.admission.http(req, res, (p) => (isPrincipal(p) ? done(p) : refuse(403)))).catch(() => refuse(503));
+  });
+}
+const refuseSocket = (socket, status, { door = true } = {}) => { if (socket.destroyed || socket.writableEnded) return; try { socket.end(`HTTP/1.1 ${status}\r\n${door ? "x-openrig-refused: door\r\n" : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
+/** The same for a WebSocket upgrade: the principal, or null when admission ended the socket itself or this host refused it (403 for
+ *  no principal, 503 for a throw, a rejection or no answer in `ms`). */
+export function admitUpgrade(door, req, socket, head, ms = DOOR_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; clearTimeout(timer); socket.off("close", gone); resolve(v); };
+    const gone = () => done(null);
+    const refuse = (status) => { if (settled) return; refuseSocket(socket, status); done(null); };
+    const timer = setTimeout(() => refuse("503 Service Unavailable"), ms);
+    socket.once("close", gone);
+    Promise.resolve().then(() => door.admission.upgrade(req, socket, head, (p) => (isPrincipal(p) ? done(p) : refuse("403 Forbidden")))).catch(() => refuse("503 Service Unavailable"));
+  });
+}
+/** Keeps an admitted live connection only while the principal's sign-in lasts, as the contract's tunnels do: closed at `exp` (seconds)
+ *  with close code 4001, and when `sessions.register(session, onClose)` calls onClose({ code, reason }) with that code (4000-4999) and
+ *  reason (its unregister runs when the connection ends). From that moment the browser's bytes no longer reach the upstream; the close
+ *  frame goes in between two of the upstream's frames, then the connection ends (ws-close.mjs); one that ends before its upgrade is
+ *  answered is closed outright. False when it may not open at all:
+ *  `exp` already past or not a number, or a register that throws. A principal with neither keeps the connection as before. */
+export function holdSession(socket, principal, now = Date.now, { graceMs } = {}) {
+  return holdWhileSignedIn(principal, now, () => ({ close: closeWithFrame(socket, { graceMs }), ended: (fn) => socket.once("close", fn) }));
+}
+/** The same hold for a long HTTP answer behind a door (Live's event stream): the response is ended (destroyed) at `exp` or when the
+ *  session ends, so nothing more reaches a person whose sign-in is over. The page's EventSource then asks again, and the door answers that.
+ *  False when it may not start at all, as for holdSession. */
+export function holdResponse(res, principal, now = Date.now) {
+  return holdWhileSignedIn(principal, now, () => ({ close: () => res.destroy(), ended: (fn) => res.once("close", fn) }));
+}
+/** The one rule both holds share: `start()` is called only once the connection may open and is held, and gives close(why) and ended(fn),
+ *  which runs fn when the connection goes (its timer cleared, its session unregistered). */
+function holdWhileSignedIn(principal, now, start) {
+  const hasExp = principal?.exp !== undefined && principal?.exp !== null;
+  const sessions = principal?.sessions;
+  const holds = sessions && typeof sessions.register === "function";
+  const left = hasExp ? Number(principal.exp) * 1000 - now() : 0;
+  if (hasExp && (!Number.isFinite(left) || left <= 0)) return false;
+  if (!hasExp && !holds) return true;
+  const { close, ended } = start();
+  if (hasExp) {
+    // A timer holds at most 2^31-1 ms (about 24.8 days): a later exp waits in steps, and closes only once exp has passed.
+    let t;
+    const wait = () => { const rest = Number(principal.exp) * 1000 - now(); if (rest <= 0) { close(EXPIRED); return; } t = setTimeout(wait, Math.min(rest, 2 ** 31 - 1)); };
+    t = setTimeout(wait, Math.min(left, 2 ** 31 - 1));
+    ended(() => clearTimeout(t));
+  }
+  if (holds) {
+    let unregister;
+    try { unregister = sessions.register(principal.session, (why) => close(sessionEnd(why))); } catch { return false; }
+    ended(() => { try { if (typeof unregister === "function") unregister(); } catch { /* the session's own bookkeeping */ } });
+  }
+  return true;
+}
+/** No shell Terminal on this machine (noShell): what /terminal/ answers. */
+export const NO_SHELL = "A shell terminal isn't available on this machine.";
 
 // Who is asking: one trusted boundary. Whoever reaches this host through its allowed Host,
 // with writes from Studio's own page, IS the primary user (the primary terminal user); there is no local sign-in.
@@ -554,6 +690,7 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
   if (kept.has("setup")) for (const id of SETUP_OPENS) if (enabled.has(id)) kept.add(id);
   for (const id of Array.isArray(studio.apps) ? studio.apps : []) {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(String(id))) continue;
+    if (cfg.noShell === true && id === "terminal") continue;   // no shell Terminal on this machine: its app isn't listed or framed
     let m = null, unreadable = false, fromExtension = false;
     for (const root of roots) {
       let raw;
@@ -661,11 +798,15 @@ export async function accountsSignin(cfg, { fetchImpl = fetch, timeoutMs = 3000,
   return new Map([["claude-code", one(cur.claude)], ["codex", one(cur.codex)]]);
 }
 /** The Sign in app's `current` (GET /api/signin through this machine's apps runtime), null where there's no contract, "failed" where the
- *  read was made and failed. @param {any} cfg @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [o] @returns {Promise<any>} */
-export async function signinCurrent(cfg, { fetchImpl = fetch, timeoutMs = 3000 } = {}) {
+ *  read was made and failed. Behind a door the apps runtime asks the same door, so the read carries the credentials of the person whose
+ *  request it serves (`creds`: DOOR_CREDENTIALS from that request); a read with none behind a door isn't made: "failed", which every
+ *  caller keeps as unknown, never as signed out. @param {any} cfg
+ *  @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, creds?: Record<string, string> }} [o] @returns {Promise<any>} */
+export async function signinCurrent(cfg, { fetchImpl = fetch, timeoutMs = 3000, creds } = {}) {
   if (!cfg?.sdkRuntime) return null;
+  if (cfg.door && !(creds && Object.keys(creds).length)) return "failed";
   try {
-    const r = await fetchImpl(new URL("/api/signin", cfg.sdkRuntime), { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    const r = await fetchImpl(new URL("/api/signin", cfg.sdkRuntime), { headers: { accept: "application/json", ...(cfg.door ? creds : {}) }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     // An Apps without the Sign in app answers 404: no contract here (null). Any other refusal, a timeout or an unreadable answer is a read
     // that FAILED ("failed"), which the caller keeps as unknown rather than "not signed in".
     if (r.status === 404) { try { await r.body?.cancel(); } catch { /* drained */ } return null; }
@@ -1182,24 +1323,43 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    // A hand-off keeps its row's id, so the host can tell OpenRig's notices to the agent from work by the row itself (markNotices).
+    // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
+    // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
+    const exact = !!q && !body.slice(q[0].length).trim();
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
   return out;
 }
 
+/** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
+const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMARKED_MS = 60_000;
 /** Live's viewer read: at most this long, so the open requests never wait on a slow people read. */
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
   const reloadLead = () => reloadConfig();
+  // The door, loaded once before anything is served (loadDoor): a door that can't be loaded stops the host, never a host without it.
+  // ctx is the SDK contract's install(ctx): route and upgradeRoute serve an already admitted request here, for a door with a listener
+  // of its own. This host composes no SDK surfaces, so surfaces() lists none.
+  const doorCtx = {
+    env: process.env, config: (() => { try { return cfg.studioDir ? JSON.parse(fs.readFileSync(path.join(cfg.studioDir, "studio.json"), "utf8")) : {}; } catch { return {}; } })(),
+    studioDir: cfg.studioDir ?? null, runtimeDir: cfg.studioDir ? path.join(cfg.studioDir, ".runtime") : null, surfaces: () => [],
+    log: (/** @type {string} */ line) => console.log(`studio-ui: door: ${String(line).slice(0, 500)}`),
+    route: (req, res, _url, principal) => { if (!isPrincipal(principal)) return json(res, 403, { ok: false, why: DOOR_WORDS[403] }); req.openrigPrincipal = principal; return serveAdmitted(req, res); },
+    upgradeRoute: (req, socket, head, principal) => { if (!isPrincipal(principal) || !holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden"); req.openrigPrincipal = principal; return upgradeAdmitted(req, socket, head); },
+  };
+  const theDoor = cfg.door ? await (doorOpt ?? loadDoor)(cfg.door, doorCtx) : null;
+  if (theDoor) console.log(`studio-ui: door: ${theDoor.describe}`);
+  const doorMs = Number.isFinite(cfg.doorTimeoutMs) && cfg.doorTimeoutMs > 0 ? cfg.doorTimeoutMs : DOOR_TIMEOUT_MS;
   const archive = createArchive(cfg);
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
@@ -1282,7 +1442,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
-    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && /^acted-by:[^\s,]{1,200}$/.test(b.tags[1]))) && b.nudge === true
+    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && (/^acted-by:[^\s,]{1,200}$/.test(b.tags[1]) || b.tags[1] === "acted-by:Someone signed in to this Studio"))) && b.nudge === true
     && typeof b.hostId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.hostId) && b.hostId !== "local"
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
@@ -2041,7 +2201,23 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // and Core refuses writes from them, so nobody is until a person is chosen. A list that couldn't be read keeps the config (unknown, not gone).
   // Whom this Studio removed (its history, and each removal since): one of them stays gone even when Core lists no one now.
   const removedHere = removedIds(cfg.dataDir);
-  const actorOf = async (_req) => {
+  let doorMissAt = 0;
+  const actorOf = async (req) => {
+    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
+    // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
+    // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
+    // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
+    if (theDoor) {
+      const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
+      const given = principal?.person != null && principal.person !== "";
+      const find = (list) => (person ? list?.find((x) => x.id === person)
+        : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+      let h = person || email ? find(await humans()) : null;
+      // A person the door just registered isn't in the kept list yet: read Core's list again (at most every 5 s), so they act as
+      // themselves within moments rather than after the list's 30 s.
+      if (!h && person && Date.now() - doorMissAt > 5e3) { doorMissAt = Date.now(); humansCache.at = 0; h = find(await humans()); }
+      return { id: h?.id ?? null, source: "door" };
+    }
     const list = await humans();
     if (cfg.person && configGone(list, cfg.person, removedHere)) return { id: null, source: null, configGone: cfg.person };
     if (cfg.person) return { id: cfg.person, source: "config" };
@@ -2094,6 +2270,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
   };
   const actorId = async (req) => (await actorOf(req)).id;
+  // Who a conversation send (and the read that marks "You") is made as. Without a door: this computer's owner on its own page, box-chat's
+  // trusted local caller (the configured customer seat). Behind a door: the admitted person as their own registered person, through
+  // box-chat's gate like any verified person, never the local caller; with no person, nothing is sent (never as the configured caller
+  // instead) and no send reads "You".
+  const NO_SENDER = "This machine hasn't linked your sign-in to a person yet, so nothing was sent. Try again in a moment; your text is kept.";
+  const asSender = async (req, viewer) => {
+    if (!theDoor) { viewer.email = null; viewer.localPrimary = true; return viewer; }
+    const email = principalEmail(req?.openrigPrincipal), id = (await actorOf(req).catch(() => null))?.id ?? null;
+    const h = id ? (await humans().catch(() => null))?.find((x) => x.id === id) : null;
+    viewer.email = email;
+    viewer.human = id ? { email, address: h?.address ?? `${id}@external`, label: h?.name ?? id } : { email, address: null, label: null, reason: NO_SENDER };
+    return viewer;
+  };
   // The place servers: server/places/<id>.mjs, loaded once; a missing file is simply no server for that place.
   const placeServer = new Map();
   const placeFor = async (id) => {
@@ -2120,7 +2309,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: chatMessages(c.messages) });
+    : { ok: true, windowed: c.windowed === true, messages: markKnown(chatMessages(c.messages)) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -2151,8 +2340,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // the human check, so their send goes as their own person; a link Core can't confirm right now (the check names no person, only a
       // reason) goes through the plain gate instead, as the customer seat with the e-mail as who typed, never refused. The local page
       // (no e-mail, as on every Studio without a sign-in) always takes the plain gate.
+      // Behind a door the host already names the admitted person (asSender): the door's mapping is who acts, never an email link here.
       const humanGate = async (/** @type {any} */ req) => {
-        if (!(wsGate && Object.hasOwn(cfg, "humanPrincipals") && linkedViewer(cfg.humanPrincipals, req.viewer))) return plainGate(req);
+        if (theDoor || !(wsGate && Object.hasOwn(cfg, "humanPrincipals") && linkedViewer(cfg.humanPrincipals, req.viewer))) return plainGate(req);
         const v = await wsGate(req);
         return v?.human && typeof v.human === "object" && !v.human.address && v.human.reason ? plainGate(req) : v;
       };
@@ -2160,7 +2350,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // viewer's own sends ("You"). Each human check reads Core twice, and the page polls, so a read's check is kept 30 s per email.
       const readChecks = new Map();
       const readGate = async (req) => {
-        const k = String(req.viewer?.email ?? "").toLowerCase(), hit = readChecks.get(k);
+        const k = `${String(req.viewer?.email ?? "").toLowerCase()}\n${req.viewer?.human?.address ?? ""}`, hit = readChecks.get(k);
         if (hit && Date.now() - hit.at < 30e3) return { ...req.viewer, ...(hit.v.human ? { human: hit.v.human } : {}) };
         const v = await humanGate(req); readChecks.set(k, { at: Date.now(), v }); if (readChecks.size > 200) readChecks.delete(readChecks.keys().next().value);
         return v;
@@ -2182,6 +2372,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
   const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
+    // Behind a door a send goes only as a person (asSender): box-chat would make one with no person as the configured caller.
+    if (theDoor && method === "POST" && !viewer?.human?.address) return [409, { result: "refused", reason: viewer?.human?.reason ?? NO_SENDER }];
     return chat.handle({ method, headers, viewer, socket: {} }, verb, body, rosterLookup ? { rosterLookup } : {});
   };
   const roster = async (viewer, rosterLookup) => {
@@ -2491,7 +2683,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
       // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
       // for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions", "kit-notice"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2597,6 +2789,81 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // box-chat marks a person's own Studio send with by: "<address>" (Apps, own-sends). Labels are per request, never stored with a shared
   // read: "You" when it's THIS viewer's send address, else the person's name from Core's people, else unmarked ("To <agent>" on the page).
   const sentBy = (addr, labels) => !addr || !labels ? {} : labels.mine && addr === labels.mine ? { by: "you" } : (labels.nameOf?.(addr) ? { byName: labels.nameOf(addr) } : {});
+  /** OpenRig's notices TO the agent among a conversation's hand-offs (its standing instructions, a guidance change, the organize-work kit's
+   *  tells, the roster notice): known by the ROW the hand-off names, by Core's own marks (from daemon@kernel, its openrig-notice tag or id;
+   *  lib/housekeeping.mjs conversationNotice), never by wording or by the "OpenRig" label alone (a network member's request arrives from
+   *  daemon@kernel too). And only when the wake is the row's own: its envelope is exactly From daemon@kernel and its Summary is the row's
+   *  summary as Core's nudge bounds it, so a seat that writes a look-alike wake naming a real notice's id never gets its words folded as
+   *  OpenRig's. This is attribution inside the team's own room, not authentication: a row's sender is what its creator set (the
+   *  organize-work kit creates its notices as daemon@kernel), so any local caller could make one. Each gets notice: "instructions" | "notice",
+   *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
+   *  tags and summary never change), a few at a time, within a budget. */
+  const noticeRows = new Map();
+  let noticeReadSeq = 0;
+  /** Core's nudge Summary for a row's summary, exactly as queue-nudge-text.ts boundSummary writes it: control, format and separator
+   *  characters become spaces, whitespace is flattened, and a summary over 120 code points is cut to 119 with "…". The pane's Summary
+   *  must equal it, so a shortened prefix of a summary Core would send whole never matches. @param {string} shown @param {unknown} summary */
+  const NUDGE_SUMMARY_MAX = 120;
+  const boundSummary = (/** @type {unknown} */ summary) => {
+    const flat = String(summary ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+    const chars = Array.from(flat);
+    return chars.length <= NUDGE_SUMMARY_MAX ? flat : `${chars.slice(0, NUDGE_SUMMARY_MAX - 1).join("").trimEnd()}\u2026`;
+  };
+  const sameSummary = (shown, summary) => { const t = String(shown ?? "").trim(); return !!t && t === boundSummary(summary); };
+  const markKnown = (messages) => messages.map((m) => {
+    const { envelopeFrom, ...rest } = m ?? {};
+    const row = typeof m?.qitemId === "string" ? noticeRows.get(m.qitemId) : null;
+    return row?.kind && m.from === "other" && m.sender === "OpenRig" && m.handoff && envelopeFrom === "daemon@kernel" && sameSummary(m.text, row.summary) ? { ...rest, notice: row.kind } : rest;
+  });
+  /** Reads the rows of the notices among these messages that aren't known yet, into noticeRows. */
+  const fillNotices = async (messages) => {
+    // A notice's row stays known; an unmarked one is read again after a minute (Core lets a row's tags be added later), and a read that
+    // started before the kept one never replaces it.
+    const fresh = (/** @type {string} */ id) => { const k = noticeRows.get(id); return !!k && (!!k.kind || now() - k.at < NOTICE_UNMARKED_MS); };
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !fresh(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+    await Promise.all(ids.map(async (id) => {
+      const at = now(), seq = ++noticeReadSeq, r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      // Ordered by when each read started, by a sequence (two reads in one millisecond still have an order): a read that started before
+      // the kept one never replaces it.
+      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.seq < seq) { noticeRows.delete(id); noticeRows.set(id, { ...v, at, seq }); } };
+      if (r.status === 200 && r.body) keep({ kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
+      else if (r.status === 404) keep({ kind: null, summary: "" });
+    }));
+    while (noticeRows.size > NOTICE_CACHE) noticeRows.delete(noticeRows.keys().next().value);
+  };
+  const markNotices = async (messages) => { await fillNotices(messages); return markKnown(messages); };
+  /** The card's latest read marks its notices as the conversation does: their rows are read within what's left of the batch's budget, and
+   *  any read that outlives it finishes for the next one. */
+  const markWithin = async (/** @type {any[]} */ messages, /** @type {number} */ deadline) => {
+    const fill = fillNotices(messages).catch(() => {});
+    try { await within(fill, left(deadline)); } catch { /* over budget: marked as far as known; the read finishes in the background */ }
+    return markKnown(messages);
+  };
+  // A card served while a notice's row was still being read (markWithin's budget ran out): its messages, kept by agent and cursor, so the
+  // next poll at the same cursor gets them again, marked, once the row is known. Without this, an unchanged cursor answered "no change"
+  // and the notice stayed unmarked on the card until the conversation moved. The marked copy goes with its own cursor (markedCursor), so
+  // each view, tab or poll that still holds the old cursor gets it, and only a view that received it stops asking: nothing is consumed by
+  // a response that never arrived. Kept by binding incarnation (lateKey + incOf), so a binding that reappears at the same seat, generation
+  // and length never gets a retired binding's messages.
+  const lateMarks = new Map();   // `${lateKey}\0${incarnation}\0${cursor}` -> { list }
+  const markedCursor = (/** @type {string} */ cursor) => `${cursor}.m`;
+  const rowPending = (/** @type {any} */ m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId);
+  const servedMarked = async (/** @type {string} */ scope, /** @type {any} */ cursor, /** @type {any[]} */ list, /** @type {number} */ deadline) => {
+    const marked = await markWithin(list, deadline);
+    if (cursor && list.some(rowPending)) {
+      lateMarks.set(`${scope}\0${cursor}`, { list });
+      while (lateMarks.size > NOTICE_CACHE) lateMarks.delete(lateMarks.keys().next().value);
+    }
+    return marked;
+  };
+  /** The marked copy for an unchanged cursor, once its rows are known, or null. It's never consumed: the view's own cursor says it has it. */
+  const lateMarked = (/** @type {string} */ scope, /** @type {any} */ cursor) => {
+    const e = lateMarks.get(`${scope}\0${cursor}`);
+    if (!e) return null;
+    // A row whose lookup failed (not just slow) is looked up again from here, behind the answer: unchanged-cursor polls still converge.
+    if (e.list.some(rowPending)) { fillNotices(e.list).catch(() => {}); return null; }
+    return markKnown(e.list);
+  };
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2622,7 +2889,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2637,8 +2904,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // This viewer's send address, as box-chat answered it on their own reads; the wall's shared reads label "You" from it.
   const sendsAs = new Map();
-  // The one viewer here (no sign-in): "local".
-  const viewerKey = async (_req) => "local";
+  // The one viewer here (no sign-in): "local". Behind a door, each admitted person (none: no one's sends read "You").
+  const viewerKey = async (req) => {
+    if (!theDoor) return "local";
+    const id = (await actorOf(req).catch(() => null))?.id;
+    return id ? `person:${id}` : null;
+  };
   const labelsFor = async (key) => {
     let hs = null; try { hs = await humans(); } catch {}
     // A person's name by the address their sends are made as: Core's own address for them, or <entityId>@external.
@@ -2688,6 +2959,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       for (const k of [...incarnation.keys()]) if (!bindings.has(k)) incarnation.delete(k);
       for (const k of bindings) if (!incarnation.has(k)) incarnation.set(k, authGen);
       authBindings = bindings;
+      // A late-marked copy belongs to its binding's incarnation: one the roster no longer lists is dropped.
+      for (const k of [...lateMarks.keys()]) if (!bindings.has(k.split("\0")[0])) lateMarks.delete(k);
     }
     for (const [key, entry] of lateReads) {
       if (!bindings.has(key)) {
@@ -2734,14 +3007,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // ~1.6 s, tiles that had their messages flashed 'slow' on every other batch).
     const slow = () => ({ ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", transient: true, why: "This agent's chat is slow to read right now." } });
     const cursor = await recordCursor(a.id, deadline);
-    if (cursor && had && cursor === had) return { ...base, chat: { cursor, changed: false, messages: null, unavailable: null } };
     const key = lateKey(a.id, raw), kept = lateReads.get(key);
+    // Unchanged: the plain cursor may still owe the late-marked copy (sent with markedCursor); the marked cursor owes nothing more.
+    if (cursor && had && (had === cursor || had === markedCursor(cursor))) {
+      const again = had === cursor ? lateMarked(`${key}\0${incOf(key)}`, cursor) : null;
+      return { ...base, chat: again ? { cursor: markedCursor(cursor), changed: true, messages: again, unavailable: null } : { cursor: had, changed: false, messages: null, unavailable: null } };
+    }
     // A finished read this caller hasn't had: answer from it now, with the cursor it was read at, so a newer record is read next. It's shared
     // by every lagging view until it's 60 s old or a newer read completes, even while that newer read is pending:
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
-    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+    // A view holding that read's marked cursor (markedCursor) already has it, too.
+    if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && markedCursor(done.cursor) !== had && now() - done.at < LATE_KEEP_MS)
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await servedMarked(`${key}\0${done.inc}`, done.cursor, chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2754,7 +3032,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: chatMessages(c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await servedMarked(`${key}\0${entry.inc}`, entry.cursor, chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {
@@ -2965,6 +3243,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
+    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: past the exposure and Funnel checks above,
+    // and before the human door, as without a door. The key shows it came through OpenRig, so it never meets a door's sign-in (or its
+    // redirect, which would carry the key away).
+    { const p0 = new URL(req.url ?? "/", "http://x").pathname;
+      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
+    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz and the key-carried
+    // agent request above are answered before it.
+    if (theDoor) {
+      const principal = await admitHttp(theDoor, req, res, doorMs);
+      if (!principal) return;
+      req.openrigPrincipal = principal;
+    }
+    return serveAdmitted(req, res);
+  };
+  /** Everything an admitted request reaches (behind a door, req.openrigPrincipal is who it admitted). */
+  const serveAdmitted = async function serveAdmitted(req, res) {
     const url = new URL(req.url, "http://x"), p = url.pathname;
     if (p.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade) return agentWrite(req, res, url);
     if (p === REACH_PATH && !req.headers?.upgrade) {
@@ -2975,6 +3269,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (bad) return json(res, 403, { ok: false, why: bad });
       return serveReach(req, res, () => reach.ids());
     }
+    // No shell Terminal here (noShell): the Terminal app's pages answer that, plainly, and never reach the SDK.
+    if (cfg.noShell === true && p.startsWith("/terminal/")) return isPageLoad(req) ? page(res, 404, NO_SHELL) : json(res, 404, { ok: false, why: NO_SHELL });
     if (cfg.sdkRuntime && SDK_PATH.test(p)) {
       // An app page only if this Studio's catalog frames it: a classic surface the runtime still ships (Requests,
       // Home) is never reachable through this host, even when enabled there. The pages' own assets and /api calls pass as before.
@@ -2992,7 +3288,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     const viewer = viewerOf(req, cfg);
     // Live (live.mjs): a person's view through the door, never the agent port or the local socket (both answered above).
-    if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
+    // Behind a door, the stream lasts only as long as the sign-in that opened it (holdResponse), as a live socket does.
+    if (p === "/api/live/stream" && req.method === "GET") {
+      if (req.openrigPrincipal && !holdResponse(res, req.openrigPrincipal)) return doorRefusal(req, res, 403);
+      return serveLive(req, res, live);
+    }
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
     if (p === "/api/live/open" && req.method === "GET") {
@@ -3131,7 +3431,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // The config named them: who acts now, worked out as the writes will (actorOf, then the configured customer, then nobody), never assumed.
         const after = named ? await humans() : null;
         const actorNow = named ? (await actorOf(req).catch(() => null))?.id ?? null : null;
-        const customerNow = named ? configuredCustomer(cfg.customer, after, removedHere) : null;
+        // Behind a door the configured customer never acts (actorSession), so it's never said to act now.
+        const customerNow = named && !theDoor ? configuredCustomer(cfg.customer, after, removedHere) : null;
         const nobodyListed = Array.isArray(after) && after.length === 0;
         const acts = !named ? [] : actorNow ? [REMOVE_WORDS.actsAs(name, after?.find((x) => x.id === actorNow)?.name ?? actorNow)]
           : customerNow ? [REMOVE_WORDS.actsAs(name, customerNow)] : nobodyListed ? [REMOVE_WORDS.wasConfiguredLast] : [REMOVE_WORDS.wasConfigured(name)];
@@ -3161,9 +3462,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
         // A configured customer who is a person Core no longer lists (removed here) records nothing: Core would refuse them.
         const configured = configuredCustomer(cfg.customer, people, removedHere);
-        const actorSession = !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
+        // Behind a door, who acts is the admitted person or no one: never the configured seat or Core's unattributed person instead.
+        const actorSession = theDoor ? null : !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
+        const admittedEmail = theDoor ? principalEmail(req.openrigPrincipal) : null;
         const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
-        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: true, name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
+        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: !theDoor, ...(admittedEmail ? { admittedEmail } : {}), name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
           // People the config hides from the people read (routing-only entities): a place that lists people to choose drops them too.
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
         // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
@@ -3487,12 +3790,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // Now a failed read is "not signed in yet" for a login (only an environment token still counts, and a token has no attempt time),
         // so every request for one sign-in keys the same way.
         // signinCurrent's null (no Sign in app) falls back to the login files (signedInRuntimes). Never "signed in" from nothing.
-        const current = await signinCurrent(cfg, { fetchImpl });
+        const current = await signinCurrent(cfg, { fetchImpl, ...(cfg.door ? { creds: forwardHeaders(req, DOOR_CREDENTIALS) } : {}) });
         if (!(await signedInRuntimes(viewer, current)).yes.has(runtime)) return json(res, 200, { ok: true, relaunched: [], why: "not signed in yet" });
         const actor = (await actorOf(req).catch(() => null))?.id ?? null;
-        // The wake is a send, so it's attributed as Send's is: this computer's owner on its own page.
-        viewer.email = null;
-        viewer.localPrimary = true;
+        // The wake is a send, so it's attributed as Send's is (asSender).
+        await asSender(req, viewer);
         const attempt = signinAttempt(current, runtime);
         return json(res, 200, await relaunchWaiting(runtime, actor ? `${actor}@external` : null, viewer, attempt, current));
       }
@@ -3773,9 +4075,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         }
         if (what === "conversation") {
           // The read is made as the same caller the send is (box-chat answers with the address this viewer's sends are marked with), so
-          // the owner's own Studio sends read "You".
-          viewer.email = null;
-          viewer.localPrimary = true;
+          // the viewer's own Studio sends read "You" (asSender).
+          await asSender(req, viewer);
           let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) });
           const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) }); }
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
@@ -3786,7 +4087,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -3799,9 +4100,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, named(a))));
         }
         if (what === "send" && req.method === "POST") {
-          // Attribution: this computer's owner on its own page (the configured customer caller); the browser's person pick is a view.
-          viewer.email = null;
-          viewer.localPrimary = true;
+          // Attribution (asSender): this computer's owner on its own page (the configured customer caller), or behind a door the admitted
+          // person; the browser's person pick is a view.
+          await asSender(req, viewer);
+          if (theDoor && !viewer.human?.address) return json(res, 409, { ok: false, why: viewer.human?.reason ?? NO_SENDER });
           let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
           const text = String(b.text ?? "").trim(); if (!text) return json(res, 400, { ok: false, why: "Write a message first." });
           // "Ask about this": one reference line the agent can act on, then the person's words; no new thread.
@@ -3901,7 +4203,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // An agent opens apps over plain requests only: no terminal, no Herdr socket, no shell.
     if (isAgentRequest(req)) { try { socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } return; }
     if (!(await door(req))) { try { socket.end(`HTTP/1.1 403 Forbidden\r\n${req.openrigRefusal ? `x-openrig-refused: ${req.openrigRefusal}\r\n` : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } return; }
+    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession).
+    if (theDoor) {
+      const principal = await admitUpgrade(theDoor, req, socket, head, doorMs);
+      if (!principal) return;
+      if (!holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden");
+      req.openrigPrincipal = principal;
+    }
+    return upgradeAdmitted(req, socket, head);
+  };
+  const upgradeAdmitted = (req, socket, head) => {
     const p = new URL(req.url, "http://x").pathname;
+    if (cfg.noShell === true && p === "/terminal/ws") return refuseSocket(socket, "404 Not Found", { door: false });   // not the door's refusal: there's no shell here
     return p === "/team/ws" ? team(req, socket, head) : p === "/terminal/ws" ? shell(req, socket, head) : terminal(req, socket, head);
   };
   // Needs you reaches the person (needs-notify.mjs): with Core's network binding, the questions waiting on this machine's person are mailed
@@ -3914,7 +4227,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (cfg.needsNotify === false && mirrorOn(cfg)) console.error("studio-ui: needsMirror is on but needsNotify is false, so the box's questions aren't copied to the network's Needs you");
     if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), post: (p, b) => daemonPost(p, b), net, prompts: () => promptsOf((p) => daemon(p)), mirror: mirrorOn(cfg) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); notesReminder.stop(); };
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); notesReminder.stop(); };
   return handler;
 }
 
@@ -3960,6 +4273,11 @@ export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/
 export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
+// Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
+// browser's cookie and Authorization, and x-openrig-signin (the signed pass a sign-in proxy in front of the machine adds, in the SDK's
+// public sign-in contract), nothing else. Without a door, never: the loopback SDK takes no one's credentials.
+export const DOOR_CREDENTIALS = Object.freeze(["cookie", "authorization", "x-openrig-signin"]);
+export const SDK_DOOR_FORWARD = Object.freeze([...SDK_FORWARD, ...DOOR_CREDENTIALS]);
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */
 export function forwardHeaders(req, allow) {
   const out = {}, distinct = req.headersDistinct || {};
@@ -4004,7 +4322,7 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   if (ACCOUNTS_CALL.test(url.pathname) && appListed(cfg, "accounts") === false) return json(res, 404, { ok: false, why: "Sign-ins is turned off on this machine.", kind: ACCOUNTS_OFF });
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
-  const headers = forwardHeaders(req, SDK_FORWARD);
+  const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   let r; try {
@@ -4046,13 +4364,15 @@ function sdkSocket(cfg, wsPath, connect, whoIs) {
     const key = String(req.headers["sec-websocket-key"] ?? ""); if (!/^[A-Za-z0-9+/=]{16,40}$/.test(key)) return refuse(socket, 400, "Bad Request");
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     const proto = typeof req.headers["sec-websocket-protocol"] === "string" && /^[A-Za-z0-9 ,._-]{1,200}$/.test(req.headers["sec-websocket-protocol"]) ? req.headers["sec-websocket-protocol"] : "";
+    // Behind a door, the SDK asks the same door about this socket: its credentials go on (DOOR_CREDENTIALS, one value each, as for requests).
+    const creds = cfg.door ? Object.entries(forwardHeaders(req, DOOR_CREDENTIALS)).map(([k, v]) => `${k}: ${v}\r\n`).join("") : "";
     if (socket.destroyed) return;
     const d = new URL(cfg.sdkRuntime);
     const up = connect(Number(d.port || 80), d.hostname);
     up.on("connect", () => {
       if (socket.destroyed) return up.destroy();
       up.write(`GET ${wsPath} HTTP/1.1\r\nHost: ${d.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`
-        + `${origin ? `Origin: ${origin}\r\n` : ""}${proto ? `Sec-WebSocket-Protocol: ${proto}\r\n` : ""}\r\n`);
+        + `${origin ? `Origin: ${origin}\r\n` : ""}${proto ? `Sec-WebSocket-Protocol: ${proto}\r\n` : ""}${creds}\r\n`);
       if (head?.length) up.write(head);
       up.pipe(socket); socket.pipe(up);
     });
@@ -4121,6 +4441,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       const shellNow = async () => typeof gone === "function" && await Promise.resolve(gone(seatId)).catch(() => true);
       filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || ((await running()) && !(await shellNow())) });
       filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+      socket.once("openrig-revoked", () => filter?.revoke?.());   // the sign-in ended: input still being decided doesn't reach Core
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -4132,6 +4453,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
         const machineId = t.machine.id, seatId = t.seat;
         filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || (await typing(machineId, seatId, { stale: true }).catch(() => "unknown")) === "on" });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+        socket.once("openrig-revoked", () => filter?.revoke?.());
       }
     }
     // The pane's size: a viewer that asked for it (?geometry=1, as a paired terminal does) gets Core's geometry frames, which Core's
@@ -4299,8 +4621,11 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     if (v === "roots") return json(res, 200, { roots: Object.keys(cfg.roots).filter((id) => fs.existsSync(cfg.roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
     if (v === "resolve") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
-      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry: url.searchParams.get("entry") === "1" });
-      return file ? json(res, 200, { file }) : json(res, 404, { ok: false });
+      const entry = url.searchParams.get("entry") === "1";
+      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry });
+      // Asked as an entry (a name the page took for a folder), the answer says what it found, so a file with no extension opens as a file.
+      const kind = file && entry ? referenceKind(cfg.roots, file) : null;
+      return file ? json(res, 200, { file: kind ? { ...file, kind } : file }) : json(res, 404, { ok: false });
     }
     // Search one of this machine's own folders by file name. studio-host bounds it (60 hits, about 2 s of walking, saying when it stopped
     // early) and this bridge bounds the wait. Paths come back relative to the folder; another machine's folders aren't searched here.

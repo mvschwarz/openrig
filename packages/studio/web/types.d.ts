@@ -28,6 +28,8 @@ export interface PlaceCtx {
   readonly person?: string | null;
   readonly lead: string | null;
   readonly workspace: string;
+  /** The workspace as configured: the key for what this browser keeps per workspace. Never shown. */
+  readonly workspaceKey?: string;
   /** What this Studio has set up (network): a place skips a read the Studio can't answer. */
   has?(capability: string): boolean;
   store: PlaceStore;
