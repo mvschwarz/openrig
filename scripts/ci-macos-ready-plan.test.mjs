@@ -186,15 +186,19 @@ test("the macOS daemon suite runs on main in batches, never for a pull request, 
   assert.equal(job["runs-on"], "macos-latest");
   assert.ok(!String(job.name).startsWith("package-tests"), job.name);
   assert.equal(job.if, undefined);
-  // The same confinement and command as the pull request workflow's suite step, with the package fixed to daemon
-  // (comment lines may differ).
-  const suite = (steps) => steps.find((step) => /npm run test -w/.test(String(step.run ?? ""))).run
-    .split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
-  const perPullRequest = suite(workflow("macos-package-tests.yml").jobs["package-tests"].steps)
+  // The same steps as the pull request workflow's macOS job, step for step: checkout, Node, tmux, install, build and the
+  // confined suite, with the package fixed to daemon. Set aside: that job's placeholder and approved-head check (no plan
+  // here), this job's summary step, each step's `if`, and comment lines inside a script.
+  const script = (run) => run.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n")
     .replace("${{ matrix.package == 'daemon' && 'VITEST_MAX_WORKERS=3' || '' }}", "VITEST_MAX_WORKERS=3")
     .replace('"${{ matrix.package }}"', '"daemon"');
-  assert.doesNotMatch(perPullRequest, /\$\{\{/, "every expression in the pull request step was substituted");
-  assert.equal(suite(job.steps), perPullRequest);
+  const comparable = (steps) => steps.map(({ if: _condition, ...step }) => (step.run ? { ...step, run: script(step.run) } : step));
+  const perPullRequest = comparable(workflow("macos-package-tests.yml").jobs["package-tests"].steps
+    .filter((step) => step.if !== "matrix.package == 'none'" && !String(step.if ?? "").includes("needs.plan.outputs.head")));
+  const onMain = comparable(job.steps.filter((step) => step.name !== "Say which main commits this run covers"));
+  assert.ok(perPullRequest.some((step) => /npm run test -w/.test(String(step.run ?? ""))), "the suite step is compared");
+  assert.doesNotMatch(JSON.stringify(perPullRequest), /\$\{\{/, "every expression in the pull request steps was substituted");
+  assert.deepEqual(onMain, perPullRequest);
 });
 
 test("no other job anywhere can report a macOS package check", () => {
