@@ -51,8 +51,7 @@ export const AWORDS = Object.freeze({
 });
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 /** An agent as a person reads it: a kernel seat by its KERNEL-WORDS name ("Operator" for operator-agent@kernel), else its short name. */
-export const seatName = (/** @type {unknown} */ who) => (/@kernel$/.test(String(who ?? ""))
-  ? (([p]) => p.charAt(0).toUpperCase() + p.slice(1))(short(who).split("-")) : short(who));
+export const seatName = (/** @type {unknown} */ who) => kernelNameOf(String(who ?? "")) ?? short(who);
 /** What the last pick moved, said once on the app's next draw (agent-pick.mjs's lines). */
 const AGENT_LINE = new Map();
 /** The agent a pick from Talk to chose: its conversation opens beside the app once the app is drawn with it. */

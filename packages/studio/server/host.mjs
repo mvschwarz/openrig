@@ -3163,11 +3163,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     boardTurns.set(key, tail); tail.then(() => { if (boardTurns.get(key) === tail) boardTurns.delete(key); });
     return run;
   };
-  /** The marks the runtime holds for one board (its scope), or null when it couldn't say. */
-  const readBoard = async (/** @type {string} */ scope) => {
+  /** The marks the runtime holds for one board (its scope), or null when it couldn't say. A page's save reads it with that page's own
+   *  forwarded headers (its door credentials, as sdkProxy forwards them), so an apps runtime behind a door admits the read. */
+  const readBoard = async (/** @type {string} */ scope, /** @type {Record<string, string>} */ headers = {}) => {
     const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
     if (scope) read.searchParams.set("scope", scope);
-    try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
+    try { const g = await fetch(read, { headers, redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
   };
   /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
    *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
@@ -3187,13 +3188,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
     const scope = typeof b.scope === "string" ? b.scope : "";
+    // Both of the merge's requests carry the page's own forwarded headers (its door credentials too, behind a door), as any page request
+    // does through sdkProxy: an apps runtime behind a cookie door admits them as that person.
+    const fwd = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
     return inBoardTurn(scope, async () => {
-      const held = await readBoard(scope);
+      const held = await readBoard(scope, fwd);
       if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
       const { base: _base, ...rest } = b;
       // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
       let r; try {
-        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
+        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { ...fwd, "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
           body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
       // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
@@ -3246,10 +3250,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const ids = new Set();
         for (const [i, r] of b.records.entries()) {
           if (!r || typeof r !== "object" || Array.isArray(r)) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} is not an object — each mark is one JSON object` });
-          if (typeof r.id === "string") {
-            if (ids.has(r.id)) return json(res, 400, { ok: false, error: `annotations write names mark "${r.id}" twice — each mark has its own id` });
-            ids.add(r.id);
-          }
+          // A mark with no id could never be changed or removed by this seat later (its list is matched by id): refused at the boundary.
+          if (typeof r.id !== "string" || !r.id) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} has no id — give each mark its own id, so it can be changed or removed later` });
+          if (ids.has(r.id)) return json(res, 400, { ok: false, error: `annotations write names mark "${r.id}" twice — each mark has its own id` });
+          ids.add(r.id);
         }
         // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
         turn = typeof b.scope === "string" ? b.scope : "";
@@ -3267,7 +3271,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             added.push({ ...rest, source: "agent", by: seat });
           }
           return { body: JSON.stringify({ ...b, records: [
-            ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) || k === null ? [x] : replaced.has(k) ? [replaced.get(k)] : []; }),
+            // This seat's own marks are its list now: one it held with no id (written before ids were required) goes with the rest.
+            ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) ? [x] : k !== null && replaced.has(k) ? [replaced.get(k)] : []; }),
             ...added,
           ], by: seat }) };
         };
@@ -3293,9 +3298,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
       // A board read: every mark on it, a person's and another agent's too (inside the room nothing is hidden, and an agent answering a
-      // person's comment has to read it). With no scope it's the app's own board, its surface id as the layer keys a board with no
-      // context, never the runtime's empty answer for no scope.
-      if (verb === "annotations" && !target.searchParams.get("scope")) target.searchParams.set("scope", surface);
+      // person's comment has to read it). With no scope it's the app's own board, keyed by its catalog id as the page's layer keys a board
+      // with no context (annotations-host.mjs scopeKey), never the runtime's empty answer for no scope.
+      if (verb === "annotations" && !target.searchParams.get("scope")) target.searchParams.set("scope", app);
     }
     /** The request to the runtime and its whole answer, or the 502 to give. */
     const forward = async (/** @type {string | undefined} */ sent) => {

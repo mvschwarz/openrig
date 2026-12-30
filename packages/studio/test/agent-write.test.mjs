@@ -11,11 +11,13 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0, budgetMs, focus = null, ack = null, door = null } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0, budgetMs, focus = null, ack = null, door = null, needCookie = null } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
-      seen.push({ method: req.method, url: req.url, origin: req.headers.origin, body: body ? JSON.parse(body) : null });
+      seen.push({ method: req.method, url: req.url, origin: req.headers.origin, ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}), body: body ? JSON.parse(body) : null });
+      // needCookie: the apps runtime behind its own door, which refuses a request without the person's cookie (a redirect to sign in).
+      if (needCookie && req.headers.cookie !== needCookie) { res.writeHead(302, { location: "https://signin.example.test/start" }); res.end(); return; }
       // cut: the runtime sends its 200 headers, then the connection drops before the body is done.
       if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
       // huge: an answer longer than Studio carries back (1 MB), sent in pieces with no length given.
@@ -113,9 +115,13 @@ test("annotations: an agent reads a whole board by its scope, or its app's own b
   const r = await h.send(`/api/studio/agent-write/quickstart/annotations?scope=${encodeURIComponent(scope)}`, { method: "GET" });
   assert.deepEqual([r.status, r.body], [200, { ok: true, scope, records: marks }]);
   assert.deepEqual([h.seen.at(-1).method, h.seen.at(-1).url], ["GET", `/api/annotations?scope=${encodeURIComponent(scope)}`]);
-  // No scope: the app's own board (its surface id, as the layer keys a board with no context), never the runtime's empty "no scope" list.
+  // No scope: the app's own board (its catalog id, as the page's layer keys a board with no context), never the runtime's empty list.
   await h.send("/api/studio/agent-write/quickstart/annotations", { method: "GET" });
   assert.equal(h.seen.at(-1).url, "/api/annotations?scope=quickstart");
+  // The project preview's surface isn't its id: its own board is still the one the page keys it by, the app's catalog id.
+  const pv = await host(t, { apps: [{ id: "local-preview", surface: "site", frame: "/surfaces/site.html" }] });
+  await pv.send("/api/studio/agent-write/local-preview/annotations", { method: "GET" });
+  assert.equal(pv.seen.at(-1).url, "/api/annotations?scope=local-preview");
   // A board is carried whole up to 4 MB, as a write's answer is (other reads stop at 1 MB).
   const big = await host(t, { board: [{ id: "long", note: "x".repeat(1.5 * 1024 * 1024) }] });
   const b = await big.send("/api/studio/agent-write/quickstart/annotations?scope=quickstart", { method: "GET" });
@@ -163,6 +169,16 @@ test("annotations: a record that isn't an object, or an id named twice, is refus
   assert.deepEqual(await write([[]]), { status: 400, body: { ok: false, error: "annotations write record 1 is not an object — each mark is one JSON object" } });
   assert.deepEqual(await write([{ id: "d", source: "agent" }, { id: "d", source: "agent" }]), { status: 400, body: { ok: false, error: 'annotations write names mark "d" twice — each mark has its own id' } });
   assert.equal(h.seen.filter((x) => x.method === "POST").length, 0, "nothing written");
+});
+
+// A mark with no id could never be changed or removed by its seat later (the seat's list is matched by id), so it's refused at the
+// boundary; any id-less mark of this seat's already on the board goes when the seat replaces its list.
+test("annotations: an agent's mark without an id is refused; one already held as this seat's goes when it replaces its list", async (t) => {
+  const h = await host(t, { liveBoard: true, board: [{ note: "old, no id", source: "agent", by: SEAT }, { id: "p1", source: "person", note: "theirs" }] });
+  const write = (records) => h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records } });
+  assert.deepEqual(await write([{ note: "x" }]), { status: 400, body: { ok: false, error: "annotations write record 1 has no id — give each mark its own id, so it can be changed or removed later" } });
+  assert.equal((await write([])).status, 200);
+  assert.deepEqual(h.board().map((r) => r.id ?? r.note), ["p1"], "the seat's id-less mark is gone; the person's stays");
 });
 
 // A mark the board already holds keeps who made it, or that nobody was named, whatever the caller sends: a later save never moves a
@@ -357,6 +373,22 @@ test("annotations: a page's save the runtime accepted, answered with a board ove
   assert.deepEqual(h.board().map((x) => x.id), ["p1"], "and it was written");
 });
 // A page's save carries both what the page last read and its list, so a board up to 4 MB still saves from a page.
+// Behind a door, the apps runtime admits only a request that carries the person's own credentials: a page's merged save reads and
+// writes the board with that page's forwarded headers, as any page request through Studio does.
+test("annotations: behind a door, a page's merged save carries its own credentials to the board's read and its write", async (t) => {
+  const fs = (await import("node:fs")).default, os = (await import("node:os")).default, path = (await import("node:path")).default;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "door-cookie-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const door = path.join(dir, "door.mjs");
+  fs.writeFileSync(door, `export default () => ({ admission: { http(req, res, ok) { ok({ id: "rosa", address: "rosa@external" }); }, upgrade(req, socket, head, ok) { ok({ id: "rosa", address: "rosa@external" }); } } });\n`);
+  const h = await host(t, { liveBoard: true, door, needCookie: "door=ok" });
+  const origin = `http://127.0.0.1:${h.cfg.port}`;
+  const r = await fetch(`${origin}/api/annotations`, { method: "POST", headers: { "content-type": "application/json", origin, cookie: "door=ok" },
+    body: JSON.stringify({ scope: "quickstart", base: [], records: [{ id: "m1", source: "person", note: "mine" }] }) });
+  assert.equal(r.status, 200, (await r.text()).slice(0, 200));
+  assert.deepEqual(h.board().map((x) => x.id), ["m1"]);
+  assert.ok(h.seen.filter((x) => x.url.startsWith("/api/annotations")).every((x) => x.cookie === "door=ok"), "both requests carried the page's cookie");
+});
+
 test("annotations: a page's save of a board over 2 MB (base and list together over 4 MB) is taken", async (t) => {
   const h = await host(t, { liveBoard: true });
   const origin = `http://127.0.0.1:${h.cfg.port}`, big = [{ id: "m1", source: "person", note: "n".repeat(2_200_000) }];
