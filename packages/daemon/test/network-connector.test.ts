@@ -4990,6 +4990,30 @@ describe("network connector", () => {
       expect(hub.creates).toBe(creates);
     });
 
+    it("a request whose binding ends while the hub is answering 'can't reach' never says it waits or is tried again, and says what its ended binding's requests say (CodeRabbit)", async () => {
+      const b = bind();
+      const contact = `outside:lnk${"d6".repeat(13)}`;
+      hub.seats.set(contact, "con_outside-contact");
+      const paused = "This network is catching up. Nothing new was sent.";
+      const sendId = networkHubRequestId(b, "req-out-ended");
+      hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
+      // The binding is disconnected while its create is on its way, and the connector notes its open requests, as a disconnect does.
+      hub.duringCreate = async (id) => { if (id === sendId) { bindings.disconnect(b.id); noteEndedBindingRequests(deps, bindings.get(b.id)!); } };
+      const sent = await send(b.id, "req-out-ended", "Draft the launch post", contact);
+      hub.duringCreate = null;
+      hub.refuseCreate = null;
+      const after = await reads("req-out-ended", sent.continuationQitemId!);
+      // Red before: the late answer recorded a wait that is tried again, for a binding the connector no longer works.
+      expect(after.notes.some((note) => note.includes("tried again"))).toBe(false);
+      expect([after.show, after.list]).toEqual([undefined, undefined]);
+      const row = db.prepare("SELECT settled_at, remote_wait, last_error FROM network_requests WHERE local_qitem_id = 'req-out-ended'").get() as { settled_at: string | null; remote_wait: string | null; last_error: string | null };
+      expect(row).toMatchObject({ settled_at: null, remote_wait: null });
+      expect(row.last_error).toContain("has ended, so its answer can't be read here");
+      // Said once on its item, the ended binding's words.
+      expect(after.notes.filter((note) => note === row.last_error)).toHaveLength(1);
+      expect(after.state).not.toMatch(/done|failed/);
+    });
+
     // A request to the seat's own person, askPerson (a Studio's Approve asks this way): no peer and no team lookup; its
     // questions and tags go with the create and with every retry of it, and the hub's answer closes it here like any request.
     it("askPerson carries its questions and tags to the hub, with no destination, on its create and on the connector's retry", async () => {

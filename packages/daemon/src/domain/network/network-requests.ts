@@ -1155,6 +1155,15 @@ function noteOutsideWait(deps: NetworkRequestDeps, receipt: RequestRow, error: H
     if (open) settle(deps, receipt, local ? "local_closed" : "unknown", now, local ? null : "The local item is gone, so the answer has nowhere to land.");
     return;
   }
+  // The binding ended while the hub was answering (a disconnect or revoke during the create's await): the connector no longer
+  // tries anything through it, so no wait that promises a retry is recorded. It's what the ended binding's requests already
+  // say: open, its answer unreadable here, and what picks it up (noteEndedRequest). Read now, after the await.
+  const binding = deps.bindings.get(receipt.binding_id);
+  if (!binding || binding.state !== "active") {
+    if (binding) noteEndedRequest(deps, receipt, binding);
+    else noteError(deps, receipt, "The binding wasn't active at the create, so nothing was sent through it.");
+    return;
+  }
   const message = outsideWait(receipt, error);
   // Settled, or on the hub already (another attempt got there first): it doesn't wait.
   const current = deps.db.prepare("SELECT remote_wait FROM network_requests WHERE local_qitem_id = ? AND settled_at IS NULL AND hub_created_at IS NULL")
@@ -1495,18 +1504,31 @@ export function noteEndedBindingRequests(deps: Pick<NetworkRequestDeps, "db" | "
     return;
   }
   for (const receipt of open) {
-    if (Object.hasOwn(receipt, "remote_wait")) deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
-    // A held request from before the address change keeps its held words: they already say how to send it again, and a pass
-    // knows it as held by them.
-    if (isLegacyHeld(receipt)) continue;
-    const words = bindingEnded(receipt, binding);
-    if (receipt.last_error === words) continue;
     try {
-      const local = deps.queueRepo.getById(receipt.local_qitem_id);
-      if (local && !LOCAL_CLOSED.has(local.state)) deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, transitionNote: words });
-      deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(words, receipt.local_qitem_id);
+      noteEndedRequest(deps, receipt, binding);
     } catch (error) {
       log?.(`network ${binding.id}: couldn't note request ${receipt.local_qitem_id}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+}
+/** One open request whose binding ended or waits for its owner's Reconnect: no wait is kept for it (nothing here tries it again),
+ *  and its local item says once that its answer can't be read here, and what picks it up (bindingEnded). */
+function noteEndedRequest(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, receipt: RequestRow, binding: NetworkBinding): void {
+  if (Object.hasOwn(receipt, "remote_wait")) {
+    deps.db.prepare("UPDATE network_requests SET remote_wait = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+    receipt.remote_wait = null;
+  }
+  // A held request from before the address change keeps its held words: they already say how to send it again, and a pass
+  // knows it as held by them.
+  if (isLegacyHeld(receipt)) return;
+  const words = bindingEnded(receipt, binding);
+  const stored = deps.db.prepare("SELECT last_error FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as { last_error: string | null } | undefined;
+  if ((stored?.last_error ?? receipt.last_error) === words) return;
+  // Said once: a create's answer can change last_error after these words were said, so the item's own history decides.
+  const said = deps.db.prepare("SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note = ? LIMIT 1")
+    .get(receipt.local_qitem_id, OPENRIG_SENDER, words);
+  const local = deps.queueRepo.getById(receipt.local_qitem_id);
+  if (!said && local && !LOCAL_CLOSED.has(local.state)) deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, transitionNote: words });
+  deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(words, receipt.local_qitem_id);
+  receipt.last_error = words;
 }
