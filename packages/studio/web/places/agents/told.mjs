@@ -27,13 +27,19 @@ export const TWORDS = Object.freeze({
   truncated: "Shortened here; the agent gets it whole.",
   /** What Check it is for, beside the button until it has run. */
   checkWhy: (/** @type {string} */ name) => `Finds anything ${name} is told to read or use that isn't there.`,
-  /** The check's answer in a sentence, from its gaps: what isn't there, and the routing checks that fail (a sample task that wouldn't reach
-   *  its skill, though the skill is there), each said as what it is. */
-  found: (/** @type {string} */ name, /** @type {Array<{ kind?: string }>} */ gaps) => {
-    const routing = gaps.filter((g) => g.kind === "routing").length, missing = gaps.length - routing;
-    const m = missing === 1 ? `1 thing ${name} is told to read isn't there` : `${missing} things ${name} is told to read aren't there`;
-    const r = routing === 1 ? "1 routing check fails" : `${routing} routing checks fail`;
-    return !routing ? m : !missing ? `${r} for ${name}` : `${m}, and ${r}`;
+  /** The check's answer in a sentence, from its gaps: what isn't there, a reference that names more than one pack (it needs
+   *  qualifying, nothing is missing), and the routing checks that fail (a sample task that wouldn't reach its skill, though the
+   *  skill is there), each said as what it is. */
+  found: (/** @type {string} */ name, /** @type {Array<{ kind?: string, ambiguous?: boolean }>} */ gaps) => {
+    const routing = gaps.filter((g) => g.kind === "routing").length, ambiguous = gaps.filter((g) => g.kind !== "routing" && g.ambiguous).length;
+    const missing = gaps.length - routing - ambiguous;
+    const parts = [
+      missing ? (missing === 1 ? `1 thing ${name} is told to read isn't there` : `${missing} things ${name} is told to read aren't there`) : "",
+      ambiguous ? (ambiguous === 1 ? `1 thing ${name} is told to read names more than one pack` : `${ambiguous} things ${name} is told to read each name more than one pack`) : "",
+      routing ? (routing === 1 ? "1 routing check fails" : `${routing} routing checks fail`) : "",
+    ].filter(Boolean);
+    if (parts.length === 1 && routing) return `${parts[0]} for ${name}`;
+    return parts.length <= 1 ? parts.join("") : `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
   },
   fixable: (/** @type {number} */ n) => (n === 1 ? "1 has a one-line fix" : `${n} have a one-line fix`),
   readNotes: (/** @type {number} */ n) => (n === 1 ? "1 thing to know about this list" : `${n} things to know about this list`),

@@ -161,6 +161,11 @@ test('a check\'s answer in words: a gap with a fix ready first, and the fix as t
   assert.equal(TWORDS.found('dev1-impl', [gap('routing')]), '1 routing check fails for dev1-impl');
   assert.equal(TWORDS.found('dev1-impl', [gap('routing'), gap('routing')]), '2 routing checks fail for dev1-impl');
   assert.equal(TWORDS.found('dev1-impl', [gap('skill'), gap('routing')]), "1 thing dev1-impl is told to read isn't there, and 1 routing check fails");
+  // A reference two packs share a name with needs qualifying: it's said as that, never as something that isn't there.
+  const ambiguous = { severity: 'gap', kind: 'context-ref', ambiguous: true };
+  assert.equal(TWORDS.found('dev1-impl', [ambiguous]), '1 thing dev1-impl is told to read names more than one pack');
+  assert.equal(TWORDS.found('dev1-impl', [gap('path'), ambiguous, gap('routing')]),
+    "1 thing dev1-impl is told to read isn't there, 1 thing dev1-impl is told to read names more than one pack, and 1 routing check fails");
 });
 
 test('opened from a repair receipt (check=1), the tab runs the check at once, so the person sees the gap count as it is now', async () => {
