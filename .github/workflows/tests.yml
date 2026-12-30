@@ -84,9 +84,9 @@ jobs:
     # Runs on push to main too. This is the only job that proves the Linux seat-isolation posture
     # (/proc seat environments, canonical-input limits under `unshare --net`, no ambient
     # credentials), and a merge to main is exactly where a change that passed on macOS can land
-    # without ever having been run under that confinement. package-tests below stays off push, and the
-    # macOS daemon and cli suites run in macos-package-tests.yml for an approved head, so a merge does
-    # not pay for the whole matrix twice.
+    # without ever having been run under that confinement. package-tests below stays off a main push, the macOS
+    # cli suite runs in macos-package-tests.yml for an approved head, and the macOS daemon suite runs on
+    # main in batches in macos-daemon-main.yml, so a merge does not pay for the whole matrix twice.
     # Cover /proc seat environments and Linux canonical-input limits that macOS cannot exercise.
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -122,9 +122,9 @@ jobs:
   package-tests:
     if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-') }}
     # tui, ui and studio run on Ubuntu under the linux-seat-environment confinement for a pull request, a manual run and a
-    # release-branch push (not an ordinary main push). The daemon and cli
-    # suites run on macOS, the platform OpenRig runs on, in macos-package-tests.yml, for a head a maintainer
-    # approved; they keep the same `package-tests (<package>)` check names.
+    # release-branch push (not an ordinary main push). On macOS, the platform OpenRig runs on, the cli suite runs in
+    # macos-package-tests.yml for a head a maintainer approved, as `package-tests (cli)`, and the daemon suite runs on
+    # main after merges, in batches, in macos-daemon-main.yml.
     # The explicit name keeps each check as `package-tests (<package>)`.
     name: package-tests (${{ matrix.package }})
     runs-on: ubuntu-latest
@@ -166,8 +166,9 @@ jobs:
 
   daemon-ubuntu-shard:
     if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-') }}
-    # Six parallel shards of the full daemon suite on Ubuntu, beside `package-tests (daemon)` on macOS
-    # (macos-package-tests.yml), which is unchanged. Confinement and Vitest settings match the unsharded job.
+    # Six parallel shards of the full daemon suite on Ubuntu, for a pull request, a manual run and a release-branch push.
+    # On macOS the daemon suite runs on main after merges (macos-daemon-main.yml). Confinement and Vitest settings match
+    # the unsharded job.
     # `daemon-ubuntu` below merges every shard, verifies exact partition completeness, pass integrity and
     # recorded test-interval non-overlap for timing-isolated files via `scripts/ci-shard-completeness.mjs`,
     # and publishes the unified report.
