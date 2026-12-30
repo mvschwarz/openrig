@@ -332,6 +332,9 @@ export function nextSignin(d) {
 export function startFromLink(d, want, now = Date.now()) {
   if (want !== "claude" && want !== "codex") return "";
   if (!d || d.signin?.ok === false) return "";
+  // A Claude sign-in waiting to be put in place (waitsToPlace) keeps its Finish or Try again: a stale ?start=claude link (an old page, a kept
+  // link, a typed address) never starts a new login over it (CodeRabbit on #5331).
+  if (want === "claude" && waitsToPlace(d.signin)) return "";
   if (nextSignin(d) !== want) return "";
   const a = latest(d.signin?.attempts, want);
   if (a && (openNow(a, now) || a.status === "verifying")) return "";
@@ -410,7 +413,11 @@ export const latest = (attempts, p) => (attempts || []).filter((a) => a.provider
  *  @returns {{ accountId: string, label: string, unfinished: boolean } | null} */
 export function placingOf(s, p) {
   if (p !== "claude") return null;
-  const a = latest(s?.attempts, p);
+  // The newest attempt that placed an account or still may (open, or checking): a later attempt that ended without one (canceled, failed,
+  // its link expired, a stale check) never hides an earlier placement still waiting, and one that placed its account ends the wait
+  // (CodeRabbit on #5331).
+  const a = (s?.attempts || []).filter((/** @type {any} */ x) => x?.provider === p).sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt))
+    .find((/** @type {any} */ x) => x.status === "verified" || openNow(x) || (x.status === "verifying" && !x.stale)) || null;
   if (!a || a.status !== "verified" || (a.activation !== "failed" && a.activation !== "unfinished") || typeof a.accountId !== "string") return null;
   const x = (Array.isArray(s?.accounts?.[p]) ? s.accounts[p] : []).find((/** @type {any} */ y) => y?.accountId === a.accountId);
   if (!x || x.active) return null;
@@ -760,11 +767,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Signed out, with saved copies still here: said plainly, each with Sign out only (a login ended elsewhere is never put back by Use).
     // After THIS page's own Sign out, the others are ordinary saved accounts (Use and Sign out), and the "ended elsewhere"
     // line isn't said; only a sign-in that ended with no sign-out recorded here gets the plain line and Sign out only.
-    const savedRows = (d, p, can) => {
+    // placing: a placement waiting (placingOf) keeps each saved account's Sign out, without the "ended elsewhere" line (CodeRabbit on #5331).
+    const savedRows = (d, p, can, placing = false) => {
       const list = pool(d, p);
       if (!list.length || d.signin?.accounts?.[`${p}Other`] === true) return nothing;
       const ours = d.signin?.accounts?.[`${p}SignedOutHere`] === true;
-      return html`${ours ? nothing : html`<p class="or-hint acct-say bad" role="status">${W.loginGone(W[p].name)}</p>`}<ul class="acct-list">${repeat(list, (x) => x.accountId, (x) => html`<li>
+      return html`${ours || placing ? nothing : html`<p class="or-hint acct-say bad" role="status">${W.loginGone(W[p].name)}</p>`}<ul class="acct-list">${repeat(list, (x) => x.accountId, (x) => html`<li>
         <span>${x.label || W[p].name}${addedTpl(d, x)}</span>${can ? html`<span class="or-actions">${ours ? btn(W.use, () => act(p, "/api/signin/use", { provider: p, accountId: x.accountId }), { busy: st.busy.has(p), attr: "use" }) : nothing}${signOutBtn(p, x)}</span>${signOutAsk(p, x)}` : nothing}</li>`)}</ul>`;
     };
     const accountRows = (d, p, can) => {
@@ -830,7 +838,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       } else if (cur.signedIn !== true && placingOf(s, "claude")) {
         // Signed in, but not yet the agents' sign-in: that, and the one way on (Use), never "Not signed in yet." or a login ended elsewhere.
         const pl = /** @type {{ accountId: string, label: string, unfinished: boolean }} */ (placingOf(s, "claude"));
-        body = html`<p class="or-hint acct-say bad" role="status" data-placing>${pl.unfinished ? P.placingUnfinished(pl.label) : P.placingFailed(pl.label)}</p>`;
+        body = html`<p class="or-hint acct-say bad" role="status" data-placing>${pl.unfinished ? P.placingUnfinished(pl.label) : P.placingFailed(pl.label)}</p>${savedRows(d, "claude", can, true)}`;
         acts = can ? btn(pl.unfinished ? P.finishPlacing : W.tryAgain, () => act("claude", "/api/signin/use", { provider: "claude", accountId: pl.accountId }), { primary: true, busy, attr: "placing" }) : nothing;
       } else if (cur.signedIn === false) {
         // "Not signed in yet." is the Sign in app's own answer; under "Signed in on this computer" it would contradict the state word. So

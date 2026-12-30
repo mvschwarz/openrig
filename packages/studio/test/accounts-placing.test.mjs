@@ -22,7 +22,13 @@ test("placingOf: only the latest Claude attempt, verified, with a failed or unfi
   assert.equal(placingOf(read([attempt({ status: "failed" })]), "claude"), null, "a sign-in that failed isn't one waiting to be placed");
   assert.equal(placingOf(read([attempt()], [{ accountId: "claude-aaaaaaaaaaaa", label: "m", active: true }]), "claude"), null, "already the agents'");
   assert.equal(placingOf(read([attempt()], []), "claude"), null, "no saved account to put in place");
-  assert.equal(placingOf(read([attempt(), attempt({ attemptId: "a2", createdAt: at("50"), status: "waiting", activation: undefined })]), "claude"), null, "a newer sign-in leads");
+  const open = { attemptId: "a2", createdAt: at("50"), status: "waiting", activation: undefined, link: "https://claude.example.invalid/x", expiresAt: "2099-01-01T00:00:00.000Z" };
+  assert.equal(placingOf(read([attempt(), attempt(open)]), "claude"), null, "a newer open sign-in leads");
+  assert.equal(placingOf(read([attempt(), attempt({ attemptId: "a2", createdAt: at("50"), status: "verifying", activation: undefined })]), "claude"), null, "so does one being checked");
+  // A later attempt that ended without placing an account never hides the earlier placement still waiting (CodeRabbit on #5331).
+  for (const later of [{ status: "canceled" }, { status: "failed" }, { status: "waiting", link: "https://claude.example.invalid/x", expiresAt: at("49") }, { status: "verifying", stale: true }])
+    assert.equal(placingOf(read([attempt(), attempt({ attemptId: "a2", createdAt: at("50"), activation: undefined, accountId: undefined, ...later })]), "claude")?.accountId, "claude-aaaaaaaaaaaa", JSON.stringify(later));
+  assert.equal(placingOf(read([attempt(), attempt({ attemptId: "a2", createdAt: at("50"), activation: "set" })]), "claude"), null, "a later sign-in that placed its account ends the wait");
   assert.equal(placingOf(read([{ ...attempt(), provider: "codex" }]), "codex"), null, "Codex has no such step");
   assert.equal(placingOf(undefined, "claude"), null);
   // The label falls back to the attempt's account, then to nothing (the words then name no one).
@@ -38,7 +44,11 @@ test("the card: the placing state comes before 'Not signed in yet.' and the save
   const branch = page.indexOf('} else if (cur.signedIn !== true && placingOf(s, "claude")) {'), plain = page.indexOf("} else if (cur.signedIn === false) {");
   assert.ok(branch > 0 && branch < plain, "checked before the plain signed-out state, whose body has 'Not signed in yet.' and savedRows");
   const body = page.slice(branch, plain);
-  assert.doesNotMatch(body, /savedRows|P\.none|loginGone/, "nothing that says it ended elsewhere");
+  assert.doesNotMatch(body, /P\.none|loginGone/, "nothing that says it ended elsewhere");
+  // Each saved account keeps its Sign out while the placement waits (CodeRabbit on #5331), in savedRows' placing form: no "ended elsewhere" line.
+  assert.match(body, /savedRows\(d, "claude", can, true\)/);
+  assert.doesNotMatch(body, /savedRows\(d, "claude", can\)/);
+  assert.match(page, /\$\{ours \|\| placing \? nothing : html`<p class="or-hint acct-say bad" role="status">\$\{W\.loginGone\(W\[p\]\.name\)\}<\/p>`\}/);
   assert.match(body, /act\("claude", "\/api\/signin\/use", \{ provider: "claude", accountId: pl\.accountId \}\)/, "the Sign in app's Use, for that account");
   assert.match(body, /pl\.unfinished \? P\.finishPlacing : W\.tryAgain/);
 });
