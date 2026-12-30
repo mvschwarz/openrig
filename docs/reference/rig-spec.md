@@ -1454,6 +1454,7 @@ watchdogs:
 | `continuity_policy` | ContinuityPolicy | no | — | Pod-level continuity/restore policy, validated and stored with the pod (see "Continuity Policy"). |
 | `startup` | StartupBlock | no | — | Pod-level startup files and actions. Applied to all members in this pod via the startup layering model. |
 | `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start), also for a member added to the pod later (`rig add`, `rig grow`, `rig fork`), including the first member of a pod declared with no members. It is read from the seats' launch recipes, so a member added to a rig with no seats yet takes no pod default. A member's own value, including an explicit `false`, wins. A seat pool's agents never cold-start. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `on_demand` | boolean | no | `false` | Pod-level default for member `on_demand`: the pod's seats sleep once their work is done, and new work wakes them. A member's own value, including an explicit `false`, wins. Read from the seats' launch recipes. See [On-demand seats](#on-demand-seats). |
 | `members` | Member[] | yes | — | The pod's members. It must be an array; validation doesn't refuse an empty one. |
 | `edges` | PodLocalEdge[] | no | `[]` | Edges between members within this pod. Must use unqualified member IDs (not `pod.member`). |
 
@@ -1498,6 +1499,7 @@ watchdogs:
 | `role` | string | no | — | The seat's role, letters, digits, `_`, `.` and `-`. Not valid on terminal members. |
 | `restore_policy` | string | no | the AgentSpec's | Restore behavior. One of: `resume_if_possible`, `relaunch_fresh`, `checkpoint_only`. The default comes from the AgentSpec's `defaults.lifecycle` (else `resume_if_possible`) as narrowed by its profile; a member value may only narrow it further, in that order. |
 | `cold_start` | boolean | no | `false` | Opt in to queue-driven cold start for this seat: when queued work targets the seat, its rig is running, and the seat's runner is not live, the daemon launches just this seat through the existing single-seat launch path (resuming its conversation when a resume token exists). Never fires for a seat stopped intentionally (a human `rig seat stop`, `rig down`, a removal), a seat removed from the spec, or a rig with no other live seat. A resource-reclaiming daemon stop (the idle reaper's `daemon:seat-reaper`/`idle_reap`) is revivable. A member's explicit value wins over the pod's `cold_start`. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `on_demand` | boolean | no | `false` | The seat sleeps once its work is done and new work wakes it into the same conversation. A member's explicit value wins over the pod's `on_demand`. See [On-demand seats](#on-demand-seats). |
 | `keep_alive` | boolean | no | the AgentSpec's, else `false` | When `true`, the daemon relaunches the seat if it falls while the daemon is running, including when its agent exits to the shell (`/exit` too), and leaves it down if it was stopped with `rig seat stop` or `rig down`. Overrides the AgentSpec's `lifecycle.keep_alive` in either direction. See [Keep a seat running](#keep-a-seat-running-keep_alive). |
 | `compaction_strategy` | string | no | — | `default-compaction`, `managed-compaction`, `handover` or `apprentice-handover`; `harness_native` and `pod_continuity` are accepted as deprecated aliases, and `custom_prompt` is refused. `managed-compaction` and `apprentice-handover` create their jobs only for `claude-code` seats; see [Codex compaction and sizing](agent-startup-guide.md#codex-compaction-and-sizing). |
 | `mechanic` | string | no | — | A canonical `seat@rig` session address, for `apprentice-handover`. |
@@ -1508,8 +1510,8 @@ watchdogs:
 
 ### Queue-driven cold start
 
-A seat with `cold_start: true` (member, or pod-level default) does not keep a
-runner alive for nothing: when queued work targets the seat and the queue cannot
+A seat with `cold_start: true` (member, or pod-level default) is started when work
+arrives and it isn't running: when queued work targets the seat and the queue cannot
 deliver — the seat has no live runner — the daemon launches just that seat through
 the existing single-seat launch path, resuming its saved conversation when a resume
 token exists and never silently replacing a live conversation with a fresh one.
@@ -1557,7 +1559,37 @@ until liveness is observed or a launch succeeds — the cap never expires by tim
 evaluations coalesce per seat within each queue drain pass, with a one-second TTL;
 the next pass checks liveness again. Once the seat is running, the queue's existing
 unroutable-wake retry delivers the waiting rows; no new scheduler is involved.
-Idle stopping and reaping are a separate feature and not part of this opt-in.
+`cold_start` doesn't stop a seat, and it doesn't keep one down at `rig up`: a seat sleeps only when the
+daemon stops it, either the idle reaper ([seat-scaling.md](seat-scaling.md)) or, for an `on_demand` seat, once its
+work is done ([On-demand seats](#on-demand-seats)).
+
+### On-demand seats
+
+A seat with `on_demand: true` (member, or pod-level default) sleeps once its work is done, and new work wakes it into
+the same conversation. It's put to sleep when all of these hold, for the quiet window
+(`policies.seat_scale.on_demand_quiet_seconds`, default 120, 30–86400):
+
+- no row addressed to it is pending or in progress. A row **blocked** on a dependency doesn't keep it awake: the
+  answer, like any new work, wakes it;
+- it's idle at its prompt, with nothing to answer and no background work;
+- its activity hasn't moved during the window (a new turn starts the window again).
+
+It sleeps through the idle reaper's own checked stop: its conversation is captured first, and the stop is recorded as
+operator `daemon:seat-reaper` with reason `work_done`, a standby stop like the reaper's `idle_reap`. So the same wakes
+resume it: a queue row, a watchdog reminder. `rig ps --nodes` shows `onDemand: true`, and a seat the daemon put to
+sleep reads `asleep`.
+
+What still applies, as for idle reaping:
+- `policies.seat_scale.enabled` and `observe` (observe only records that it would sleep);
+- `protected_rigs` (`coordination` is always protected);
+- `max_reaps_per_24h`;
+- the rig's workspace check;
+- a person's stop stays a stop.
+
+Its rig doesn't need to be in `opt_in_rigs`, which governs idle reaping only.
+The flag comes from the seat's launch recipe, so set it before the seat is created, as with `cold_start`.
+
+Idle stopping and reaping are a separate feature and not part of the `cold_start` opt-in.
 
 ### Claude MCP loading (`runtime: claude-code`)
 

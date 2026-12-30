@@ -76,6 +76,7 @@ lists carry the same six keys):
 | `policies.seat_scale.observe` | `true` | OBSERVE mode: log `decision: "would-reap-observe"` and stop nothing. |
 | `policies.seat_scale.idle_threshold_minutes` | `240` | How long every predicate must hold before a reap (60–525600). |
 | `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on stops that consumed effect (complete or partial) (1–10000). |
+| `policies.seat_scale.on_demand_quiet_seconds` | `120` | How long an `on_demand` seat waits, idle with no pending or in-progress work, before it sleeps (30–86400). It replaces the idle threshold for those seats only; see [rig-spec.md, On-demand seats](rig-spec.md#on-demand-seats). |
 | `policies.seat_scale.protected_rigs` | `["coordination"]` | Rigs that are never reaped. `coordination` is always protected. |
 | `policies.seat_scale.opt_in_rigs` | `[]` | Rigs the reaper may manage. Empty means nothing is touched. |
 
