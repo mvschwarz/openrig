@@ -81,7 +81,7 @@ import { folderPresent } from "./domain/cwd-resolution.js";
 import { ClaudeResumeAdapter } from "./adapters/claude-resume.js";
 import { CodexResumeAdapter } from "./adapters/codex-resume.js";
 import { codexDaemonSupportProbe } from "./domain/codex-daemon-support.js";
-import { claudeConfigRootFor, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
+import { claudeConfigRootFor, daemonClaudeConfigDir, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
 import { readWatchdogUsageLimitState } from "./domain/watchdog-usage-limit.js";
 import { seatRuntimeDir } from "./domain/seat-runtime-dir.js";
 import { codexNetworkDefaultReader, readCodexHookList } from "./domain/codex-network-default.js";
@@ -408,6 +408,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     throw new Error(`CODEX_HOME must be an absolute path for managed seats: ${configuredCodexHome}`);
   }
   const codexHome = configuredCodexHome || nodePath.join(daemonHome, ".codex");
+  const claudeHome = daemonClaudeConfigDir(process.env, daemonHome);
   const homeIsolation = homeIsolationAdvisory({ openrigHome: OPENRIG_HOME, home: daemonHome, codexHome: configuredCodexHome });
   if (homeIsolation) console.warn(homeIsolation);
   // Only the explicit selection overrides a pane rc or the legacy PID-home
@@ -2310,6 +2311,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           ? (transcriptsPath ?? getCompatibleOpenRigPath("transcripts"))
           : getCompatibleOpenRigPath("transcripts"),
         exec: execDep,
+        claudeProjectsRoots: () => [
+          nodePath.join(claudeHome, "projects"),
+          ...declaredRuntimeHomes(db, "claude-code").map((home) => nodePath.join(home, "projects")),
+          nodePath.join(daemonHome, ".claude", "projects"),
+        ],
         chatSearchFn: (rigId: string, keywords: string[]) =>
           chatRepoForAsk.searchChat(rigId, keywords).map((m) => ({
             sender: m.sender,
@@ -2371,7 +2377,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // Provider caches belong to their selected provider homes, not OPENRIG_HOME.
     pluginDiscoveryService: new PluginDiscoveryService({
       openrigPluginsDir: getDefaultOpenRigPath("plugins"),
-      claudeCacheDir: nodePath.join(os.homedir(), ".claude", "plugins", "cache"),
+      claudeCacheDir: nodePath.join(claudeHome, "plugins", "cache"),
       codexCacheDir: nodePath.join(codexHome, "plugins", "cache"),
       specLibraryDir: userSpecLibraryRoot,
       additionalSpecLibraryDirs: [

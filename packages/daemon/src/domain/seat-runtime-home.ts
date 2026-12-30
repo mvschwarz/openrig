@@ -191,6 +191,12 @@ export function withoutRuntimeHomes(env: SeatEnv): SeatEnv {
   return out;
 }
 
+/** The daemon-level Claude config root: `CLAUDE_CONFIG_DIR` when non-empty (resolved if relative), else `~/.claude`. */
+export function daemonClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): string {
+  const configured = readPlatformEnv(env, "CLAUDE_CONFIG_DIR");
+  return configured ? path.resolve(configured) : path.join(homeDir, ".claude");
+}
+
 /** The Claude config root OpenRig reads for a seat: its own home when it declares one, else the daemon's selection, else
  *  `~/.claude`. */
 export function claudeConfigRootFor(db: Database.Database, nodeId: string | null | undefined,

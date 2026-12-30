@@ -16,17 +16,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createDaemon } from "../src/startup.js";
 
 let tmpHome: string;
 let savedHome: string | undefined;
 let savedNoKernel: string | undefined;
+let savedClaudeConfigDir: string | undefined;
 
 beforeEach(() => {
   tmpHome = mkdtempSync(join(tmpdir(), "openrig-home-wiring-"));
   savedHome = process.env.OPENRIG_HOME;
   savedNoKernel = process.env.OPENRIG_NO_KERNEL;
+  savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.OPENRIG_HOME = tmpHome;
   process.env.OPENRIG_NO_KERNEL = "1"; // belt-and-suspenders; vitest already auto-skips
 });
@@ -36,6 +38,8 @@ afterEach(() => {
   else process.env.OPENRIG_HOME = savedHome;
   if (savedNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
   else process.env.OPENRIG_NO_KERNEL = savedNoKernel;
+  if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
   rmSync(tmpHome, { recursive: true, force: true });
 });
 
@@ -175,6 +179,125 @@ describe("plugin discovery honors OPENRIG_HOME (HG-1, HG-3, HG-4)", () => {
       expect(entry!.path.startsWith(join(tmpHome, "plugins"))).toBe(true);
     } finally {
       db.close();
+    }
+  });
+
+  it("wires CLAUDE_CONFIG_DIR into PluginDiscoveryService claudeCacheDir and multi-root AskService HistoryQuery", async () => {
+    const unique = `${Date.now()}-${process.pid}`;
+    const customClaudeDir = join(tmpHome, "custom-claude");
+    const seatClaudeDir = join(tmpHome, "seat-claude");
+    const customPluginId = `custom-claude-plugin-${unique}`;
+    const decoyPluginId = `default-claude-plugin-${unique}`;
+    const customCachePluginDir = join(customClaudeDir, "plugins", "cache", "test-mkt", customPluginId, "1.0.0");
+    const decoyCachePluginDir = join(homedir(), ".claude", "plugins", "cache", "test-mkt", decoyPluginId, "1.0.0");
+
+    const daemonToken = `daemon-tok-${unique}`;
+    const daemonProjectDir = join(customClaudeDir, "projects", "-Users-me-proj");
+    const daemonJsonlPath = join(daemonProjectDir, `${daemonToken}.jsonl`);
+
+    const seatToken = `seat-tok-${unique}`;
+    const seatProjectDir = join(seatClaudeDir, "projects", "-Users-me-seat");
+    const seatJsonlPath = join(seatProjectDir, `${seatToken}.jsonl`);
+
+    const defaultToken = `default-tok-${unique}`;
+    const defaultProjectDir = join(homedir(), ".claude", "projects", `-openrig-wiring-${unique}`);
+    const defaultJsonlPath = join(defaultProjectDir, `${defaultToken}.jsonl`);
+
+    writeClaudePluginManifest(customCachePluginDir, {
+      name: customPluginId,
+      version: "1.0.0",
+      description: "custom CLAUDE_CONFIG_DIR cache plugin",
+    });
+    writeClaudePluginManifest(decoyCachePluginDir, {
+      name: decoyPluginId,
+      version: "1.0.0",
+      description: "default ~/.claude cache plugin",
+    });
+    mkdirSync(daemonProjectDir, { recursive: true });
+    writeFileSync(
+      daemonJsonlPath,
+      JSON.stringify({ type: "assistant", text: "CUSTOM_CLAUDE_MARKER found here" }) + "\n",
+      "utf-8",
+    );
+    mkdirSync(seatProjectDir, { recursive: true });
+    writeFileSync(
+      seatJsonlPath,
+      JSON.stringify({ type: "assistant", text: "SEAT_CLAUDE_MARKER found here" }) + "\n",
+      "utf-8",
+    );
+    mkdirSync(defaultProjectDir, { recursive: true });
+    writeFileSync(
+      defaultJsonlPath,
+      JSON.stringify({ type: "assistant", text: "DEFAULT_CLAUDE_MARKER found here" }) + "\n",
+      "utf-8",
+    );
+
+    process.env.CLAUDE_CONFIG_DIR = customClaudeDir;
+    const { deps, db } = await createDaemon({ dbPath: ":memory:" });
+    try {
+      const plugins = deps.pluginDiscoveryService!.listPlugins({});
+      const customEntry = plugins.find((p) => p.id === `claude-cache:test-mkt/${customPluginId}/1.0.0`);
+      const decoyEntry = plugins.find((p) => p.id === `claude-cache:test-mkt/${decoyPluginId}/1.0.0`);
+      expect(customEntry).toBeDefined();
+      expect(customEntry!.source).toBe("claude-cache");
+      expect(customEntry!.path.startsWith(join(customClaudeDir, "plugins", "cache"))).toBe(true);
+      expect(decoyEntry).toBeUndefined();
+
+      const rig = deps.rigRepo.createRig("claude-ask-rig");
+      deps.rigRepo.addNode(rig.id, "dev.worker", {
+        runtime: "claude-code",
+        env: { CLAUDE_CONFIG_DIR: seatClaudeDir },
+      });
+
+      // 1. Daemon-level CLAUDE_CONFIG_DIR root
+      const daemonAsk = await deps.askService!.ask("claude-ask-rig", "CUSTOM_CLAUDE_MARKER", { session: daemonToken });
+      expect(daemonAsk.session?.found).toBe(true);
+      expect(daemonAsk.session?.path).toBe(daemonJsonlPath);
+      if (daemonAsk.evidence.backend !== "none") {
+        expect(daemonAsk.session?.excerpts.some((e) => e.includes("CUSTOM_CLAUDE_MARKER"))).toBe(true);
+      }
+
+      // 2. Seat-declared CLAUDE_CONFIG_DIR root (resolved dynamically from DB after boot)
+      const seatAsk = await deps.askService!.ask("claude-ask-rig", "SEAT_CLAUDE_MARKER", { session: seatToken });
+      expect(seatAsk.session?.found).toBe(true);
+      expect(seatAsk.session?.path).toBe(seatJsonlPath);
+      if (seatAsk.evidence.backend !== "none") {
+        expect(seatAsk.session?.excerpts.some((e) => e.includes("SEAT_CLAUDE_MARKER"))).toBe(true);
+      }
+
+      // 3. Default ~/.claude/projects fallback root
+      const defaultAsk = await deps.askService!.ask("claude-ask-rig", "DEFAULT_CLAUDE_MARKER", { session: defaultToken });
+      expect(defaultAsk.session?.found).toBe(true);
+      expect(defaultAsk.session?.path).toBe(defaultJsonlPath);
+      if (defaultAsk.evidence.backend !== "none") {
+        expect(defaultAsk.session?.excerpts.some((e) => e.includes("DEFAULT_CLAUDE_MARKER"))).toBe(true);
+      }
+    } finally {
+      db.close();
+      rmSync(join(homedir(), ".claude", "plugins", "cache", "test-mkt", decoyPluginId), { recursive: true, force: true });
+      rmSync(defaultProjectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to ~/.claude/plugins/cache when CLAUDE_CONFIG_DIR is empty", async () => {
+    const fallbackPluginId = `empty-env-fallback-${Date.now()}`;
+    const defaultCachePluginDir = join(homedir(), ".claude", "plugins", "cache", "test-mkt", fallbackPluginId, "1.0.0");
+    writeClaudePluginManifest(defaultCachePluginDir, {
+      name: fallbackPluginId,
+      version: "1.0.0",
+      description: "default fallback cache plugin",
+    });
+
+    process.env.CLAUDE_CONFIG_DIR = "";
+    const { deps, db } = await createDaemon({ dbPath: ":memory:" });
+    try {
+      const plugins = deps.pluginDiscoveryService!.listPlugins({});
+      const entry = plugins.find((p) => p.id === `claude-cache:test-mkt/${fallbackPluginId}/1.0.0`);
+      expect(entry).toBeDefined();
+      expect(entry!.path.startsWith(join(homedir(), ".claude", "plugins", "cache"))).toBe(true);
+    } finally {
+      db.close();
+      rmSync(join(homedir(), ".claude", "plugins", "cache", "test-mkt", fallbackPluginId), { recursive: true, force: true });
     }
   });
 });

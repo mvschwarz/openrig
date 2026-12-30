@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { daemonClaudeConfigDir } from "./seat-runtime-home.js";
 import { sliceWhole } from "./text-cut.js";
 
 export type ExecDep = (cmd: string, args: string[]) => Promise<{ stdout: string; exitCode: number }>;
@@ -50,8 +51,10 @@ interface HistoryQueryOpts {
   transcriptsRoot: string;
   exec: ExecDep;
   chatSearchFn?: (rigId: string, keywords: string[]) => ChatSearchResult[];
-  /** root of per-session provider JSONL (Claude): ~/.claude/projects. Injectable for tests. */
+  /** root of per-session provider JSONL (Claude): <CLAUDE_CONFIG_DIR || ~/.claude>/projects. Injectable for tests. */
   claudeProjectsRoot?: string;
+  /** Dynamic list of Claude projects roots searched in order for `--session <token>` lookups. Takes precedence over `claudeProjectsRoot`. */
+  claudeProjectsRoots?: () => readonly string[];
 }
 
 export interface SessionSearchResult {
@@ -137,43 +140,56 @@ export class HistoryQuery {
   private readonly transcriptsRoot: string;
   private readonly exec: ExecDep;
   private readonly chatSearchFn?: (rigId: string, keywords: string[]) => ChatSearchResult[];
-  private readonly claudeProjectsRoot: string;
+  private readonly claudeProjectsRoot?: string;
+  private readonly claudeProjectsRoots?: () => readonly string[];
 
   constructor(opts: HistoryQueryOpts) {
     this.transcriptsRoot = opts.transcriptsRoot;
     this.exec = opts.exec;
     this.chatSearchFn = opts.chatSearchFn;
-    this.claudeProjectsRoot = opts.claudeProjectsRoot ?? join(homedir(), ".claude", "projects");
+    this.claudeProjectsRoot = opts.claudeProjectsRoot;
+    this.claudeProjectsRoots = opts.claudeProjectsRoots;
+  }
+
+  private resolveClaudeProjectsRoots(): string[] {
+    const raw = this.claudeProjectsRoots
+      ? this.claudeProjectsRoots()
+      : this.claudeProjectsRoot !== undefined
+        ? [this.claudeProjectsRoot]
+        : [join(daemonClaudeConfigDir(), "projects"), join(homedir(), ".claude", "projects")];
+    return [...new Set(raw.filter((root) => root.length > 0))];
   }
 
   /** Locate a session's JSONL by token: `<projectsRoot>/<any-encoded-cwd>/<token>.jsonl`.
    *  Token alone is enough (we scan the encoded-cwd dirs) — the founder's "I have
    *  the token, go find something". Returns null when nothing matches. */
-  private locateSessionFile(token: string): string | null {
-    const root = this.claudeProjectsRoot;
-    if (!existsSync(root)) return null;
-    let dirs: string[];
-    try {
-      dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
-    } catch {
-      return null;
-    }
-    for (const d of dirs) {
-      const candidate = join(root, d, `${token}.jsonl`);
-      if (existsSync(candidate)) return candidate;
+  private locateSessionFile(token: string, roots: readonly string[]): string | null {
+    for (const root of roots) {
+      if (!existsSync(root)) continue;
+      let dirs: string[];
+      try {
+        dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+      } catch {
+        continue;
+      }
+      for (const d of dirs) {
+        const candidate = join(root, d, `${token}.jsonl`);
+        if (existsSync(candidate)) return candidate;
+      }
     }
     return null;
   }
 
   /**
    * L2 — search ONE session's JSONL by its token (read-only). Locates the file
-   * under ~/.claude/projects/<encoded-cwd>/<token>.jsonl and greps it (rg→grep
+   * under <projectsRoot>/<encoded-cwd>/<token>.jsonl and greps it (rg→grep
    * fallback; streaming, so a large 100s-of-MB session file is safe). Honest:
    * a token with no session file returns session_not_found teaching, never a
    * silent empty; a large file surfaces an advisory (pin 5).
    */
   async searchSession(sessionToken: string, question: string): Promise<SessionSearchResult> {
-    const filePath = this.locateSessionFile(sessionToken);
+    const roots = this.resolveClaudeProjectsRoots();
+    const filePath = this.locateSessionFile(sessionToken, roots);
     if (!filePath) {
       return {
         backend: "none",
@@ -183,7 +199,7 @@ export class HistoryQuery {
         insufficient: true,
         degraded: {
           reason: "session_not_found",
-          message: `No session JSONL found for token '${sessionToken}' under ${this.claudeProjectsRoot}. Check the token — or the session may have run under a different host/home.`,
+          message: `No session JSONL found for token '${sessionToken}' under ${roots.join(", ")}. Check the token — or the session may have run under a different host/home.`,
         },
       };
     }
