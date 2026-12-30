@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -34,6 +35,9 @@ function resumeTokenStdinExample(session: string, reason: string): string {
 
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
+  /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
+  declaresCodexToolHooks?: true;
+  codexToolHooks?: Array<{ resource: string; event?: string; matcher?: string; command?: string; written: string; trusted: string; enabled: string; inEffect: string; detail: string }>;
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
   refocus?: { lastRecordedAt: string | null; currentConversation: boolean | "unknown"; noIdentity?: true; detail: string };
   permission_stop?: { state: "unavailable"; command: "unavailable"; origin: "unknown" }
@@ -106,7 +110,8 @@ interface SeatStatusResponse {
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
-  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
@@ -146,6 +151,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -389,6 +397,11 @@ function printHuman(status: SeatStatusResponse): void {
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
+  if (agent?.state === "exited") {
+    console.log(`Agent: exited: the pane holds an idle ${agent.command} with nothing running in it (identity check at `
+      + `${agent.observedAt}). ${status.origin === "claimed" ? adoptedExitedText(status.seat_ref)
+        : exitedRecoveryText({ seat: status.seat_ref, rig: status.rig_name, logicalId: status.logical_id })}`);
+  }
   if (agent?.state === "not_verified") {
     console.log(`Agent: not verified: the pane's foreground is ${agent.command}, not a verified ${status.runtime ?? "agent"} agent `
       + `(identity check at ${agent.observedAt}). It may have exited to its shell, or run behind a wrapper; rig capture `
@@ -430,6 +443,12 @@ function printHuman(status: SeatStatusResponse): void {
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
+  if (status.declaresCodexToolHooks && !status.codexToolHooks) console.log("Codex tool hooks: declared, but where they stand couldn't be read");
+  for (const hook of status.codexToolHooks ?? []) {
+    const what = !hook.event ? "" : ` ${hook.event}${hook.matcher !== undefined ? ` on ${terminalJson(hook.matcher)}` : ""} ${terminalJson(hook.command)} (${hook.event === "PreToolUse" ? "runs before the call and can stop it" : "runs after the call and can't prevent it"})`;
+    console.log(`Codex tool hook ${terminalJson(hook.resource)}${what}: written ${hook.written}, trusted ${hook.trusted}, turned on ${hook.enabled}, in effect ${hook.inEffect}`);
+    console.log(`  ${hook.detail}`);
+  }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
   if (status.permissions?.account) {
@@ -654,6 +673,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
@@ -930,6 +955,12 @@ Examples:
 
       const client = deps.clientFactory(getDaemonUrl(daemon));
       const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+      if (res.status < 400 && (res.data as SeatStatusResponse).declaresCodexToolHooks) {
+        // The daemon asks Codex here, so it gets longer, and a failed read leaves the rest of the status as it is.
+        const hooks = await client.get<{ hooks?: SeatStatusResponse["codexToolHooks"] }>(`/api/seat/codex-tool-hooks/${encodeURIComponent(seat)}`, { timeoutMs: 15_000 })
+          .then((answer) => answer.status < 400 ? answer.data.hooks : undefined, () => undefined);
+        if (hooks) (res.data as SeatStatusResponse).codexToolHooks = hooks;
+      }
 
       if (opts.json) {
         console.log(terminalJson(res.data, 2));
@@ -1112,7 +1143,8 @@ identity remains unverified; a version number alone cannot clear it.
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
       res = path === "stop" && body["stopScopes"] === true
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 150_000 })
-        : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
+        // set-model waits for any operation already holding the seat, such as a restart (it's saved after it).
+        : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify" || path === "set-model"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1149,7 +1181,7 @@ identity remains unverified; a version number alone cannot clear it.
       // response that couldn't be read. Each may follow a recorded home, so each keeps the operation id.
       const recordAnswerLost = (path === "record-runtime-home" || path === "set-startup-text") && (err instanceof DaemonConnectionError || err instanceof DaemonResponseError);
       if ((path !== "launch" && path !== "launch-plan" && path !== "continue" && path !== "restart" && path !== "set-cwd" && path !== "set-startup-text"
-        && path !== "record-runtime-home") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
+        && path !== "record-runtime-home" && path !== "set-model") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
       const lost = err instanceof DaemonTimeoutError ? "The CLI timed out waiting for the daemon"
         : err instanceof DaemonResponseError ? "The daemon's answer couldn't be read" : "The connection to the daemon was lost";
       const error = path === "set-startup-text" ? {
@@ -1162,6 +1194,12 @@ identity remains unverified; a version number alone cannot clear it.
         status: "unknown",
         message: `${lost}; the runtime home may or may not have been recorded.`,
         guidance: `Run the same command again with --operation-id ${String(body["operationId"])}: it returns what was recorded, or records it once.`,
+      } : path === "set-model" ? {
+        ok: false as const,
+        code: "set_model_outcome_unknown",
+        status: "unknown",
+        message: `${lost}. A model change waits for any operation holding the seat, such as a restart, so it may still be saved.`,
+        guidance: "Running the same command again is safe: it waits its turn, then says whether the change was already saved.",
       } : path === "restart" ? {
         ok: false as const,
         code: "restart_outcome_unknown",
@@ -1902,25 +1940,47 @@ Example:
   cmd
     .command("set-model")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .requiredOption("--model <id>", "Target model id (e.g. the canonical id an alias pin migrates to)")
+    .option("--model <id>", "Target model id (e.g. the canonical id an alias pin migrates to)")
+    .option("--clear", "Remove this seat's saved model; the running process is unchanged")
     .requiredOption("--reason <text>", "Audit reason recorded on the node.model_changed event")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
-    .description("Persist a seat's model id (audited); subsequent managed resumes use the new model")
+    .description("Persist a seat's model id, or clear it (audited); no restart")
     .addHelpText("after", `
 Session lineage is untouched — only nodes.model changes, and every managed
-resume/successor launch reads it at call time. Examples:
+resume/successor launch reads it at call time. A Claude continuation that
+reuses the running launch's arguments (an in-place restart, a provider
+switch) keeps its own --model; with none, it carries the saved model.
+--clear removes the saved model: a fresh start that a restore makes takes
+the spec's model, else the runtime's default; rig seat launch --fresh
+passes no model, so the runtime's default applies there. A restore doesn't
+bring back an older snapshot's model. Words such as default are saved as model names,
+not as a clear. A change asked while another operation holds the seat, such as a
+restart, waits for it and is saved after it; a restart launches with the model it
+read. Past the CLI's 120 s, it says the change may still be saved. Examples:
   rig seat set-model dev-impl@my-rig --model claude-fable-5 --reason "alias fable -> canonical"
-  rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json`)
-    .action(async (seat: string, opts: { model: string; reason: string; operator?: string; json?: boolean }) => {
-      await runLifecycleVerb("set-model", seat, { model: opts.model, reason: opts.reason, operator: opts.operator }, opts, (data) => {
+  rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json
+  rig seat set-model dev.impl --clear --reason "stop pinning a model"`)
+    .action(async (seat: string, opts: { model?: string; clear?: boolean; reason: string; operator?: string; json?: boolean }) => {
+      if (Boolean(opts.clear) === (opts.model !== undefined)) {
+        console.error("Pass exactly one of --model <id> or --clear.");
+        process.exitCode = 1;
+        return;
+      }
+      const body = opts.clear ? { clear: true, reason: opts.reason, operator: opts.operator } : { model: opts.model, reason: opts.reason, operator: opts.operator };
+      await runLifecycleVerb("set-model", seat, body, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const cleared = data["to"] === null;
         if (data["changed"] === false) {
-          console.log(`Model for ${s?.logicalId}@${s?.rigName} already ${String(data["to"])} — no change recorded.`);
+          console.log(cleared && data["recorded"] === true
+            ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.`
+            : cleared ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — no change recorded.`
+            : `Model for ${s?.logicalId}@${s?.rigName} already ${String(data["to"])} — no change recorded.`);
+          if (cleared && data["effect"]) console.log(String(data["effect"]));
           return;
         }
-        console.log(`Model for ${s?.logicalId}@${s?.rigName}: ${String(data["from"] ?? "none")} -> ${String(data["to"])} (audited).`);
-        console.log("The next managed resume/successor launch composes the new model.");
+        console.log(`Model for ${s?.logicalId}@${s?.rigName}: ${String(data["from"] ?? "none")} -> ${cleared ? "none (cleared)" : String(data["to"])} (audited).`);
+        console.log(cleared && data["effect"] ? String(data["effect"]) : "The next managed resume/successor launch composes the new model.");
       });
     });
 
@@ -2256,7 +2316,10 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; an unverifiable file gives complete:false and a warning but doesn't
+change launchable, since execution also warns and proceeds. Unknown tmux state gives
+unknown eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"
@@ -2356,8 +2419,9 @@ path: the claude its launch went through, a wrapper or shim the pane's shell fou
 first included. A claude that is a shell alias or function can't be run this way;
 the plan says so. It doesn't choose an account: the relaunch uses
 the seat's current auth reference, shown in the plan by name. It never installs an
-update, changes the model or retries. Afterwards only the new Claude's hooks are
-accepted for the seat. Linux and macOS.
+update or retries. It keeps the running --model, and a launch with none carries
+the seat's saved model (the plan's Model line says which). Afterwards only the new
+Claude's hooks are accepted for the seat. Linux and macOS.
 
 Results: restarted and nothing_to_change exit 0. not_started, incomplete and
 native_unknown exit 1. incomplete and native_unknown give a recovery command where
@@ -3028,14 +3092,17 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   console.log(`Target version: ${versions.target.value ?? "unknown"}. ${versions.target.detail}`);
   if (versions.observedAfter) console.log(`After: ${versions.observedAfter.executable ?? "executable unknown"}. ${versions.observedAfter.detail}`);
   const launch = data["launch"] as { cwd: string; configDir: { value: string | null; detail: string }; auth: { reference: string | null; detail: string };
-    model: string | null; effort: string | null; permissionMode: string | null; options: string[]; notCarried: string[]; wrapper: string[] | null };
-  console.log(`Kept: cwd ${launch.cwd}; model ${launch.model ?? "(no flag)"}; effort ${launch.effort ?? "(no flag)"}; permissions ${launch.permissionMode ?? "(no flag)"}.`);
+    model: string | null; modelNote?: string; effort: string | null; permissionMode: string | null; options: string[]; notCarried: string[]; wrapper: string[] | null };
+  // A daemon that names the model's evidence says it on its own line; an older one reports only the running model.
+  console.log(`Kept: cwd ${launch.cwd};${launch.modelNote ? "" : ` model ${launch.model ?? "(no flag)"};`} effort ${launch.effort ?? "(no flag)"}; permissions ${launch.permissionMode ?? "(no flag)"}.`);
+  if (launch.modelNote) console.log(`Model: ${launch.modelNote}`);
   console.log(`Config: ${launch.configDir.value ?? "default"} (${launch.configDir.detail}) Auth: ${launch.auth.reference ?? "none of its own"} (${launch.auth.detail})`);
   if (launch.wrapper) console.log(`Launch wrapper: ${launch.wrapper.join(" ")}.`);
   console.log(`Options sent: ${launch.options.join(" ") || "(none)"}.`);
   if (launch.notCarried.length) console.log(`Not carried: ${launch.notCarried.join(", ")}.`);
   for (const setting of data["settings"] as Array<{ name: string; result: string; detail: string }>) console.log(`Setting ${setting.name}: ${setting.result}. ${setting.detail}`);
-  for (const note of (data["savedNotApplied"] as string[] | undefined) ?? []) console.log(`Saved choice: ${note}`);
+  // The model's own line already says a saved model isn't applied.
+  for (const note of (data["savedNotApplied"] as string[] | undefined) ?? []) if (note !== launch.modelNote) console.log(`Saved choice: ${note}`);
   const change = data["change"] as { applies: boolean; reasons: string[]; unknown: string[] };
   console.log(change.applies ? "Something to change:" : "Nothing to change.");
   for (const reason of change.reasons) console.log(`  - ${reason}`);

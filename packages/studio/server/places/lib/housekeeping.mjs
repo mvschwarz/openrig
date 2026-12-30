@@ -4,7 +4,9 @@
 // row Core makes by id, a recovery finding (queue-recovery.ts recoveryId: qitem-recovery-<16 hex>). A row merely FROM daemon@kernel is not
 // housekeeping: Core files network requests, stream intake and gateway deliveries as daemon@kernel too.
 import { systemRow, classify } from "./items.mjs";
+import { isMirrored } from "./mirrored.mjs";
 const RECOVERY = /^qitem-recovery-[0-9a-f]{16}$/;
+const PERSON_PEER = /^network-peer:person-[a-z0-9]{16}(?:-[a-z0-9]{1,6})?@/;
 export function isOpenRigHousekeeping(row) {
   if (!row || typeof row !== "object") return false;
   return systemRow(row) || (typeof row.qitemId === "string" && RECOVERY.test(row.qitemId));
@@ -32,8 +34,8 @@ export function isOpenRigHousekeeping(row) {
 //                 openrig-notice:network-instructions (exact key). It's the seat's to read, not work a person asked for.
 //   relay        Core's network binding: the OUTBOUND record of a message a seat sent through the network hub to a PERSON ("To person:owner
 //                 via network hub: …"), to daemon@kernel, tagged network-direction:outbound, network-peer:person:<who> and
-//                 network-hub-item:qitem-netout-<id>. The message itself reaches that person in their Needs you, so this row only records that
-//                 it went. A request to a network AGENT (network-peer:<agent seat>) is real work ("Sent to <agent> through the network") and
+//                 network-hub-item:qitem-netout-<id>. The hub takes a person:<who> request as an email notice to that person (stored done,
+//                 never a card in the network's Needs you), so this row only records that it went. A request to a network AGENT (network-peer:<agent seat>) is real work ("Sent to <agent> through the network") and
 //                 stays, and so does an INBOUND hub row (a network request into a seat).
 //   correction   the person's own "Not right?" from Studio (tag studio-correction, summary "Not right: …", to the Operator): the line it
 //                 corrects moves in the library, so the request itself isn't the person's work (it was listed
@@ -45,8 +47,21 @@ const NOTICE_TAGS = Object.freeze(["openrig-notice:guidance-changed", "openrig-n
 const NOTICE_LINES = Object.freeze(["OpenRig: your guidance has just changed.", "OpenRig: Studio has moved."]);
 const HUB_ITEM = /^network-hub-item:qitem-netout-[0-9a-z]{8,64}$/;
 const NETWORK_INSTRUCTIONS = /^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/;
+/** The organize-work kit's notices to a seat (its update, install and remove tells), sent through Core's notice path: a row from daemon@kernel
+ *  with one of these tags (exact keys, never a prefix) and a summary in OpenRig's notice words. */
+const KIT_TAGS = Object.freeze(["openrig-notice:kit-updated", "openrig-notice:kit-installed", "openrig-notice:kit-removed"]);
+/** Which bookkeeping kinds are OpenRig's notices TO an agent, for the agent's Conversation (index.mjs folds them out of the person's words):
+ *  "instructions" for the ones that change what the agent reads (guidance, standing instructions, the kit), "notice" for the rest. */
+export const CONVERSATION_NOTICE = Object.freeze({ "operator-notice": "instructions", "network-instructions": "instructions", "kit-notice": "instructions", "team-notice": "notice" });
+/** A row's kind as a notice to the agent in its Conversation, or null. "Studio has moved" is left to the Conversation's own moved rules (fold.mjs
+ *  MOVED): the operator tells the person the new address, which must show. @param {any} row */
+export function conversationNotice(row) {
+  const kind = workBookkeeping(row);
+  if (kind === "operator-notice" && (Array.isArray(row?.tags) && row.tags.includes("openrig-notice:studio-moved") || String(row?.summary ?? "") === "OpenRig: Studio has moved.")) return null;
+  return CONVERSATION_NOTICE[kind ?? ""] ?? null;
+}
 /** The kind of Core bookkeeping a row is, for Work's fold, or null for work. @param {any} row @param {Parameters<typeof classify>[1]} [who]
- *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "relay" | "correction" | null} */
+ *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "kit-notice" | "relay" | "correction" | null} */
 export function workBookkeeping(row, who = {}) {
   if (!row || typeof row !== "object" || typeof row.qitemId !== "string") return null;
   const id = row.qitemId, tags = Array.isArray(row.tags) ? row.tags.filter((t) => typeof t === "string") : [], kernel = row.sourceSession === "daemon@kernel";
@@ -58,8 +73,15 @@ export function workBookkeeping(row, who = {}) {
   if (kernel && (tags.some((t) => NOTICE_TAGS.includes(t))
     || (row.destinationSession === "operator-agent@kernel" && NOTICE_LINES.includes(String(row.summary ?? ""))))) return "operator-notice";
   if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
+  // The kit's tell: its tag AND a summary in OpenRig's own notice words ("OpenRig: Organize my work was updated."). A row's summary is fixed
+  // when it's created and its tags can be added later, so a tag added to an ordinary row never makes it bookkeeping (it stays work in
+  // Latest, the queue counts and a stopped agent's restart card).
+  if (kernel && tags.some((t) => KIT_TAGS.includes(t)) && /^OpenRig: \S/.test(String(row.summary ?? ""))) return "kit-notice";
   if (row.destinationSession === "daemon@kernel" && tags.includes("network-direction:outbound") && tags.some((t) => HUB_ITEM.test(t))
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
+  // The network copy of one of the box's questions (needs-notify mirrorPass, by its own request id): the box's card is the question, here
+  // and on the network; this outbound row only records that it went. A request a team agent sends a person's seat itself stays work.
+  if (tags.includes("network-direction:outbound") && tags.some((t) => PERSON_PEER.test(t)) && isMirrored(id)) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";
   return null;
 }

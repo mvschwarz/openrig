@@ -1,0 +1,18 @@
+From: orch-lead@sample-rig
+To: dev-impl@sample-rig
+Sent: 12-18 20:11Z · gen 0a1b2c3d
+---
+Reply with the word OK only; the rest is **sample text** for a `display check`.
+
+# First heading
+- item one with snake_case_name and src/**/*.ts
+* item two, see [the guide](https://example.com/guide)
+1. numbered *emphasis* here
+
+```ts
+const a = 1 * 2;
+```
+> quoted line
+C:\work\tools\helper.js and a <placeholder> tag
+---
+↩ Reply: rig send orch-lead@sample-rig "..."

@@ -28,6 +28,13 @@ describe("Broadcast CLI", () => {
     expect(podOption?.description).toContain("unless --rig is set");
   });
 
+  it("says --force changes nothing, as rig send's help does, instead of promising a send to busy targets", () => {
+    const force = broadcastCommand().options.find((option) => option.long === "--force");
+    expect(force?.description).not.toContain("Send even if targets appear mid-task");
+    expect(force?.description).toContain("no-op");
+    expect(force?.description).toContain("never bypasses");
+  });
+
   let server: http.Server;
   let port: number;
   let broadcastPosts = 0;
@@ -57,6 +64,16 @@ describe("Broadcast CLI", () => {
               results: [
                 { ok: true, sessionName: "dev-impl@fail-rig" },
                 { ok: false, sessionName: "dev-qa@fail-rig", error: "send failed" },
+              ],
+            }));
+          } else if (parsed.rig === "busy-rig") {
+            // A busy pane is sent to with an advisory on that recipient's own result.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              total: 2, sent: 2, failed: 0,
+              results: [
+                { ok: true, sessionName: "a@busy-rig", warning: "a@busy-rig was busy (mid-turn); the message was sent and lands when its turn ends." },
+                { ok: true, sessionName: "b@busy-rig" },
               ],
             }));
           } else if (parsed.rig === "notice-rig") {
@@ -195,6 +212,21 @@ describe("Broadcast CLI", () => {
     expect(output).toMatch(/sign/i);
   });
 
+  // A recipient's own advisory (a busy pane sent to with one) is printed under its line, as rig send prints it: --force's
+  // help says a busy pane is sent to with an advisory, so the person sees it, not only "sent".
+  it("broadcast prints each recipient's own advisory under that recipient's line", async () => {
+    const { stdout, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "busy-rig", "hello"]);
+    });
+    expect(stdout).toEqual([
+      "a@busy-rig: sent",
+      "a@busy-rig: Advisory: a@busy-rig was busy (mid-turn); the message was sent and lands when its turn ends.",
+      "b@busy-rig: sent",
+      "2/2 delivered",
+    ]);
+    expect(exitCode).not.toBe(1);
+  });
+
   it("broadcast prints each recipient's compaction notice under that recipient's line, exit code unchanged", async () => {
     const { stdout, exitCode } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "notice-rig", "hello"]);
@@ -236,13 +268,42 @@ describe("Broadcast CLI", () => {
       "c@held-rig: FAILED — send failed",
       "1/3 delivered, 1 held",
     ]);
-    // The failed recipient sets the exit code; a held one alone doesn't, as with rig send.
     expect(exitCode).toBe(1);
+    // A held recipient alone exits 1 too, as with rig send: it wasn't delivered. Red before: exit 0.
     const heldOnly = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "held-only-rig", "hello"]);
     });
     expect(heldOnly.stdout.at(-1)).toBe("1/2 delivered, 1 held");
-    expect(heldOnly.exitCode ?? 0).toBe(0);
+    expect(heldOnly.exitCode).toBe(1);
+  });
+
+  // A held recipient makes the broadcast exit 1 on every path, local and --host, plain and --json. It counts as held, not as
+  // delivered or failed, the delivered recipient's send stands, and the broadcast is one request. Red before: exit 0.
+  const heldOnlyAnswer = { total: 2, sent: 1, retained: 1, failed: 0, results: [
+    { ok: true, sessionName: "a@rig", outcome: "delivered" },
+    { ok: true, sessionName: "b@rig", outcome: "retained", sent: false, reason: "typing_guard_enabled", outboxIds: ["outbox-held-broadcast"] },
+  ] };
+  it.each([false, true].flatMap((host) => [false, true].map((json) => ({ host, json }))))("a held recipient exits 1, counted as held; a fully delivered broadcast exits 0 (%j)", async ({ host, json }) => {
+    const run = async (data: Record<string, unknown>) => {
+      const { posts, deps } = crossHostBcast(data);
+      const prog = new Command(); prog.exitOverride();
+      prog.addCommand(broadcastCommand(deps));
+      const result = await captureLogs(() => prog.parseAsync(["node", "rig", "broadcast", ...(host ? ["--host", "vm-a"] : []), "--rig", "my-rig", "hi team", ...(json ? ["--json"] : [])]));
+      return { ...result, broadcasts: posts.filter((p) => p.path.includes("/api/transport/broadcast")) };
+    };
+    const held = await run(heldOnlyAnswer);
+    expect(held.exitCode).toBe(1);
+    expect(held.broadcasts).toHaveLength(1);
+    if (json) {
+      const encoded = JSON.parse(held.stdout[0]!);
+      expect(host ? encoded.result.data : encoded).toEqual(heldOnlyAnswer);
+    } else {
+      expect(held.stdout).toContain("b@rig: retained, not delivered; inspect with rig seat held-messages");
+      expect(held.stdout.at(-1)).toBe("1/2 delivered, 1 held");
+    }
+    // Control: every recipient delivered still exits 0.
+    const delivered = await run({ total: 2, sent: 2, failed: 0, results: [{ ok: true, sessionName: "a@rig" }, { ok: true, sessionName: "b@rig" }] });
+    expect(delivered.exitCode ?? 0).toBe(0);
   });
 
   it("broadcast --rig prints per-target summary", async () => {

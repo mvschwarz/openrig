@@ -429,6 +429,68 @@ it("the pod-aware managed continuation retains custom options and the current re
   expect(command).toHaveBeenCalledWith([...launch.args, "--permission-mode", "auto", "--resume", "same"], { OPENRIG_RESUME_LAUNCH: "same" });
 });
 
+// The pod-aware resume of captured arguments carries the model the one continuation rule picks (resolveContinuationModel),
+// and its notes say which evidence decided it, only when those arguments were what it sent.
+describe("a pod-aware continuation of captured arguments carries the model the continuation rule picks", () => {
+  async function continueWith(running: string[], extra: Partial<NodeBinding> = {}, opts: { resumeToken?: string } = { resumeToken: "same" }) {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "private-launch");
+    const prepare = vi.fn(async () => ({ command, assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude",
+      claudeLaunch: { args: running, configDir: null, warnings: [] }, ...extra }, { name: "seat", ...opts });
+    return { sent: command.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+  }
+
+  it("keeps the running --model over a differing saved model, and says the saved one isn't applied", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json", "--model", "opus"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "opus", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+  });
+
+  it("carries the saved model when the running launch had no --model", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+  });
+
+  it("carries no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"]);
+    expect(sent).not.toContain("--model");
+    expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    expect(warnings.join(" ")).not.toMatch(/--model\S* is kept|no --model flag/);
+  });
+
+  it("a model kept for this launch replaces the running --model", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus", "--settings", "/custom rules.json"],
+      { model: "fable", claudeLaunch: { args: ["--model", "opus", "--settings", "/custom rules.json"], configDir: null, warnings: [], keepModel: "fable" } });
+    expect(sent).toEqual(["--model", "fable", "--settings", "/custom rules.json", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+  });
+
+  it("a fresh launch is unchanged: it sends the saved model and no continuation notes", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus"], { model: "sonnet" }, {});
+    expect(sent).not.toContain("opus");
+    expect(sent[sent.indexOf("--model") + 1]).toBe("sonnet");
+    expect(warnings.join(" ")).not.toMatch(/is kept|replaces the running|Carries|No --model is carried/);
+  });
+
+  it("a resume that sends its ordinary arguments carries the saved model and no notes about the captured ones", async () => {
+    // A classic resume without the running Claude's executable sends the seat's ordinary command, not the captured one.
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), launchPosture: "floor", model: "sonnet",
+      claudeLaunch: { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] } }, { name: "seat", resumeToken: "same" });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
+  });
+});
+
 it.each([
   ["replaces the running block with the saved one", { environment: ["$defaults", "Saved B"] }],
   ["drops the running block after a clear", undefined],
@@ -2158,10 +2220,11 @@ describe("Claude Code runtime adapter", () => {
 
         // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
         // finds no Claude, so the resume goes on. The pane then shows only the launch script until the prompt is drawn (read
-        // 20), so the check before the key is the first to see the Claude at the prompt. The pinned Claude is answered. A
-        // replacement with the same executable and conversation is not, and the longer wait ends at once.
-        // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
-        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the longer wait ends", 13, false]] as const)(
+        // 20), so the check before the key is the first to see the Claude at the prompt. A Claude naming this launch's
+        // conversation is this launch's occupant, the pinned process or a changed one (the treatment before #5577): both are
+        // answered. A different conversation's Claude and a Codex still aren't (the test above).
+        // Red (no Enter, a timeout) when a changed process with the same conversation is taken as another.
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a changed process naming the same conversation is answered too", 13, true]] as const)(
           "%s", async (_label, atPrompt, answered) => {
             const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
             let listings = 0;

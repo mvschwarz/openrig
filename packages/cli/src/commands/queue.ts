@@ -6,7 +6,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHos
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
 import { realDeps } from "./daemon.js";
-import { enumArg, positiveIntArg } from "../cli-error.js";
+import { enumArg, positiveIntArg, wakeDurationSeconds } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
@@ -85,12 +85,12 @@ interface DeliveryResultBase {
   refreshFailed?: true;
 }
 
-/** The gateway (Slack connector) owns delivery; its ledger is the receipt. */
+/** The gateway connector (Slack, or a relay bridge) owns delivery; its ledger is the receipt. */
 export interface GatewayDeliveryResult extends DeliveryResultBase {
   receiptSource: "gateway";
   /** not-alerted: an ask created without --alert to a person whose Slack subscription is urgent-only, so it's on Steering and the TUI and never sent to Slack.
    *  not-requested: a blocked same-ID retry returned an existing row and started no new delivery. */
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
   /** null means no receipt can presently settle connector acceptance. */
   connectorAccepted: boolean | null;
   /** #96: present for a --reply-to update once posted; false = it posted top-level instead. */
@@ -111,7 +111,7 @@ export interface TerminalDeliveryResult extends DeliveryResultBase {
    *  pickup is the daemon's derived pickup receipt state, as the row reports it. */
   claim: { observed: boolean; claimedAt: string | null; pickup: string | null };
   /** Present when the gateway may also post this row: a registered person who is also a seat with
-   *  its own pane. The Slack receipt, kept apart from the terminal side; posted is not read. */
+   *  its own pane. The connector receipt, kept apart from the terminal side; neither posted nor accepted is read. */
   gateway?: GatewayReceipt;
 }
 
@@ -181,16 +181,17 @@ function terminalDestinationKind(destination: string | null, gatewaySide: boolea
   return gatewaySide || (destination !== null && isHumanSeatSessionRef(destination)) ? "human" : "agent";
 }
 
-/** The gateway (Slack connector) receipt on the row, in one place for both result shapes. */
+/** The gateway connector's receipt on the row (Slack's `posted`, or a relay bridge's `accepted`: it has custody, which is not posted), in one place for both result shapes. */
 interface GatewayReceipt {
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending";
   connectorAccepted: boolean | null;
   detail?: string;
 }
 
 function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   const outcome = stringField(row, "deliveryOutcome");
-  if (outcome === "posted") return { outcome, connectorAccepted: true };
+  // Either is final success; they stay apart because a relay bridge's custody is not a Slack post.
+  if (outcome === "posted" || outcome === "accepted") return { outcome, connectorAccepted: true };
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
@@ -258,15 +259,17 @@ function terminalDeliveryResult(
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
       ? gateway.outcome === "posted" ? " Row history: Slack receipt was posted."
-        : gateway.outcome === "still-pending" ? " Row history: no Slack receipt recorded."
-          : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
+        : gateway.outcome === "accepted" ? " Row history: a relay bridge accepted it."
+        : gateway.outcome === "still-pending" ? " Row history: no connector receipt recorded."
+          : ` Row history: delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
       : gateway.outcome === "posted" ? " Slack receipt: posted."
-        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
-          : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
+        : gateway.outcome === "accepted" ? " Relay receipt: accepted by the bridge."
+        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No connector receipt yet." : ` No connector receipt within ${waitedMs}ms.`)
+          : ` Delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
   const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
   const destinationKind = terminalDestinationKind(destination, gatewaySide);
-  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted");
+  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.connectorAccepted === true);
   return {
     receiptSource: "terminal",
     destinationKind,
@@ -350,9 +353,11 @@ export async function waitForDeliveryOutcome(
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
           ? "Row history: Slack receipt was posted."
-          : prior.outcome === "still-pending"
-            ? "Row history: no Slack receipt recorded."
-            : `Row history: Slack delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
+          : prior.outcome === "accepted"
+            ? "Row history: a relay bridge accepted it."
+            : prior.outcome === "still-pending"
+              ? "Row history: no connector receipt recorded."
+              : `Row history: delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
         return {
           ...gateway,
           outcome: "not-requested",
@@ -366,7 +371,7 @@ export async function waitForDeliveryOutcome(
         return { ...gateway, outcome: "not-alerted", connectorAccepted: null,
           ...recoveredDetail("created without --alert, and the person's Slack subscription is urgent-only, so it's not sent there; it's on Steering and the TUI for them"), nextAction: null };
       }
-      if (outcome === "posted") {
+      if (outcome === "posted" || outcome === "accepted") {
         // #96: a --reply-to update reports whether it joined the earlier item's thread.
         const replyTo = stringField(row, "replyTo");
         const fallback = stringField(row, "replyToFallback");
@@ -374,8 +379,9 @@ export async function waitForDeliveryOutcome(
           ...gateway,
           outcome,
           connectorAccepted: true,
-          ...(replyTo ? { threaded: fallback === null } : {}),
-          ...recoveredDetail(replyTo && fallback ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
+          // Slack thread semantics: a relay's receipt says nothing about threading, so none is reported for it.
+          ...(replyTo && outcome === "posted" ? { threaded: fallback === null } : {}),
+          ...recoveredDetail(replyTo && fallback && outcome === "posted" ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
           nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
         };
       }
@@ -1416,19 +1422,6 @@ function warnIfUnknownStates(value?: string): void {
   console.error(`Warning: unrecognized --state '${unknown.join("', '")}'. Supported states: ${QUEUE_STATE_NAMES.join(", ")}.${effect}`);
 }
 
-// Commander option parser. InvalidArgumentError (like positiveIntArg/enumArg) is what Commander
-// renders as its usual "option ... argument ... is invalid" error; a plain Error would escape parse.
-const WAKE_DURATION_FORMAT = "must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)";
-function wakeDurationSeconds(value: string): number {
-  const match = /^(\d+)(s|m|h)?$/i.exec(value.trim());
-  if (!match) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
-  const amount = Number.parseInt(match[1]!, 10);
-  const factor = match[2]?.toLowerCase() === "h" ? 3600 : match[2]?.toLowerCase() === "m" ? 60 : 1;
-  const seconds = amount * factor;
-  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
-  return seconds;
-}
-
 export interface BodyPreview {
   preview: string;
   bodyBytes: number;
@@ -2398,7 +2391,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on")
     .option("--reopen", "Explicitly acknowledge a deliberate terminal-to-active repair; requires --state and --note (or --note-file)")
     .option("--closure-reason <reason>", "Required for state=done. --state canceled takes no reason, except 'superseded' (with --closure-target = the successor), which records a supersession, distinct from an abandoned cancel")
-    .option("--closure-target <target>", "Required for handed_off_to, escalation, and superseded; blocked_on park records use state=blocked with --blocked-on")
+    .option("--closure-target <target>", "Required for state=done with handed_off_to or escalation, and for state=canceled with superseded (the successor qitem); state=done with superseded does not require it. blocked_on park records use state=blocked with --blocked-on")
     .option("--closure-required-at <iso>", "Accept a revised closure deadline on an in-progress item; keeps the claim and records the old/new time and accepting actor")
     .option("--resolution <text>", "The outcome, stored on the row and shown by rig queue show. Needs --state done, canceled, denied, failed or handed-off, and non-blank text. Stored when the update closes an open row, after anything the row already has (a fallback line, an earlier outcome); a row that is already closed keeps what it has")
     .option("--resolution-file <path>", "Read the outcome from a file path (use - for stdin; mutually exclusive with --resolution), with the same rules as --resolution. The file's text is never parsed by a shell, so an answer can hold quotes, backticks or $( )")
@@ -3783,7 +3776,8 @@ Examples:
       "             that's already gone keeps (or regains) its id marker.",
       "  --routine  closed rows (done, canceled, denied, handed-off) past the windows, aged from when they closed.",
       "A deleted row keeps only its id, and a create that reuses that id is refused (qitem_erased). A row a workflow still",
-      "references is reported under gaps and left. Output is JSON: clean (true only when nothing was left), complete,",
+      "references is reported under gaps and left, and so, under --routine, is a row handed on or replaced whose work is",
+      "open further down its handoffs (open-successor). Output is JSON: clean (true only when nothing was left), complete,",
       "qitems, mixed, gaps, alreadyAbsent, linked, unlinked and rig. Refusals: erase_scope_required, erase_scope_conflict,",
       "erase_members_invalid, erase_rig_invalid, erase_rig_mismatch, erase_rig_had_sessions, erase_rig_history_unknown,",
       "erase_ids_invalid, erase_action_invalid, erase_routine_off. A run that stops on an error returns what it",

@@ -56,6 +56,11 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   assert.equal(row.summary, "Is it green?");
   assert.equal(studioAsk("/api/queue/create", row), true);
   assert.equal(studioAsk("/api/queue/create", askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "Hi", actedBy: "visitor@example.com" })), true, "the one acted-by tag naming who typed it");
+  // Someone a door admits with no person and no email: the Ask goes, named exactly so; any other acted-by with a space is still refused.
+  const nobody = askRow({ hostId: "box2", seat: "lead@team", actor: "human@host", text: "Hi", actedBy: "Someone signed in to this Studio" });
+  assert.deepEqual(nobody.tags, [ASK_TAG, "acted-by:Someone signed in to this Studio"]);
+  assert.equal(studioAsk("/api/queue/create", nobody), true, "the door's no-person name goes through the gate");
+  assert.equal(studioAsk("/api/queue/create", { ...nobody, tags: [ASK_TAG, "acted-by:Someone signed in to this Studio too"] }), false);
   for (const [name, b] of [
     ["another tag", { ...row, tags: ["decision-notice"] }], ["two tags", { ...row, tags: [ASK_TAG, "x"] }], ["three tags", { ...row, tags: [ASK_TAG, "acted-by:a@b", "acted-by:c@d"] }],
     ["an acted-by with a space", { ...row, tags: [ASK_TAG, "acted-by:a b"] }], ["no nudge", { ...row, nudge: false }],
@@ -65,7 +70,7 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   ]) assert.equal(studioAsk("/api/queue/create", b), false, name);
   assert.equal(studioAsk("/api/queue/update", row), false);
   // The guard refuses everything else (studioTalk, the paired machines' one other narrow shape, sits beside it).
-  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
+  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\) && !relayedAnswer\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
 });
 
 // An Ask's answer stayed in the agent's terminal and the request stayed pending (it tried a reply row a one-way

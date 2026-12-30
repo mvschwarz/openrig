@@ -1625,8 +1625,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       });
     }
     async function adviseWith(store: AgentActivityStore, ageMs: number, generation: string | null,
-      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>) {
-      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "UserPromptSubmit",
+      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>, hookEvent = "UserPromptSubmit") {
+      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent,
         occurredAt: new Date(now.getTime() - ageMs).toISOString(), generation });
       const { sendText } = spies();
       const base = mockTmux({ capturePaneContent: async () => "xyzzy no prompt here", sendText });
@@ -1682,6 +1682,27 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     it("an OLD hook with no generation gate is STALE, not 'producer link OK'", async () => {
       const w = await adviseWith(storeWith({ generation: null, live: null, resolver: false }), FOUR_DAYS, null);
       expect(w).toContain("producer link STALE — the last activity hook arrived 345600s ago (beyond the store window)");
+      expect(w).not.toContain("producer link OK");
+    });
+
+    // A recent hook of the live occupant with no generation verdict: the diagnosis gives that hook's state and the age of
+    // its event (the producer's time, never negative). No step compared identities, and the readiness may come from the
+    // hook itself, so it claims no mismatch and no pane result.
+    it.each([
+      { hookEvent: "UserPromptSubmit", ageMs: 20_000, reason: "no_activity_signal",
+        diagnosis: "hook received — the latest activity hook reports state running for an event 20s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: 5_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event 5s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: -10_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event ahead of this daemon's clock — activity" },
+    ])("a recent $hookEvent hook of the live occupant, event $ageMs ms old, is reported as seen, with no identity or pane claim", async ({ hookEvent, ageMs, reason, diagnosis }) => {
+      const w = await adviseWith(storeWith({ generation: "live-gen", live: "live-gen" }), ageMs, "live-gen", undefined, hookEvent);
+      expect(w).toContain(`producer-link: ${diagnosis}`);
+      expect(w).toContain(`activity could not be determined (${reason}); sent anyway (telemetry is advisory).`);
+      expect(w).not.toMatch(/-\d+s ago/);
+      expect(w).not.toContain("identity mismatch");
+      expect(w).not.toContain("pane probe");
+      expect(w).not.toContain("confirm idle");
       expect(w).not.toContain("producer link OK");
     });
   });
