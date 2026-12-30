@@ -41,18 +41,22 @@ function nodeForSession(db: Database.Database, sessionName: string): string | nu
 /** The seat's wake from the cold-start ledger. A ledger row counts for the current standby stop only when it names that
  *  stop; an older stop's attempt says nothing about this one. A wake still recorded as launching past the wake window
  *  didn't finish (the daemon may have stopped during it), and that stop isn't tried again: it reads as failed. */
-export function readSeatWake(db: Database.Database, nodeId: string, standby: StandbyStop | null = readStandbyStop(db, nodeId),
+export function readSeatWake(db: Database.Database, nodeId: string, standbyStop?: StandbyStop | null,
   now: number = Date.now()): SeatWake {
   let row: LedgerRow | undefined;
+  let standby: StandbyStop | null;
   try {
+    // Inside the protected read: a schema without what the standby reading needs reads as no wake, never an error.
+    standby = standbyStop === undefined ? readStandbyStop(db, nodeId) : standbyStop;
     row = db.prepare("SELECT last_attempt_at, last_outcome, consecutive_failures, last_success_at, standby_stop_seq FROM seat_cold_starts WHERE node_id = ?")
       .get(nodeId) as LedgerRow | undefined;
   } catch {
     return {};
   }
   if (!row) return {};
-  // When a launch last brought the seat up; a seat merely seen running (observed_running) isn't a wake.
-  const lastWokeAt = row.last_success_at && WOKE_OUTCOMES.has(row.last_outcome) ? { lastWokeAt: row.last_success_at } : {};
+  // When a launch last brought the seat up. A later attempt keeps that time (the ledger keeps last_success_at), but a
+  // seat merely seen running (observed_running) writes its observation time there, so that time isn't a wake.
+  const lastWokeAt = row.last_success_at && row.last_outcome !== "observed_running" ? { lastWokeAt: row.last_success_at } : {};
   if (!standby || row.standby_stop_seq !== standby.stopSeq) return lastWokeAt;
   if (row.last_outcome === "launching") {
     if (now - Date.parse(row.last_attempt_at) <= STANDBY_WAKE_WINDOW_MS) return { wakeState: "waking", wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
@@ -62,9 +66,6 @@ export function readSeatWake(db: Database.Database, nodeId: string, standby: Sta
   // Still standby after an attempt on this very stop: the wake didn't bring it back.
   return { wakeState: "wake_failed", wakeReason: wakeFailureReason(row.last_outcome), wakeStartedAt: row.last_attempt_at, ...lastWokeAt };
 }
-
-/** The cold-start ledger's outcomes for a launch that brought the seat up. */
-const WOKE_OUTCOMES = new Set(["resumed", "fresh_primed", "already_running"]);
 
 /** How long a standby wake may run before its seat's waiting work counts as undelivered (the stuck sweep). A resume
  *  normally takes seconds to a couple of minutes; past this the wake has overrun and is reported like a failed one. */
@@ -167,7 +168,17 @@ export class StandbySends {
     const binding = this.deps.deliveryTarget?.(sessionName)
       ?? { nodeId: seat.nodeId, session: seat.stop?.session ?? sessionName, occupant: null, pane: seat.stop?.pane ?? null };
     const where = asleep ? `${sessionName} is asleep, and` : `${sessionName} still has messages kept from its sleep, and`;
+    // A retry of a delivery ID whose send is under way joins nothing and changes nothing: that attempt owns it until it
+    // settles (retain would turn it back to held, and it would be typed twice).
+    const existing = this.outbox.getById(outboxId);
+    if (existing?.deliveryState === "sending") {
+      return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress", outboxIds: [outboxId],
+        error: `This delivery ID is being sent to ${sessionName} now; this retry changed nothing. Check it with: rig seat held-messages ${sessionName}` };
+    }
     try {
+      // A kept message is never folded into the sender's other held messages, so none of them counts as room for it:
+      // the seat's quota is checked against what's actually held. A retry of an ID already held is the same message.
+      if (!existing) this.outbox.assertRetentionCapacity(seat.nodeId, input.text);
       this.outbox.retain({ outboxId, senderSession: input.sender ?? "unknown", destinationSession: sessionName, body: input.text,
         tags: [STANDBY_WAKE_HELD_TAG], ...(input.urgent ? { urgency: "urgent" as const } : {}),
         ...(input.identityProvenance ? { identityProvenance: input.identityProvenance } : {}),

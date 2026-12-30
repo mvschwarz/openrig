@@ -3668,6 +3668,11 @@ export class QueueRepository {
             if (result.reason === HELD_RETRY_NOT_ADMITTED) return "paused";
             continue;
           }
+          // A kept message the transport positively didn't write (refused before input: the seat not running yet, say)
+          // goes back to kept, so a later pass types it; one attempted or uncertain is never typed again.
+          // (retainUnwritten moves only a claimed or failed entry, never a delivered or uncertain one.)
+          if (standby && result.sent === false && (result.inputPhase === "not_reached" || result.inputPhase === undefined)
+            && this.outbox.retainUnwritten(outbox_id)) return "held";
           if (this.outbox.getById(outbox_id)?.deliveryState === "sending") {
             // An early guard refusal can precede the transport's receipt handling. Settle this claim by the existing
             // outcome rules, without a destination: a plain message must never tell cold start to start its seat.
@@ -3696,6 +3701,14 @@ export class QueueRepository {
     } finally {
       this.draftHeldPasses.delete(key);
     }
+  }
+
+  /** Seats with messages kept from their sleep, for the periodic offer: a pass that ended behind a queue notice is offered
+   *  again even when the seat's activity reading doesn't change. */
+  standbyKeptSeats(): string[] {
+    return (this.db.prepare(`SELECT DISTINCT destination_session AS session FROM outbox_entries WHERE delivery_state = 'retained'
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)`).all(STANDBY_WAKE_HELD_TAG) as Array<{ session: string }>)
+      .map(row => row.session);
   }
 
   /** The seat these addresses reach, by its newest session row. */

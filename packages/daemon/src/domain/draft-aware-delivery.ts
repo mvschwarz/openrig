@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { DRAFT_HELD_BEHIND_EARLIER, DRAFT_HELD_ELIGIBLE_TAG, DRAFT_HELD_PER_SENDER, DRAFT_HELD_REASONS, HELD_QUOTA_BYTES, HELD_QUOTA_COUNT, HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, WAKE_INTENT_PREFIX, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_BEHIND_EARLIER, DRAFT_HELD_ELIGIBLE_TAG, DRAFT_HELD_PER_SENDER, DRAFT_HELD_REASONS, HELD_QUOTA_BYTES, HELD_QUOTA_COUNT, HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, type OutboxEntry } from "./outbox-handler.js";
 import { isOpenRigSender } from "../lib/pane-envelope.js";
 import { HOOK_BRIDGE_CHANNEL } from "./hook-bridge.js";
 
@@ -440,8 +440,9 @@ export class DraftAwareDelivery {
     // A draft-held message claimed with no receipt yet, such as one the hook bridge handed back for typing
     // (HookBridge.releaseForTyping) before the typed send wrote its own: whether it was typed is unknown, and it would
     // otherwise hold its sender's later messages behind it for good.
+    // A message kept for a sleeping seat's wake, claimed by the held-message pass, is the same: unknown, never replayed.
     this.db.prepare(`UPDATE outbox_entries SET delivery_state='indeterminate' WHERE guard_delivery IS NULL AND delivery_state='sending'
-      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(DRAFT_HELD_ELIGIBLE_TAG);
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`).run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
   }
 
   async stop(): Promise<void> { await Promise.allSettled([...this.sends]); }

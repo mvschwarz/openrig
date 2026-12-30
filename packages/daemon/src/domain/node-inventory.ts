@@ -1286,7 +1286,10 @@ function buildInventoryItem(
   // a row recorded before attempts were kept has none), the session reads exited or superseded, and no binding is left.
   const stopConfirmed = row.intentionally_stopped === 1 && row.stop_attempt === null
     && (row.session_status === "exited" || row.session_status === "superseded") && row.binding_id === null;
-  const standbyStopped = row.intentionally_stopped === 1 && row.session_status === "exited" && readStandbyStop(db, row.node_id) !== null;
+  // Read only for a seat stopped and exited (as before), and once: the wake below uses the same reading. A schema without
+  // the columns it needs never reaches it for a running seat.
+  const standby = row.intentionally_stopped === 1 && row.session_status === "exited" ? readStandbyStop(db, row.node_id) : null;
+  const standbyStopped = standby !== null;
   // A stop recorded before the seat ever started. A shell still running from a failed start reads running.
   const stoppedBeforeStart = sessionStatus !== "running" ? stopBeforeStart(db, row.node_id) : null;
   const lifecycleState = keepAliveIncident?.exhausted && sessionStatus !== "running" ? "attention_required"
@@ -1330,8 +1333,8 @@ function buildInventoryItem(
     intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
     ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
-    // Wake on a send: the standby stop's wake (waking, or failed with its reason) and when the seat last woke (standby-send.ts).
-    ...readSeatWake(db, row.node_id),
+    // Wake on a send: a sleeping seat's wake (waking, or failed with its reason) and when it last woke (standby-send.ts).
+    ...(standby ? readSeatWake(db, row.node_id, standby) : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
     // recorded on a row already exited or superseded that no probe has proven absent: its attempt is still set).
     ...(row.intentionally_stopped === 1 && !stopConfirmed && !standbyStopped ? { stopRequested: true } : {}),
