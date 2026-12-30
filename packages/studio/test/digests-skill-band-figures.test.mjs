@@ -24,7 +24,8 @@ test("figuresOf: finished work in the window, by the agents and rigs that finish
     row("i", "lead@kitchen", -1),                                         // before the window
     row("j", "lead@kitchen", 25),                                         // after it
   ];
-  const f = figuresOf(rows, { from, until, place });
+  const { list, ...f } = figuresOf(rows, { from, until, place });
+  assert.deepEqual(list.map((x) => x.who), ["builder", "builder", "checker", "lead"], "what finished, oldest first, by who finished it");
   assert.deepEqual(f, { finished: 4, agents: 3, rigs: 2, workstreams: 2,
     pullRequests: ["https://github.com/example/shop/pull/7", "https://github.com/example/shop/pull/8"],
     releases: ["https://github.com/example/shop/releases/tag/v1.2.0"] }, "a pull request linked twice is one link; a review's link is listed too, for the writer to check");
@@ -55,4 +56,19 @@ test("the starter page: its band takes the draft's figures, and with none there'
   const heads = [...t.matchAll(/<article data-story[^>]*data-workstream="([a-z-]+)"[^]*?<h2>([^]*?)<\/h2>/g)];
   assert.ok(heads.length >= 3);
   for (const [, ws, h] of heads) assert.match(h, new RegExp(`^<a href="/home/\\d{4}-\\d{2}-\\d{2}/journals/${ws}">`), `the ${ws} headline links to its journal`);
+});
+
+// A bare "4 things finished" can't be checked, and it may count OpenRig's own setup notices: the band lists what it counted.
+test("the band lists what finished, so its count can be checked, and says how many more past the list", async () => {
+  const rows = [row("a", "builder@bakery", 1, { summary: "Menu page: prices from the sheet (qitem-20260309-abc)" }), row("b", "checker@bakery", 2, { summary: "Review <the> menu & prices" })];
+  const f = figuresOf(rows, { from, until });
+  assert.deepEqual(f.list.map((x) => x.what), ["Menu page: prices from the sheet", "Review <the> menu & prices"], "a row id never reaches the page");
+  const html = figuresHtml(f, 0);
+  assert.match(html, /<details class="finished" data-finished><summary>What finished<\/summary><ul><li>Menu page: prices from the sheet <span class="who">builder<\/span><\/li><li>Review &lt;the&gt; menu &amp; prices <span class="who">checker<\/span><\/li><\/ul><\/details>/);
+  assert.doesNotMatch(html, /qitem-/);
+  const { FINISHED_LISTED } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs");
+  const many = Array.from({ length: FINISHED_LISTED + 3 }, (_, i) => row(`m${i}`, "builder@bakery", 1 + i / 100, { summary: `Thing ${i}` }));
+  const big = figuresHtml(figuresOf(many, { from, until }), 0);
+  assert.equal((big.match(/<li>Thing /g) || []).length, FINISHED_LISTED); assert.match(big, /<li class="more">and 3 more<\/li>/);
+  assert.doesNotMatch(figuresHtml(figuresOf([], { from, until }), 0), /data-finished/, "nothing finished: no list");
 });

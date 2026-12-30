@@ -41,8 +41,16 @@ export function figuresOf(rows, { from, until, place = null, partial = false, sk
   const agents = new Set(done.map((r) => r.destinationSession)), rigs = new Set([...agents].map((a) => a.slice(a.indexOf("@") + 1)).filter(Boolean));
   const streams = new Set(place ? done.map((r) => { try { return place(r)?.workstream ?? null; } catch { return null; } }).filter(Boolean) : []);
   const linksIn = (/** @type {RegExp} */ re) => [...new Set(done.flatMap((r) => [r.evidenceRef, r.resolution, r.closingTransition?.transitionNote].filter((x) => typeof x === "string").flatMap((x) => x.match(re) ?? [])))];
-  return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), ...(partial ? { partial: true } : {}) };
+  // What finished, so the count can be checked (a bare "4 things finished" can't be): each one's own words and who finished it, oldest first.
+  const list = done.slice().sort((a, b) => Date.parse(a.tsUpdated) - Date.parse(b.tsUpdated))
+    .map((r) => ({ what: finishedWords(r.summary), who: String(r.destinationSession).split("@")[0], at: r.tsUpdated }));
+  return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), list, ...(partial ? { partial: true } : {}) };
 }
+/** A finished row's words for the band's list: its summary's first line, without row ids, at most 140 characters. */
+const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").split("\n")[0].replace(/\s*\(?\bqitem-[\w-]+\)?/g, "").replace(/\s+/g, " ").trim();
+  return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
+/** How many finished things the band lists by name before "and N more". */
+export const FINISHED_LISTED = 30;
 /** The line under the band's figures: what they count, and over how many hours (the band's own: 24, or 23 or 25 on a clock change, or
  *  more for a page written after its time). */
 export const FIGURES_FROM = (/** @type {number} */ hours) => `Counted from this computer's own work records, for these ${hours} hours.`;
@@ -56,7 +64,12 @@ export function figuresHtml(f, waiting = 0, hours = 24) {
     ...(f.agents ? [li(f.agents, "agent doing work", "agents doing work")] : []), li(f.finished, "thing finished", "things finished"),
     ...(waiting > 0 ? [`<li><b>${waiting.toLocaleString("en-US")}</b>${waiting === 1 ? "thing needs you" : "things need you"}</li>`] : [])];
   // What was counted, said on the page: this computer's own work records, the band's 24 hours (the line above names them).
-  return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>`;
+  // The things finished, by name, under the figures (closed by default, so the band stays short): the count can be checked.
+  const h = (/** @type {string} */ x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const shown = (f.list ?? []).slice(0, FINISHED_LISTED), more = (f.list ?? []).length - shown.length;
+  const list = shown.length ? `\n    <details class="finished" data-finished><summary>What finished</summary><ul>${shown.map((x) => `<li>${h(x.what)} <span class="who">${h(x.who)}</span></li>`).join("")}${
+    more > 0 ? `<li class="more">and ${more.toLocaleString("en-US")} more</li>` : ""}</ul></details>` : "";
+  return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>${list}`;
 }
 /** The starter's own sample sentences (in templates/), whole, so a real page's own words never match by chance: a page that still has
  *  one isn't filled, even with its data-fill gone. Cards reads
@@ -651,15 +664,17 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000 } = 
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "GET", headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" }, timeout: timeoutMs }, (res) => {
       let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; if (b.length > 8 << 20) req.destroy(new Error("too large")); });
-      res.on("end", () => { if (res.statusCode !== 200) return reject(new Error(`Studio answered ${res.statusCode}`)); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
+      res.on("end", () => { if (res.statusCode !== 200) return reject(Object.assign(new Error(`Studio answered ${res.statusCode}`), { status: res.statusCode })); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
   return reach(once, { port, socket }, { retryAny: true });
 }
 
-/** The default local socket path (a Studio with a sign-in listens there when its config names none). */
-const DEFAULT_SOCKET = () => path.join(os.homedir(), ".studio-ui", "local.sock");
+/** The default local socket path (a Studio with a sign-in listens there when its config names none), else
+ *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. The first that's there. */
+const DEFAULT_SOCKETS = () => [path.join(os.homedir(), ".studio-ui", "local.sock"), path.join(os.homedir(), ".openrig", "studio", "run", "local.sock")];
+const DEFAULT_SOCKET = () => DEFAULT_SOCKETS().find((p) => fs.existsSync(p)) ?? DEFAULT_SOCKETS()[0];
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
@@ -671,7 +686,9 @@ function reach(once, { port, socket }, { retryAny = false } = {}) {
   if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
   const fallback = (/** @type {unknown} */ e) => (fs.existsSync(DEFAULT_SOCKET()) ? once({ socketPath: DEFAULT_SOCKET() }) : Promise.reject(e));
   if (!port) return fallback(new Error("Studio's port isn't known"));
-  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" ? fallback(e) : Promise.reject(e)));
+  // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
+  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you.
+  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || e?.status === 401 || e?.status === 403 ? fallback(e) : Promise.reject(e)));
 }
 
 /**

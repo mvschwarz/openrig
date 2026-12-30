@@ -35,6 +35,15 @@ const list = (v, ...keys) => (Array.isArray(v) ? v : keys.map((k) => v?.[k]).fin
 const LIST_LIMIT = 200;   // rows read per seat per draft: closed history included, newest first
 /** The most rows one read of a window across every rig takes (a full page falls back to the reads per seat). */
 export const BATCH_LIMIT = 5000;
+/** The words a network machine's front-page reminder gets instead of a draft. */
+export const NETWORK_FRONT_PAGE = "This machine's Advisor is its network's default Advisor, so today's front page is the network's: it's written from the network's daily check, which your Advisor closes with the page. Nothing to write here: no local front page.";
+/** Whether one of this machine's seats is its network's default Advisor (an active binding whose hub team read says you.defaultAdvisor):
+ *  that network's front page is written from its daily check, so this machine writes no competing front page of its own. Bound but not the Advisor, or anything unreadable: no (the local page, as before). */
+export const networkBound = (status = () => rigRun(["network", "status", "--json"]), peers = (id) => rigRun(["network", "peers", id, "--json"])) => {
+  let bindings = [];
+  try { const d = status(); bindings = Array.isArray(d?.bindings) ? d.bindings.filter((b) => b?.state === "active" && typeof b.id === "string") : []; } catch { return false; }
+  return bindings.some((b) => { try { return peers(b.id)?.team?.you?.defaultAdvisor === true; } catch { return false; } });
+};
 
 // The words a person reads. The agent writes every sentence; the draft only gathers what the records say.
 export const RULES = [
@@ -282,8 +291,13 @@ const firstLine = (v, max) => { const t = String(v ?? "").split("\n").map((x) =>
 // the team's work. A request that reached a seat through the network is relayed by its rig's daemon too (daemon@<rig>), but it's real
 // work, asked by a person or another agent: it carries the network's tags, and is kept.
 const viaNetwork = (r) => (r.tags ?? []).some((t) => /^network-(hub-item|binding):/.test(String(t)));
-const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
-  || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
+// Setup and housekeeping notices are OpenRig's too, whatever network tag they carry: the network's standing instructions
+// (openrig-notice:*), a seat's compaction and restore notices, and the watchdog's reminders (this skill's own included). Counted, they made
+// "things finished" a number no one could check.
+const noticeRow = (r) => (r.tags ?? []).some((t) => /^openrig-notice:/.test(String(t)) || t === "compaction" || t === "restore-delivery")
+  || String(r.sourceSession ?? "") === "watchdog@system";
+export const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
+  || noticeRow(r) || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
 // A network row's summary names its far end ("From <who> via network hub: <ask>", "To <who> via network hub: <words>"): the far end is
 // kept apart (from, to), so the summary is the ask or the words. A reply goes back to "requester of <its row>": that's the asker, and a
 // row id never goes on a page.
@@ -999,6 +1013,15 @@ async function main(argv) {
     const say1 = (got) => { if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); } say(`Written: ${got.file} (checked with Studio's Press rules). Its link: ${got.link}`);
       if (got.cards?.unchecked) say("This Studio can't read story marks yet, so they weren't checked; the page shows as written.");
       else if (got.cards) say(got.cards.stories ? `Cards: ${got.cards.stories} stor${got.cards.stories === 1 ? "y" : "ies"}${got.cards.lead ? ", one the lead" : ""}, ${got.cards.briefs} in brief.` : "No story is marked, so this page opens as Page only (no Cards)."); };
+    // A machine whose Advisor is its network's default Advisor writes no front page of its own: the network's one Press has it, written
+    // from the network's daily check (the Advisor closes that check with the page). Connecting a machine creates no competing local Press.
+    // Other seats' posts and journals stay here, as the edition's sources. Anything unreadable: the page is written here, as before.
+    if (what === "front-page" && verb === "draft" && networkBound()) {
+      const why = NETWORK_FRONT_PAGE;
+      if (flags.out) fs.writeFileSync(String(flags.out), `${JSON.stringify({ schema: SCHEMA, kind: "front-page", standDown: true, why }, null, 2)}\n`);
+      say(why);
+      return;
+    }
     if (what === "post" && verb === "draft") {
       need();
       // Another rig's team (--rig <name>), on this machine or another (--host <id>, a machine `rig ps --host` reaches): one writer posts for

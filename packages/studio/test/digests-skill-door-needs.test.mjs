@@ -1,0 +1,27 @@
+// A Studio behind a sign-in door: its port refuses a request with no person's sign-in, and its trusted local socket is at
+// <home>/.openrig/studio/run/local.sock (not named in its studio-ui.json). The front page's Needs you read goes through that socket.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { studioGet } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+
+const listen = (srv, at) => new Promise((r) => srv.listen(at, () => r(srv)));
+
+test("a port behind a sign-in door (403) reads through Studio's local socket; with no socket the refusal still fails plainly", async (t) => {
+  const home = fs.mkdtempSync(path.join("/tmp", "dg-")), was = process.env.HOME;
+  t.after(() => { process.env.HOME = was; fs.rmSync(home, { recursive: true, force: true }); });
+  const door = await listen(http.createServer((_q, res) => { res.statusCode = 403; res.end("{}"); }), 0);
+  t.after(() => door.close());
+  const port = /** @type {any} */ (door.address()).port;
+  process.env.HOME = home;
+  await assert.rejects(studioGet("/api/places/needs/items?layer=current", { port }), /Studio answered 403/, "no socket: the refusal, as it was");
+  fs.mkdirSync(path.join(home, ".openrig", "studio", "run"), { recursive: true });
+  const sock = path.join(home, ".openrig", "studio", "run", "local.sock");
+  const local = await listen(http.createServer((q, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ items: [{ title: "Connect a chat", path: q.url }] })); }), sock);
+  t.after(() => local.close());
+  const got = await studioGet("/api/places/needs/items?layer=current", { port });
+  assert.deepEqual(got, { items: [{ title: "Connect a chat", path: "/api/places/needs/items?layer=current" }] });
+});
