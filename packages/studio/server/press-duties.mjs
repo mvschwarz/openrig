@@ -661,6 +661,8 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
         const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", why], { env: envAs(REGISTRAR, env) });
         if (r.code !== 0) { left++; continue; }
         any = true;
+        // What was settled for that seat isn't any more: if it stops being an app's seat, its team's post and front page are set up again.
+        for (const [k, v] of done) if (v === j.targetSession && (k === "front" || k.startsWith("post:"))) done.delete(k);
         log(`studio-ui: Press duties: reminder ${j.jobId} for ${j.targetSession} was stopped: ${why}`);
       }
       if (!left) appSeen = appSig;

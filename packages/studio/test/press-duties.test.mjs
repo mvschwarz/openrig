@@ -799,3 +799,16 @@ test("two checks in a row stop nothing and register nothing again, with app seat
   assert.equal(regs(), r1, "no registration on a later check");
   assert.ok(!w.active().some((j) => ["dev-lead@team", "architect-lead@rig-architect"].includes(j.targetSession)), "no duty for any app seat");
 });
+
+test("a seat that stops being an app's own agent gets its team's post and front page back at the next check, with no restart", async () => {
+  const w = world(), { d, r } = make(w);
+  await d.check();
+  const forLead = () => w.active().filter((j) => j.registeredBySession === REGISTRAR && j.targetSession === "booking-lead@shop").map((j) => (/front-page/.test(j.specYaml) ? "front" : "post")).sort();
+  assert.deepEqual(forLead(), ["front", "post"]);
+  r.nodes = [...KERNEL, node("01SHOP", "shop", "booking.lead", APP), node("01SHOP", "shop", "booking.dev")];
+  await d.check();
+  assert.deepEqual(forLead(), [], "marked: both stop");
+  r.nodes = [...KERNEL, ...SHOP];
+  await d.check();
+  assert.deepEqual(forLead(), ["front", "post"], "unmarked: both come back");
+});
