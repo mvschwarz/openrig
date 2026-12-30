@@ -182,7 +182,7 @@ test("slots: a configured list (exact origins), else four loopback slots beside 
   assert.deepEqual(slotsOf({ previews: { slots: [{ port: 7524, origin: "https://p1.example.test" }, { port: 99, origin: "x" }] } }, { port: 7470, frontDoor: null }), [{ port: 7524, origin: "https://p1.example.test", origins: ["https://p1.example.test"] }]);
   // Core's shape: the loopback `origin` beside `origins` with the owner's Serve address.
   assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481", "javascript:x"] }] } }, { port: 9440, frontDoor: "desk" }),
-    [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }]);
+    [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481", "http://localhost:9481"] }]);
   assert.deepEqual(slotsOf({ previews: { slots: [{ port: 9481, origins: ["https://machine.example.ts.net:9481"] }] } }, {})[0].origin, "https://machine.example.ts.net:9481", "origins alone works too");
   assert.deepEqual(slotsOf({}, { port: 9440, frontDoor: "desk" }).map((s) => s.origin), ["http://127.0.0.1:9481", "http://127.0.0.1:9482", "http://127.0.0.1:9483", "http://127.0.0.1:9484"]);
   assert.deepEqual(slotsOf({}, { port: 7470, frontDoor: null }), []);
@@ -512,7 +512,7 @@ test("the kept names survive a restart (kept with the slots, names only): a plai
   let gw = mkgw(); let servers = gw.listen(); await new Promise((r) => setTimeout(r, 30));
   let e = await enter(gw, "shed/main"); await fetch(`${e.o.origin}/login`, { headers: { cookie: e.cookie } });
   servers.forEach((x) => { x.closeAllConnections(); x.close(); });
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "preview-cookie-names.json"), "utf8")), { httpOnly: ["sid"], plain: [] }, "the name only, never its value");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "preview-cookie-names.json"), "utf8")), { previews: { "shed/main": { httpOnly: ["sid"] } }, plain: [] }, "the name only, never its value; an HttpOnly name by the preview that set it");
   gw = mkgw(); servers = gw.listen(); t.after(() => servers.forEach((x) => { x.closeAllConnections(); x.close(); })); await new Promise((r) => setTimeout(r, 30));
   e = await enter(gw, "shed/main");
   await fetch(`${e.o.origin}/`, { headers: { cookie: `${e.cookie}; sid=mallory; theme=dark` } });
@@ -742,4 +742,45 @@ test("no service worker on a slot: its script is refused (and an old one's updat
   const o = one.gw.openUrl("shed/feature"); assert.equal(o.origin, m.o.origin, "the same slot, handed over");
   const handed = await fetch(o.to, { redirect: "manual", headers: { cookie: m.cookie } });
   assert.equal(handed.status, 303); assert.equal(handed.headers.get("clear-site-data"), '"cache", "storage"');
+});
+
+test("Studio opened at localhost: each loopback slot also answers at localhost, and open picks that name, so the slot's cookie is same-site", () => {
+  const loop = slotsOf({}, { port: 9440, frontDoor: "desk" });
+  assert.deepEqual(loop[0].origins, ["http://127.0.0.1:9481", "http://localhost:9481"]);
+  assert.equal(faceFor(loop[0], "localhost:9440"), "http://localhost:9481", "localhost and 127.0.0.1 are different sites: a Lax cookie set on one never goes to a frame on the other");
+  assert.equal(faceFor(loop[0], "127.0.0.1:9440"), "http://127.0.0.1:9481");
+  const core = slotsOf({ previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }] } }, {});
+  assert.deepEqual(core[0].origins, ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481", "http://localhost:9481"], "Core's loopback slot gets its localhost twin too");
+  assert.equal(core[0].origin, "http://127.0.0.1:9481");
+});
+
+test("an https IPv6 origin the config may give is accepted, bracketed, as exactly that origin", () => {
+  const s = slotsOf({ previews: { slots: [{ port: 9481, origins: ["https://[fd7a:115c:a1e0::1]:9481", "http://[::1]:9481", "https://[nope"] }] } }, {});
+  assert.deepEqual(s[0].origins, ["https://[fd7a:115c:a1e0::1]:9481", "http://[::1]:9481"]);
+});
+
+test("a redirect to the dev server's own address comes back to the slot; one to a longer port that starts the same doesn't", async (t) => {
+  const srv = http.createServer((req, res) => {
+    const p = srv.address().port;
+    res.writeHead(302, { location: req.url === "/own" ? `http://localhost:${p}/landed` : `http://localhost:${p}1/elsewhere` }); res.end();
+  });
+  const port = await listen(srv); t.after(() => { srv.closeAllConnections(); srv.close(); });
+  const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: port } });
+  const e = await enter(gw, "shed/main");
+  assert.equal((await fetch(`${e.o.origin}/own`, { headers: { cookie: e.cookie }, redirect: "manual" })).headers.get("location"), `${e.o.origin}/landed`);
+  assert.equal((await fetch(`${e.o.origin}/other`, { headers: { cookie: e.cookie }, redirect: "manual" })).headers.get("location"), `http://localhost:${port}1/elsewhere`, "port 3000 never matches 30001");
+});
+
+test("the kept cookie names are each preview's own: one app's HttpOnly name never keeps another app's plain cookie of that name away", async (t) => {
+  const mk = (flags) => { const seen = []; const srv = http.createServer((req, res) => { seen.push(req.headers.cookie ?? ""); if (req.url === "/set") { res.writeHead(200, { "set-cookie": `theme=dark; Path=/${flags}` }); return res.end(); } res.end("ok"); }); return { srv, seen }; };
+  const A = mk("; HttpOnly"), B = mk("");
+  const ap = await listen(A.srv), bp = await listen(B.srv); t.after(() => [A, B].forEach((x) => { x.srv.closeAllConnections(); x.srv.close(); }));
+  const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: ap }, "shed/tidy": { project: "shed", branch: "tidy", worktree: "/w/b", live: bp } });
+  const ea = await enter(gw, "shed/main"), eb = await enter(gw, "shed/tidy");
+  await fetch(`${ea.o.origin}/set`, { headers: { cookie: ea.cookie } });   // main sets "theme" HttpOnly
+  await fetch(`${eb.o.origin}/set`, { headers: { cookie: eb.cookie } });   // tidy sets "theme" plain, its own
+  await fetch(`${eb.o.origin}/`, { headers: { cookie: `${eb.cookie}; theme=dark` } });
+  assert.match(B.seen.at(-1), /(?:^|; )theme=dark/, "tidy gets back the plain cookie its own app set");
+  await fetch(`${ea.o.origin}/`, { headers: { cookie: `${ea.cookie}; theme=dark` } });
+  assert.doesNotMatch(A.seen.at(-1), /(?:^|; )theme=/, "main never gets a plain copy of its HttpOnly name");
 });

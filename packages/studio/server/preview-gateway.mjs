@@ -71,16 +71,20 @@ export const PREVIEW_WORDS = Object.freeze({
  * Serve address for that port (Core keeps the single `origin` so an older UI still reads it). A desk Studio with no list gets four loopback
  * slots beside its own port. The single origin or the array, read here only. Every origin is exact (scheme, host, port), never a pattern.
  */
-const ORIGIN = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
+const ORIGIN = /^https?:\/\/(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:\d{1,5})?$/;
+// A loopback slot answers at localhost too: localhost and 127.0.0.1 are different sites, so with Studio opened at localhost a frame on
+// the 127.0.0.1 face never got its SameSite=Lax entry cookie back and every preview answered 403. faceFor picks the name Studio was
+// opened on.
+const twins = (origins) => [...origins, ...origins.filter((o) => /^http:\/\/127\.0\.0\.1:\d+$/.test(o)).map((o) => o.replace("127.0.0.1", "localhost"))];
 export function slotsOf(c, { port, frontDoor } = {}) {
   const given = Array.isArray(c?.previews?.slots) ? c.previews.slots : null;
   const portOk = (p) => Number.isInteger(p) && p >= 1024 && p <= 65535;
   if (given) return given.flatMap((s) => {
-    const origins = [...new Set([s?.origin, ...(Array.isArray(s?.origins) ? s.origins : [])].filter((o) => typeof o === "string" && ORIGIN.test(o)))].slice(0, 4);
+    const origins = [...new Set(twins([s?.origin, ...(Array.isArray(s?.origins) ? s.origins : [])].filter((o) => typeof o === "string" && ORIGIN.test(o)).slice(0, 4)))];
     return portOk(s?.port) && origins.length ? [{ port: s.port, origin: origins[0], origins }] : [];
   }).slice(0, 8);
   if (frontDoor !== "desk" || !Number.isInteger(port)) return [];
-  return [1, 2, 3, 4].map((n) => { const o = `http://127.0.0.1:${port + 40 + n}`; return { port: port + 40 + n, origin: o, origins: [o] }; });
+  return [1, 2, 3, 4].map((n) => { const o = `http://127.0.0.1:${port + 40 + n}`; return { port: port + 40 + n, origin: o, origins: twins([o]) }; });
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -137,13 +141,27 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
   const namesFile = dataDir ? path.join(dataDir, "preview-cookie-names.json") : null;
   const kept = (() => { try { const j = JSON.parse(fs.readFileSync(namesFile, "utf8")); return j && typeof j === "object" ? j : {}; } catch { return {}; } })();
   const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
-  const guarded = new Set(Array.isArray(kept) ? names(kept) : names(kept.httpOnly)), owned = new Set(Array.isArray(kept) ? [] : names(kept.plain));
-  const guard = (line) => {
+  // The HttpOnly names are each preview's own, by preview id (the cookie tag's key is random per process without a data folder, so it
+  // can't name them across a restart): one app's HttpOnly "theme" never keeps another app's own plain "theme" away from it. The plain
+  // names stay shared, as a script cookie on one host is.
+  const guardedBy = new Map(), owned = new Set(names(kept.plain));
+  const given = kept && typeof kept.previews === "object" && !Array.isArray(kept.previews) ? kept.previews : {};
+  for (const [id, v] of Object.entries(given).slice(0, 256)) guardedBy.set(id, new Set(names(v?.httpOnly)));
+  const NONE = new Set();
+  const guardedOf = (id) => guardedBy.get(id) ?? NONE;
+  const guard = (line, id) => {
     const i = line.indexOf("="), name = i > 0 ? line.slice(0, i).trim() : "";
-    const into = /;\s*httponly\s*(?:;|$)/i.test(line) ? guarded : owned;
-    if (!name || isReserved(name) || into.has(name) || into.size >= 256) return;
+    if (!name || isReserved(name)) return;
+    let into = owned;
+    if (/;\s*httponly\s*(?:;|$)/i.test(line)) {
+      if (!id || (!guardedBy.has(id) && guardedBy.size >= 256)) return;
+      if (!guardedBy.has(id)) guardedBy.set(id, new Set());
+      into = guardedBy.get(id);
+    }
+    if (into.has(name) || into.size >= 256) return;
     into.add(name);
-    if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify({ httpOnly: [...guarded], plain: [...owned] }), { mode: 0o600 }); } catch { /* best effort */ }
+    const previews = Object.fromEntries([...guardedBy].map(([k, v]) => [k, { httpOnly: [...v] }]));
+    if (namesFile) try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(namesFile, JSON.stringify({ previews, plain: [...owned] }), { mode: 0o600 }); } catch { /* best effort */ }
   };
 
   // Slots whose listener couldn't bind its port (another program holds it): never given out, and a preview held by one moves.
@@ -190,7 +208,7 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
   // the app's own JS; a cookie set from script stays as it is, shared (a named limit). The tag is per preview id, not per slot, so a
   // preview keeps its session when it moves slots.
   const appCookies = (req, id) => {
-    const tag = tagOf(id), mine = new Map(), plain = [];
+    const tag = tagOf(id), mine = new Map(), plain = [], guarded = guardedOf(id);
     for (const p of String(req.headers.cookie ?? "").split(/;\s*/)) {
       if (!p || NOT_THE_APPS.test(p)) continue;
       const i = p.indexOf("="), name = i > 0 ? p.slice(0, i) : p, value = i > 0 ? p.slice(i) : "";
@@ -345,11 +363,11 @@ export function previewGateway({ slots = [], key, reg, live, studioOrigin = "", 
     for (const [k, v] of Object.entries(h)) {
       const lk = k.toLowerCase();
       if (HOP.has(lk) || lk === "clear-site-data") continue;   // it would wipe Studio's own desk cookies
-      if (lk === "location" && typeof v === "string") { out[lk] = v.replace(new RegExp(`^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\]):${port}`), slot.origin); continue; }
+      if (lk === "location" && typeof v === "string") { out[lk] = v.replace(new RegExp(`^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\]):${port}(?=[/?#]|$)`), slot.origin); continue; }
       if (lk === "set-cookie") {
         out[lk] = (Array.isArray(v) ? v : [v]).flatMap((c) => {
           const line = String(c).replace(/;\s*domain\s*=[^;]*/gi, ""), at = line.indexOf("="), name = at > 0 ? line.slice(0, at).trim() : "";
-          guard(line);
+          guard(line, id);
           const lines = tagCookie(line, id ? tagOf(id) : "");
           // A sign-in's name: only ever as the app's own tagged cookie, never plain (that would overwrite, plant or clear the door's).
           return isReserved(name) ? lines.filter((l) => l !== line) : lines;

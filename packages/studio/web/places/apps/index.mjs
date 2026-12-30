@@ -400,6 +400,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // The place: every live app as a card.
     if (!route.app) {
       fresh(el, apps.length || previews.length ? placeTpl({ apps, previews, href: (key) => ctx.href({ app: key }), aboutHref: (a) => ctx.href({ app: "", peek: { kind: "app-about", ref: a.id } }) }) : html`<div class="v2-page ap-page">${head}${emptyTpl(ctx)}</div>`);
+      wireCopy(el, signal);   // the share commands' Copy buttons (previews not shared where the person is)
       // Then the apps this Studio ships that are off, under the cards (drawn once read, so the cards never wait on it).
       const off = await offApps(ctx, signal, apps); if (signal.aborted || !off.length) return;
       const slot = document.createElement("section"); slot.className = "v2-section ap-offsec"; slot.dataset.appsOff = "";

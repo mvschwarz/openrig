@@ -158,3 +158,18 @@ test("another device: previews not shared on the tailnet yet say so, give each c
   assert.ok(placed.indexOf("data-preview-share") > placed.indexOf("data-previews"), "inside the Previews group, above its cards");
 });
 
+
+test("the place's share commands copy: Apps wires its Copy buttons after drawing the cards, as the preview page does", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: () => ({ style: {}, setAttribute() {}, append() {} }), querySelector: () => null, body: { append() {} } };
+  try {
+    const wired = [];
+    const el = fakeEl({ innerHTML: "", addEventListener: (type) => wired.push(type), contains: () => true, querySelector: () => null });
+    const here = { reachable: false, share: ["tailscale serve --bg --https=9481 http://127.0.0.1:9481"] };
+    const api = async (p) => (p === "/api/studio/previews" ? { ok: true, previews: P, here } : p.startsWith("/api/studio/apps") ? { ok: true, apps: APPS } : { ok: true, apps: [], items: [] });
+    await place.main(el, {}, { api, href: (x) => JSON.stringify(x), store: { get: (_k, d = null) => d, set() {} } }, new AbortController().signal);
+    assert.match(el.innerHTML, /data-copy="tailscale serve/, "the place drew the share command with Copy");
+    assert.ok(wired.includes("click"), "and its Copy buttons are wired");
+  } finally { if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument; }
+});

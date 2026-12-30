@@ -95,7 +95,8 @@ test("mounted: a desk Studio serves the list, and its page admits exactly the fo
   assert.deepEqual(j.previews.map((p) => p.id), ["shed-site/main", "shed-site/feature-quote"]);
   cfg.origins.length = 0;
   const fs_ = pageSec(cfg)["content-security-policy"].match(/frame-src [^;]*/)[0];
-  assert.equal(fs_, "frame-src 'self' http://127.0.0.1:9481 http://127.0.0.1:9482 http://127.0.0.1:9483 http://127.0.0.1:9484");
+  // Each slot at both of its loopback names (127.0.0.1, and localhost for a Studio opened at localhost), and nothing else.
+  assert.equal(fs_, "frame-src 'self' " + [9481, 9482, 9483, 9484].map((p) => `http://127.0.0.1:${p} http://localhost:${p}`).join(" "));
   assert.match(pageSec({ ...cfg, frontDoor: null, previews: { slots: [{ port: 7524, origin: "https://p1.example.test" }] } })["content-security-policy"], /frame-src 'self' https:\/\/p1\.example\.test;/, "a configured slot list: exactly its slot origins");
   assert.match(pageSec({ ...cfg, frontDoor: null })["content-security-policy"], /frame-src 'self';/, "no slots, nothing widens");
 });
@@ -123,7 +124,7 @@ test("another device: from a tailnet name with previews not yet shared, the list
 test("another device: the page's frame-src admits every slot origin, the tailnet ones included", () => {
   const cfg = { port: 9440, frontDoor: "desk", previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }] } };
   const fs_ = pageSec(cfg)["content-security-policy"].match(/frame-src [^;]*/)[0];
-  assert.equal(fs_, "frame-src 'self' http://127.0.0.1:9481 https://machine.example.ts.net:9481");
+  assert.equal(fs_, "frame-src 'self' http://127.0.0.1:9481 https://machine.example.ts.net:9481 http://localhost:9481");
 });
 
 
