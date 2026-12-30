@@ -442,7 +442,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // agent is told which page this is (each message carries it, below).
       const doc = el.ownerDocument, bar = doc.createElement("div"), box = doc.createElement("div"), note = doc.createElement("p");
       bar.className = "ap-chatbar"; box.className = "ap-chat"; box.dataset.appChat = agent.id; note.className = "ap-chatnote";
-      el.replaceChildren(bar, box, note);
+      // Under the name: its job (Core's own summary of the agent, when it has one), and what it can see the person is on, kept current as
+      // the person moves (the page, or the app's own line about what's selected).
+      const job = doc.createElement("p"), sees = doc.createElement("p");
+      job.className = "ap-chatjob"; sees.className = "ap-chatsees";
+      job.textContent = typeof agent.about?.whatFor === "string" ? agent.about.whatFor : "";
+      const seeNow = () => { const s = pageNow(doc, globalThis.location).seeing; sees.textContent = s ? TWORDS.on(s) : ""; };
+      seeNow(); const seeTimer = setInterval(seeNow, 1000); signal.addEventListener("abort", () => clearInterval(seeTimer), { once: true });
+      el.replaceChildren(bar, job, sees, box, note);
       const term = !!agent.capabilities?.terminal;
       const show = async (/** @type {"conv" | "term"} */ tab) => {
         talkTab = tab;

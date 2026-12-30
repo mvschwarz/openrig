@@ -10,6 +10,8 @@ export const TWORDS = Object.freeze({
   change: "Change",
   conversation: "Conversation", terminal: "Terminal",
   sees: (/** @type {string} */ name) => `${name} sees which page you're on.`,
+  // The drawer's seeing line: what the agent can see the person is on, most specific first.
+  on: (/** @type {string} */ what) => `You're on \u201c${what}\u201d`,
 });
 
 const LAST = "openrig.talkAgent";
@@ -31,7 +33,9 @@ export function pageNow(doc, loc) {
   const clean = (/** @type {unknown} */ t) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
   const place = clean(doc.querySelector('openrig-shell > [slot=tools][aria-current="page"] .t')?.textContent);
   const head = clean(doc.querySelector("#apptitle, .vmain h1, main h1")?.textContent);
-  const name = place && head && head !== place ? `${place} › ${head}` : place || head;
+  // An open app's own line about what's in front of the person (the contract's header crumb), when it gives one.
+  const crumb = clean(doc.querySelector("#apptitle") ? doc.querySelector("#appcrumb")?.textContent : "");
+  const name = [place, head, crumb].filter((x, i, all) => x && all.indexOf(x) === i).join(" › ");
   const u = new URL(loc.href); u.searchParams.delete("peek");
-  return { name, path: (u.pathname + u.search).slice(0, 300) };
+  return { name, path: (u.pathname + u.search).slice(0, 300), seeing: crumb || head || place };
 }

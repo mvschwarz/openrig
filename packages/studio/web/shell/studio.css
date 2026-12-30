@@ -1186,3 +1186,6 @@ openrig-shell[narrow] .st-talk{display:none}
 .ap-chatbar .ap-agent-btn{padding:0;border:0;background:none;color:var(--or-link,var(--or-text));font:inherit;text-decoration:underline;cursor:pointer}
 .ap-chatnote{margin:0;padding:4px 12px 8px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .ap-chatnote:empty{display:none}
+.ap-chatjob{margin:0;padding:4px 12px 0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-chatsees{margin:4px 12px 8px;padding:4px 8px;border-radius:6px;background:var(--or-panel);color:var(--or-signal,var(--or-text));font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-chatjob:empty,.ap-chatsees:empty{display:none}

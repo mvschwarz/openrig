@@ -39,10 +39,18 @@ test("a page that isn't a path on this Studio, or a name with line breaks, never
   assert.equal(w.writes.at(-1).text, "hi", "no page, no line");
 });
 
+test("on an app, the name and the seeing line take the app's own line about what's selected", () => {
+  const doc = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: "Apps" } : q === "#apptitle" || q.startsWith("#apptitle,") ? { textContent: "Ideas" }
+    : q === "#appcrumb" ? { textContent: "Ideas should stream in while I talk" } : null) };
+  const p = pageNow(/** @type {any} */ (doc), new URL("https://studio.example/apps/ideas"));
+  assert.deepEqual(p, { name: "Apps › Ideas › Ideas should stream in while I talk", path: "/apps/ideas", seeing: "Ideas should stream in while I talk" });
+  assert.equal(TWORDS.on(p.seeing), "You're on \u201cIdeas should stream in while I talk\u201d");
+});
+
 test("the page's name is the place, then its own heading; its address drops the drawer", () => {
   const doc = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: " Work " } : q.includes("h1") ? { textContent: "Spring launch" } : null) };
   assert.deepEqual(pageNow(/** @type {any} */ (doc), new URL("https://studio.example/work/m/spring?peek=app-agent:lead@qa&x=1")),
-    { name: "Work › Spring launch", path: "/work/m/spring?x=1" });
+    { name: "Work › Spring launch", path: "/work/m/spring?x=1", seeing: "Spring launch" });
   const same = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: "Apps" } : q.includes("h1") ? { textContent: "Apps" } : null) };
   assert.equal(pageNow(/** @type {any} */ (same), new URL("https://studio.example/apps")).name, "Apps");
 });
