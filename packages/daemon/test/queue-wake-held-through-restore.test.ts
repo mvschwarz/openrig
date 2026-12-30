@@ -13,7 +13,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { QueueRepository } from "../src/domain/queue-repository.js";
+import { QueueRepository, seatPendingWakeCheckSql } from "../src/domain/queue-repository.js";
 import { isTmuxBoundSession } from "../src/domain/terminal-server-seats.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -116,5 +116,57 @@ describe("a request that arrives while its seat is being restored", () => {
     f.relaunched();
     await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
     expect(f.sends()).toBe(1);
+  });
+});
+
+// The check a running or idle reading runs is cheap on a busy machine only while SQLite reads the seat's own pending rows
+// first; left to choose, it walks every pending outbox entry through the delivery-state index. The scoped drain it starts
+// reads only that seat's rows too.
+describe("the reachable seat's check and drain read only that seat's rows", () => {
+  const plan = (db: Database.Database, sql: string, ...params: unknown[]) =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map((r) => r.detail);
+
+  it("the check reads the seat's pending rows through their destination index, then each row's wake", () => {
+    const db = cloneAllMigrationsTestDb();
+    open.push(db);
+    const steps = plan(db, seatPendingWakeCheckSql(2), "worker@test", "worker@rig", 12, "wake-intent-");
+    expect(steps[0]).toMatch(/^SEARCH q USING (COVERING )?INDEX idx_queue_items_destination_state \(destination_session=\? AND state=\?\)/);
+    expect(steps.some((s) => /^SCAN o\b/.test(s)), "never a walk of the outbox").toBe(false);
+  });
+
+  it("a scoped drain reads only this seat's rows: it sends this seat's never-sent wake and leaves another seat's wake as it is", async () => {
+    const f = restoredSeat();
+    f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('b','rig','other','claude-code');
+      INSERT INTO sessions(id,node_id,session_name,status) VALUES ('sb','b','other@test','running');`);
+    f.server.gone = true;
+    const mine = await f.repo.create({ sourceSession: "daemon@kernel", destinationSession: "worker@test", body: "Mine." });
+    const theirs = await f.repo.create({ sourceSession: "daemon@kernel", destinationSession: "other@test", body: "Theirs." });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.server.gone = false;
+    // The other seat has no terminal binding, so its own wake was already tried at its create; whatever it is now, this
+    // seat's drain leaves it as it is.
+    const before = f.intentOf(theirs.qitemId);
+    const drain = vi.spyOn(f.repo, "drainPendingWakeIntents");
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    expect(drain.mock.calls[0]?.[0]?.destinations).toContain("worker@test");
+    expect(f.intentOf(mine.qitemId).deliveryState).toBe("delivered");
+    expect(f.intentOf(theirs.qitemId)).toEqual(before);
+  });
+
+  // A pane-bound wake that carries its own expected identity is never re-bound, even while it's pending.
+  it("control: a pending wake with an explicit expected identity keeps its binding when the seat is relaunched", async () => {
+    const f = restoredSeat();
+    f.server.gone = true;
+    const item = await f.repo.create({ sourceSession: "daemon@kernel", destinationSession: "worker@test", body: "Pinned." });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.db.prepare("UPDATE outbox_entries SET guard_delivery = ? WHERE outbox_id = ?").run(
+      JSON.stringify({ expectedIdentity: { nodeId: "a", sessionName: "worker@test", runtime: "claude-code", nativeId: "conversation-1" } }),
+      `wake-intent-${item.qitemId}`);
+    const bound = f.intentOf(item.qitemId).guardBinding;
+    f.relaunched();
+    f.server.gone = false;
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    expect(f.intentOf(item.qitemId).guardBinding).toEqual(bound);
+    expect(f.intentOf(item.qitemId).deliveryState).not.toBe("delivered");
   });
 });

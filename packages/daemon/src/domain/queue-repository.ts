@@ -262,6 +262,14 @@ const OPEN_CLAIM_OVERRIDDEN_WAKE = "delivery_state IN ('pending','failed','indet
 const WAKE_DRAIN_INDEXES = ["idx_outbox_entries_pending_wake_intent", "idx_outbox_entries_open_claim_overridden_wake",
   "idx_outbox_entries_audit_pointer", "idx_queue_items_state"];
 /** One page of open wake intents after the drain's cursor, up to its horizon. */
+/** Whether a seat (any of its `n` addresses) has a wake still pending, never sent, for one of its pending rows: the check a
+ *  running or idle reading runs before it drains them. CROSS JOIN keeps the seat's own pending rows first, through
+ *  idx_queue_items_destination_state: left to choose, SQLite walks every pending outbox entry through the delivery-state
+ *  index instead (tens of ms on a busy machine, at every reading). */
+export const seatPendingWakeCheckSql = (n: number): string => `SELECT 1 FROM queue_items q
+    CROSS JOIN outbox_entries o ON o.audit_pointer = q.qitem_id AND o.destination_session = q.destination_session
+  WHERE q.destination_session IN (${Array.from({ length: n }, () => "?").join(",")}) AND q.state = 'pending'
+    AND substr(o.outbox_id, 1, ?) = ? AND o.delivery_state = 'pending' LIMIT 1`;
 const OPEN_WAKE_INTENT_PAGE = `o.rowid > ? AND o.rowid <= ? AND substr(o.outbox_id, 1, ?) = ?
           AND o.delivery_state IN ('pending','failed','indeterminate')
           AND json_extract(o.guard_delivery,'$.runner') IS NULL AND json_extract(o.guard_delivery,'$.nativeRequestId') IS NULL`;
@@ -3114,7 +3122,10 @@ export class QueueRepository {
    * would only fail again, so it isn't claimed, alone or in a group: it stays as it is, its row stays owed, and the
    * pass reports it as waiting. The receiver is read at each claim, so a seat that starts during the pass gets its
    * later notifications. */
-  async drainPendingWakeIntents(opts?: { stopRequested?: () => boolean; eligible?: (entry: OutboxEntry) => boolean }): Promise<{ delivered: number; indeterminate: number; failed: number; retained: number;
+  async drainPendingWakeIntents(opts?: { stopRequested?: () => boolean; eligible?: (entry: OutboxEntry) => boolean;
+    /** Read only these destinations' rows (one seat's addresses): a scoped drain then reads its own rows, not every pending
+     *  row's wake on the machine. `eligible` still decides each one. */
+    destinations?: readonly string[] }): Promise<{ delivered: number; indeterminate: number; failed: number; retained: number;
     /** Present only when a notification waits for a seat with no receiver (no session or transport, or a terminal). */
     waiting?: { notifications: number; seats: string[] } }> {
     const tally: { delivered: number; indeterminate: number; failed: number; retained: number;
@@ -3168,6 +3179,9 @@ export class QueueRepository {
       return false;
     };
     let cursor = 0;
+    const scope = opts?.destinations?.length ? opts.destinations : null;
+    const seatIn = scope ? ` AND q.destination_session IN (${scope.map(() => "?").join(",")})` : "";
+    const seat = scope ?? [];
     for (;;) {
       // The open wake intents of pending queue rows, and the open claim-override wakes of rows in any state: the two
       // halves of one condition. With migration 240 each half is read from its own small side (the pending rows; the
@@ -3175,21 +3189,21 @@ export class QueueRepository {
       // outbox entry through the delivery-state index. Without it, the one unindexed read as before.
       const pending = (indexed
         ? this.db.prepare(`SELECT id, outbox_id FROM (
-            SELECT o.rowid AS id, o.outbox_id FROM queue_items q INDEXED BY idx_queue_items_state
+            SELECT o.rowid AS id, o.outbox_id FROM queue_items q INDEXED BY ${scope ? "idx_queue_items_destination_state" : "idx_queue_items_state"}
               CROSS JOIN outbox_entries o INDEXED BY idx_outbox_entries_audit_pointer
                 ON o.audit_pointer = q.qitem_id AND o.destination_session = q.destination_session
-            WHERE q.state = 'pending' AND ${OPEN_WAKE_INTENT_PAGE}
+            WHERE q.state = 'pending'${seatIn} AND ${OPEN_WAKE_INTENT_PAGE}
             UNION
             SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o INDEXED BY idx_outbox_entries_open_claim_overridden_wake
               CROSS JOIN queue_items q ON q.qitem_id = o.audit_pointer AND q.destination_session = o.destination_session
-            WHERE ${OPEN_CLAIM_OVERRIDDEN_WAKE.replace(/\b(delivery_state|outbox_id)\b/g, "o.$1")} AND ${OPEN_WAKE_INTENT_PAGE}
-          ) ORDER BY id LIMIT ?`).all(cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX,
-            cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, BATCH)
+            WHERE ${OPEN_CLAIM_OVERRIDDEN_WAKE.replace(/\b(delivery_state|outbox_id)\b/g, "o.$1")} AND ${OPEN_WAKE_INTENT_PAGE}${seatIn}
+          ) ORDER BY id LIMIT ?`).all(...seat, cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX,
+            cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, ...seat, BATCH)
         : this.db.prepare(`SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o
             JOIN queue_items q ON q.qitem_id = o.audit_pointer AND (q.state = 'pending' OR substr(o.outbox_id, 1, ?) = ?)
-              AND q.destination_session = o.destination_session
+              AND q.destination_session = o.destination_session${seatIn}
             WHERE ${OPEN_WAKE_INTENT_PAGE} ORDER BY o.rowid LIMIT ?`)
-          .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, cursor, horizon, WAKE_INTENT_PREFIX.length,
+          .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, ...seat, cursor, horizon, WAKE_INTENT_PREFIX.length,
             WAKE_INTENT_PREFIX, BATCH)) as Array<{ id: number; outbox_id: string }>;
       if (pending.length === 0) break;
       for (const intent of pending) {
@@ -3461,12 +3475,12 @@ export class QueueRepository {
     }
     // The seat's own wakes still pending, never sent: through the same claim as any drain, which checks every hold again.
     // One cheap read first, so a seat with none (the usual case) does nothing more on each activity change.
-    if (this.outbox && this.transport && this.db.prepare(`SELECT 1 FROM queue_items q JOIN outbox_entries o ON o.audit_pointer = q.qitem_id
-        AND o.destination_session = q.destination_session
-      WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
-        AND substr(o.outbox_id, 1, ?) = ? AND o.delivery_state = 'pending' LIMIT 1`)
+    // The drain reads only this seat's rows (destinations), so a wake that stays held (a wake window, restore custody) costs
+    // one seat's read at each reading, not the machine's.
+    if (this.outbox && this.transport && this.db.prepare(seatPendingWakeCheckSql(addresses.length))
       .get(...addresses, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX)) {
-      await this.drainPendingWakeIntents({ eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession) });
+      await this.drainPendingWakeIntents({ destinations: addresses,
+        eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession) });
     }
   }
 
