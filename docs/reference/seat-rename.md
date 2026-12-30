@@ -12,7 +12,11 @@ rig seat rename dev-maker@demo --to build.maker --dry-run --json
 rig seat stop dev-maker@demo --reason 'new role name'
 rig seat rename dev-maker@demo --to build.maker --dry-run --json
 rig seat rename dev-maker@demo --to build.maker --reason 'new role name' --json
+rig launch demo build.maker
 ```
+
+After the rename, `rig launch <rig> <new pod.member>` resumes the saved conversation under the new name.
+If the saved conversation cannot be resumed, launch reports the problem rather than silently starting a fresh one.
 
 The preview is read-only and lists readiness, each affected work/return row, watchdog job, retained delivery,
 binding, file pair and configuration reference (old and new), plus what stays unchanged. Apply takes a fresh preview under the native lifecycle lease;
@@ -88,6 +92,8 @@ is refused a rename until its own compaction replaces that marker. Background pa
 An environment override naming the seat blocks apply. Preview names the launch variable and its replacement value:
 OpenRig does not own that environment, so change the daemon's launch environment and preview again.
 An existing stream subscription under the target name also blocks preview and apply; its read position is never overwritten.
+Choose another name, or deliberately remove that reader's subscription with `rig stream unsubscribe <target-session>`
+(for example, `rig stream unsubscribe build-maker@demo`), which drops its read position, then preview again.
 Unfinished moves prevent deletion or removal. A plain stop of the rig remains available.
 
 If the per-seat post-compaction instruction has a leading declaration naming the old seat, the preview asks you to

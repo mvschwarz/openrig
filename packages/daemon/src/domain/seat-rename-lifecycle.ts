@@ -99,7 +99,7 @@ export class SeatRenameLifecycle {
     let readiness: SeatRenameLifecyclePlan["readiness"];
     if (session.status !== "exited" || !session.intentionally_stopped || session.stop_attempt
       || this.db.prepare("SELECT 1 FROM bindings WHERE node_id=? AND (tmux_session IS NOT NULL OR external_session_name IS NOT NULL)").get(nodeId)) {
-      readiness = { canApply: false, message: `Stop this seat first with rig seat stop ${session.session_name} --reason 'rename seat', then preview the rename again.` };
+      readiness = { canApply: false, message: `Stop this seat first with rig seat stop ${session.session_name} --reason 'rename seat', then preview the rename again. After renaming, use rig launch ${rig.name} ${to} to resume the saved conversation under the new name.` };
     } else {
       const source = await this.tmux.probeSession(session.session_name);
       const target = await this.tmux.probeSession(next.session);
@@ -109,7 +109,7 @@ export class SeatRenameLifecycle {
           : { canApply: true, message: "The seat is intentionally stopped; rename leaves it stopped." };
     }
     if (this.db.prepare("SELECT 1 FROM stream_subscriptions WHERE reader_session=?").get(next.session))
-      readiness = { canApply: false, message: "The target already has a stream subscription; nothing renamed" };
+      readiness = { canApply: false, message: `The target already has a stream subscription; nothing renamed. Choose another name, or deliberately run rig stream unsubscribe ${next.session}, which drops that reader's read position, then preview again.` };
     if (configuration.blocked.length) readiness = { canApply: false, message: configuration.blocked.join("\n") };
     const moves = [...previewSeatTopologyMove(session.session_name, next.session, this.folders.topologyRoot?.()),
       ...(this.folders.native ? previewSeatOwnedFiles({ home: this.folders.native.home, transcriptsRoot: this.folders.native.transcriptsRoot,

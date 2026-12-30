@@ -306,7 +306,7 @@ describe("the native rename API", () => {
     if (own) subscribe(db,{readerSession:source,actor:source});
     subscribe(db,{readerSession:destination,actor:destination},"2026-12-01T00:00:00Z");
     const before = db.serialize();
-    const message="The target already has a stream subscription; nothing renamed";
+    const message=`The target already has a stream subscription; nothing renamed. Choose another name, or deliberately run rig stream unsubscribe ${destination}, which drops that reader's read position, then preview again.`;
     const preview=await request({source,to:"build.maker",dryRun:true});
     expect(preview.status).toBe(200);
     expect((await preview.json()).readiness).toEqual({canApply:false,message});

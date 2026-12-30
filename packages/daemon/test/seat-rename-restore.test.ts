@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Hono } from "hono";
+import { launchCommand } from "../../cli/src/commands/launch.js";
+import { nodesRoutes } from "../src/routes/sessions.js";
 import type Database from "better-sqlite3";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -317,6 +320,54 @@ describe("restoring a recorded same-node rename from an older snapshot", () => {
   });
 
   for (const runtime of ["claude-code", "codex"] as const) {
+    it(`${runtime}: documented rig launch command selects the same conversation after rename`, async () => {
+      const f = await setup(runtime);
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("rigRepo" as never, f.rigRepo);
+        c.set("sessionRegistry" as never, f.sessionRegistry);
+        c.set("nodeLauncher" as never, f.nodeLauncher);
+        c.set("restoreOrchestrator" as never, f.restore);
+        c.set("runtimeAdapters" as never, { [runtime]: f.adapter });
+        await next();
+      });
+      app.route("/api/rigs/:rigId/nodes", nodesRoutes);
+      const post = vi.fn(async (path: string, body: unknown) => {
+        const response = await app.request(path, { method: "POST",
+          headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        return { status: response.status, data: await response.json() };
+      });
+      const output = vi.spyOn(console, "log").mockImplementation(() => {});
+      const oldExitCode = process.exitCode;
+      const oldHost = process.env.OPENRIG_HOST_SELECTED;
+      process.env.OPENRIG_HOST_SELECTED = "local";
+      process.exitCode = undefined;
+      try {
+        await launchCommand({
+          lifecycleDeps: {
+            spawn: vi.fn(), fetch: vi.fn(async () => ({ ok: true })), kill: vi.fn(() => true),
+            readFile: vi.fn(() => JSON.stringify({ pid: 1, port: 3000, db: "test.sqlite" })),
+            writeFile: vi.fn(), removeFile: vi.fn(), exists: vi.fn(() => true), mkdirp: vi.fn(),
+            openForAppend: vi.fn(() => 1), isProcessAlive: vi.fn(() => true),
+          },
+          clientFactory: () => ({ post, get: async () => ({ status: 200, data: [f.rig] }) }),
+        } as never).parseAsync(["node", "rig", "rename-test", "build.worker", "--json"]);
+        expect(post).toHaveBeenCalledWith(`/api/rigs/${f.rig.id}/nodes/build.worker/launch`, {}, { timeoutMs: 120_000 });
+        expect(f.resume).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ tmuxSession: "build-worker@rename-test", nodeId: f.node.id }),
+          expect.objectContaining({ name: "build-worker@rename-test", resumeType: f.resumeType, resumeToken: "snapshot-conversation" }),
+        );
+        // The fixture deliberately stops at the native boundary; the CLI must report that refusal, not a live agent.
+        expect(process.exitCode).toBe(1);
+        expect(JSON.parse(output.mock.calls.at(-1)![0])).toMatchObject({ ok: false, code: "attention_required" });
+      } finally {
+        output.mockRestore();
+        process.exitCode = oldExitCode;
+        if (oldHost === undefined) delete process.env.OPENRIG_HOST_SELECTED;
+        else process.env.OPENRIG_HOST_SELECTED = oldHost;
+      }
+    });
+
     it.each(["automatic", "explicit"] as const)(`${runtime}: %s old snapshot resumes the selected conversation under the new name`, async mode => {
       const f = await setup(runtime);
       const newer = f.sessionRegistry.registerSession(f.node.id, "build-worker@rename-test");
