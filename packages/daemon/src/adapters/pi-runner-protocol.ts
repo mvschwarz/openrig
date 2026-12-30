@@ -103,6 +103,23 @@ export interface PiRunnerState {
   updatedAt: string;
   /** Set when the pi process exited; the seat is honestly non-running. */
   exited?: { code: number | null; at: string };
+  /** A Pi runner's last write after a clean stop: what its launch did (#5224). */
+  final?: PiFinalRecord;
+}
+
+export type PiConversationOrigin = "fresh" | "resume" | "fork";
+export type PiConversationOutcome = "unused" | "used" | "unknown";
+
+export interface PiFinalRecord {
+  launchId: string;
+  /** The occupant generation the runner was launched with; null when it had none. */
+  generation: string | null;
+  origin: PiConversationOrigin;
+  outcome: PiConversationOutcome;
+  /** What began the stop; null when Pi exited by itself. */
+  signal: string | null;
+  runnerPid: number;
+  at: string;
 }
 
 /** The launch-scoped pending record every writer uses when resetting the

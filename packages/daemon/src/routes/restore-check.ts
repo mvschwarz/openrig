@@ -14,6 +14,7 @@ import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
+import { piRestoreForecast } from "../domain/pi-conversation-record.js";
 import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
@@ -161,6 +162,7 @@ export function createRestoreCheckService(
   /** The daemon's runtime adapters: the Pi one reads a seat's runner sidecar (#5224). */
   runtimeAdapters?: Record<string, unknown>,
 ): RestoreCheckService {
+  const forecast = piRestoreForecast(rigRepo.db, runtimeAdapters);
   const written = piWrittenConversationForecast(rigRepo.db, runtimeAdapters);
   const serviceDeps: RestoreCheckDeps = {
     stateDir: OPENRIG_HOME,
@@ -248,9 +250,9 @@ export function createRestoreCheckService(
     },
     readFile: (path: string) => readFileSync(path, "utf-8"),
     writtenPiConversation: (node) => {
-      if (!node.nodeId) return false;
+      if (!node.nodeId) return { written: false, record: null };
       const latest = rigRepo.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(node.nodeId) as { id: string } | undefined;
-      return !!latest && written({ id: latest.id, resumeToken: node.resumeToken ?? null }, node.runtime);
+      return latest ? forecast({ id: latest.id, resumeToken: node.resumeToken ?? null }, node.runtime) : { written: false, record: null };
     },
   };
   return new RestoreCheckService(serviceDeps);

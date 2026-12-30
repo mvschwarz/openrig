@@ -14,7 +14,7 @@ import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import { chooseRestoreSnapshot, joinAutomaticRestore, JOINED_AUTOMATIC_RESTORE_WARNING, runExistingRigRestore, type ExistingRigRestoreOutcome } from "../domain/existing-rig-restore.js";
 import { normalizeCwdOverride } from "../domain/cwd-resolution.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../domain/restore-plan-preview.js";
-import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
+import { piRestoreForecast } from "../domain/pi-conversation-record.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { planRestorePermission } from "../domain/permission-account.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
@@ -135,7 +135,7 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const permissionOf = restorer ? (seat: RestorePermissionSeat) =>
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
     // #5224: a tokenless Pi occupant whose own launch named a session file Pi has written, which restore resumes.
-    const writtenConversation = piWrittenConversationForecast(snapshotRepo.db, deps.runtimeAdapters);
+    const writtenConversation = piRestoreForecast(snapshotRepo.db, deps.runtimeAdapters);
     return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), writtenConversation), 200);
   }
 
