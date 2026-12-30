@@ -15,7 +15,8 @@ import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line 
 import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for reading)
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
-import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, talkHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { TWORDS, lastAgent } from "./talk.mjs";   // talk to an agent from any page (the agent sidebar)
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
@@ -206,9 +207,10 @@ function headerNodes() {
   // A machine page (an added machine's own page): no mode and no Account; the chooser leads back.
   const mp = !!S.info.machinePage?.studio;
   const shown = mp ? { ...links, account: "" } : links;
-  return placesNodes() + helpHtml(links.help)
+  const talk = talkLabel();
+  return placesNodes() + helpHtml(links.help) + talkHtml(talk)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp, talk });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -217,6 +219,27 @@ function setSlots(slots, html) {
   sh.insertAdjacentHTML("afterbegin", html);
 }
 let headerShell = null, headerMarkup = null;
+// Talk to an agent from any page (talk.mjs): the top bar's control opens that agent's conversation beside the page, or closes it. On an
+// app with no agent yet, it is the app's own Talk to (its pick step gives the app's skill and opens the conversation); elsewhere the agent
+// this person last talked to here, else the pick.
+const talkLabel = () => { const a = lastAgent(String(S.info.workspace || "")); return a ? TWORDS.talkTo(a.name) : TWORDS.talkAny; };
+async function openTalk() {
+  if (parse().peek?.kind === "app-agent") { go(withPeek(null)); return; }
+  const onApp = /^\/apps\/[^/]+/.test(location.pathname);
+  const choose = onApp ? /** @type {HTMLElement | null} */ (document.querySelector("[data-app-talk-choose]")) : null;
+  if (choose) { choose.click(); return; }
+  const own = onApp ? /** @type {HTMLElement | null} */ (document.querySelector("button[data-app-talk]")) : null;
+  if (own && own.getAttribute("aria-pressed") !== "true") { own.click(); return; }
+  const a = lastAgent(String(S.info.workspace || ""));
+  go(withPeek({ kind: "app-agent", ref: a?.id ?? "-" }));
+}
+document.addEventListener("click", (e) => {
+  const t = /** @type {Element | null} */ (e.target instanceof Element ? e.target.closest("[data-talk-agent]") : null);
+  if (!t || !shell().contains(t)) return;
+  e.preventDefault(); t.closest("details")?.removeAttribute("open");
+  void openTalk();
+});
+globalThis.addEventListener?.("or-talk-agent", () => drawHeader());
 function drawHeader() {
   const sh = shell();
   // The chooser: the current network's name, "Not on a network yet" (WORDS.noNetwork, the shell's no-network-label) once it's known this Studio has none, else this Studio's own name.

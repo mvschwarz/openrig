@@ -64,7 +64,7 @@ test("the place draws the app-agent peek: the choice in the drawer, or the agent
   assert.deepEqual(head, { kind: "Talk to", name: "an agent" }); assert.match(drawn, /data-app-chat-pick/);
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const agents = await import\("\.\.\/agents\/index\.mjs"\)/, "the Agents page's Conversation, not a second chat");
-  assert.match(src, /await agents\.conversation\(box, v\.agent, \{\}, ctx, signal, \{ canSend: v\.canSend \}\)/);
+  assert.match(src, /await agents\.conversation\(box, agent, \{\}, ctx, signal, \{ canSend: v\.canSend,/);
 });
 
 test("Talk to <keeper> (the row and the phone's menu) opens the conversation beside the app, not the Agents page", async (t) => {

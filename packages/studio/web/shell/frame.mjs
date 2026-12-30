@@ -195,7 +195,12 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
  * All networks, each opening openrig.ai in this same tab; Viewing as (only with more than one person); Your mode (At my desk, Away coming
  * soon). The button is the kit's .or-avatar; the menu is the kit's <or-menu> over a plain <details>, as the network side's.
  */
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false }) {
+/** Talk to an agent from any page (talk.mjs): an icon in the top bar, its name "Talk to <agent>" (or "Talk to an agent" before one is
+ *  chosen); on a phone it's the account menu's item instead (accountHtml's talk). Pressing it again closes the conversation. */
+export function talkHtml(/** @type {string} */ label) {
+  return `<button slot="header-actions" class="or-btn icon st-talk" type="button" data-talk-agent aria-label="${esc(label)}" title="${esc(label)}">${icon("chat", { size: 18 })}</button>`;
+}
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, talk = "" }) {
   // Who: an e-mail when the host names one, else the owner's name (this Studio has no sign-in).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
@@ -209,6 +214,7 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + links1 + (links1 ? sep : "")
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
+    + (talk ? `<button role="menuitem" type="button" class="ors-narrow-only" data-talk-agent>${esc(talk)}</button>` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

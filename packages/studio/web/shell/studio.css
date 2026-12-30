@@ -1178,3 +1178,11 @@ openrig-shell[narrow] .v2a-chint{display:none}
 .ap-more [data-app-newtab-menu]{display:none}
 openrig-shell[narrow] .ap-more [data-app-newtab-menu]{display:block}
 openrig-shell[narrow] .ap-actions [data-app-newtab]{display:none}
+
+/* Talk to an agent from any page (shell/talk.mjs): the top bar's icon (a phone has it in the account menu), and the drawer's bar: who,
+   with Change, and Conversation / Terminal; a quiet line under the conversation saying the agent sees which page you're on. */
+openrig-shell[narrow] .st-talk{display:none}
+.ap-chatbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-chatbar .ap-agent-btn{padding:0;border:0;background:none;color:var(--or-link,var(--or-text));font:inherit;text-decoration:underline;cursor:pointer}
+.ap-chatnote{margin:0;padding:4px 12px 8px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-chatnote:empty{display:none}

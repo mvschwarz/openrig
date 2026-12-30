@@ -10,7 +10,7 @@ export function makeRouter(places, origin = "http://studio.local") {
     const place = placeOf(first) ?? places[0];
     const params = Object.fromEntries(url.searchParams);
     const route = first === place.id ? place.parse(rest, params) : first === "" ? place.parse([], {}) : null;
-    // The viewer is for files and results only: a terminal is the agent's Terminal tab, never beside the chat.
+    // The viewer is for files and results; an agent's terminal beside a page is the agent sidebar's Terminal view (app-agent), not a kind.
     const pk = params.peek ?? "";
     // The one drawer: besides a file, any kind a place declares in peekKinds: ?peek=<kind>:<ref>, drawn by that place.
     const km = /^([a-z][a-z0-9-]{1,23}):([\s\S]{1,600})$/.exec(pk);

@@ -4282,8 +4282,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kind = !ab && ["slice", "release"].includes(b.about?.kind) ? b.about.kind : null;
           const slice = kind ? absOfRoot(b.about.folder?.root, b.about.folder?.path) : null;
           const oneLine = (t, n) => String(t ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, n);
-          const line = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
-            : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "";
+          // The agent sidebar (web/shell/talk.mjs): the page the person had open, as data from Studio: its name and its address on this
+          // Studio (a path on this origin, never another site's). One line, as data. Only from this Studio's own page (its Origin).
+          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s]{0,299}$/.test(b.page.path) ? b.page : null;
+          const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
+          const pageLine = pg ? `Sent from Studio while your person had ${oneLine(pg.name, 120) || "a page"} open: ${origin}${pg.path}.\n\n` : "";
+          const line = (ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
+            : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "") + pageLine;
           if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
           if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery });

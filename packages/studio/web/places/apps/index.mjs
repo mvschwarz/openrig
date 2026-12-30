@@ -11,6 +11,7 @@ import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's memb
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 import { agentPartTpl, openPick, PWORDS } from "./agent-pick.mjs";   // an app's agent: the header part and the pick step
+import { TWORDS, rememberAgent, pageNow } from "../../shell/talk.mjs";   // the agent sidebar: its words, the last agent, the page line
 
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
 export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
@@ -33,7 +34,7 @@ export const AWORDS = Object.freeze({
   about: "About", aboutKind: "About", aboutNone: "This app has no About page here.", aboutTooLarge: "This app’s About page is too large to show here.",
   aboutUnread: "Its About page couldn’t be read just now.",
   // An agent's conversation beside the open app (the drawer): "Talk to <name>", or a choice when no one in particular was asked for.
-  chatKind: "Talk to", chatPick: "an agent", chatPickLine: "Who would you like to talk to?", chatNone: "No agent here has a conversation to show yet.",
+  chatKind: "Talk to", chatPick: "an agent", chatPickLine: TWORDS.pickTitle, chatNone: "No agent here has a conversation to show yet.",
   chatUnread: "Your agents couldn’t be read just now.", chatNoConv: (/** @type {string} */ name) => `${name}’s conversation isn’t available here.`,
   chatOpenPage: "Open its page", openApp: (/** @type {string} */ name) => `Open ${name}`,
   // Apps this Studio ships that are off (Core's rig ui enable-app). Turn on only: the SDK can't take an app back out yet.
@@ -408,6 +409,8 @@ export function placeTpl({ apps, href, aboutHref }) {
     : html`<div class="ap-grid">${repeat(groups.flatMap((g) => g.items), (a) => keyOf(a, apps), card)}</div>`}</div>`;
 }
 
+/** The sidebar's last view (Conversation or Terminal), kept while this page is open. */
+let talkTab = /** @type {"conv" | "term"} */ ("conv");
 // The sidebar's search, kept across redraws of the place (a person types, then opens an app).
 let sideQuery = "";
 
@@ -433,8 +436,27 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const head = back ? { ...v.head, back } : v.head;
       if (!v.agent) { render(v.tpl, el); return head; }
       const agents = await import("../agents/index.mjs"); if (signal.aborted) return null;
-      const box = el.ownerDocument.createElement("div"); box.className = "ap-chat"; box.dataset.appChat = v.agent.id; el.replaceChildren(box);
-      await agents.conversation(box, v.agent, {}, ctx, signal, { canSend: v.canSend });   // its first read; a failure is the drawer's to say
+      const agent = v.agent, name = String(agent.name ?? agent.id);
+      rememberAgent(ctx.workspaceKey ?? "", { id: agent.id, name });   // the top bar's "Talk to <agent>" from now on
+      // The sidebar's bar: who (with Change: the pick), and Conversation / Terminal, the agent page's own two views; then a line saying the
+      // agent is told which page this is (each message carries it, below).
+      const doc = el.ownerDocument, bar = doc.createElement("div"), box = doc.createElement("div"), note = doc.createElement("p");
+      bar.className = "ap-chatbar"; box.className = "ap-chat"; box.dataset.appChat = agent.id; note.className = "ap-chatnote";
+      el.replaceChildren(bar, box, note);
+      const term = !!agent.capabilities?.terminal;
+      const show = async (/** @type {"conv" | "term"} */ tab) => {
+        talkTab = tab;
+        render(html`<span class="ap-chatwho">${name} · <button class="ap-agent-btn" type="button" data-talk-change @click=${() => ctx.peek?.({ kind: "app-agent", ref: "-" })}>${TWORDS.change}</button></span>${
+          term ? html`<div class="or-tabs segmented" role="group" aria-label=${name}><button type="button" data-talk-tab="conv" aria-pressed=${String(tab === "conv")} @click=${() => tab !== "conv" && show("conv")}>${TWORDS.conversation}</button><button type="button" data-talk-tab="term" aria-pressed=${String(tab === "term")} @click=${() => tab !== "term" && show("term")}>${TWORDS.terminal}</button></div>` : nothing}`, bar);
+        note.textContent = tab === "conv" ? TWORDS.sees(name) : "";
+        box.replaceChildren();
+        if (tab === "term") { await agents.terminal(box, agent, ctx, signal); return; }
+        // Each message carries the page the person has open (pageNow): the host adds one line for the agent (host.mjs, agent send).
+        const base = `/api/studio/agents/${encodeURIComponent(agent.id)}`;
+        await agents.conversation(box, agent, {}, ctx, signal, { canSend: v.canSend,
+          api: { send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body: { ...body, page: pageNow(doc, globalThis.location) } }) } });
+      };
+      await show(term && talkTab === "term" ? "term" : "conv");   // its first read; a failure is the drawer's to say
       return signal.aborted ? null : head;
     }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;
