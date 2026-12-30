@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
+import { usageLimitWords, type UsageLimitFields } from "../lib/seat-activity.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -103,7 +104,9 @@ interface SeatStatusResponse {
     };
   };
   session_status: string | null;
-  activityState?: { display: string; needsInput: { count: number; reason: string | null } } | null;
+  activityState?: { display: string; needsInput: { count: number; reason: string | null };
+    /** #99: the usage limit the activity oracle holds: when it was seen, its stated reset and where that reset stands. */
+    usageLimit?: (UsageLimitFields & { rung?: string }) | null } | null;
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
@@ -409,7 +412,10 @@ function printHuman(status: SeatStatusResponse): void {
   }
   if (status.activityState) {
     const reason = status.activityState.needsInput.count > 0 ? status.activityState.needsInput.reason : null;
-    console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+    const limit = !reason ? status.activityState.usageLimit : null;
+    // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is.
+    console.log(limit ? `Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`
+      : `Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
   }
   const stop = status.permission_stop;
   if (stop && stop.state !== "unavailable") {

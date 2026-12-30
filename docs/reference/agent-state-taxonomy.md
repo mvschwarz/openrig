@@ -100,6 +100,16 @@ The arbitrated state holds Claude's typed limit too. After `StopFailure/rate_lim
 working or idle, and `usageLimit` carries when the limit was seen and the reset it stated. Both hold until a strictly
 newer turn starts, from a hook or Claude's own status. An idle prompt, a redraw or the limit's menu doesn't clear them.
 
+What the views show of a held limit. The node inventory serves `activityState.usageLimit` with `reset`: `pending` (the
+stated reset is ahead), `passed` (it has passed and no newer turn has started, so recovery is unconfirmed, neither
+working nor still exhausted), or `unknown` (no reset was stated). While the limit holds, the legacy `agentActivity` serves
+it as well (`state: unknown`, `reason: usage_limit`), so a hook gone stale after five minutes, an idle prompt or a
+redraw never turns the seat into `running` or `idle`, and `rig ps --nodes --active` leaves it out. A pending question
+still shows. `terminalActive` and `lastActivityAt` stay the raw terminal facts. `rig ps --nodes` shows `usage limit` with
+the reset in its reason column, its compact JSON carries `usageLimit`, and `rig seat status` prints the limit, its reset
+and when it was seen. The rig's `activeCount` still counts terminal output; `usageLimitCount` counts running seats held
+at their limit, and `activeAtUsageLimitCount` how many of the active ones are, shown as `(N at limit)` in the ACTIVE column.
+
 ### Per-seat attention in the node inventory
 
 `rig ps --nodes` carries the daemon's `needsAttention` result, using the same predicate

@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { heldUsageLimitOf } from "./held-usage-limit.js";
 import type { NodeInventoryEntry, NodeLifecycleState, RigLifecycleState } from "./types.js";
 import { identityVerdictConfirmsExecutorStopped, identityVerdictNotAnswering } from "./types.js";
 import {
@@ -43,6 +44,14 @@ export interface PsEntry {
    * the SeatActivityService; never from queue/assignment state.
    */
   activeCount: number;
+  /**
+   * #99 — of the running seats, how many the activity oracle holds at their usage limit (heldUsageLimitOf). A held seat
+   * whose pane redraws still counts in `activeCount`, which measures terminal output; this count says how many seats are
+   * stopped at a limit rather than working, so a reader never takes that output for work.
+   */
+  usageLimitCount: number;
+  /** #99 — of the seats counted in `activeCount`, how many are held at their usage limit. */
+  activeAtUsageLimitCount: number;
   /**
    * Slice 15 — count of nodes whose `has-work-to-do` primitive reports
    * `hasAssignedWork === true`. Derived from active queue items
@@ -295,13 +304,17 @@ export class PsProjectionService {
       // seats whose latest SeatActivity observation says
       // `isActiveWithinWindow === true`. Sourced ONLY from the activity
       // service; never derived from queue state.
-      let activeCount = 0;
+      let activeCount = 0, usageLimitCount = 0, activeAtUsageLimitCount = 0;
       if (this.seatActivity) {
+        const limitNow = new Date(now);
         for (const node of inventory) {
           if (!isEffectivelyRunning(node)) continue;
           if (!node.canonicalSessionName) continue;
           const obs = this.seatActivity.getSeatActivity(node.canonicalSessionName);
-          if (obs?.isActiveWithinWindow === true) activeCount++;
+          const held = typeof this.seatActivity.getSeatStateBySession === "function"
+            && heldUsageLimitOf(this.seatActivity.getSeatStateBySession(node.canonicalSessionName), limitNow) !== null;
+          if (held) usageLimitCount++;
+          if (obs?.isActiveWithinWindow === true) { activeCount++; if (held) activeAtUsageLimitCount++; }
         }
       }
 
@@ -356,6 +369,8 @@ export class PsProjectionService {
         nodeCount: r.node_count,
         runningCount: effectiveRunningCount,
         activeCount,
+        usageLimitCount,
+        activeAtUsageLimitCount,
         hasWorkCount,
         status,
         lifecycleState,

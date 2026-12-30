@@ -1,4 +1,5 @@
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { heldUsageLimitOf, activityUnderUsageLimit } from "./held-usage-limit.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { configuredAccount } from "./configured-account.js";
@@ -2050,6 +2051,10 @@ export function attachTerminalActivityAndWork(
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
     const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
+    const held = heldUsageLimitOf(arb, now);
+    // While the oracle holds a limit, the older reading (agentActivity) serves it too: a stale hook, the idle prompt or a
+    // redraw isn't a newer turn, so `--active`, the activity column and attention don't present the seat as busy or resting.
+    const agentActivity = held ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime) : entry.agentActivity;
     if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
@@ -2059,8 +2064,8 @@ export function attachTerminalActivityAndWork(
             decidedBy: arb.decidedBy,
             seq: arb.seq,
             lastSwap: arb.lastSwap,
-            // A typed usage limit and its stated reset, beside the unknown activity it explains.
-            ...(arb.usageLimit ? { usageLimit: arb.usageLimit } : {}),
+            // A typed usage limit and its stated reset, beside the unknown activity it explains, with where that reset stands.
+            ...(held ? { usageLimit: held } : {}),
           }
         : null;
     }
@@ -2079,12 +2084,13 @@ export function attachTerminalActivityAndWork(
         runtime: entry.runtime, now }, latest) ?? latest : latest;
     return {
       ...entry,
+      ...(agentActivity !== entry.agentActivity ? { agentActivity } : {}),
       terminalActive,
       lastActivityAt,
       activityState,
       // The activity this row serves (a live hook, else the cached pane reading) when it was attached, so a prompt
       // only the pane shows counts; the hook store alone where it wasn't.
-      needsAttention: seatNeedsAttention(entry, entry.agentActivity ?? hook, arbitratedNeedsInput, work.assignedWorkCount),
+      needsAttention: seatNeedsAttention(entry, agentActivity ?? hook, arbitratedNeedsInput, work.assignedWorkCount),
       arbitratedNeedsInput,
       needsInputEvidence: arb?.needsInputEvidence ?? null,
       hasAssignedWork: work.assignedWorkCount > 0,

@@ -1,0 +1,101 @@
+// #99: a lead reading rig ps or seat status sees that a seat is held at its usage limit and when it resets, from the limit
+// the activity oracle already holds, and a held seat is never shown as busy: not by a hook gone stale, an idle prompt or a
+// redraw lifted by terminal motion. The raw terminal facts stay as they are.
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import type Database from "better-sqlite3";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { attachTerminalActivityAndWork, getNodeInventory } from "../src/domain/node-inventory.js";
+import { PsProjectionService } from "../src/domain/ps-projection.js";
+import { heldUsageLimitOf, activityUnderUsageLimit } from "../src/domain/held-usage-limit.js";
+import type { AgentActivity } from "../src/domain/types.js";
+
+const NOW = new Date("2026-12-30T18:00:00.000Z");
+const LIMIT = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2026-12-30T19:00:00.000Z" };
+
+function seatWith(db: Database.Database, rig: string, usageLimit: typeof LIMIT | null, active = true) {
+  db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run(rig, rig);
+  db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, 'dev', 'claude-code')").run(`n-${rig}`, rig);
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'running', ?)")
+    .run(`s-${rig}`, `n-${rig}`, `dev@${rig}`, "2026-12-30 16:00:00");
+  return {
+    getSeatActivity: () => ({ paneId: "%1", isActiveWithinWindow: active, silenceWindowSeconds: 3,
+      lastObservedAt: NOW.toISOString(), lastActivityAt: NOW.toISOString() }),
+    getSeatStateBySession: () => ({ activity: "unknown", needsInput: { count: 0, reason: null }, decidedBy: usageLimit ? "lifecycle-hooks" : null,
+      seq: 3, lastSwap: null, ...(usageLimit ? { usageLimit } : {}) }),
+  };
+}
+const motion: AgentActivity = { state: "running", reason: "window_activity_motion", evidenceSource: "terminal_activity",
+  sampledAt: NOW.toISOString(), evidence: NOW.toISOString(), runtime: "claude-code" };
+
+describe("a seat held at its usage limit (#99)", () => {
+  let db: Database.Database;
+  beforeEach(() => { db = createFullTestDb(); });
+  afterEach(() => { db.close(); });
+
+  it("the reader says where the stated reset stands: ahead, passed (recovery unconfirmed), or not stated", () => {
+    expect(heldUsageLimitOf({ usageLimit: LIMIT }, NOW)).toEqual({ ...LIMIT, reset: "pending" });
+    expect(heldUsageLimitOf({ usageLimit: LIMIT }, new Date("2026-12-30T19:00:01Z"))!.reset).toBe("passed");
+    expect(heldUsageLimitOf({ usageLimit: { ...LIMIT, resetsAt: null } }, NOW)!.reset).toBe("unknown");
+    expect(heldUsageLimitOf({ usageLimit: { ...LIMIT, resetsAt: "next Tuesday" } }, NOW)!.reset).toBe("unknown");
+    expect(heldUsageLimitOf({}, NOW)).toBeNull();
+    expect(heldUsageLimitOf(null, NOW)).toBeNull();
+  });
+
+  it("the inventory serves the limit and its reset, and a redraw lifted to running gives way to it; the raw terminal facts stay", () => {
+    const seat = seatWith(db, "r1", LIMIT);
+    const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r1").map((e) => ({ ...e, agentActivity: motion })),
+      { db, seatActivity: seat as never, now: NOW });
+    expect(entry!.activityState!.usageLimit).toEqual({ ...LIMIT, reset: "pending" });
+    expect(entry!.agentActivity).toMatchObject({ state: "unknown", reason: "usage_limit", evidenceSource: "runtime_hook",
+      rawEvent: "StopFailure", rawSubtype: "rate_limit", resetsAt: LIMIT.resetsAt, sampledAt: LIMIT.observedAt, stale: false });
+    expect(entry!.terminalActive).toBe(true);
+    expect(entry!.lastActivityAt).toBe(NOW.toISOString());
+    expect(entry!.needsAttention).toBe(false);
+  });
+
+  it.each([
+    ["a hook gone stale after five minutes", { state: "unknown", reason: "stale_runtime_hook", evidenceSource: "runtime_hook", stale: true }],
+    ["the pane's idle prompt", { state: "idle", reason: "idle_prompt", evidenceSource: "pane_heuristic" }],
+    ["no reading at all", null],
+  ] as const)("%s reads as the held limit, not at rest or unknown without a reason", (_name, reading) => {
+    const seat = seatWith(db, "r2", LIMIT, false);
+    const served = reading ? { sampledAt: NOW.toISOString(), evidence: null, ...reading } as AgentActivity : null;
+    const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r2").map((e) => ({ ...e, agentActivity: served })),
+      { db, seatActivity: seat as never, now: NOW });
+    expect(entry!.agentActivity).toMatchObject({ state: "unknown", reason: "usage_limit", resetsAt: LIMIT.resetsAt });
+  });
+
+  it("a pending question stays shown over the limit; a seat with no held limit is served as before", () => {
+    const question: AgentActivity = { state: "needs_input", reason: "permission_prompt", evidenceSource: "runtime_hook",
+      sampledAt: NOW.toISOString(), evidence: null };
+    const held = heldUsageLimitOf({ usageLimit: LIMIT }, NOW)!;
+    expect(activityUnderUsageLimit(question, held)).toBe(question);
+    expect(activityUnderUsageLimit(undefined, held)).toBeUndefined();
+    const seat = seatWith(db, "r3", null);
+    const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r3").map((e) => ({ ...e, agentActivity: motion })),
+      { db, seatActivity: seat as never, now: NOW });
+    expect(entry!.agentActivity).toBe(motion);
+    expect(entry!.activityState!.usageLimit).toBeUndefined();
+  });
+
+  it("a stated reset that passed with no newer turn reads passed, never working", () => {
+    const seat = seatWith(db, "r4", LIMIT);
+    const later = new Date("2026-12-30T20:00:00Z");
+    const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r4").map((e) => ({ ...e, agentActivity: motion })),
+      { db, seatActivity: seat as never, now: later });
+    expect(entry!.activityState!.usageLimit!.reset).toBe("passed");
+    expect(entry!.agentActivity!.state).toBe("unknown");
+  });
+
+  it("rig ps keeps activeCount as terminal output and says how many of those seats are held at their limit", () => {
+    const seat = seatWith(db, "r5", LIMIT, true);
+    const [rig] = new PsProjectionService({ db, seatActivity: seat as never }).getEntries();
+    expect(rig).toMatchObject({ activeCount: 1, usageLimitCount: 1, activeAtUsageLimitCount: 1 });
+    const db2 = createFullTestDb();
+    try {
+      const free = seatWith(db2, "r6", null, true);
+      expect(new PsProjectionService({ db: db2, seatActivity: free as never }).getEntries()[0])
+        .toMatchObject({ activeCount: 1, usageLimitCount: 0, activeAtUsageLimitCount: 0 });
+    } finally { db2.close(); }
+  });
+});

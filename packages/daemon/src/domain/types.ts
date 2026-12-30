@@ -1137,7 +1137,10 @@ export interface NodeInventoryEntry {
     seq: number;
     lastSwap: { generation: string; at: string } | null;
     /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset. */
-    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null };
+    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null;
+      /** Where the stated reset stands at this read: ahead (pending), passed with recovery unconfirmed until newer
+       *  evidence (passed), or not stated (unknown). See heldUsageLimitOf. */
+      reset: "pending" | "passed" | "unknown" };
   } | null;
   /**
    * ARCH RULING 3a947fb1 (FR-7 additive) — the seat's RAW `lastActivityAt`

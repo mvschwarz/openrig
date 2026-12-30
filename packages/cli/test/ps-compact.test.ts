@@ -456,6 +456,39 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // #99: a Claude seat held at its usage limit (the oracle's limit, not Codex's at_limit hook) reads as the limit and its
+  // reset in the table, keeps its reason and the limit in compact JSON, and the rig's ACTIVE cell says it isn't working.
+  it("shows a Claude seat held at its usage limit, its reset, and how many active seats are at their limit", async () => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2026-12-30T19:00:00.000Z", reset: "pending" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: "lifecycle-hooks", usageLimit },
+      agentActivity: { state: "unknown", reason: "usage_limit", evidenceSource: "runtime_hook", sampledAt: usageLimit.observedAt, evidence: null,
+        resetsAt: usageLimit.resetsAt, stale: false },
+      terminalActive: true,
+    });
+    const rig = PS_DATA.find((r) => r.rigId === "rig-b")!;
+    const rigOriginal = { ...rig };
+    Object.assign(rig, { activeCount: 2, usageLimitCount: 1, activeAtUsageLimitCount: 1 });
+    try {
+      const json = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--json"]).then(() => {}));
+      const row = JSON.parse(json.logs.join(""))[0];
+      expect(row.activity).toBe("usage limit");
+      expect(row.agentActivity).toEqual({ state: "unknown", reason: "usage_limit" });
+      expect(row.usageLimit).toEqual({ observedAt: usageLimit.observedAt, resetsAt: usageLimit.resetsAt, reset: "pending" });
+      const text = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms"]).then(() => {}));
+      expect(text.logs.find((l) => l.includes(node.canonicalSessionName!))).toMatch(/usage limit\s.*resets 2026-12-30 19:00Z\s*$/);
+      const rigs = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps"]).then(() => {}));
+      expect(rigs.logs.find((l) => l.includes("openrig-comms"))).toContain("2 (1 at limit)");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+      for (const key of Object.keys(rig)) if (!(key in rigOriginal)) Reflect.deleteProperty(rig, key);
+      Object.assign(rig, rigOriginal);
+    }
+  });
+
   // -- AC-5: --rig and --session filters compose --
   it("AC-5: --rig narrows to nodes of that rig", async () => {
     const { logs } = await captureLogs(async () => {

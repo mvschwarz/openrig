@@ -63,9 +63,12 @@ export interface ActivityStateResult {
   source: ActivitySource;
 }
 
+/** A usage limit the seat is held at now (#99): Codex's at_limit hook, Claude's rate-limit stop, or the limit the daemon's
+ *  activity oracle holds and serves on the row (from a hook or Codex's banner). A stale or fallback reading isn't one. */
 export function isCurrentUsageLimit(activity: AgentActivitySummary | null | undefined): boolean {
-  return activity?.state === "unknown" && activity.reason === "usage_limit"
-    && activity.rawEvent === "at_limit" && activity.evidenceSource === "runtime_hook"
+  const typed = activity?.rawEvent === "at_limit" || (activity?.rawEvent === "StopFailure" && activity.rawSubtype === "rate_limit");
+  return activity?.state === "unknown" && activity.reason === "usage_limit" && typed
+    && (activity.evidenceSource === "runtime_hook" || activity.evidenceSource === "pane_heuristic")
     && activity.stale === false && !activity.fallback;
 }
 
@@ -99,6 +102,8 @@ export function getActivityStateWithSource(
   if (isFreshHook) {
     return { state: activity!.state, source: "hook" };
   }
+  // A held usage limit read from the pane (Codex's banner) outranks terminal output too: a redraw at the limit isn't work.
+  if (isCurrentUsageLimit(activity)) return { state: "unknown", source: "pane_heuristic" };
   if (activity?.state === "needs_input" && activity.evidenceSource === "pane_heuristic") {
     return { state: "needs_input", source: "pane_heuristic" };
   }

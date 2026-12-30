@@ -161,6 +161,20 @@ describe("seat typing guard commands", () => {
     expect(human.logs).toContain('Codex tool hook "guards" PostToolUse "audit.sh" (runs after the call and can\'t prevent it): written yes, trusted no, turned on yes, in effect unknown');
     expect(human.logs).toContain("  Codex skips it until a person trusts it");
   });
+  // #99: a seat held at its usage limit says so, with its reset and when the limit was seen: pending, passed, not stated.
+  it.each([
+    ["pending", "2026-12-30T19:00:00.000Z", "Activity: usage limit (resets 2026-12-30 19:00Z); seen 2026-12-30T17:00:00.000Z"],
+    ["passed", "2026-12-30T19:00:00.000Z", "Activity: usage limit (reset 2026-12-30 19:00Z passed; not seen working since); seen 2026-12-30T17:00:00.000Z"],
+    ["unknown", null, "Activity: usage limit (reset not stated); seen 2026-12-30T17:00:00.000Z"],
+  ] as const)("names a held usage limit and its reset (%s) in human seat status, and serves it in JSON", async (reset, resetsAt, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt, reset };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
+    expect(JSON.parse(json.logs.join("\n")).activityState.usageLimit).toEqual(usageLimit);
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);

@@ -1,7 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { getActivityLabel, getActivityStateWithSource } from "../src/lib/activity-visuals.js";
 import { SeatOverviewTable } from "../src/components/SeatOverviewTable.js";
+import { ReactFlowProvider } from "@xyflow/react";
+import { RigGroupNode } from "../src/components/topology/RigGroupNode.js";
+
+// The rig card's drill-in link needs a router; a plain anchor stands in for it here.
+vi.mock("@tanstack/react-router", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tanstack/react-router")>()),
+  Link: ({ children }: { children?: unknown }) => <a>{children as never}</a>,
+}));
 
 const limit = {
   state: "unknown", reason: "usage_limit", rawEvent: "at_limit",
@@ -21,6 +29,15 @@ describe("current usage-limit display", () => {
     const activity = { ...limit, reason, stale: true };
     expect(getActivityStateWithSource(activity, true)).toEqual({ state: "running", source: "terminal_activity" });
     expect(getActivityLabel("unknown", activity)).toBe("unknown");
+  });
+
+  // #99: Claude's typed rate-limit stop, as the daemon serves a limit its activity oracle holds, reads as the limit too,
+  // over terminal output; a stale one still doesn't.
+  it.each([true, false, null])("shows a Claude seat held at its usage limit as the limit with terminalActive=%s", (terminalActive) => {
+    const claude = { ...limit, rawEvent: "StopFailure", rawSubtype: "rate_limit", resetsAt: "2026-10-07T02:00:00.000Z" };
+    expect(getActivityStateWithSource(claude, terminalActive)).toEqual({ state: "unknown", source: "hook" });
+    expect(getActivityLabel("unknown", claude)).toBe("usage limit");
+    expect(getActivityStateWithSource({ ...claude, stale: true }, true)).toEqual({ state: "running", source: "terminal_activity" });
   });
 
   it("does not promote an untyped reason to a limit", () => {
@@ -44,5 +61,13 @@ describe("current usage-limit display", () => {
     expect(cell.textContent).toContain("usage limit");
     expect(cell.getAttribute("data-activity-state")).toBe("unknown");
     expect(cell.className).not.toContain("active-shimmer");
+  });
+
+  // #99: the rig card's active count is terminal output; it says how many of those seats are held at their usage limit.
+  it("says how many of a rig's active seats are held at their usage limit", () => {
+    const data = { rigId: "r1", rigName: "r1", collapsed: true, status: "running", nodeCount: 3, runningCount: 3, activeCount: 2,
+      activeAtUsageLimitCount: 1, onToggle: () => {} };
+    const { container } = render(<ReactFlowProvider><RigGroupNode {...({ id: "r1", data } as never)} /></ReactFlowProvider>);
+    expect(container.textContent).toContain("2 active (1 at limit)");
   });
 });

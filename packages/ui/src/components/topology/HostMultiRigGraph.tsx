@@ -143,6 +143,7 @@ export function HostMultiRigGraph() {
       runningCount: number;
       /** Slice 15 — terminal-active count piped through from PsEntry. */
       activeCount?: number;
+      activeAtUsageLimitCount?: number;
       podCount?: number;
       isExpanded: boolean;
       childNodes: Node[];
@@ -186,6 +187,7 @@ export function HostMultiRigGraph() {
         nodeCount: rig.nodeCount,
         runningCount: rig.runningCount,
         activeCount: (rig as { activeCount?: number }).activeCount,
+        activeAtUsageLimitCount: (rig as { activeAtUsageLimitCount?: number }).activeAtUsageLimitCount,
         podCount,
         isExpanded,
         childNodes,
@@ -212,6 +214,7 @@ export function HostMultiRigGraph() {
         nodeCount: p.nodeCount,
         runningCount: p.runningCount,
         activeCount: p.activeCount,
+        activeAtUsageLimitCount: p.activeAtUsageLimitCount,
         podCount: p.podCount,
         onToggle: toggleRig,
       };

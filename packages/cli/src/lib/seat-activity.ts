@@ -1,9 +1,37 @@
 /** The activity fields a seat's inventory row carries, as the daemon serves them. */
 export interface SeatActivityFields {
   agentActivity?: { state: string } | null;
-  activityState?: { display: string; needsInput: { count: number } } | null;
+  activityState?: { display: string; needsInput: { count: number }; usageLimit?: UsageLimitFields | null } | null;
   /** Present on a community harness's seat; `activityHooks` when its own hooks decide its activity. */
   communityHarness?: { activityHooks?: unknown } | null;
+}
+
+/** A usage limit the daemon's activity oracle holds for a seat (served on activityState.usageLimit). */
+export interface UsageLimitFields {
+  observedAt: string;
+  resetsAt: string | null;
+  /** Where the stated reset stands at the read: ahead, passed (recovery unconfirmed), or not stated. */
+  reset?: "pending" | "passed" | "unknown";
+}
+
+/** "2026-12-30 19:00Z" from an ISO instant (minute precision, UTC), or the text as given when it can't be read. */
+function minuteUtc(iso: string): string {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z" : iso;
+}
+
+/** Where a held usage limit's reset stands, in words. A reset that has passed with no newer turn is said as that, never
+ *  as working or as still exhausted; a reset the provider didn't state is said as not stated. */
+export function usageLimitResetWords(limit: UsageLimitFields): string {
+  const reset = limit.reset ?? (limit.resetsAt ? "pending" : "unknown");
+  if (reset === "unknown" || !limit.resetsAt) return "reset not stated";
+  if (reset === "passed") return `reset ${minuteUtc(limit.resetsAt)} passed; not seen working since`;
+  return `resets ${minuteUtc(limit.resetsAt)}`;
+}
+
+/** A held usage limit in words: held, and where its reset stands. */
+export function usageLimitWords(limit: UsageLimitFields): string {
+  return `usage limit (${usageLimitResetWords(limit)})`;
 }
 
 /** The activity word for a seat, shared by rig ps and the MCP team read. A seat the daemon knows nothing about is
@@ -14,6 +42,8 @@ export function formatSeatActivity(n: SeatActivityFields): string {
   const tax = n.activityState;
   if (tax) {
     if (tax.needsInput.count > 0) return `needs-input x${tax.needsInput.count}`;
+    // #99: held at its usage limit, from the oracle's typed limit: never "unknown" with the reason left out.
+    if (tax.usageLimit) return "usage limit";
     // A screen-only community harness has no needs-input source in that state, so its zero isn't a clearance: a prompt
     // the screen shows is kept. A seat whose declared hooks decide its activity has one (its hooks and the screen's
     // dialog, ordered against them), so its decision is rendered as served.
