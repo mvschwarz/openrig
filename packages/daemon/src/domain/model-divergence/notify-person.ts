@@ -18,14 +18,18 @@ export function personNotifier(deps: {
   const pick = deps.defaultPerson ?? resolveDefaultPerson;
   return async (message, occurrenceId) => {
     let target: string | null = null;
+    const qitemId = `qitem-model-divergence-${occurrenceId.slice(0, 32)}`;
     try {
+      // The occurrence's row, once made, went to the person it names, whoever the default person is now (a restart after the
+      // row committed may meet another): that's who was told.
+      const existing = deps.queue.getById(qitemId);
+      if (existing) return { ok: true, target: existing.destinationSession, qitemId: existing.qitemId };
       const registry = deps.loadRegistry();
       if (!registry.ok) return { ok: false, target: null, error: registry.noHumans ? "no person is registered" : `the person registry can't be read: ${registry.error}` };
       const chosen = pick(registry.entities);
       if (!chosen.person) return { ok: false, target: null, error: chosen.reason };
       target = chosen.person.address;
-      const qitemId = `qitem-model-divergence-${occurrenceId.slice(0, 32)}`;
-      const row = deps.queue.getById(qitemId) ?? await deps.queue.create({
+      const row = await deps.queue.create({
         qitemId, sourceSession: "model-monitor@system", destinationSession: target, wakeTrigger: "openrig",
         humanAlert: true, body: message, summary: "A seat is running a model other than the one it's pinned to", tags: ["model-divergence"],
       });
