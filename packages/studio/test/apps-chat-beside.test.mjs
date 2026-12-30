@@ -155,7 +155,9 @@ test("the conversation sits beside the app, not over it: the sidebar folds for t
   assert.match(css, /@media \(min-width: 768px\)\{\n\s+#studio #viewer\[data-peek\^="app-agent:"\] > \.or-drawer\{box-shadow:inset 1px 0 0 var\(--or-line\);padding-top:0\}\n\s+#studio #viewer\[data-peek\^="app-agent:"\] \.vh3\{min-height:40px;padding-block:0\}/);
   assert.match(css, /\.ap-head\{[^}]*min-height:40px/, "the app's header bar it lines up with");
   // The app's width beside it at 1440 and 1280: the window less the 44px tool strip, the folded sidebar's 28px for », and the 440px drawer.
-  const strip = Number(/#studio > openrig-shell:not\(\[narrow\]\)\{--or-toolstrip:(\d+)px\}/.exec(css)?.[1]), pad = Number(/\.vmain\.colpad\{padding-left:(\d+)px\}/.exec(css)?.[1]);
+  // The wide strip's width is the kit's own (openrig-shell.mjs: icons only, unless the person shows labels).
+  const shell = fs.readFileSync(new URL("../web/kit/openrig-shell.mjs", import.meta.url), "utf8");
+  const strip = Number(/:host\(:not\(\[narrow\]\):not\(\[tool-labels\]\)\) \.ors-tools \{ width: var\(--or-toolstrip-compact, (\d+)px\)/.exec(shell)?.[1]), pad = Number(/\.vmain\.colpad\{padding-left:(\d+)px\}/.exec(css)?.[1]);
   const drawer = Number(/#viewer \.or-drawer\.st-viewer\{width:(\d+)px/.exec(css)?.[1]);
   assert.deepEqual([1440, 1280].map((w) => w - strip - pad - drawer), [928, 768]);
 });

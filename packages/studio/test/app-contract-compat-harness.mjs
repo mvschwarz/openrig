@@ -256,11 +256,11 @@ const resolve = (v, names) => {
  *    this shows only where a cell writes the same scope twice on the agent path, and that cell states its answer in onAgentPath;
  *  - a drive with no `surface` goes to the app's own surface (the cell states that answer itself, in onAgentPath, because a refusal
  *    becomes an acceptance);
- *  - annotations are written, not read, there: a GET answers 404 (read the board on the page path, or straight from the runtime).
+ *  - a board read answers the board as stored (every mark on it, each agent mark with its seat); with no scope it reads the app's own
+ *    board (its surface id), where the contract's runtime answers an empty one: that cell states its answer in onAgentPath.
  *  `via` is where the request went: "agent", or "straight" for a step that reads stored state straight from the runtime. Either way,
  *  what the agent stored carries the seat. */
 export function coreAdds(expected, { via, verb, method }) {
-  if (via === "agent" && verb === "annotations" && method === "GET") return { status: 404, body: { ok: false, why: STR } };
   if (!expected || expected.status !== 200 || !isPlain(expected.body)) return expected;
   const body = { ...expected.body };
   if (verb === "drive" && isPlain(body.op)) body.op = { ...body.op, by: SEAT };

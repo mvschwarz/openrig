@@ -307,7 +307,9 @@ const CELLS = [
     app: "quickstart",
     steps: [
       { verb: "annotations", body: { scope: "quickstart", records: [mark("m5")] }, expect: board("quickstart", [mark("m5")]) },
-      { verb: "annotations", expect: { status: 200, body: { ok: true, scope: null, records: [] } } },
+      { verb: "annotations", expect: { status: 200, body: { ok: true, scope: null, records: [] } },
+        // On the agent path a read with no scope is the app's own board (Core names its surface), never every scope.
+        onAgentPath: board("quickstart", [mark("m5")]) },
     ],
   },
   {
