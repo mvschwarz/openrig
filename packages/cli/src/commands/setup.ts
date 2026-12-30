@@ -111,6 +111,11 @@ export interface SetupDeps {
 const ROUTER_LINE_KEY = "skills.router_line.enabled";
 /** The unanswered router line's ask, for the installing agent (forPerson says it to a person). */
 const ROUTER_LINE_ASK = "Show the person the line and files below, then save their answer.";
+/** Where Ghostty.app is on macOS: the system and the person's own Applications. A dry run reads it too (reading changes nothing). */
+function ghosttyLocations(deps: Pick<SetupDeps, "env">): string[] {
+  const home = (deps.env ?? process.env)["HOME"] ?? homedir();
+  return ["/Applications/Ghostty.app", path.join(home, "Applications/Ghostty.app")];
+}
 /** The dry run's Ghostty line on macOS with no --ghostty or --no-ghostty (forPerson says it to a person). */
 const GHOSTTY_DRY_RUN_OFFER = "Dry run: the installing agent offers Ghostty once; only Yes installs it.";
 
@@ -370,8 +375,7 @@ function installGhostty(deps: SetupDeps, platform: NodeJS.Platform, choice?: boo
   const id = "ghostty_install";
   if (platform !== "darwin") return { id, status: "skipped", message: "The Ghostty offer is for macOS; existing Linux terminals remain available." };
   if (choice === false) return { id, status: "skipped", message: "Ghostty declined (--no-ghostty). Terminal.app remains available." };
-  const home = (deps.env ?? process.env)["HOME"] ?? homedir();
-  const locations = ["/Applications/Ghostty.app", path.join(home, "Applications/Ghostty.app")];
+  const locations = ghosttyLocations(deps);
   if (locations.some(deps.exists)) return { id, status: "pass", message: "Ghostty is already installed. No terminal was opened." };
   if (choice !== true) return {
     id, status: "skipped",
@@ -584,6 +588,8 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
         : id === "herdr_install" && !["darwin", "linux"].includes(platform) ? "Automatic herdr installation is supported on macOS and Linux."
         : id === "ghostty_install" ? (platform !== "darwin" ? "The Ghostty offer is for macOS."
           : opts.ghostty === false ? "Ghostty declined (--no-ghostty)."
+          // As the real run: an installed Ghostty is said so, never offered as missing.
+          : ghosttyLocations(deps).some(deps.exists) ? "Dry run: Ghostty is already installed."
           : opts.ghostty === true ? "Dry run: Ghostty installation would be attempted."
           : GHOSTTY_DRY_RUN_OFFER)
         : id === "herdr_install" ? HERDR_DRY_RUN
@@ -1091,23 +1097,28 @@ export function setupReader(env: NodeJS.ProcessEnv, isTTY: boolean | undefined):
   return isTTY === true ? "person" : "unknown";
 }
 
-/** The choices a person gave setup that another run should keep. */
-export interface SetupChoices { full?: boolean; herdr?: boolean; providers?: readonly SetupProvider[]; policy?: string; spec?: string }
+/** The choices a person gave setup that another run should keep. routerLine: only an answer this run didn't save (a dry run's). */
+export interface SetupChoices { full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; policy?: string; spec?: string; routerLine?: "yes" | "no" }
 
 /** A word as the person can paste it into a shell: as it is when it's plain, else in single quotes. */
 const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
 
 /**
- * `rig setup` again with the person's own choices and `extra`: running it doesn't undo what they chose (a --no-herdr, their
- * --providers), as a bare `rig setup --ghostty` would. The router line, once answered, is saved, so it isn't repeated.
+ * `rig setup` again with the person's own choices and `extra`: running it doesn't undo what they chose (a --no-herdr, a --no-ghostty,
+ * their --providers), as a bare `rig setup --ghostty` would. A router-line answer is repeated only when this run didn't save it (a dry
+ * run); a saved one stands. When `extra` is itself the Ghostty choice, it replaces theirs.
  */
 export function setupAgain(choices: SetupChoices, extra: string): string {
+  const ghosttyExtra = /(?:^|\s)--(?:no-)?ghostty(?:\s|$)/.test(extra);
   const kept = [
     ...(choices.full ? ["--full"] : []),
     ...(choices.herdr === false ? ["--no-herdr"] : []),
+    ...(!ghosttyExtra && choices.ghostty === true ? ["--ghostty"] : []),
+    ...(!ghosttyExtra && choices.ghostty === false ? ["--no-ghostty"] : []),
     ...(choices.providers?.length ? ["--providers", choices.providers.join(",")] : []),
     ...(choices.policy !== undefined ? ["--policy", shellWord(choices.policy)] : []),
     ...(choices.spec !== undefined ? ["--spec", shellWord(choices.spec)] : []),
+    ...(choices.routerLine ? ["--router-line", choices.routerLine] : []),
   ];
   return ["rig setup", ...kept, extra].join(" ");
 }
@@ -1322,7 +1333,8 @@ tmux scrollback:
 
       // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
       const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
-      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, providers, policy: opts.policy, spec: opts.spec };
+      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
+        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
       for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step, choices) : step)).flatMap(setupStepLines)) console.log(line);
       if (!providers) {
         console.log(reader === "person"

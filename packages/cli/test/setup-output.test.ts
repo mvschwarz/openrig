@@ -306,12 +306,12 @@ describe("setup's whole run: the router line beside other options, --json progre
 // blocks; an agent's output is unchanged; when setup can't tell who reads, both.
 describe("setup's ending, by who reads it", () => {
   const unasked = { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: () => {} } as unknown as SetupDeps["routerLineStore"];
-  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined, flags: string[] = []): Promise<string> => {
+  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined, flags: string[] = [], extra: Partial<SetupDeps> = {}): Promise<string> => {
     process.exitCode = undefined;
     vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
-    const deps = { ...fixture(false), env, isTTY, routerLineStore: unasked };
+    const deps = { ...fixture(false), env, isTTY, routerLineStore: unasked, ...extra };
     await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
     return logs.join("\n");
   };
@@ -342,6 +342,26 @@ describe("setup's ending, by who reads it", () => {
     expect(text).toContain("Dry run: Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
     expect(text).toContain("If you use only one, pass it,");
     expect(text).not.toMatch(/the person|installing agent/i);
+  });
+
+  it("a dry run with Ghostty already installed says so, and never offers it as missing", async () => {
+    const installed = { exists: (p: string) => p === "/Applications/Ghostty.app" };
+    for (const env of [{}, { CLAUDECODE: "1" }]) {
+      const text = await run(env, true, ["--dry-run"], installed);
+      expect(text).toContain("[SKIP] ghostty_install: Dry run: Ghostty is already installed.");
+      expect(text).not.toMatch(/isn't installed|offers Ghostty once/);
+    }
+  });
+
+  it("a dry run's commands to run again carry the router-line answer it didn't save, and a person's --no-ghostty", async () => {
+    const dry = await run({}, true, ["--dry-run", "--providers", "claude", "--router-line", "no"]);
+    expect(dry).toContain("rig setup --providers claude --router-line no --ghostty installs it, rig setup --providers claude --router-line no --no-ghostty skips it.");
+    const real = await run({}, true, ["--no-ghostty"]);
+    expect(real).toContain("for example rig setup --no-ghostty --providers claude; the other then reads not selected instead of failed.");
+    // The Ghostty command itself replaces the person's Ghostty choice, never repeats or contradicts it.
+    const { setupAgain } = await import("../src/commands/setup.js");
+    expect(setupAgain({ ghostty: false, herdr: false }, "--ghostty")).toBe("rig setup --no-herdr --ghostty");
+    expect(setupAgain({ routerLine: "yes" }, "--no-ghostty")).toBe("rig setup --router-line yes --no-ghostty");
   });
 
   it("an agent's dry run and unanswered router line: unchanged, addressed to the installing agent", async () => {
