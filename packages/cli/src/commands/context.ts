@@ -479,14 +479,14 @@ Examples:
     const slicesRoot = real(String(store.resolveWithSource("workspace.slices_root").value));
     const missionRoot = real(position.missionRoot);
     const sliceRoot = real(position.sliceRoot);
+    const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
+      && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
     // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
     if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
       if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
       return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
-        implicitOutsideWorkspace: position.selectedBy !== "explicit" && real(position.projectRoot) !== workspaceRoot };
+        outsideLegacyWorkTree: !readable };
     }
-    const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
-      && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
     return readable
       ? { mission: position.mission, slice: basename(sliceRoot) }
       : { limit: `${position.projectId ? `project '${position.projectId}' has an id the profile route cannot accept; ` : ""}the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contextCommand } from "../src/commands/context.js";
@@ -19,14 +19,14 @@ afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-function fixture({ inside = false, complete = false, runtime = "codex" } = {}) {
+function fixture({ inside = false, complete = false, runtime = "codex", missionFolder = "missions", movedSlicesRoot = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), "work-install-real-route-")); homes.push(home);
   const workspace = join(home, "workspace"), project = inside ? workspace : join(home, "project");
-  const mission = join(project, "missions", "release"), slice = join(mission, "slices", "01-work");
+  const mission = join(project, missionFolder, "release"), slice = join(mission, "slices", "01-work");
   const libraryRoot = join(home, "context"), pack = join(libraryRoot, "packs", "world");
   mkdirSync(workspace, { recursive: true }); mkdirSync(slice, { recursive: true }); mkdirSync(pack, { recursive: true });
   writeFileSync(join(workspace, "workspace.yaml"), `projects:\n  - { id: selected, root: ${project}, rigs: [walk] }\n  - { id: other, root: ${home}, rigs: [other] }\n`);
-  writeFileSync(join(project, "project.yaml"), "id: selected\n");
+  writeFileSync(join(project, "project.yaml"), `id: selected\nmissions: { root: ${missionFolder} }\n`);
   writeFileSync(join(project, "SPEC.md"), "# Selected project");
   writeFileSync(join(mission, "SPEC.md"), "# Selected mission");
   writeFileSync(join(slice, "SPEC.md"), "# Selected slice");
@@ -56,7 +56,7 @@ skills: []
 `);
   for (const [key, value] of Object.entries({
     OPENRIG_HOME: join(home, "home"), OPENRIG_WORKSPACE_ROOT: workspace,
-    OPENRIG_WORKSPACE_CATALOG_PATH: join(workspace, "workspace.yaml"), OPENRIG_WORKSPACE_SLICES_ROOT: join(workspace, "missions"),
+    OPENRIG_WORKSPACE_CATALOG_PATH: join(workspace, "workspace.yaml"), OPENRIG_WORKSPACE_SLICES_ROOT: join(workspace, movedSlicesRoot ? "moved-missions" : "missions"),
     OPENRIG_CONTEXT_ROOT: libraryRoot, OPENRIG_CONTEXT_SYSTEM_WORLD: "system-world.yaml",
     OPENRIG_TOPOLOGY_ROOT: join(home, "topology"), OPENRIG_SESSION_NAME: "driver@walk", OPENRIG_RUNTIME: runtime,
   })) vi.stubEnv(key, value);
@@ -94,7 +94,7 @@ skills: []
     } finally { process.exitCode = savedExit; out.mockRestore(); err.mockRestore(); }
   };
   return {
-    requests, project, mission, run,
+    requests, home, workspace, project, mission, slice, run,
     work: (explicit = false) => run(["work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json", ...(explicit ? ["--project", "selected"] : [])]),
   };
 }
@@ -120,11 +120,13 @@ describe("work-install through the real profile route", () => {
     expect(f.requests).toHaveLength(1); expect(f.requests[0]).toMatchObject({ status: 422, data: { error: "profile_compose_failed" } });
   });
 
-  it("keeps explicitly selected outside work as an error", async () => {
+  it("keeps world context for explicitly selected outside work without mission.yaml", async () => {
     const f = fixture(), result = await f.work(true);
-    expect(result.exitCode).toBe(1); expect(worldOf(result).pieces).toEqual([]);
-    expect(worldOf(result).error).toContain("mission.yaml");
-    expect(f.requests).toHaveLength(1); expect(f.requests[0]!.status).toBe(422);
+    expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+    const world = worldOf(result);
+    expect(world.error).toBeUndefined(); expect(world.profile).toBeNull();
+    expect(world.pieces.map(piece => piece.text)).toEqual([WORLD]);
+    expect(world.note).toMatch(/mission.yaml|needs situated project/);
   });
 
   it("keeps direct profile --project as an error", async () => {
@@ -142,5 +144,61 @@ describe("work-install through the real profile route", () => {
     expect(world.profile).toBe("work"); expect(world.note).toBeUndefined(); expect(world.error).toBeUndefined();
     expect(world.pieces.map(piece => piece.text)).toEqual(expect.arrayContaining([WORLD, "# Selected project", "# Selected mission", "# Selected slice", "composition: {}\n"]));
     expect(f.requests).toHaveLength(1); expect(f.requests[0]!.status).toBe(200);
+  });
+
+  it.each([
+    { kind: "custom mission root", explicit: false }, { kind: "moved slices root", explicit: false },
+    { kind: "custom mission root", explicit: true }, { kind: "moved slices root", explicit: true },
+  ])("keeps root-project world context with a $kind, explicit=$explicit", async ({ kind, explicit }) => {
+    const f = fixture({ inside: true, missionFolder: kind === "custom mission root" ? "work" : "missions", movedSlicesRoot: kind === "moved slices root" });
+    const result = await f.work(explicit);
+    expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+    const world = worldOf(result);
+    expect(world.error).toBeUndefined(); expect(world.profile).toBeNull();
+    expect(world.pieces.map(piece => piece.text)).toEqual([WORLD]);
+    expect(world.note).toMatch(/mission.yaml|needs situated project/);
+  });
+
+  describe.each([false, true])("outside work, explicit=%s", explicit => {
+    it.each(["unreadable mission.yaml", "missing mission progress"])("retains world context with %s", async fault => {
+      const f = fixture({ complete: true });
+      if (fault === "unreadable mission.yaml") {
+        rmSync(join(f.mission, "mission.yaml")); mkdirSync(join(f.mission, "mission.yaml"));
+      } else rmSync(join(f.mission, "PROGRESS.md"));
+      const result = await f.work(explicit);
+      expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+      const world = worldOf(result);
+      expect(world.error).toBeUndefined(); expect(world.profile).toBeNull();
+      expect(world.pieces.map(piece => piece.text)).toEqual([WORLD]);
+      expect(world.note).toMatch(/mission.yaml|PROGRESS.md|needs situated project/);
+    });
+
+    it("still delivers the world when mission.yaml syntax is invalid but readable", async () => {
+      const f = fixture({ complete: true });
+      writeFileSync(join(f.mission, "mission.yaml"), "composition: [\n");
+      const result = await f.work(explicit);
+      expect(result.exitCode, result.logs.join("\n")).toBeUndefined();
+      expect(worldOf(result).error).toBeUndefined(); expect(worldOf(result).pieces.map(piece => piece.text)).toContain(WORLD);
+      expect((JSON.parse(result.logs.join("")) as { warnings: string[] }).warnings).toContainEqual(expect.stringContaining("kept the conventional mission SPEC"));
+    });
+  });
+
+  it.each(["broken project.yaml", "missing slice", "invalid mission composition"])("stops before world composition for %s", async fault => {
+    const f = fixture({ complete: true });
+    if (fault === "broken project.yaml") writeFileSync(join(f.project, "project.yaml"), "install: [\n");
+    else if (fault === "missing slice") rmSync(f.slice, { recursive: true });
+    else writeFileSync(join(f.mission, "mission.yaml"), "composition: { slices: 17 }\n");
+    const result = await f.work();
+    expect(result.exitCode).toBe(1); expect(f.requests).toEqual([]);
+    const code = fault === "broken project.yaml" ? "project_skills_invalid" : fault === "missing slice" ? "slice_not_found" : "mission_composition_invalid";
+    expect(JSON.parse(result.logs.join(""))).toMatchObject({ ok: false, error: { code } });
+  });
+
+  it.skipIf(process.platform === "win32")("rejects an escaping mission folder before world composition", async () => {
+    const f = fixture({ complete: true }), outside = join(f.home, "escaped-mission");
+    renameSync(f.mission, outside); symlinkSync(outside, f.mission, "dir");
+    const result = await f.work();
+    expect(result.exitCode).toBe(1); expect(f.requests).toEqual([]);
+    expect(JSON.parse(result.logs.join(""))).toMatchObject({ ok: false, error: { code: "mission_root_escape" } });
   });
 });
