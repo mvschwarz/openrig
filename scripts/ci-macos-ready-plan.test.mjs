@@ -170,8 +170,8 @@ test("the macOS workflow runs on an approval, its pull request's own events or b
 });
 
 // The macOS daemon suite runs on main, not for a pull request: one run at a time with at most one waiting. Merges that land
-// while a run is in progress collapse into the waiting run, which tests the newest main commit, and the run in progress
-// is never canceled, so new merges can't keep a full run from finishing.
+// while a run is in progress collapse into the waiting run, which tests the pending run's commit (ordering isn't
+// promised), and the run in progress is never canceled, so new merges can't keep a full run from finishing.
 test("the macOS daemon suite runs on main in batches, never for a pull request, under a name no required check uses", () => {
   const doc = workflow("macos-daemon-main.yml");
   assert.deepEqual(Object.keys(doc.on).sort(), ["push", "workflow_dispatch"]);

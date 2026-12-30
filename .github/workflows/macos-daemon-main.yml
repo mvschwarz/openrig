@@ -6,15 +6,15 @@ name: macOS daemon suite on main
 # change is already on main.
 #
 # Which commits a run covers: main's history is linear (squash merges only, no force pushes), so a run that passes on a
-# main commit has tested every change up to that commit. Its job summary names the commit it tested and the merges since
-# the last passing run.
+# main commit covers that tested snapshot and the changes in its ancestry, not later commits. Its job summary names the
+# commit it tested and the merges since the last passing run.
 #
 # How merges are batched: one run at a time, with at most one waiting (a GitHub concurrency group with its default
 # queue, `single`, so no `queue` key is set). A merge that lands while a run is in progress replaces the waiting run:
 # GitHub cancels the older waiting run, which then covers nothing. The run in progress is never canceled
 # (`cancel-in-progress: false`), so new merges can't keep a full run from finishing. When it finishes, the waiting run
-# starts on the newest merge, which includes every merge since the run before. A manual dispatch on main joins the
-# same group.
+# starts and tests the pending run's commit. GitHub doesn't promise which merge that is when several arrive, so check
+# the tested SHA and its ancestry. A manual dispatch on main joins the same group.
 
 on:
   push:
