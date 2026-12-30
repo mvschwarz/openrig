@@ -189,6 +189,16 @@ export function awaitingReconnectWords(local: string, why: string): string {
 /** The way out when the account gives no new key for a binding's connection: run connect again, which asks the account for
  *  a fresh key (`rekey`); an account that doesn't give one then needs its owner's Disconnect and Reconnect on the account
  *  page, under the name that page shows. */
+/** A binding the account still lists but gave no new key, after the network refused its last one: what it is, how to recover, then what's
+ *  kept. It's stored as the binding's last error, which keeps 500 characters (recordError), so it names the seat twice, not three times, and
+ *  the way back comes before the reassurance: with a long seat name only the end of the reassurance can be cut, never the step. */
+export function noKeyWords(local: string): string {
+  return `${local} takes no network work here: the network refused its last key, and the account's answer gave no new one. `
+    + `Run rig network connect ${local} to ask the account for a new key. If it still has none, its owner disconnects and reconnects it on the `
+    + `account page, under the name shown there, then runs that command again. OpenRig keeps it listed, with its connection, work and history, `
+    + `and takes a new key when the account gives one.`;
+}
+
 export function noKeyRemedy(local: string): string {
   return `Run rig network connect ${local}: it asks the account for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${local} again.`;
 }
@@ -1379,7 +1389,7 @@ export class NetworkInstallationStore {
           // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it.
           this.note(bindings, binding, entry.state === "disconnected"
             ? awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`)
-            : `The account lists ${local}, but its answer gave no new key for it, and the network refused the last one, so it still takes no network work here. OpenRig keeps it listed, with its connection, work and history, and takes a new key when the account gives one. ${noKeyRemedy(local)}`);
+            : noKeyWords(local));
           continue;
         }
         bindings.updateFromHub(binding.id, { hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });
