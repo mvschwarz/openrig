@@ -1649,7 +1649,7 @@ const UPDATE_STATE_WRITE_FLAGS = [
  * external path records a note only, on the local daemon (the caller refuses a --host that resolves to another host).
  * Returns the body actor to send (undefined = the header decides), or false after printing why nothing was sent.
  */
-function resolveUpdateActor(source: string | undefined, opts: Record<string, unknown>): { actorSession?: string } | false {
+function resolveUpdateActor(source: string | undefined, opts: Record<string, unknown>): { actorSession?: string; withdraw?: true } | false {
   const refuse = (message: string): false => { console.error(message); process.exitCode = 1; return false; };
   // The same resolver the DaemonClient header uses, so the preflight and transport can never disagree.
   const seat = resolveSenderSession();
@@ -1660,15 +1660,19 @@ function resolveUpdateActor(source: string | undefined, opts: Record<string, unk
       return refuse(`--source must be <name>@external (got '${source}'): it names a routine outside any seat, never a seat. Nothing was sent.`);
     }
     const writes = UPDATE_STATE_WRITE_FLAGS.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
-    if (!hasNote || writes.length > 0) {
-      return refuse(`--source records a note only: pass --note or --note-file and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
-        "Changing a row needs a seat. Nothing was sent.");
+    // A routine may also take back an ask it created: --state done --closure-reason canceled, with a note if it likes, and
+    // nothing else that writes. Which row is its own is checked before anything is sent.
+    const withdraw = opts.state === "done" && opts.closureReason === "canceled"
+      && writes.every((flag) => flag === "--state" || flag === "--closure-reason");
+    if (!withdraw && (!hasNote || writes.length > 0)) {
+      return refuse(`--source records a note (--note or --note-file), or withdraws a row it created (--state done --closure-reason canceled), and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
+        "Any other change to a row needs a seat. Nothing was sent.");
     }
     if (seat) {
       process.stderr.write(`warning: --source ${trimmed} is ignored: this runs in the seat ${seat}, which is the note's actor.\n`);
       return {};
     }
-    return { actorSession: trimmed };
+    return { actorSession: trimmed, ...(withdraw ? { withdraw: true as const } : {}) };
   }
   if (seat) return {};
   const noteOnly = hasNote && UPDATE_STATE_WRITE_FLAGS.every(([key]) => opts[key] === undefined);
@@ -2422,7 +2426,7 @@ The note can accompany the closing update or be appended later; a separate note 
 A trailing period, comma, semicolon, colon or closing parenthesis is accepted; a longer or different target is not.
 For a new cross-host transfer, prefer rig queue handoff --host <registered-host>.
 `)
-    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, recorded as an external actor (claimed:v1), never a seat; note only, on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
+    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, or withdraws a row it created (--state done --closure-reason canceled), recorded as an external actor (claimed:v1), never a seat; on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
@@ -2500,6 +2504,18 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           process.exitCode = 1;
           return;
         }
+        // A withdraw is for the routine's own ask: a row another sender created stays as it is. A row that can't be read here
+        // is sent as asked, and the daemon decides, as for any update.
+        if (actor.withdraw) {
+          const own = await local.get<{ sourceSession?: string }>(`/api/queue/${encodeURIComponent(qitemId)}`).catch(() => null);
+          const from = own?.status === 200 ? own.data?.sourceSession : undefined;
+          if (from !== undefined && from !== actor.actorSession) {
+            console.error(`${qitemId} was created by ${from}, not ${actor.actorSession}: --source withdraws only a row it created. Nothing was sent.`);
+            process.exitCode = 1;
+            return;
+          }
+        }
+        const { withdraw: _withdraw, ...actorBody } = actor;
         const requested = {
           state: opts.state,
           ...(opts.expectState !== undefined ? { expectState: opts.expectState } : {}),
@@ -2514,7 +2530,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           transitionNote: resolvedNote,
-          ...actor,
+          ...actorBody,
         };
         let transitionFloor: number | undefined;
         let floorUnknown: string | undefined;

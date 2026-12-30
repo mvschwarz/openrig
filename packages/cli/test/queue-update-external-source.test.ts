@@ -228,13 +228,35 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     ["--wake-after", ["--wake-after", "15m"]],
     ["--summary", ["--summary", "new subject"]],
     ["--evidence-ref", ["--evidence-ref", "/proof.md"]],
-  ] as const)("refuses --source with %s: it records a note only; nothing is sent", async (_label, extra) => {
+  ] as const)("refuses --source with %s: it records a note, or withdraws its own row, and nothing else; nothing is sent", async (_label, extra) => {
     const before = repo.getByIdOrThrow(id);
     const beforeTxns = transitions(id).length;
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external", "--note", "x", ...extra]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note only");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row it created");
     expect(seenHeaders).toEqual([]);
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
+  // An outside routine that asked a person something (a bridge from another tool) can take its own ask back once it's
+  // settled there: the row closes as canceled, recorded as that routine (claimed:v1), never a seat.
+  it("withdraws a row the routine created itself: closed as canceled, recorded as the routine", async () => {
+    const own = (await repo.create({ sourceSession: "t3-bridge@external", destinationSession: "dev-x@rig", body: "Approve the ship?" })).qitemId;
+    const { out, exit } = await runCli(["update", own, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--note", "Answered in T3 Code first.", "--json"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(own)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(transitions(own).at(-1)).toMatchObject({ actor_session: "t3-bridge@external", identity_provenance: "claimed:v1", transition_note: "Answered in T3 Code first." });
+    expect(seenHeaders.every((h) => h === undefined)).toBe(true);
+  });
+
+  it("doesn't withdraw a row another sender created; nothing is written", async () => {
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    expect(exit).toBe(1);
+    expect(out).toContain("was created by orch@rig, not t3-bridge@external");
     expect(transitions(id).length).toBe(beforeTxns);
     expect(repo.getByIdOrThrow(id)).toEqual(before);
   });
@@ -242,7 +264,7 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
   it("refuses --source without --note; nothing is sent", async () => {
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external"]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note only");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row it created");
     expect(seenHeaders).toEqual([]);
   });
 
