@@ -215,8 +215,9 @@ export class TalkGate {
   }
 
   /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
-   *  work running). Otherwise this Ctrl-C passes, and its time is kept. */
-  private async ctrlCQuits(): Promise<string | null> {
+   *  work running). Otherwise this Ctrl-C passes, and its time is kept. emptied: this same frame already cleared the composer (Ctrl-U),
+   *  so it's empty whatever the screen read before the frame shows. */
+  private async ctrlCQuits(emptied = false): Promise<string | null> {
     const screen = await this.screen();
     // Trimmed first: a fresh session (or one after /clear) draws its box high, with blank rows under it.
     const tail = screen ? screen.replace(/\s+$/, "").split("\n").slice(-8).join("\n") : "";
@@ -226,12 +227,12 @@ export class TalkGate {
     // Codex (CLI 0.171): the FIRST Ctrl-C at an idle, empty composer quits it. Only when the composer reads empty (the reader, else its prompt
     // row): a draft is cleared by that Ctrl-C, and a composer that can't be read passes as before.
     if (this.codex && !working) {
-      const shown = (await this.composer()) ?? promptRowText(screen);
+      const shown = emptied ? "" : (await this.composer()) ?? promptRowText(screen);
       if (shown !== null && shown.trim() === "") return "Ctrl-C";
     }
     const soon = this.now() - this.ctrlCAt < SECOND_CTRL_C_MS;
     // Idle: nothing typed, or the composer can't be read (after a first Ctrl-C Claude Code's footer changes, and the reader says unknown).
-    if (soon && !working && ((await this.composer()) ?? "") === "") return SECOND_CTRL_C;
+    if (soon && !working && (emptied || ((await this.composer()) ?? "") === "")) return SECOND_CTRL_C;
     this.ctrlCAt = this.now();
     return null;
   }
@@ -274,6 +275,11 @@ export class TalkGate {
     // A Ctrl-C that passed earlier in this frame changes the composer (it clears a draft) before the next one is checked against the screen
     // read before the frame, so a second one here is held back (CodeRabbit on #5770: a Codex draft, then C-c C-c, quit it).
     let ctrlCHere = false;
+    // A clear earlier in this frame (Ctrl-U) empties the composer after the screen was read, so a Ctrl-C after it is judged on an empty
+    // composer (CodeRabbit on #5770: C-u then C-c quit an idle Codex). The clear is proof only while the line is still known empty at the
+    // Ctrl-C: typing after it, a move or history (the line is unknown) or an Enter ends it, and an unknown line is never taken as empty.
+    let clearedHere = false;
+    const emptiedNow = () => clearedHere && line === "";
     const startsLine = async () => (line === null && unknownHere) || (line === null && tail !== "" ? false : this.startsLine(line));
     // A refused "!" holds the rest of its line, unless this same frame ends it.
     const bang = (i: number): TalkDecision => { this.held = !tokens.slice(i + 1).some(isEnter); return { ok: false, why: "bang" }; };
@@ -289,10 +295,10 @@ export class TalkGate {
       const ch = "c" in t ? t.c : null;
       if (k === "C-c" || ch === "\x03") {
         if (ctrlCHere) return { ok: false, why: "leave", key: SECOND_CTRL_C };
-        const quits = await this.ctrlCQuits(); if (quits) return { ok: false, why: "leave", key: quits };
+        const quits = await this.ctrlCQuits(emptiedNow()); if (quits) return { ok: false, why: "leave", key: quits };
         ctrlCHere = true;
       }
-      if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; continue; }
+      if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; clearedHere = true; continue; }
       // Esc: the Escape key, or a lone ESC as text. An escape sequence (an arrow, Home) moves through the line.
       if (k === "Escape" || (ch === "\x1b" && i === tokens.length - 1)) { held = false; unknown(); continue; }
       if (held) {
@@ -319,7 +325,7 @@ export class TalkGate {
           rebuilt = base !== null;
         }
         const d = await this.enter(submits, rebuilt);
-        tail = "";
+        tail = ""; clearedHere = false;
         if (!d.ok) return d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
         line = line !== null && line.endsWith("\\") ? `${line.slice(0, -1)}\n` : "";

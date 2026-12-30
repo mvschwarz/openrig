@@ -258,6 +258,26 @@ describe("TalkGate", () => {
 describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinary typing)", () => {
   // Codex draws a submitted line plainly: "› !cmd", no shell-mode glyph, and runs any line starting with "!".
   const codex = (input: string) => ["• Ran tests", "", `› ${input}`, "", "  ? for shortcuts"].join("\n");
+  it("a Ctrl-U then a Ctrl-C in one frame on a Codex draft: held back while the line is still known empty at the Ctrl-C", async () => {
+    // CodeRabbit on #5770: Ctrl-U cleared the draft, then the Ctrl-C was checked against the draft the screen still showed, and quit Codex.
+    const draft = () => new TalkGate({ ...probe({ fg: "codex", screen: codex("draft words") }), composer: async () => "draft words" });
+    expect(await draft().admit({ type: "keys", keys: ["C-u", "C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    expect(await draft().admit({ type: "text", text: "\x15\x03" })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    // Typed then deleted after the clear: still known empty, still held.
+    expect(await draft().admit({ type: "keys", keys: ["C-u", "a", "BSpace", "C-c"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-C" });
+    // A later edit ends the clear's proof. History (Up) makes the line unknown, and unknown is never taken as empty: judged on the screen.
+    expect(await draft().admit({ type: "keys", keys: ["C-u", "Up", "C-c"] })).toEqual({ ok: true });
+    // Typing after the clear leaves a draft: that Ctrl-C clears it, and passes.
+    expect(await draft().admit({ type: "keys", keys: ["C-u", "a", "C-c"] })).toEqual({ ok: true });
+    // An Enter after the clear ends it too: the Ctrl-C after a sent line interrupts as before.
+    expect(await draft().admit({ type: "keys", keys: ["C-u", "h", "i", "Enter", "C-c"] })).toEqual({ ok: true });
+    // A Ctrl-C alone on that draft still passes: it clears the draft, and Codex stays.
+    expect(await draft().admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Named limit: a Backspace on a line this viewer didn't type (here a one-character draft from before Talk), then a Ctrl-C in the same
+    // frame, is judged on the screen read before the frame, so it passes. Studio sends one key per frame, which reads the screen after it.
+    const b = new TalkGate({ ...probe({ fg: "codex", screen: codex("x") }), composer: async () => "x" });
+    expect(await b.admit({ type: "keys", keys: ["BSpace", "C-c"] })).toEqual({ ok: true });
+  });
   it("C1: Enter is refused when the line the agent would run starts with !, whichever harness drew it", async () => {
     // P1: history brings back a ! line, then Enter.
     let shown: string | null = "";

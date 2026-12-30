@@ -85,3 +85,12 @@ test("shell-blocked page: an unenriched running row isn't a return; agentGone fa
   await tick(40); ac.abort();
   assert.equal(back, 1, "opened stopped: running is back, as before");
 });
+
+// CodeRabbit on #5770: a Restart confirmed while the row runs but says the agent is gone (agentGone, no shell mark, no quit seen) stopped an
+// agent that was back. The confirm now reads the pane for that row too, before restarting.
+test("Restart's confirm reads the pane for a running row that says the agent is gone, not only for a shell mark or a seen quit", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
+  assert.match(src, /const goneButRuns = cur\?\.about\?\.agentGone === true && \["running", "working", "waiting", "idle"\]\.includes\(cur\?\.state\);/);
+  assert.match(src, /\(cur\?\.about\?\.shellBlocked === true \|\| \(sawQuit && runsNow\(cur\)\) \|\| goneButRuns\)\s*\n\s*&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`/);
+});

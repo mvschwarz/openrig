@@ -261,7 +261,7 @@ test("the page: an exit while it's open redraws it stopped (Restart in place); i
   assert.match(index, /if \(!stopped && !need && stoppedNow\(a\)\) \{ refreshStopped\(\); return; \}/);
   assert.match(index, /r\?\.agents\?\.some\(\(x\) => x\.id === a\.id && stoppedNow\(x\)\)/);
   // Its Restart looks at the pane first: shell-blocked, or (CodeRabbit on #5770) its socket saw it quit and a roster that may be older says running.
-  assert.match(ap, /\(cur\?\.about\?\.shellBlocked === true \|\| \(sawQuit && runsNow\(cur\)\)\)\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`, \{ signal, fresh: true \}\)\.catch\(\(\) => null\)\)\?\.front === "agent"\);/);
+  assert.match(ap, /\(cur\?\.about\?\.shellBlocked === true \|\| \(sawQuit && runsNow\(cur\)\) \|\| goneButRuns\)\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`, \{ signal, fresh: true \}\)\.catch\(\(\) => null\)\)\?\.front === "agent"\);/);
   const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));
   assert.match(term, /const unsure = !paired && r\.typing === "unknown";/);
   assert.match(term, /const said = t\?\.typing \?\? \(paired \? null : "unknown"\);/, "a failed local ask is unknown");

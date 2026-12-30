@@ -649,7 +649,10 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         // The socket saw it quit (quitAgents): the roster may be from before that, so only the pane read now counts (CodeRabbit on #5770).
         const sawQuit = quitAgents.has(a.id);
         const confirmed = !sawQuit && (OFFLINE.has(a?.state) ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
-        const back = confirmed || ((cur?.about?.shellBlocked === true || (sawQuit && runsNow(cur)))
+        // A row that runs but says the agent is gone (agentGone, no shell mark) is read too (CodeRabbit on #5770): without the pane's word it
+        // would restart an agent that's back.
+        const goneButRuns = cur?.about?.agentGone === true && ["running", "working", "waiting", "idle"].includes(cur?.state);
+        const back = confirmed || ((cur?.about?.shellBlocked === true || (sawQuit && runsNow(cur)) || goneButRuns)
           && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.front === "agent");
         if (signal.aborted) return;
         if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
