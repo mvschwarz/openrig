@@ -82,6 +82,23 @@ it("keeps the cap pause across a service restart without clearing a separate ter
   expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control").get()).toEqual({ terminal_reason: "failed-passes" });
 });
 
+it("reads an older stored reap-cap terminal reason as a rolling pause", async () => {
+  const f = fixture(); f.settings.maxReapsPer24h = 1; f.settings.observe = true;
+  f.bus.emit({ type: "seat.reaped", phase: "effect", passId: "previous", timestampMs: 0,
+    operator: "daemon:seat-reaper", reason: "idle_reap", budgetConsumed: true });
+  f.db.prepare("UPDATE seat_reaper_control SET terminal_reason='reap-cap'").run();
+
+  await f.tick();
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control").get()).toEqual({ terminal_reason: null });
+  expect(f.events()).toContainEqual(expect.objectContaining({ phase: "decision", decision: "reap-cap" }));
+  expect(f.events().filter(e => e.phase === "terminal")).toEqual([]);
+  await f.tick(1440);
+  for (let i = 0; i < 59; i++) await f.tick();
+  expect(f.events().filter(e => e.decision === "would-reap-observe")).toEqual([]);
+  await f.tick();
+  expect(f.events()).toContainEqual(expect.objectContaining({ decision: "would-reap-observe" }));
+});
+
 it("terminates after three consecutive failed workspace passes", async () => {
   // Given a consistently failed git probe.
   const f = fixture(); f.workspace("defer-probe-failed");

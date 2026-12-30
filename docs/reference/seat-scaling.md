@@ -93,7 +93,7 @@ Every pass writes to the append-only `events` table as `seat.reaped`:
 | `decision` | a seat was considered but not reaped, or observe mode would reap | `decision`, plus the idle/threshold minutes and the eligibility snapshot when eligible |
 | `capture` | the resume snapshot was persisted, immediately before any stop | `sessionId`, `resumeToken`, `resumeType` |
 | `effect` | a checked stop was attempted | `result`, `stopPhase`, `budgetConsumed`, `attentionRequired` |
-| `terminal` | the reaper self-terminated | `decision`: `failed-passes` or `stop_uncertain` |
+| `terminal` | the reaper self-terminated | `decision`: `failed-passes` or `stop_uncertain`; older ledgers may also hold `reap-cap` |
 
 Decision values are `would-reap-observe`, `pending-work`, `dirty-workspace`,
 `defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and `reap-cap` when
@@ -102,9 +102,10 @@ the receipts; no separate notification is sent per seat in this slice.
 
 ## Circuit breaker and escalation
 
-- After `max_reaps_per_24h` stops that consumed effect (a completed stop or a
-  partial effect) in the rolling 24 hours, the reaper pauses further stops and
-  records a `decision` receipt with `reap-cap`. It resumes when earlier effects
+- After `max_reaps_per_24h` stops that consumed effect in the rolling 24 hours,
+  the reaper pauses further stops and records a `decision` receipt with `reap-cap`.
+  A partial effect consumes budget, but ends the pass with `stop_uncertain`
+  before any cap-pause receipt. Reaping resumes when earlier effects
   leave that window, if still enabled and not stopped for another reason. The
   idle clock starts fresh; time spent paused does not make a seat reapable.
 - Three consecutive failed passes (repeated probe or stop failures) similarly
@@ -128,10 +129,6 @@ Clearing the row alone does not restore reaping: the running daemon keeps
 its `ended` flag and ignores `start()` after self-termination. There is no
 CLI verb for this in this slice; the breaker reset is a deliberate operator
 action.
-
-An installation whose earlier version already stored `reap-cap` as a terminal
-reason remains stopped after upgrading; this change does not reset that row.
-The same deliberate operator recovery above applies after investigating it.
 
 ## Rollout and recovery
 

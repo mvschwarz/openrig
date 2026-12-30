@@ -92,7 +92,12 @@ export class SeatReaperService {
         if (this.activated) this.store.resetClocks();
         this.activated = false; this.lastTick = null; this.failures = 0; this.capPaused = false; return;
       }
-      if (this.store.terminalReason()) { this.ended = true; this.stop(); return; }
+      const terminal = this.store.terminalReason();
+      if (terminal === "reap-cap") {
+        // Older versions stored the rolling cap as a terminal stop. Read it as a pause now,
+        // with no idle time carried across the old stop or the remaining cap window.
+        this.store.clearLegacyCapStop(); this.activated = false;
+      } else if (terminal) { this.ended = true; this.stop(); return; }
       const at = this.now();
       if (!this.activated || this.lastTick === null || at - this.lastTick > 120_000 || at < this.lastTick) this.store.resetClocks();
       this.activated = true; this.lastTick = at;
