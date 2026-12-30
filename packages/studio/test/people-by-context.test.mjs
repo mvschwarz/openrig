@@ -35,13 +35,16 @@ test("you, as the network's owner on your own machine: this machine (counted) an
 // An agent's card follows who brought it, never who's looking. The network says "yours" for this machine's own seat, so on a machine a member
 // doesn't own those are the machine owner's agents, on the owner's card, never the member's (a member saw the owner's 4 agents as theirs).
 test("a member viewing a machine they don't own: the agents the network calls 'yours' are on this machine's owner's card, not theirs", () => {
-  const all = peopleOf({ model: model(false), role: "member", owns: false, you: { email: "theo@harbor.invalid" }, here: { name: "Harbor's owner", owner: true } });
+  const all = peopleOf({ model: model(false), role: "member", owns: false, you: { email: "theo@harbor.invalid" }, here: { name: "Rosa", owner: true } });
   const [you] = all;
   assert.equal(you.key, "you"); assert.equal(you.role, "Member");
   assert.deepEqual([you.locations, you.agents], [[], []], "nothing of the owner's on the member's own card");
-  const owner = all.find((p) => p.key === "here-owner");
-  assert.deepEqual([owner?.name, owner?.role, owner?.count], ["Harbor's owner", "Owner", 1]);
+  // The owner owns the network: their own agents go on the network owner's one card (the page names it "<network>'s owner").
+  const owner = all.find((p) => p.key === "n:the network owner");
   assert.deepEqual(owner?.agents.map((a) => a.name), ["my-claude"]);
+  // An owner who isn't the network's owner: a card of their own name.
+  const named = peopleOf({ model: model(false), owns: false, you: {}, here: { name: "Rosa" } }).find((p) => p.key === "here-owner");
+  assert.deepEqual([named?.name, named?.agents.map((a) => a.name)], ["Rosa", ["my-claude"]]);
   assert.equal(all.find((p) => p.key === "machines"), undefined, "no machines card without the network's machines");
   // Without a name for the owner, the plain words.
   assert.equal(peopleOf({ model: model(false), owns: false, you: {} }).find((p) => p.key === "here-owner")?.name, PWORDS.hereOwner);

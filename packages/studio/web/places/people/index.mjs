@@ -114,9 +114,13 @@ export function peopleOf({ model, role = "", owns = false, you = null, here = nu
     for (const r of l.rows) if (r.whose && r.whose !== "yours" && r.whose !== "shared") { if (!here.has(r.whose)) here.set(r.whose, []); here.get(r.whose)?.push(r); }
     for (const [who, rows] of here) { if (!byWho.has(who)) byWho.set(who, []); byWho.get(who)?.push({ l: loc(l, rows.length), rows }); }
   }
-  if (owners.length) out.push({ key: "here-owner", name: here?.name || PWORDS.hereOwner, you: false, role: here?.owner ? ROLE.owner : "", email: "", count: total(owners), locations: owners.map((x) => x.l), agents: agentsOf(owners) });
+  // The owner's own agents, seen by someone else: on the network owner's one card when this machine's owner owns the network (renamed as
+  // that card is, below), else on a card of the owner's own name.
+  const ownerKey = here?.owner ? "the network owner" : "";
+  if (owners.length && ownerKey) { if (!byWho.has(ownerKey)) byWho.set(ownerKey, []); byWho.get(ownerKey)?.push(...owners); }
   for (const [who, ls] of [...byWho].sort(([a], [b]) => a.localeCompare(b)))
     out.push({ key: `n:${who}`, name: who, you: false, role: "", email: "", count: null, locations: ls.map((x) => x.l), agents: agentsOf(ls) });
+  if (owners.length && !ownerKey) out.push({ key: "here-owner", name: here?.name || PWORDS.hereOwner, you: false, role: "", email: "", count: total(owners), locations: owners.map((x) => x.l), agents: agentsOf(owners) });
   if (machines.length) out.push({ key: "machines", name: PWORDS.networkMachines, you: false, role: "", email: "", count: total(machines), locations: machines.map((x) => x.l), agents: agentsOf(machines) });
   return out;
 }
@@ -254,7 +258,7 @@ function personsNow(ctx, roster, net) {
   // else their own name.
   const ownsNetwork = Array.isArray(net?.agents) && net.agents.some((/** @type {any} */ a) => a?.owner?.role === "yours" && /^The (?:network )?owner's /.test(String(a?.label ?? "")));
   const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: v?.name || me?.name || "", email: v?.email ?? "" },
-    here: { name: ownsNetwork ? PWORDS.networkOwner(netNameOf(ctx, net)) : me?.name || "", ...(ownsNetwork ? { owner: true } : {}) } })
+    here: { name: me?.name || "", ...(ownsNetwork ? { owner: true } : {}) } })
     .filter((p) => !(p.you && !owns && !p.locations.length && !p.agents.length))
     .map((p) => (!p.you && /^the network owner$/i.test(p.name) ? { ...p, name: PWORDS.networkOwner(name), role: ROLE.owner } : p));
   return { network: name, persons,
