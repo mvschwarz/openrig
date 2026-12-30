@@ -949,3 +949,35 @@ test("agents(scope): the answer follows the snapshot, the published lookups foll
   assert.ok(!r.agents.some((a) => a.address === TOMAS), "the answer leaves the snapshot's own seat out");
   assert.equal(n.matchSeats([TOMAS]).ids.length, 1, "the lookups still know Tomas's agent, by the shared values");
 });
+
+test("a kernel member's label is read for its name here too, so its whose never rides along in the Agents list, titles or Sent (#5330)", async () => {
+  const KOP = `operator-agent@kernel@${AT}`;
+  const team = { ...TEAM, seats: [...TEAM.seats, { session: KOP, logicalId: "kernel.operator", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {},
+    label: "Night shift (Sam's agent, invited)" }] };
+  const rows = [{ qitemId: "qitem-sent-kop", sourceSession: ME, destinationSession: KOP, state: "pending", tsCreated: "2026-11-16T03:00:00Z", tsUpdated: "2026-11-16T03:00:00Z",
+    summary: "Ask the night shift", fieldsElided: ["body"] }];
+  const hub = fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const agents = (await net.agents()).agents, k = agents.find((a) => a.address === KOP);
+  assert.equal(k?.name, "Night shift"); assert.equal(k.label, "Night shift (Sam's agent, invited)", "the label itself stays verbatim, for whose");
+  assert.equal(net.nameFor(KOP), "Night shift");
+  assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the night shift")?.agentName, "Night shift");
+  assert.equal(agents.find((a) => a.address === TOMAS)?.name, "tomas-claude (Tomas's assistant, invited)", "any other member's name is as before");
+});
+
+test("a kernel member here is named as the Core network module names one: '<Name> · <its machine>', else its location; this Studio's own reads its kernel name alone (#5330)", async () => {
+  const KOP = "operator-agent@kernel@cloud1", KQW = "queue-worker@kernel@cloud2", KOWN = "advisor-lead@kernel@cloud3";
+  const team = { ...TEAM, seats: [...TEAM.seats,
+    { session: KOP, logicalId: "kernel.operator", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "operator-agent", runsOn: { machine: "Mac mini" } },
+    { session: KQW, logicalId: "kernel.queue", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "queue-worker" },
+    { session: KOWN, logicalId: "kernel.advisor", runtime: "terminal", kind: "agent", sessionStatus: "running", activity: {}, label: "advisor-lead" }] };
+  const rows = [{ qitemId: "qitem-sent-kop2", sourceSession: ME, destinationSession: KOP, state: "pending", tsCreated: "2026-11-16T03:00:00Z", tsUpdated: "2026-11-16T03:00:00Z",
+    summary: "Ask the Operator", fieldsElided: ["body"] }];
+  const hub = fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [KOWN] });
+  const r = await net.agents();
+  assert.deepEqual([KOP, KQW].map((a) => r.agents.find((x) => x.address === a)?.name), ["Operator · Mac mini", "Queue worker · cloud2"]);
+  assert.equal(net.nameFor(KOP), "Operator · Mac mini");
+  assert.equal(r.ownNames?.[KOWN], "Advisor", "this Studio's own kernel agent: its kernel name alone");
+  assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the Operator")?.agentName, "Operator · Mac mini");
+});

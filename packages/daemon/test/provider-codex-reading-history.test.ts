@@ -60,6 +60,19 @@ describe("restart: history keeps its identity, evidence and times, and is never 
   });
 });
 
+describe("#5537: an unreadable percentage is no exhaustion", () => {
+  it("250% opens no episode, now or after a restart; the provider's own limit evidence still does", async () => {
+    const d = db();
+    const odd = windows(d, [read(T0, { primaryUsed: 250 })]);
+    await odd.w.refresh();
+    expect(odd.w.project(T0)[0]!.lastObservedExhausted).toBeNull();
+    expect(windows(d, [], at(10)).w.project(at(10))[0]!.lastObservedExhausted).toBeNull();
+    const limited = windows(db(), [read(T0, { primaryUsed: 250, reached: "rate_limit_reached" })]);
+    await limited.w.refresh();
+    expect(limited.w.project(T0)[0]!.lastObservedExhausted).toEqual({ at: T0, window: null, evidence: "rate_limit_reached" });
+  });
+});
+
 describe("dedup includes the observation time", () => {
   it("a newer refresh with the same percentage and reset is a newer observation; the same observation isn't stored twice", async () => {
     const d = db();

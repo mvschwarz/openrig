@@ -43,7 +43,9 @@ export function stepOf(e, { isPerson = () => false } = {}) {
         // Placed at creation by the default (the work its agent was on), kept apart from asked-in-place and from a later filing.
         ...(e.scopeInherited ? { inherited: { from: Array.isArray(e.scopeInherited.from) ? e.scopeInherited.from : [], basis: e.scopeInherited.basis ?? null } } : {}) };
     case "queue.claimed": return { ...base, k: "claim", to: e.destinationSession, ...(e.opening ? { opening: true } : {}) };
-    case "qitem.fallback_routed": return { ...base, k: "route", to: e.rerouteDestination ?? null };
+    // Rerouted: who has it now, and whether that's a person (a request to a person, as its ask was classed), so a request moved from a
+    // person to an agent stops waiting on a person, and the other way round.
+    case "qitem.fallback_routed": return { ...base, k: "route", to: e.rerouteDestination ?? null, ...(e.rerouteDestination ? { need: isPerson(e.rerouteDestination) } : {}) };
     case "queue.unclaimed": return { ...base, k: "back", to: e.destinationSession, by: e.actorSession ?? e.destinationSession ?? null };
     case "queue.handed_off": return { ...base, k: "pass", from: e.fromSession, to: e.toSession };
     case "queue.answer_recorded": return e.complete ? { ...base, k: "answer", by: e.actorSession } : null;
@@ -104,7 +106,7 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
     // When the log last saw it change hands or state (claimed, sent back, held, let go, rerouted; an event, not today's snapshot): a
     // judgement made of it before then (Core's stuck reading) no longer describes it.
     if (!s.opening && ["claim", "back", "hold", "unhold", "route"].includes(s.k)) r.movedAt = s.t;
-    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; } continue; }
+    if (s.k === "route") { if (s.to) { r.to = s.to; r.known = true; if (typeof s.need === "boolean") r.need = s.need; } continue; }
     if (s.k === "gate") { r.gates = s.gates; continue; }
     if (s.k === "file") {   // filed: it moves into its mission's row (a new lane there), keeping its state
       free(r); if (s.project !== undefined) r.project = s.project; if (s.mission !== undefined) r.mission = s.mission; if (s.slice !== undefined) r.slice = s.slice; if (s.placeKnown) r.placed = true;
@@ -171,7 +173,8 @@ export function mergeSteps(...logs) {
 const ROSTER_NOTICE = /^qitem-roster-ready-[a-f0-9]{20}$/;
 /** An agent's short name: the kernel's members by their names ("Advisor", "Operator": kernel-team.mjs, as the roster names them), anyone
  *  else by the pod-seat of its address. @param {unknown} a */
-export const shortName = (a) => kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone";
+// OpenRig's own sender (daemon@kernel) is "OpenRig", never "daemon".
+export const shortName = (a) => (String(a ?? "") === "daemon@kernel" ? "OpenRig" : kernelNameOf(a) || String(a ?? "").split("@")[0] || "someone");
 /** Names for the agents in one reading: short, with the rig added when two of them share a short name ("qa · website"), and the machine
  *  too when they share the rig's name as well, on two machines ("qa · website · mac-mini"). @param {unknown[]} addresses @returns {(a: unknown) => string} */
 export function namesOf(addresses) {

@@ -12,6 +12,8 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { NETWORK_ADDRESS } from "../../web/places/agents/address.mjs";
+import { kernelNameOf } from "../../web/places/agents/kernel-team.mjs";
+import { kernelNetName } from "../../web/places/agents/names.mjs";
 
 /** The hub hosts a binding may name. The network-bound address is /n/<handle>/mcp; the shared one is /mcp. */
 export const ALLOWED_HOSTS = Object.freeze(["network-mcp.openrig.ai"]);
@@ -141,6 +143,13 @@ export function readKey(file, { uid = typeof process.getuid === "function" ? pro
 /** An opaque, stable, URL-safe id for a hub value: HMAC with the participant key, so it names no seat, customer or handle. */
 const opaque = (key, kind, value) => crypto.createHmac("sha256", key).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
+/** A member's name: the roster's label, else its fallback. A kernel member is named as the Core network module names one (kernelNetName,
+ *  names.mjs): a real label without whose it is, else "<Name> · <its machine>" or its location, and this Studio's own (own) by its kernel
+ *  name alone. Studio shows a kernel agent's name whole, so it's built here, never parsed later (#5330). */
+const memberName = (/** @type {any} */ s, /** @type {string} */ session, own = false) => {
+  const l = text(s?.label, 200);
+  return (kernelNameOf(session) ? kernelNetName({ ...s, session }, l, own) : null) || l || fallbackName(session);
+};
 // A recorded time, passed only when it parses; anything else is null ("Not known"), never a guess.
 const iso = (v) => (typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : null);
 // A row's summary: the first non-empty candidate, cut at SUMMARY_MAX without splitting a surrogate pair, and summaryTruncated: true only
@@ -201,10 +210,11 @@ export default function createNetwork(cfg, deps = {}) {
   const remember = (key, list) => {
     const k = crypto.createHash("sha256").update(key).digest("hex");
     if (k !== knownKey) { knownNames.clear(); knownKey = k; }
+    const own = ownSeats(), conns = ownConnections();
     for (const s of list) {
       const connection = memberConnection(s?.connection), session = onThisNetwork(s?.session) ? s.session : null;
       if (!connection || !session) continue;
-      knownNames.delete(connection); knownNames.set(connection, text(s.label, 200) || fallbackName(session));
+      knownNames.delete(connection); knownNames.set(connection, memberName(s, session, ownMember(own, conns, session, s.connection)));
     }
     while (knownNames.size > KNOWN_MAX) knownNames.delete(knownNames.keys().next().value);
   };
@@ -321,13 +331,13 @@ export default function createNetwork(cfg, deps = {}) {
       let ownDefault = /** @type {{ seat: string, connection: string | null } | null} */ (null);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
-        if (session && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
+        if (session && !listedNames.has(session)) listedNames.set(session, memberName(s, session, ownMember(own, conns, session, s.connection)));
       }
       names = listedNames; namesKey = crypto.createHash("sha256").update(key).digest("hex"); remember(key, list);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) {
-          ownNames[session] = text(s.label, 200) || fallbackName(session);
+          ownNames[session] = memberName(s, session, true);
           // This Studio's own seat that's the network's default Advisor (as core.mjs names it): its local row is marked.
           if (s.defaultAdvisor === true && !ownDefault) ownDefault = { seat: session, connection: memberConnection(s.connection) || null };
           // By its binding's connection too, for a seat listed under an address its binding doesn't hold (About finds it by either).
@@ -348,7 +358,7 @@ export default function createNetwork(cfg, deps = {}) {
           if (agents.length >= AGENTS_MAX) return { next, agents, bounded: true };
           const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
           const checked = s.presence?.checkIn?.lastCheckInAt;
-          agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+          agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: memberName(s, session), app: participantField(s, "app"), owner: null,
             // The network's default Advisor, as core.mjs carries it (rig_team's defaultAdvisor: true only).
             ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
             checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
@@ -440,7 +450,7 @@ export default function createNetwork(cfg, deps = {}) {
         if (!session) continue;
         const connection = memberConnection(s.connection);
         if (s.caveat === STUDIO_CAVEAT) { studios.add(session); if (connection) studioConnections.add(connection); continue; }
-        const who = { agentId: memberId(key, s), agentAddress: session, agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app"), connection };
+        const who = { agentId: memberId(key, s), agentAddress: session, agentName: memberName(s, session, ownMember(own, conns, session, s.connection)), agentApp: participantField(s, "app"), connection };
         listed.set(session, who); if (connection) listedConnections.set(connection, who);
       }
       // A row that records its recipient's connection is that agent's: listed, or not on the list now (its last known name, no link). It
