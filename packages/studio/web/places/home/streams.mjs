@@ -17,7 +17,7 @@ export const SWORDS = Object.freeze({
   title: "Workstreams",
   what: "A workstream is a theme of work you follow across missions, rigs and teams. Its lead writes its journal each morning from the posts about it, and the front page draws on the journals.",
   kicker: "Workstream",
-  journalsN: (/** @type {number} */ n) => `${n} ${n === 1 ? "journal" : "journals"}`,
+  journalsN: (/** @type {number} */ n, partial = false) => `${n}${partial ? "+" : ""} ${n === 1 && !partial ? "journal" : "journals"}`,
   none: "No workstreams yet.",
   add: "New workstream",
   ask: (/** @type {string} */ who) => `Or ask ${who} to set one up`,
@@ -103,7 +103,7 @@ export function oneTpl(s, { journals, posts, agents, ctx, kept = "" }) {
   const lead = s.coordinator ? (agents.get(s.coordinator)?.conversation && ctx ? html`<a href=${ctx.href({ agent: s.coordinator, tab: "conv" })}>${nameOf(agents, s.coordinator)}</a>` : html`${nameOf(agents, s.coordinator)}`) : SWORDS.noLead;
   const top = Array.isArray(journals) ? journals[0] : null;
   return html`<div class="press-page pad ws-page ws-one">${crumbs([{ label: "Home", link: "/home" }, { label: SWORDS.title, link: href({}) }, { label: s.name }])}
-    <header class="ws-head"><p class="ws-k">${SWORDS.kicker}${Array.isArray(journals) && journals.length ? ` · ${SWORDS.journalsN(journals.length)}` : ""}</p>
+    <header class="ws-head"><p class="ws-k">${SWORDS.kicker}${Array.isArray(journals) && journals.length ? ` · ${SWORDS.journalsN(Number.isFinite(/** @type {any} */ (journals).total) ? /** @type {any} */ (journals).total : journals.length, /** @type {any} */ (journals).partial === true)}` : ""}</p>
     <h1 class="ws-h">${s.name}</h1>${s.about ? html`<p class="ws-what">${s.about}</p>` : nothing}
     <dl class="ws-facts"><dt>${SWORDS.lead}</dt><dd>${lead}</dd><dt>${SWORDS.covers}</dt><dd>${coversLine(s)}</dd></dl>
     ${kept ? keptTpl(kept) : nothing}
@@ -187,7 +187,9 @@ export async function streamsMain(el, root, route, ctx, signal, roster) {
     const flat = (/** @type {any} */ f) => (f && f.ok !== false ? (f.groups ?? []).flatMap((/** @type {any} */ g) => g.days.flatMap((/** @type {any} */ d) => d.pieces ?? [])) : null);
     const [j, p] = await Promise.all(["journal", "post"].map((kind) => Promise.resolve(ctx.api(`/api/places/home/press/find${qs({ ws: s.id, kind, limit: 30, open: "lastweek" })}`)).catch(() => null)));
     if (signal.aborted) return;
-    journals = flat(j); posts = flat(p); draw();
+    // The header counts every journal the search found (its total, "+" when the search was partial), not only the ones loaded here.
+    journals = flat(j); if (journals) Object.assign(journals, { total: j?.total, partial: j?.counts?.partial === true || j?.unknown?.partial === true });
+    posts = flat(p); draw();
   } else {
     const latest = new Map();
     draw = () => { if (!signal.aborted) render(listTpl(streams, latest, { agents, lead: typeof ctx.lead === "string" ? ctx.lead : "", ctx, kept }), root); };

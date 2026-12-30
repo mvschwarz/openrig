@@ -989,7 +989,9 @@ async function main(argv) {
   const where = findStudio({ flags });
   const studio = await loadStudio(where.dir), rule = await loadRule(where.dir);
   const folders = foldersOf(studio, where.config, flags);
-  const date = flags.date || dayIn(zoneOf(flags, configOf(where.config)), new Date(nowOf()));
+  // One read of Studio's config for the whole run: a zone recorded while this runs can't give the draft one day and its content another.
+  const cfg0 = configOf(where.config);
+  const date = flags.date || dayIn(zoneOf(flags, cfg0), new Date(nowOf()));
   // --out <file>: a draft goes to that file and one line says where, so the writer runs ONE plain command, absolute paths, no `cd` and no
   // shell redirect. Claude Code stops for "cd with output redirection" every time, so a team without auto mode would stall its nightly
   // post there.
@@ -1007,7 +1009,7 @@ async function main(argv) {
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {
     const press = await loadPress(where.dir);
-    const cfg = configOf(where.config), pf = pressFolderOf(press, cfg, flags);
+    const cfg = cfg0, pf = pressFolderOf(press, cfg, flags);
     // The daily posts' records: in Studio's data folder, never in a Files root. Unknown data folder: none (windows start at the last post).
     const records = dailyRecordsOf(folders.data);
     // Open Needs you items from the running Studio; an unreadable Studio is a note, never a stop.
@@ -1157,7 +1159,7 @@ async function main(argv) {
     const p = podSeats(rigRun, flags.pod);
     if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}`); process.exit(1); }
     const dir = path.join(folders.editions, "teams", p.pod);
-    const draft = draftTeam(rigRun, { pod: p.pod, date, timeZone: zoneOf(flags, configOf(where.config)), seats: p.seats, author: p.me, previous: previousOf(dir, date, studio), registry: registryOf(folders.data, rule) });
+    const draft = draftTeam(rigRun, { pod: p.pod, date, timeZone: zoneOf(flags, cfg0), seats: p.seats, author: p.me, previous: previousOf(dir, date, studio), registry: registryOf(folders.data, rule) });
     const label = await podLabel(daemonGet, p.rigId, p.pod);
     return say(label ? { ...draft, label } : draft);
   }
@@ -1175,7 +1177,7 @@ async function main(argv) {
     if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
     return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
   }
-  if (verb === "workstream") return workstreamVerb(what, arg, { flags, cfg: configOf(where.config), say });
+  if (verb === "workstream") return workstreamVerb(what, arg, { flags, cfg: cfg0, say });
   if (verb === "setup") {
     const me = rigRun(["whoami", "--json"])?.identity?.sessionName ?? null;
     // An installer owns a standing team duty, not the lead's current occupant. Core stops a retiring occupant's own reminders;
@@ -1202,21 +1204,21 @@ async function main(argv) {
       // inside the named rig posts for its own team (--pod only); a writer elsewhere posts for another rig's team (named whole).
       team = rig && (host || rig !== rigOfSession(lead) || p.pod === WHOLE_RIG) ? { pod: p.pod, rig, host } : { pod: p.pod, rig: null, host: null };
       // First due at the next post time (05:00) in the owner's zone (POST_AT); draft post keeps it there after each firing.
-      r = reminder({ kind: "post", name: p.pod, team, lead, me: registeredBy, folder: flags.folder, specDir, config: flags.config ?? null, interval: secondsToLocal(zoneOf(flags, configOf(where.config)), Date.now(), POST_AT.hh, POST_AT.mm) });
+      r = reminder({ kind: "post", name: p.pod, team, lead, me: registeredBy, folder: flags.folder, specDir, config: flags.config ?? null, interval: secondsToLocal(zoneOf(flags, cfg0), Date.now(), POST_AT.hh, POST_AT.mm) });
       say(`Team ${teamWords(team)}: ${lead} writes its daily post (${flags.lead ? "named here" : "its lead seat, else the pod's first; name another with --lead"}), covering ${p.seats.join(", ")}.`);
     } else if (flags.workstream) {
       let lead = flags.lead;
       if (!lead) lead = registryOf(folders.data).streams?.find((s) => s.id === flags.workstream)?.coordinator;
       if (!lead) { console.error(`digests: no lead for ${flags.workstream} in Studio's workstreams; name the workstream's lead with --lead`); process.exit(1); }
       // First due at the next journal time (06:00) in the owner's zone (JOURNAL_AT); draft journal keeps it there after each firing.
-      const tz = zoneOf(flags, configOf(where.config));
+      const tz = zoneOf(flags, cfg0);
       journalLead = lead;
       r = reminder({ kind: "journal", name: flags.workstream, lead, me: registeredBy, specDir, config: flags.config ?? null, interval: journalDue(tz) });
       say(`Workstream ${flags.workstream}: ${lead} writes its journal every morning at ${hhmm(JOURNAL_AT)} ${zoneWords(tz)}, from the posts since its last journal, before the ${hhmm(FRONT_AT)} front page.`);
     } else if (flags["front-page"]) {
       const lead = flags.lead || me;
       if (!lead) { console.error("digests: name the location's top lead with --lead"); process.exit(1); }
-      const tz = zoneOf(flags, configOf(where.config));
+      const tz = zoneOf(flags, cfg0);
       r = reminder({ kind: "front-page", name: tz, lead, me: registeredBy, specDir, interval: secondsToFront(tz), config: flags.config ?? null });
       say(`The front page: ${lead} writes it every morning at ${hhmm(FRONT_AT)} ${zoneWords(tz)} (${tz}). It's registered due at the next ${hhmm(FRONT_AT)} and settles to a day once it has fired; an existing front-page reminder is kept, never doubled.`);
       if (flags.register) {

@@ -75,3 +75,10 @@ test("the spine has a Workstreams row, current on its pages; no Press piece is c
   const h = toHtml(spineTpl(p, { streams: true }, {}, new Map()));
   assert.match(h, /href="\/home\/workstreams" aria-current="page"[^>]*>.*Workstreams/s);
 });
+
+test("a workstream's header counts every journal found, with + when the search was partial, not only those loaded", () => {
+  assert.equal(SWORDS.journalsN(1), "1 journal");
+  assert.equal(SWORDS.journalsN(40), "40 journals");
+  assert.equal(SWORDS.journalsN(30, true), "30+ journals");
+  assert.equal(SWORDS.journalsN(1, true), "1+ journals");
+});

@@ -19,9 +19,10 @@ export async function reportOwnerZone(info, { post, storage = sessionStore(), zo
   if (!tz) return false;
   // A failed write can be tried on a later page visit. Only the host's confirmation marks this session as reported.
   const work = Promise.resolve().then(() => post("/api/studio/owner-zone", { method: "POST", body: { timeZone: tz } })).then((r) => {
-    if (r?.ok !== true) return;
+    // Only a zone the host recorded marks the session: an answer with no zone (bare UTC, nothing recorded) leaves it to report again.
+    if (r?.ok !== true || typeof r.timeZone !== "string" || !r.timeZone) return;
     try { storage?.setItem(OWNER_ZONE_KEY, "1"); } catch { /* reported on this page only */ }
-    if (typeof r.timeZone === "string" && r.timeZone) onZone?.(r.timeZone);
+    onZone?.(r.timeZone);
   }).catch(() => null);
   // Home can use the saved day on its first read. A slower report doesn't hold the whole Studio closed; its callback updates Home later.
   let timer;
