@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { QueueRepository, QueueUpdateInput } from "./queue-repository.js";
 import type { MissedDutyPhase } from "./watchdog-policy-engine.js";
-import { acknowledgeMissedDutyReport, isNewestDutyOccurrence, laterDutyDelivery, missedDutyReportTold, owedMissedDutyReports } from "./watchdog-delivery-receipts.js";
+import { acknowledgeMissedDutyReport, isNewestDutyOccurrence, laterDutyDelivery, missedDutyReportTold, occurrenceFulfilledElsewhere, owedMissedDutyReports } from "./watchdog-delivery-receipts.js";
 import { workflowHumanDestination } from "./workflow-human-destination.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 
@@ -80,6 +80,8 @@ export async function recordMissedDuty(queue: QueueRepository, input: { jobId: s
     transitionNote: `The reminder due at ${duty.dueAt} reached ${seat} at ${at}. That isn't proof its work ran; the seat's own result is.` };
   // Already told, on any notice: nothing is written again.
   if (missedDutyReportTold(db, duty.occurrenceId, duty.phase)) { settled(); return null; }
+  // Its duty was recorded as done elsewhere: no notice says OpenRig keeps trying it. (One already open stays as it is.)
+  if (occurrenceFulfilledElsewhere(db, duty.occurrenceId)) { settled(); return null; }
   const open = queue.list({ tag: [MISSED_DUTY_TAG, `watchdog-job:${jobId}`], state: [...OPEN], limit: 1 })[0];
   const toldHere = (open?.tags ?? []).includes(told);
   // A miss told after a later reminder of this duty reached its seat: while that reminder is still the duty's newest
@@ -117,6 +119,8 @@ export async function recordMissedDuty(queue: QueueRepository, input: { jobId: s
   const recipient = noticeRecipient(queue, seat, input.registeredBy, input.person ?? (() => workflowHumanDestination()));
   // No one to tell yet: the report stays owed on its receipt.
   if (!recipient) return null;
+  // Recorded as done elsewhere while this report was on its way: nothing is opened.
+  if (occurrenceFulfilledElsewhere(db, duty.occurrenceId)) { settled(); return null; }
   const says = input.message?.split("\n").find((line) => line.trim())?.trim().slice(0, 200);
   const closeAtOnce = duty.phase === "delivered" || current();
   await queue.create({

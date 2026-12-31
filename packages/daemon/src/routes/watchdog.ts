@@ -385,14 +385,35 @@ export function watchdogRoutes(): Hono {
       if (job.policy !== "periodic-reminder") {
         return c.json({ error: "occurrence_fulfillment_unsupported", message: `Job ${jobId} is a ${job.policy} job; only a periodic reminder's occurrence can be recorded as fulfilled elsewhere.` }, 409);
       }
-      const result = recordOccurrenceFulfillment(db, { jobId, occurrenceId: occurrence,
-        fulfillment: { actor: sender.session, evidence, reason, completedAt } });
-      if (!result.ok) return c.json({ error: result.code, message: result.message }, result.code === "occurrence_in_flight" ? 409 : 404);
       const outboxId = WATCHDOG_OCCURRENCE_PREFIX + occurrence.replace(WATCHDOG_OCCURRENCE_PREFIX, "");
       const currentId = WATCHDOG_OCCURRENCE_PREFIX + createHash("sha256").update(JSON.stringify([jobId, null, job.lastFireAt])).digest("hex");
       const current = outboxId === currentId;
-      const changedSince = [...(result.everySeconds && result.everySeconds !== job.intervalSeconds ? ["interval"] : []),
-        ...(result.destinationSession !== job.targetSession ? ["target"] : [])];
+      // What the job says now, against what this occurrence carried: its interval, its target and its reminder's words (the spec's
+      // top-level message, else context.message, as the reminder sends it). Said, never refused.
+      let specMessage: string | null = null;
+      try {
+        const spec = parseWatchdogSpec(job.specYaml) as { message?: unknown; context?: Record<string, unknown> };
+        const m = spec.message ?? spec.context?.["message"];
+        specMessage = typeof m === "string" ? m : null;
+      } catch { specMessage = null; }
+      // The record and its history row commit together: a repeat never finds one without the other.
+      const written = db.transaction(() => {
+        const result = recordOccurrenceFulfillment(db, { jobId, occurrenceId: occurrence, fulfillment: { actor: sender.session, evidence, reason, completedAt } });
+        if (!result.ok) return { result, changedSince: [] as string[] };
+        const changedSince = [...(result.everySeconds && result.everySeconds !== job.intervalSeconds ? ["interval"] : []),
+          ...(result.destinationSession !== job.targetSession ? ["target"] : []),
+          ...(specMessage !== null && result.message !== specMessage ? ["message"] : [])];
+        if (!result.already) {
+          getHistoryLog(c).record({ jobId, evaluatedAt: result.recorded.recordedAt, outcome: "skipped", skipReason: OCCURRENCE_FULFILLED_ELSEWHERE,
+            deliveryTargetSession: result.destinationSession, deliveryStatus: OCCURRENCE_FULFILLED_ELSEWHERE, deliveryMessage: null,
+            evaluationNotes: { outboxIds: [outboxId], fulfilledBy: result.recorded.actor, actorProvenance: sender.provenance, evidence, reason, completedAt,
+              deliveryState: result.deliveryState, attempts: result.attempts, currentOccurrence: current, jobState: job.state,
+              ...(changedSince.length ? { changedSince } : {}) } });
+        }
+        return { result, changedSince };
+      })();
+      const { result, changedSince } = written;
+      if (!result.ok) return c.json({ error: result.code, message: result.message }, result.code === "occurrence_in_flight" ? 409 : 404);
       const said = result.already ? `Already recorded by ${result.recorded.actor} at ${result.recorded.recordedAt}; nothing changed.`
         : [result.deliveryState === "delivered" ? "Recorded beside its delivery: its reminder was delivered as well."
           : result.deliveryState === "indeterminate" ? "Recorded; its retries stop, and whether its reminder reached the seat is still unknown."
@@ -402,13 +423,6 @@ export function watchdogRoutes(): Hono {
           ...(!current ? ["It changes nothing for the job's newer occurrences: one that's due is still owed."] : []),
           ...(job.state !== "active" ? [`The job is ${job.state}: nothing is rescheduled or restarted.`] : []),
           ...(changedSince.length ? [`The job's ${changedSince.join(" and ")} changed since this occurrence.`] : [])].join(" ");
-      if (!result.already) {
-        getHistoryLog(c).record({ jobId, evaluatedAt: result.recorded.recordedAt, outcome: "skipped", skipReason: OCCURRENCE_FULFILLED_ELSEWHERE,
-          deliveryTargetSession: result.destinationSession, deliveryStatus: OCCURRENCE_FULFILLED_ELSEWHERE, deliveryMessage: null,
-          evaluationNotes: { outboxIds: [outboxId], fulfilledBy: result.recorded.actor, actorProvenance: sender.provenance, evidence, reason, completedAt,
-            deliveryState: result.deliveryState, attempts: result.attempts, currentOccurrence: current, jobState: job.state,
-            ...(changedSince.length ? { changedSince } : {}) } });
-      }
       return c.json({ ok: true, jobId, occurrence: outboxId, recorded: result.recorded, already: result.already, deliveryState: result.deliveryState,
         delivered: result.deliveryState === "delivered", deliveryUncertain: result.deliveryState === "indeterminate", attempts: result.attempts,
         currentOccurrence: current, jobState: job.state, ...(changedSince.length ? { changedSince } : {}), said });

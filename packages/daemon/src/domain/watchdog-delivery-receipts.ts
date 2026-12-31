@@ -33,6 +33,13 @@ type Receipt = { attempts: number; retryAt?: string; message: string; nextAction
   /** An operator recorded that this occurrence's duty was done elsewhere (recordOccurrenceFulfillment): a work fact, never a delivery. */
   fulfilled?: OccurrenceFulfillment };
 
+/** Whether an operator recorded this occurrence's duty as done elsewhere (recordOccurrenceFulfillment). */
+export function occurrenceFulfilledElsewhere(db: Database.Database, occurrenceId: string): boolean {
+  const row = db.prepare("SELECT json_extract(guard_delivery,'$.watchdog.fulfilled') AS f FROM outbox_entries WHERE outbox_id=?")
+    .get(PREFIX + occurrenceId) as { f: string | null } | undefined;
+  return !!row?.f;
+}
+
 /** That one scheduled occurrence's duty was done elsewhere: who recorded it, the cover's evidence, why, and when the duty was done. */
 export type OccurrenceFulfillment = { actor: string; evidence: string; reason: string; completedAt: string; recordedAt: string };
 export type OccurrenceFulfillmentResult =
@@ -64,7 +71,10 @@ export function recordOccurrenceFulfillment(db: Database.Database, input: { jobI
     }
     const recorded: OccurrenceFulfillment = { ...input.fulfillment, recordedAt: (input.now ?? (() => new Date()))().toISOString() };
     // Its retries end with it; whatever its tries showed (refused, uncertain, delivered, held) stays on the receipt and the row.
-    const next: Receipt = { ...receipt, fulfilled: recorded, ...(["pending", "failed", "indeterminate"].includes(row.delivery_state) ? { ended: true, retryAt: undefined } : {}) };
+    // Its report the person wasn't told yet (no one to tell, or a write that failed) is settled with it: told now, it would say
+    // OpenRig keeps trying an occurrence that's done. Its tries stay as they were; a newer occurrence's report is its own.
+    const next: Receipt = { ...receipt, fulfilled: recorded, notice: undefined,
+      ...(["pending", "failed", "indeterminate"].includes(row.delivery_state) ? { ended: true, retryAt: undefined } : {}) };
     db.prepare("UPDATE outbox_entries SET guard_delivery=json_set(COALESCE(guard_delivery,'{}'),'$.watchdog',json(?)) WHERE outbox_id=?")
       .run(JSON.stringify(next), id);
     return { ok: true, recorded, already: false, ...facts };
@@ -219,9 +229,12 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     // interval after the cover.
     const fulfilledReceipt = selected.length === 1 && entries[0] ? read(selected[0]!.id) : undefined;
     if (fulfilledReceipt?.fulfilled) {
-      const due = Date.parse(fulfilledReceipt.dueAt ?? ""), every = dutyEvery(fulfilledReceipt) * 1000;
-      const anchor = Number.isFinite(due) && every > 0
-        ? new Date(due + Math.max(0, Math.floor((now().getTime() - due) / every)) * every).toISOString() : undefined;
+      // Its own window, never the reconcile's: the regular due time that opened its service day (the one before owedUntil),
+      // else its due time. A reconcile after the next due time (a daemon that was down, a late cover before any tick) leaves
+      // that next window owed, not consumed by this cover.
+      const every = dutyEvery(fulfilledReceipt) * 1000, until = Date.parse(fulfilledReceipt.owedUntil ?? ""), due = Date.parse(fulfilledReceipt.dueAt ?? "");
+      const anchor = every > 0 && Number.isFinite(until) ? new Date(until - every).toISOString()
+        : Number.isFinite(due) ? new Date(due).toISOString() : undefined;
       return { status: "failed", occurrenceTracked: true, occurrenceComplete: true, fulfilledElsewhere: true,
         targetSession: entries[0]?.destinationSession, outboxIds: [selected[0]!.id], ...(anchor ? { scheduleAnchor: anchor } : {}) };
     }

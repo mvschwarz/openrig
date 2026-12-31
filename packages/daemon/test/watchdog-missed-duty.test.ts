@@ -744,6 +744,75 @@ describe("a scheduled duty its seat can't take", () => {
       expect(jobs.getById(other.jobId)!.state).toBe("stopped");
     });
 
+    // The cover's phase is the occurrence's own window: a reconcile after the next due time (a daemon down across it, or a
+    // cover recorded late, before any tick) leaves that next window owed, so its reminder still goes.
+    it.each(["cover, then downtime across the next due time", "a late cover recorded before any tick"] as const)("%s: the next window stays due", async (kind) => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = Date.parse(job.registeredAt) + DAY * 1000;
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      if (kind === "cover, then downtime across the next due time") {
+        expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+        vi.setSystemTime(dueAt + DAY * 1000 + 7_200_000);
+      } else {
+        vi.setSystemTime(dueAt + DAY * 1000 + 7_200_000);
+        expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+      }
+      mode = "ok";
+      await tick(); await tick();
+      expect(sent.map((s) => s.session)).toEqual([SEAT]);
+      expect(errors).toEqual([]);
+    });
+
+    it("a report the person wasn't told yet is settled with the cover: the notice retry opens nothing", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      dropNext = true;
+      for (let i = 0; i < 3; i++) { later(300); await tick(); }
+      // The report was lost on its way (as a daemon stopping between the two would): it's owed on the receipt, no notice yet.
+      expect(notices()).toEqual([]);
+      const occ = occurrenceOf(job.jobId, null);
+      expect(JSON.parse(row(occ).guard_delivery).watchdog.notice).toBeDefined();
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+      expect(JSON.parse(row(occ).guard_delivery).watchdog.notice).toBeUndefined();
+      expect(JSON.parse(row(occ).guard_delivery).watchdog.attempts).toBeGreaterThan(1);
+      for (let i = 0; i < 3; i++) { later(300); await tick(); }
+      expect(notices()).toEqual([]);
+      expect(failures).toEqual([]);
+    });
+
+    it("a reminder whose words changed since its occurrence says so", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const cur = jobs.getById(job.jobId)!;
+      jobs.updateInPlace(job.jobId, "message: \"Evening report instead.\"\n", cur.intervalSeconds, cur.lastEvaluationAt);
+      const r = await fulfill(job.jobId, { occurrence: occurrenceOf(job.jobId, null), ...cover });
+      expect(r.body.changedSince).toEqual(["message"]);
+      expect(r.body.said).toMatch(/The job's message changed since this occurrence/);
+    });
+
+    it("the record and its history row commit together: a failed history write leaves neither, and the retry records both", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      const spy = vi.spyOn(WatchdogHistoryLog.prototype, "record").mockImplementationOnce(() => { throw new Error("disk full"); });
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBeGreaterThanOrEqual(500);
+      spy.mockRestore();
+      expect(JSON.parse(row(occ).guard_delivery).watchdog.fulfilled).toBeUndefined();
+      const retry = await fulfill(job.jobId, { occurrence: occ, ...cover });
+      expect(retry.body).toMatchObject({ ok: true, already: false });
+      expect(fulfilledRows(job.jobId)).toHaveLength(1);
+      expect(JSON.parse(fulfilledRows(job.jobId)[0]!.evaluation_notes)).toMatchObject({ fulfilledBy: OPERATOR, actorProvenance: "transport:v1" });
+    });
+
     it("names what's missing: an actor, the evidence, the reason, an occurrence of this job", async () => {
       const fulfill = api();
       const job = register();
