@@ -53,7 +53,7 @@ function restoreEnv(key: string, value: string): void {
 
 /** Starts Core with a fake Studio runtime over a payload whose UI has `packageJson` (null: none), and waits for ready. */
 async function bootStudio(packageJson: string | null, identity: Identity, startConfig: (config: Record<string, unknown>) => void = () => {},
-  { expectReady = true, zone = PACIFIC, ports = [9440], studioConfig }: { expectReady?: boolean; zone?: Zone; ports?: number[]; studioConfig?: Record<string, unknown> } = {}) {
+  { expectReady = true, zone = PACIFIC, ports = [9440], studioConfig, initialTeams = [], compositionRoots }: { expectReady?: boolean; zone?: Zone; ports?: number[]; studioConfig?: Record<string, unknown>; initialTeams?: TeamFolder[]; compositionRoots?: LocalStudioCompositionOptions["roots"] } = {}) {
   const root = tempRoot();
   const uiEntry = path.join(root, "payload/ui/server/host.mjs");
   fs.mkdirSync(path.dirname(uiEntry), { recursive: true });
@@ -64,7 +64,7 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
     fs.mkdirSync(studioDir, { recursive: true });
     fs.writeFileSync(path.join(studioDir, "studio.json"), JSON.stringify(studioConfig));
   }
-  let currentTeams: TeamFolder[] = [];
+  let currentTeams: TeamFolder[] = initialTeams;
   mocks.teamRoots.mockImplementation(() => currentTeams);
   const file = path.join(studioDir, ".runtime/core/studio-ui.json");
   restoreEnv("OPENRIG_STUDIO_DIR", studioDir);
@@ -82,7 +82,9 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
     const uiPort = ports[Math.min(starts++, ports.length - 1)]!;
     // The config file the real start writes, from the real composition.
     const { uiConfig } = localStudioComposition({ ...options, uiEntry: options.payload.uiEntry, uiConfigFile: file,
-      uiPort, sdkPort: 9450, sdkRoot: path.join(root, "payload/sdk"), appsRoot: path.join(studioDir, "apps") });
+      uiPort, sdkPort: 9450, sdkRoot: path.join(root, "payload/sdk"), appsRoot: path.join(studioDir, "apps"),
+      ...(compositionRoots === undefined ? {} : { roots: compositionRoots }),
+      ...(typeof studioConfig?.autoTeamRoots === "boolean" ? { autoTeamRoots: studioConfig.autoTeamRoots } : {}) });
     startConfig(uiConfig);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(uiConfig, null, 2) + "\n");
@@ -486,4 +488,25 @@ it.each(["false", null])("a malformed Files setting on refresh keeps the earlier
   expect(studio.config().roots).toEqual(selected);
   expect(warning).toHaveBeenCalledWith("[studio]", studio.entry()?.notice);
   expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+
+it("preserves the first team's Home when a refresh first disables automatic Files roots", async () => {
+  const content = tempRoot();
+  const teams = [{ folder: content, team: "original" }];
+  const press = path.join(content, "project/press/2026-12-31/front-page.html");
+  fs.mkdirSync(path.dirname(press), { recursive: true });
+  fs.writeFileSync(press, "Existing front page");
+  // Real default composition with an explicitly empty configured map: Home is implicit in its first team root.
+  const studio = await bootStudio(CAPABLE, ADA, () => {}, {
+    studioConfig: { roots: {}, autoTeamRoots: true }, initialTeams: teams, compositionRoots: {},
+  });
+  expect(studio.config()).not.toHaveProperty("home");
+  expect(Object.values(studio.config().roots ?? {})).toEqual([content]);
+  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: {}, autoTeamRoots: false }));
+  await studio.changeTeams([...teams, { folder: "/fixture/later", team: "new" }]);
+  expect(studio.config()).toMatchObject({ roots: {}, home: { editions: { root: content, path: "project/briefings" } } });
+  expect(studio.config().roots).toEqual({});
+  expect(fs.readFileSync(press, "utf8")).toBe("Existing front page");
+  expect(studio.entry()).toEqual(studio.ready());
 });

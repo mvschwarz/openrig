@@ -8,7 +8,7 @@ import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { readStudioEnvironment } from "./domain/studio-environment.js";
-import { studioFilesRoots, studioAutoTeamRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
+import { studioFilesRoots, studioAutoTeamRoots, studioHome, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
@@ -724,7 +724,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         if (!setting.ok) {
           filesNotice = setting.notice;
           console.warn("[studio]", filesNotice);
-        } else if (configured.roots || !setting.value) config.roots = studioFilesRoots(configured.roots ?? {}, teamRoots, setting.value);
+        } else if (configured.roots || !setting.value) {
+          // Capture the running UI's implicit Home before Files loses its first root.
+          if (!setting.value && !config.home) {
+            const home = studioHome({ roots: previous.roots ?? {}, studioDir, environment: process.env });
+            if (home.editions.root) config.home = home;
+          }
+          config.roots = studioFilesRoots(configured.roots ?? {}, teamRoots, setting.value);
+        }
       } catch { /* the roots stay as composed */ }
       delete config.lead; delete config.customer;
       Object.assign(config, { owner: studioOwner(identity.ownerName ?? os.userInfo().username, ownerTimeZone), agentRigs: "all" },
