@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { localDaemonUrl } from "./client.js";
 import { ConfigStore } from "./config-store.js";
@@ -31,10 +31,18 @@ export function selectedHomeProblem(args: readonly string[], env: NodeJS.Process
   }
   const record = path.join(home, "daemon.json");
   if (existsSync(record)) {
+    let text: string;
     try {
-      accessSync(record, constants.R_OK);
+      text = readFileSync(record, "utf-8");
     } catch {
       return problem("has a daemon.json that can't be read");
+    }
+    // A record that is there but broken is the home's own fault: the command stops on it, even when the config names a
+    // port, so it never guesses which daemon was meant.
+    try {
+      JSON.parse(text);
+    } catch {
+      return problem("has a daemon.json that can't be parsed");
     }
   }
   if (localDaemonUrl() !== undefined) return undefined;

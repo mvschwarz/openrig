@@ -166,6 +166,21 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     }
   }, 120_000);
 
+  // A daemon.json that is there and readable but isn't JSON is its own reason: the home's record is broken, so the
+  // command stops, whether or not the home's config names a port.
+  it.each([
+    { label: "and no daemon port in its config", config: "{}" },
+    { label: "even when its config names a daemon port", config: "port" },
+  ])("a home whose daemon.json can't be parsed, $label", async ({ config }) => {
+    const home = path.join(dir, "home with a broken record");
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "daemon.json"), "{ this is not JSON");
+    fs.writeFileSync(path.join(home, "config.json"), config === "port" ? JSON.stringify({ daemon: { port: selected.port } }) : config);
+    expect(() => JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"))).toThrow(SyntaxError);
+    loginProfile([selected]);
+    expectStoppedAt(home, "has a daemon.json that can't be parsed", await runAll({ remote_home: home }));
+  }, 120_000);
+
   it("a home that records no daemon (no daemon.json, and its config names no daemon port)", async () => {
     const home = path.join(dir, "home without a daemon");
     fs.mkdirSync(home);
