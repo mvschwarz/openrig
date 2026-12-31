@@ -441,7 +441,9 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[];
+      /** A filing correction (queue tag --remove): what it took away and added, so a log reader rebuilds the tags. */
+      tagsRemoved?: string[]; tagsAdded?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
@@ -1018,6 +1020,14 @@ export interface NodeInventoryEntry {
   /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
   stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
   standbyStopped?: true;
+  /** Wake on a send, for a standby seat's current stop: `waking` while its wake runs, `wake_failed` when this stop's wake
+   *  didn't bring it back (`wakeReason` says why; only this one is a problem to report). `waiting_for_capacity` is reserved:
+   *  nothing reports it yet, as no limit on awake seats exists. Absent: no wake for this stop (asleep is `standbyStopped`). */
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  /** When a wake or cold start last brought the seat up. */
+  lastWokeAt?: string;
   /** #2940: a supported stop was requested and is not confirmed yet; the seat is not reported as exited. */
   stopRequested?: boolean;
   /** #2940: the seat declares keep_alive, so the daemon relaunches it when it falls; absent = off. */
@@ -1199,6 +1209,16 @@ export interface NodeInventoryEntry {
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
    *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
   conversationUnverified?: { since: string; detail: string };
+  /** A running agent seat's `rig` command against the daemon's own (seat-rig-cli.ts), from the first `rig` on its agent's
+   *  PATH: a seat link its launch put there, or for a managed launch without one whatever the daemon's PATH found. `stale`
+   *  when that is another OpenRig CLI than the daemon's (a seat launched before an upgrade keeps its rig), `broken` when
+   *  its seat link or the CLI behind it is gone, `current` when it is the daemon's, and `unknown` (with `cause`) when
+   *  OpenRig can't tell: its launch recorded no rig, which `rig doctor` reads live; its rig is a launcher OpenRig can't
+   *  follow; or the daemon's own CLI can't be found. Read from the newest session's Claude launch record and file
+   *  metadata only: the lookup the seat's launch made (a PATH `rig` it found is followed again, not looked up again;
+   *  `rig doctor` reads such a seat's PATH live).
+   *  Absent for a seat that isn't a running agent. Report only: nothing is refused or repointed. */
+  seatRig?: import("./seat-rig-cli.js").SeatRigCliState;
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;

@@ -502,6 +502,10 @@ describe("OPR.0.4.0.29 — --ready is compact + ready detail (not a no-op, not t
     expect(requestedPaths[0]).not.toContain("ready=1");
   });
 
+  it("help describes --full as opting out of the compact default", () => {
+    expect(restoreCheckCommand().helpInformation()).toContain("Show complete per-seat detail instead of the compact default");
+  });
+
   it("--full drops compact (the firehose); --ready does NOT", async () => {
     const full = makeDeps({});
     await restoreCheckCommand(full.deps).parseAsync(["node", "rig", "--full"]);

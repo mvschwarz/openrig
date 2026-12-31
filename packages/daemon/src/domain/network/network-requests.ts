@@ -300,6 +300,28 @@ export async function listNetworkPeers(deps: Pick<NetworkRequestDeps, "home" | "
   }
 }
 
+/** How many report items one read looks at: enough for any team's chats, bounded for the hub. */
+export const REPORTS_READ = 500;
+/** Who has filed a report on this binding's network (the senders of items tagged "report"), in one hub read: for Studio's first-pass
+ *  line, which takes the chats themselves from its own roster. `complete` is false when the read hit its bound (an older reporter may be
+ *  missing). `offered` is false for a hub without that read. */
+export async function listNetworkReports(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs">, binding: NetworkBinding)
+  : Promise<{ bindingId: string; offered: boolean; complete: boolean; reporters: Array<{ address: string; connection: string | null }> }> {
+  const token = usableToken(deps, binding);
+  try {
+    return await withHub(deps, binding, token, async (hub) => {
+      // A grant that doesn't offer rig_queue_list says so (the session always has the call; its tool list says whether it's offered).
+      if (!hub.reports || !(await hub.offers("rig_queue_list"))) return { bindingId: binding.id, offered: false, complete: false, reporters: [] };
+      const rows = await hub.reports(REPORTS_READ);
+      const seen = new Map<string, { address: string; connection: string | null }>();
+      for (const row of rows) if (row.address && !seen.has(row.connection ?? row.address)) seen.set(row.connection ?? row.address, row);
+      return { bindingId: binding.id, offered: true, complete: rows.length < REPORTS_READ, reporters: [...seen.values()] };
+    });
+  } catch (error) {
+    throw hubRefusal(error);
+  }
+}
+
 const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 /** A notice to a person (`person:owner`, or `person:<name>`): the hub's reserved destinations, which the hub resolves to that
  *  person's own seat and writes as a notice. It names no agent, so there's no connection to pin: it goes to the hub as given,
@@ -679,7 +701,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   const askPerson = input.askPerson === true;
   if (askPerson && (text(input.peer) || input.requesterOf !== undefined || (input.peerConnection !== undefined && input.peerConnection !== null))) {
-    throw new NetworkBindingError("invalid_request_route", "Choose one of a peer, --requester-of or --ask-person: a request to your person names no agent, and the hub finds who your person is.");
+    // askPerson comes only in the request route's body (no command has a flag for it), so this names that body's own fields.
+    throw new NetworkBindingError("invalid_request_route", "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.");
   }
   // Questions with buttons are for a person to choose from: the hub shows them on the person's Needs you card. An agent
   // reads a request's body, so they're taken only with a request to your person.

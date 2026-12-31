@@ -16,6 +16,7 @@ import { realDeps } from "./daemon.js";
 import { ConfigStore } from "../config-store.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } from "../seat-attention.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { runningVersion } from "../daemon-running-version.js";
 
 export interface StatusDeps {
   lifecycleDeps: LifecycleDeps;
@@ -48,8 +49,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // (or could not) read are null rather than absent.
     const emit = (daemon: Record<string, unknown>, rest: Record<string, unknown> = {}): void => {
       // #3315: `terminals` (whether the daemon reaches its tmux server) is read from healthz, apart from `healthy`.
+      // `version`: the installed OpenRig beside the running daemon's (null when it reported none), as rig daemon status says.
       console.log(JSON.stringify({ daemon: { ...daemon, ...(status.databaseWarnings ? { databaseWarnings: status.databaseWarnings } : {}) }, kernel: null, workspaceRoot: null, rigs: null, cmux: null,
-        terminals: status.terminals ?? null, ...rest }, null, 2));
+        terminals: status.terminals ?? null, version: runningVersion(status.version), ...rest }, null, 2));
     };
 
     const deps = depsOverride ?? {
@@ -146,7 +148,8 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
     const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
       ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
-    // This home chose a tmux server of its own at its first kernel boot, beside another home's seats: why, and how to undo it.
+    // What the daemon says about this home's tmux server: one it chose itself at its first kernel boot or kept while its seats
+    // run there, and seats that aren't on it. Why, and what to do.
     const tmuxServerNote = kernelRes?.status === 200 && typeof kernelRes.data?.tmux_server_note === "string" && kernelRes.data.tmux_server_note
       ? kernelRes.data.tmux_server_note : null;
 
