@@ -439,10 +439,9 @@ export async function inviteThroughDoor({ email, name, network }, fetchImpl = gl
     const j = await r.json().catch(() => null);
     if (r.status === 401 || (r.status === 403 && j?.why === "ended")) return { ok: false, line: INVITE_WORDS.signIn };
     if (r.status === 200 && j && typeof j.line === "string" && j.line) return { ok: j.ok === true, line: j.line };
-    // The door's own refusal (a 4xx it answered): nothing left this Studio. Nor did it when a 200 isn't the door's JSON (a page answered:
-    // nothing here serves the invite). Anything else may have gone.
+    // The door's own refusal (a 4xx it answered): nothing left this Studio. Anything else may have gone, an unreadable 200 too (the
+    // invite may have been accepted before its answer failed).
     if (r.status >= 400 && r.status < 500) return { ok: false, line: INVITE_WORDS.failed };
-    if (r.status === 200 && !j) return { ok: false, line: INVITE_WORDS.failed };
     return { ok: false, line: INVITE_WORDS.unknown };
   } catch { return { ok: false, line: INVITE_WORDS.unknown }; }
 }

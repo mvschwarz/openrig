@@ -54,9 +54,13 @@ test("a door of the host's own never reads as \"anyone can open it\", and never 
   assert.match(src, /canOpenHere: !ctx\.behindDoor && [^\n]*\(ctx\.ownDoor \? "door" :/);
 });
 
-test("an invite answered by a page, not the door's JSON, says it didn't go, never that it may have", async () => {
-  const out = await inviteThroughDoor({ email: "a@b.invalid", name: "", network: false }, async () => new Response("<!doctype html><title>Studio</title>", { status: 200, headers: { "content-type": "text/html" } }));
-  assert.deepEqual(out, { ok: false, line: INVITE_WORDS.failed });
+test("a 200 whose answer can't be read never says nothing was sent: the invite may have been accepted", async () => {
+  const send = (f) => inviteThroughDoor({ email: "a@b.invalid", name: "", network: false }, f);
+  // Accepted, then its body fails to read.
+  const accepted = { status: 200, json: async () => { throw new Error("body lost"); } };
+  assert.deepEqual(await send(async () => /** @type {any} */ (accepted)), { ok: false, line: INVITE_WORDS.unknown });
+  // A page, not the door's JSON.
+  assert.deepEqual(await send(async () => new Response("<!doctype html><title>Studio</title>", { status: 200, headers: { "content-type": "text/html" } })), { ok: false, line: INVITE_WORDS.unknown });
 });
 
 test("a person whose id is \"you\" is read as that person, never as the viewer; links to others' notes use their card's key", async () => {
