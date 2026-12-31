@@ -9,7 +9,10 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { planRuntimeSwitchMaterials, type SwitchRuntime } from "../src/domain/runtime-switch-materials.js";
-import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { reconcileAppOwner } from "../src/domain/seat-skill-apply.js";
+import { AppAgentStore, appSkillsOf } from "../src/domain/studio-app-skills.js";
 import { seatSkillsPointerStartupFile } from "../src/domain/rigspec-instantiator.js";
 import { runningBuiltinAssetsRoot } from "../src/domain/builtin-startup-files.js";
 import type { ParsedStartupContext } from "../src/domain/seat-lifecycle-service.js";
@@ -249,6 +252,33 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     // One in the Claude seat's own storage is a conflict the preview reports, not something overwritten silently.
     edited(seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home).skillsRoot);
     expect(skillClass()).toBe("hash_conflict");
+  });
+
+  // An app's skill copy in the target runtime's storage whose source moved or went: its owner is refreshed or cleared before the seat's
+  // own skills, so the seat's reconcile never carries the missing copy forward and stops the switch.
+  it.each([["no longer this seat's", false], ["still this seat's, moved", true]] as const)("an app copy whose source went (%s) doesn't stop a switch", async (_, assigned) => {
+    const node = seat("codex"), studio = nodePath.join(tmp, "studio"), app = nodePath.join(studio, "extensions", "apps", "sketch");
+    const skill = (dir: string) => {
+      mkdirSync(nodePath.join(app, dir, "drawing-in-sketch"), { recursive: true });
+      writeFileSync(nodePath.join(app, dir, "drawing-in-sketch", "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: Use when drawing.\n---\n\nbody\n");
+      writeFileSync(nodePath.join(app, "app.json"), JSON.stringify({ id: "sketch", version: "1", skills: [`${dir}/drawing-in-sketch`] }));
+    };
+    skill("skills");
+    const target = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home), location = seatSkillLocation(target, "claude-code");
+    const base = resolveSkillLoadout({ catalogRoot: nodePath.join(tmp, "no-catalog"), topologySkills: [], projectSkills: [] });
+    if (!base.ok) throw new Error("catalog");
+    expect(reconcileAppOwner(base.loadout, "sketch", appSkillsOf(studio, "sketch")!.entries, "claude-code", node.cwd!, location).ok).toBe(true);
+    rmSync(nodePath.join(app, "skills"), { recursive: true, force: true });
+    rmSync(nodePath.join(target.skillsRoot, "drawing-in-sketch"), { recursive: true, force: true });
+    if (assigned) { skill("skills-2"); new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa"); }
+    const studioDir = process.env["OPENRIG_STUDIO_DIR"];
+    process.env["OPENRIG_STUDIO_DIR"] = studio;
+    try {
+      await expect(plan(node, "codex", "claude-code").prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
+    } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; }
+    const owners = JSON.parse(readFileSync(target.manifestPath, "utf8")).topologySelections;
+    expect(owners["app:sketch"]).toEqual(assigned ? ["drawing-in-sketch"] : undefined);
+    expect(existsSync(nodePath.join(target.skillsRoot, "drawing-in-sketch", "SKILL.md"))).toBe(assigned);
   });
 
   it("a spec that isn't where the seat's last launch read it is reported before anything stops", () => {

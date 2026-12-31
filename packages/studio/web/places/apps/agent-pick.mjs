@@ -81,6 +81,7 @@ export async function openPick(slot, a, ctx, signal, opts) {
   const list = pickable(roster);
   // The agent marked as this app's now: only one Core's record was read for (an unread record names no row as current).
   const current = a.agentUnread === true ? null : a.by;
+  const clearable = !!current || a.agentUnread === true;
   const pick = async (/** @type {string | null} */ seat) => {
     slot.querySelectorAll("button[data-app-pick-seat], button[data-app-pick-none]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
     const busy = slot.querySelector("[data-app-pick-busy]");
@@ -110,10 +111,11 @@ export async function openPick(slot, a, ctx, signal, opts) {
   };
   draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>`
     : html`${!list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>` : nothing}${
-      // No agent is offered whenever the app has one, listed or not (an agent that's gone or offline can still be cleared).
-      list.length || a.by ? html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === current ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === current ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
-      a.by ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true
-        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul>` : nothing}<p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
+      // No agent is offered whenever the app has one, listed or not (an agent that's gone or offline can still be cleared), and when Core's
+      // record couldn't be read, so an agent nobody can name just now can still be cleared; its hint then names no one.
+      list.length || clearable ? html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === current ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === current ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
+      clearable ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true && current
+        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === current)?.name ?? short(current))}</span>` : nothing}</button></li>` : nothing}</ul>` : nothing}<p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
   // Only the No agent button clears: the empty roster's line (data-app-pick-none too) holds a link that only goes elsewhere.
   slot.querySelector("button[data-app-pick-none]")?.addEventListener("click", () => pick(null));
   slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);

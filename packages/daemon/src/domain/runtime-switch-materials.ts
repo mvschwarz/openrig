@@ -220,26 +220,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         if (guidance.note) notes.push(guidance.note);
       }
       if (runtime === "claude-code") notes.push(...ensureSeatSkillPlugin(seatSkills));
-      // A community harness takes no skills or guidance, so there is nothing to project for it, and the note says so.
-      if (skillLoadout && isCommunityHarnessRuntime(runtime)) {
-        notes.push(`${runtime} is a community harness: it takes no skills, so the seat's skill loadout isn't projected.`);
-      } else if (skillLoadout && runtime !== "pi" && runtime !== "omp") {
-        const skillRuntime = runtime as SkillRuntime;
-        const reconcile = (selected: SkillLoadout) => reconcileSkillLoadout({ loadout: selected, runtime: skillRuntime, cwd, apply: true,
-          topologyOwner: input.canonicalSession, location: seatSkillLocation(seatSkills, skillRuntime) });
-        let projection = reconcile(skillLoadout);
-        // As at launch: plugin skills that can't be projected don't stop the seat; it starts without them and says why.
-        if (!projection.ok && skillLoadout.entries.some((entry) => entry.pluginId)) {
-          const withoutPlugins = reconcile({ ...skillLoadout, entries: skillLoadout.entries.filter((entry) => !entry.pluginId) });
-          if (withoutPlugins.ok) {
-            notes.push(`plugin_skills_not_projected: ${projection.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
-            projection = withoutPlugins;
-          }
-        }
-        if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
-        for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
-      }
-      // The apps whose agent this seat is (the app skills contract) give the new runtime their skills too, with or without an agent spec:
+      // First, as at a launch, the apps whose agent this seat is (the app skills contract) give the new runtime their skills, with or without
+      // an agent spec, so the seat's own reconcile below (which carries every other owner's copy forward as recorded) meets them as they are now:
       // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
       // An app it held then that the record, once read, no longer names for this seat loses its copy there; a record that can't be read
       // leaves those copies as they are. A failure is a note; the switch goes on.
@@ -264,6 +246,25 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           const app = reconcileAppOwner(base, appId, assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [], skillRuntime, cwd, location);
           if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
         }
+      }
+      // A community harness takes no skills or guidance, so there is nothing to project for it, and the note says so.
+      if (skillLoadout && isCommunityHarnessRuntime(runtime)) {
+        notes.push(`${runtime} is a community harness: it takes no skills, so the seat's skill loadout isn't projected.`);
+      } else if (skillLoadout && runtime !== "pi" && runtime !== "omp") {
+        const skillRuntime = runtime as SkillRuntime;
+        const reconcile = (selected: SkillLoadout) => reconcileSkillLoadout({ loadout: selected, runtime: skillRuntime, cwd, apply: true,
+          topologyOwner: input.canonicalSession, location: seatSkillLocation(seatSkills, skillRuntime) });
+        let projection = reconcile(skillLoadout);
+        // As at launch: plugin skills that can't be projected don't stop the seat; it starts without them and says why.
+        if (!projection.ok && skillLoadout.entries.some((entry) => entry.pluginId)) {
+          const withoutPlugins = reconcile({ ...skillLoadout, entries: skillLoadout.entries.filter((entry) => !entry.pluginId) });
+          if (withoutPlugins.ok) {
+            notes.push(`plugin_skills_not_projected: ${projection.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
+            projection = withoutPlugins;
+          }
+        }
+        if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
+        for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
       }
       const projected = await adapter.project(plan, binding);
       if (projected.failed.length) throw new Error(projected.failed.map((failure) => `${failure.effectiveId}: ${failure.error}`).join("; "));

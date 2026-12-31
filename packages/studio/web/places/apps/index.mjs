@@ -697,7 +697,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     const archLine = ARCH_LINE.get(a.id) ?? ""; ARCH_LINE.delete(a.id);
     draw(archive?.state === "unknown", archLine);
-    if (archLine) btn.focus();
+    // After the redraw that carries an archive's line, the keyboard goes to the visible … menu that runs Archive (the row's own button is hidden).
+    if (archLine) /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary"))?.focus();
     recheck.onclick = async () => {
       const r = await list(ctx, signal); if (signal.aborted) return;
       const fresh = r.apps?.find((x) => x.id === a.id);

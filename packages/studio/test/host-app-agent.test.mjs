@@ -181,7 +181,17 @@ test("an apps list whose agent record couldn't be read says so, and the header s
 
 test('the pick step: No agent is there whenever the app has an agent, and choosing the current agent again retries its skills', () => {
   const src = fs.readFileSync(new URL('../web/places/apps/agent-pick.mjs', import.meta.url), 'utf8');
-  assert.match(src, /list\.length \|\| a\.by \? html`<ul class="ap-pick-list"/, 'an empty roster still offers No agent for an existing agent');
+  assert.match(src, /list\.length \|\| clearable \? html`<ul class="ap-pick-list"/, "an empty roster still offers No agent for an existing agent");
+  assert.match(src, /const clearable = !!current \|\| a\.agentUnread === true;/);
   assert.match(src, /if \(seat === current && opts\.talk\) \{ close\(\); opts\.done\(seat, ""\); return; \}/, 'only Talk to skips the request');
   assert.doesNotMatch(src, /if \(seat === a\.by\) \{ close\(\);/);
+});
+
+test("after an archive's line is drawn, the keyboard goes to the visible … menu that runs Archive, not the row's hidden button", () => {
+  const css = fs.readFileSync(new URL('../web/shell/studio.css', import.meta.url), 'utf8');
+  assert.match(css, /\.ap-actions #archbtn\{display:none\}/, "the row's button is hidden at every width");
+  const page = fs.readFileSync(new URL('../web/places/apps/index.mjs', import.meta.url), 'utf8');
+  const after = page.slice(page.indexOf('draw(archive?.state === "unknown", archLine);'), page.indexOf('recheck.onclick'));
+  assert.match(after, /if \(archLine\) \/\*\* @type \{HTMLElement \| null\} \*\/ \(el\.querySelector\("\.ap-more summary"\)\)\?\.focus\(\);/);
+  assert.doesNotMatch(after, /btn\.focus\(\)/);
 });
