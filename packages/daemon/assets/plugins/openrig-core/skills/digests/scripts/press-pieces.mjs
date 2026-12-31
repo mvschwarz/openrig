@@ -33,9 +33,11 @@ const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g, RELEASE_L
  * the work finished, the agents that finished it and their rigs, and the workstreams it was in (Studio's rule, place(row)). Pull
  * requests and releases can't be told from a row alone (a review links a pull request too), so they're the links the finished work
  * carries, for the writer to check before saying "merged" or "shipped". partial: the read stopped at its page size (the numbers are at least).
- * @param {any[]} rows @param {{ from: number, until: number, place?: ((row: any) => { workstream: string | null }) | null, partial?: boolean, skip?: ((row: any) => boolean) | null }} o
+ * closingOf: a row's closing transition from its own read, for the network answers the list shows (a list row carries none); it may throw.
+ * @param {any[]} rows @param {{ from: number, until: number, place?: ((row: any) => { workstream: string | null }) | null, partial?: boolean, skip?: ((row: any) => boolean) | null,
+ *   closingOf?: ((row: any) => any) | null }} o
  */
-export function figuresOf(rows, { from, until, place = null, partial = false, skip = null }) {
+export function figuresOf(rows, { from, until, place = null, partial = false, skip = null, closingOf = null }) {
   // skip: OpenRig's own notices (the team's draft leaves them out too), so the figures count the work the page can tell.
   const done = (rows ?? []).filter((r) => { const t = Date.parse(r?.tsUpdated ?? ""); return finished(r) && t > from && t <= until && typeof r.destinationSession === "string" && !isPerson(r.destinationSession) && !(skip && skip(r)); });
   const agents = new Set(done.map((r) => r.destinationSession)), rigs = new Set([...agents].map((a) => a.slice(a.indexOf("@") + 1)).filter(Boolean));
@@ -44,7 +46,11 @@ export function figuresOf(rows, { from, until, place = null, partial = false, sk
   // What finished, so the count can be checked (a bare "4 things finished" can't be): each one's own words and who finished it, oldest first.
   const list = done.slice().sort((a, b) => Date.parse(a.tsUpdated) - Date.parse(b.tsUpdated))
     .slice(0, FINISHED_LISTED).map((r) => { const net = netWords(r.summary);
-      return { what: finishedWords(net ? (net.summary ?? (net.from ? `A request from ${net.from}` : `A request to ${net.to}`)) : r.summary), who: String(finisherOf(r)).split("@")[0], at: r.tsUpdated }; });   // the page's 30; the rest are counted
+      // A network answer's finisher is in its closing note, which a list row doesn't carry: read from the row itself, the shown ones only.
+      let row = r;
+      if (net && "to" in net && !r.closingTransition && closingOf) { try { const c = closingOf(r); if (c) row = { ...r, closingTransition: c }; } catch { /* unread: no name */ } }
+      const who = finisherOf(row);
+      return { what: finishedWords(net ? (net.summary ?? (net.from ? `A request from ${net.from}` : `A request to ${net.to}`)) : r.summary), who: who ? String(who).split("@")[0] : null, at: r.tsUpdated }; });   // the page's 30; the rest are counted
   return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), list, ...(partial ? { partial: true } : {}) };
 }
 /** A network row's envelope ("From <address> via network hub: …", "To requester of … via network hub", "Answered: …"): who it came from or
@@ -52,8 +58,10 @@ export function figuresOf(rows, { from, until, place = null, partial = false, sk
 export const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
   return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
 /** Who finished a row, for the band's list: an outbound network row closes on this machine's own daemon, so its finisher is the one its
- *  closing note records ("Answered by <who> via network hub …"); every other row, the seat it was for. */
-const finisherOf = (/** @type {any} */ r) => /^(?:Answered|Canceled|Refused) by (\S+) via network hub\b/.exec(String(r?.closingTransition?.transitionNote ?? ""))?.[1] ?? r.destinationSession;
+ *  closing note records ("Answered by <who> via network hub …"), or nobody when that note can't be read (never the daemon); every other
+ *  row, the seat it was for. */
+const finisherOf = (/** @type {any} */ r) => /^(?:Answered|Canceled|Refused) by (\S+) via network hub\b/.exec(String(r?.closingTransition?.transitionNote ?? ""))?.[1]
+  ?? (((n) => n && "to" in n)(netWords(r?.summary)) ? null : r.destinationSession);
 /** A finished row's words for the band's list: its summary's first line, without row ids, at most 140 characters. */
 const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").split("\n")[0].replace(/\s*\(?\bqitem-[\w-]+\)?/g, "").replace(/\s+/g, " ").trim();
   return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
@@ -92,7 +100,7 @@ export function figuresHtml(f, waiting = 0, hours = 24) {
   // The things finished, by name, under the figures (closed by default, so the band stays short): the count can be checked.
   const h = (/** @type {string} */ x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const shown = (f.list ?? []).slice(0, FINISHED_LISTED), more = Math.max(0, (Number(f.finished) || 0) - shown.length);
-  const list = shown.length ? `\n    <details class="finished" data-finished><summary>What finished</summary><ul>${shown.map((x) => `<li>${h(x.what)} <span class="who">${h(x.who)}</span></li>`).join("")}${
+  const list = shown.length ? `\n    <details class="finished" data-finished><summary>What finished</summary><ul>${shown.map((x) => `<li>${h(x.what)}${x.who ? ` <span class="who">${h(x.who)}</span>` : ""}</li>`).join("")}${
     more > 0 ? `<li class="more">and ${more.toLocaleString("en-US")} more</li>` : ""}</ul></details>` : "";
   return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>${list}`;
 }

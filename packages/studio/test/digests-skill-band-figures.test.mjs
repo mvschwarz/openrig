@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { figuresOf, figuresHtml, startPage, TEMPLATES, FIGURES_FROM } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { figuresOf, figuresHtml, startPage, TEMPLATES, FIGURES_FROM, FINISHED_LISTED } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 
 const from = Date.parse("2026-03-09T07:00:00Z"), until = Date.parse("2026-03-10T07:00:00Z");
 const at = (h) => new Date(from + h * 3600000).toISOString();
@@ -85,4 +85,25 @@ test("the band's list credits a network answer to who answered it, in the reques
   assert.deepEqual(f.list.map((x) => [x.what, x.who]), [["Check the oven timer", "baker"], ["Price the new loaf", "lead"], ["Bake the rye", "lead"]]);
   const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src, /const netWords =/, "one parser, press-pieces' own");
+});
+
+// A queue list row carries no closing note: an answer sent back over the network closes on this machine's own daemon, so who finished it
+// is read from the row itself (closingOf, the single-row read), for the rows the list shows only. Unreadable: no name, never the daemon's.
+test("the band's list reads who answered a network request from its own row; unreadable, it names nobody, and the work stays", () => {
+  const out = (id, h, words) => row(id, "daemon@kernel", h, { summary: `Answered: To requester of qitem-9 via network hub: ${words}` });
+  const rows = [out("n1", 1, "Check the oven timer"), out("n2", 2, "Price the new loaf"), out("n3", 3, "Order flour"), row("n4", "lead@kitchen", 4, { summary: "Bake the rye" }),
+    ...Array.from({ length: FINISHED_LISTED }, (_, i) => out(`late${i}`, 5 + i * 0.1, `Late ${i}`))];
+  const read = [];
+  const closingOf = (r) => { read.push(r.qitemId);
+    if (r.qitemId === "n1") return { transitionNote: "Answered by baker@shop via network hub https://hub.example (hub item qitem-h1)." };
+    if (r.qitemId === "n2") throw new Error("daemon down");
+    return { transitionNote: "closed" }; };
+  const f = figuresOf(rows, { from, until, closingOf });
+  assert.deepEqual(f.list.slice(0, 4).map((x) => [x.what, x.who]), [["Check the oven timer", "baker"], ["Price the new loaf", null], ["Order flour", null], ["Bake the rye", "lead"]]);
+  assert.equal(f.finished, rows.length, "the work stays counted, its finisher unread or not");
+  assert.deepEqual(read, ["n1", "n2", "n3", ...Array.from({ length: FINISHED_LISTED - 4 }, (_, i) => `late${i}`)], "only the shown network answers are read, once each; never a local row");
+  const html = figuresHtml(f, 0);
+  assert.match(html, /<li>Price the new loaf<\/li>/, "no name where none could be read"); assert.doesNotMatch(html, /daemon/);
+  // Without a reader (an older caller), an answer whose note isn't on its row still names nobody, never the daemon.
+  assert.equal(figuresOf([out("n9", 1, "Wipe the counters")], { from, until }).list[0].who, null);
 });

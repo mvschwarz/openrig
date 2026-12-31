@@ -1194,7 +1194,9 @@ async function main(argv) {
     const figures = (() => { try {
       const from = Date.parse(b.from), to = Math.min(nowMs, Date.parse(b.to));
       const rows = list(rigRun(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows");
-      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
+      // A network answer's closing note (who answered it) isn't on a list row: the list's own shown answers are read one by one.
+      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow,
+        closingOf: (r) => rigRun(["queue", "show", r.qitemId, "--full", "--json"])?.closingTransition ?? null });
     } catch { return null; } })();
     const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
     // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop. A network's Advisor keeps it
