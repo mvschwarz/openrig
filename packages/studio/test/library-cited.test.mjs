@@ -86,7 +86,9 @@ function library(extra = {}, status = "12 of 48 sessions read; 3 skipped.") {
 async function get(cfg, q) {
   let body;
   await handle({ method: "GET", url: `http://x/api/places/work/plan?${q}` }, {}, { path: "/plan", viewer: { owner: true, entityId: "owner1" }, cfg,
-    json: (/** @type {any} */ _r, /** @type {any} */ _s, /** @type {any} */ b) => { body = b; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    json: (/** @type {any} */ _r, /** @type {any} */ _s, /** @type {any} */ b) => { body = b; return true; },
+    // Core's catalog answers with its project list, as Core does (none here); every other read, an empty list.
+    daemon: async (/** @type {string} */ p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [] } } : { status: 200, body: [] }) });
   return body;
 }
 

@@ -244,6 +244,28 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(nudgesSent.length).toBeGreaterThan(0);
   });
 
+  // A group remembered while no person could be resolved (its seat and its creator confirmed missing, no recovery seat) is
+  // reconsidered once one can be, and its findings go to that person, as for any missing seat with no live recovery seat.
+  it("reconsiders an unroutable group when its person becomes resolvable", async () => {
+    const parked = seedSeat("ops", "work.parked", "parked@ops");
+    const sender = seedSeat("ops", "work.sender", "sender@ops");
+    markPaneMissing(parked.nodeId, "parked@ops");
+    markPaneMissing(sender.nodeId, "sender@ops");
+    const now = new Date();
+    for (let i = 0; i < 2; i++) {
+      const row = await createNoNudge("sender@ops", "parked@ops", `Waiting task ${i}`, 90, now);
+      db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(row.qitemId);
+    }
+    const noPerson = () => { throw new Error("no person is registered"); };
+    const missing = (s: string) => s === "parked@ops" || s === "sender@ops";
+    await sweep({ now, resolvePerson: noPerson, sessionConfirmedMissing: missing });
+    await sweep({ now: new Date(now.getTime() + 300_000), resolvePerson: noPerson, sessionConfirmedMissing: missing });
+    expect(findingsTo("person@people").filter(isOpen)).toHaveLength(0);
+    seedSeat("people", "desk.person", "person@people");
+    await sweep({ now: new Date(now.getTime() + 600_000), resolvePerson: () => "person@people", sessionConfirmedMissing: missing });
+    expect(findingsTo("person@people").filter(isOpen).length).toBeGreaterThan(0);
+  });
+
   it("does not reuse an unroutable group when the human registry becomes unreadable", async () => {
     const { rows, now } = await unchangedGroup();
     humanRegistry = { ok: false, error: "registry unavailable" };
