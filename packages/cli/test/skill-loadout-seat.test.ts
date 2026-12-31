@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonClient } from "../src/client.js";
 import { skillCommand } from "../src/commands/skill.js";
+import { seatSkillStatesLines, seatSkillStatesSummary, type SeatSkillStatesView } from "../src/seat-skill-states-lines.js";
 
 function makeDeps(get: { status: number; data: unknown }, post: { status: number; data: unknown } = { status: 200, data: {} }) {
   const client = { get: vi.fn(async () => get), post: vi.fn(async () => post) };
@@ -243,11 +244,30 @@ describe("rig skill loadout --seat", () => {
       expect(logs).toContain("  queue-handoff: declared (loadout), resolved, projected behind its source (OpenRig's copy), loaded unknown");
       expect(logs).toContain("  old: not declared, projected current (OpenRig's copy, as its source is now), loaded unknown");
       expect(logs).toContain("    /s/skills/mine/SKILL.md is not a file OpenRig wrote");
-      expect(logs).toContain("not projected aws: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in");
+      expect(logs).toContain("not projected aws: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in when its source is a skill folder, not a single file");
       expect(logs).toContain("would remove old (no longer declared; OpenRig's copy, unchanged): rig skill loadout --seat dev-impl@team --apply removes it");
       expect(logs).toContain("kept        mine (no longer declared): /s/skills/mine/SKILL.md is not a file OpenRig wrote");
       expect(logs).toContain(`loaded      ${comparison.loadedNote}`);
       expect(logs.some((l) => /loaded (yes|true)\b/.test(l))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("a skill installed from a single file, declared and absent or behind: no line promises the apply copies or refreshes it, and the apply's own warning for it is printed", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const single = { ...comparison, declaredNotProjected: ["one-file"], noLongerDeclared: { openrigs: [], kept: [] },
+        skills: [row("one-file", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "absent" }),
+          row("onboard", { declared: "declared", declaredBy: "startup_file", resolved: "resolved", projected: "behind_source" })] } as unknown as SeatSkillStatesView;
+      const lines = [...seatSkillStatesLines(single, "dev-impl@team"), ...seatSkillStatesSummary("dev-impl@team", "codex", single)];
+      expect(lines).toContain("not projected one-file: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in when its source is a skill folder, not a single file");
+      expect(lines).toContain("    behind their source: onboard (rig skill loadout --seat dev-impl@team --apply takes today's copy of each skill folder; a skill installed as a single file isn't brought up that way)");
+      expect(lines.filter((line) => /--apply (copies it in|brings OpenRig's copies up)\)?$/.test(line))).toEqual([]);
+      // The apply itself names a single-file source it didn't copy, and that line is printed as the daemon wrote it.
+      const warning = "Apply: one-file is declared today, but its source /a/one-file.md is a single file, and this step brings up only skill folders; its saved copy is kept";
+      const { deps } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection: { ...inspection, comparison: single },
+        delivery: { state: "not-sent", reason: "the seat has no running occupant to send to" },
+        disk: { ok: true, selection: "reconciled", receipts: [], removed: [], errors: [], declared: { added: [], refreshed: [], kept: [warning], noLongerDeclared: { removed: [], kept: [] } } } } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+      expect(logs).toContain(warning);
       expect(process.exitCode).toBeUndefined();
     });
 

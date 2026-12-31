@@ -3485,12 +3485,14 @@ export class ClaudeCompactionEnforcer {
   /** #5084: the seat compacted on its own after the attempt began, before OpenRig wrote /compact. None is sent, and the
    *  restore steps it would have brought are owed from the seat's report, as when compactSignalGate releases them: the first
    *  step waits for an idle pane, not for a report. No command ran, so the request carries the map and a non-empty
-   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. */
+   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. What
+   *  this attempt's seat freshness already refreshed travels too, told once the request is delivered, as after a /compact. */
   private oweRestoreAfterOwnCompaction(session: string, attempt: PreparationAttempt, signal: CompactSignal, skipMap: boolean,
     operatorInitiated: boolean | undefined): void {
     const carry: RestoreCarry = { mapPath: skipMap ? null : attempt.mapPath,
       compactInstruction: attempt.compactInstruction.trim() ? attempt.compactInstruction : null,
-      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true };
+      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true,
+      ...(attempt.seatFreshness ? { seatFreshness: attempt.seatFreshness } : {}) };
     this.owePostCompactRestore(session, attempt, carry);
     // An older attempt's late-report watch would take this same report for its own: this restore is the one it owes, as the
     // restore after a later /compact is. Its --state receipt goes with it, as when its own late report restores it.

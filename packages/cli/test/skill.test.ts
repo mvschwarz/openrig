@@ -133,7 +133,7 @@ describe("rig skill audit", () => {
     expect(logs).toContain(`  dev-impl@team (claude-code): 3 declared, 1 of them projected; loaded: ${comparison.loadedNote}`);
     expect(logs).toContain("    declared but not projected: aws, ghost");
     expect(logs).toContain("    declared but not resolved: ghost");
-    expect(logs).toContain("    behind their source: tdd (rig skill loadout --seat dev-impl@team --apply brings OpenRig's copies up)");
+    expect(logs).toContain("    behind their source: tdd (rig skill loadout --seat dev-impl@team --apply takes today's copy of each skill folder; a skill installed as a single file isn't brought up that way)");
     expect(logs).toContain("    no longer declared (rig skill loadout --seat dev-impl@team --apply removes OpenRig's unchanged copy): old");
     expect(logs.some((l) => l.includes("PASS"))).toBe(true);
     expect(process.exitCode).toBeUndefined();

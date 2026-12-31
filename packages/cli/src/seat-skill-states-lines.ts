@@ -41,7 +41,7 @@ export function seatSkillStatesLines(view: SeatSkillStatesView, session: string,
     for (const note of skill.notes) lines.push(`    ${note}`);
   }
   for (const id of view.declaredNotProjected) {
-    lines.push(`not projected ${id}: declared today, but not in this seat's storage${opts.apply ? "" : `; rig skill loadout --seat ${session} --apply copies it in`}`);
+    lines.push(`not projected ${id}: declared today, but not in this seat's storage${opts.apply ? "" : `; rig skill loadout --seat ${session} --apply copies it in when its source is a skill folder, not a single file`}`);
   }
   if (!opts.apply) {
     for (const id of view.noLongerDeclared.openrigs) lines.push(wouldRemoveLine(id, session));
@@ -63,7 +63,7 @@ export function seatSkillStatesSummary(session: string, runtime: string, view: S
   const unresolved = declared.filter((s) => s.resolved === "unresolved").map((s) => s.id);
   if (unresolved.length) lines.push(`    declared but not resolved: ${unresolved.join(", ")}`);
   const behind = projected.filter((s) => s.projected === "behind_source").map((s) => s.id);
-  if (behind.length) lines.push(`    behind their source: ${behind.join(", ")} (rig skill loadout --seat ${session} --apply brings OpenRig's copies up)`);
+  if (behind.length) lines.push(`    behind their source: ${behind.join(", ")} (rig skill loadout --seat ${session} --apply takes today's copy of each skill folder; a skill installed as a single file isn't brought up that way)`);
   if (view.noLongerDeclared.openrigs.length) lines.push(`    no longer declared (rig skill loadout --seat ${session} --apply removes OpenRig's unchanged copy): ${view.noLongerDeclared.openrigs.join(", ")}`);
   if (view.noLongerDeclared.kept.length) lines.push(`    no longer declared, kept: ${view.noLongerDeclared.kept.map((k) => `${k.id} (${k.why})`).join("; ")}`);
   return lines;

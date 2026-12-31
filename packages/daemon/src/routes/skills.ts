@@ -34,7 +34,7 @@ import type Database from "better-sqlite3";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat } from "../domain/seat-skill-apply.js";
+import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat, seatRunning } from "../domain/seat-skill-apply.js";
 import { seatSkillPathsForNode, type SeatSkillSelection } from "../domain/seat-skill-storage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
@@ -168,8 +168,9 @@ export function skillsRoutes(): Hono {
     const resolved = resolveSeat(db, session);
     if (!resolved.ok) return { error: resolved.error, notFound: true, unsupportedRuntime: resolved.unsupportedRuntime } as const;
     const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+    // The occupant's generation keys its delivery history; whether its agent runs is the session's own status, apart.
     const occupant = registry?.currentOccupantTenure(resolved.seat.nodeId)?.generationUuid ?? null;
-    return { seat: resolved.seat, occupant } as const;
+    return { seat: resolved.seat, occupant, running: seatRunning(db, resolved.seat.nodeId) } as const;
   };
 
   // Discussion #5420: the seat's skills as its spec declares them today, resolved as a launch resolves them (the seat resolution
@@ -194,7 +195,7 @@ export function skillsRoutes(): Hono {
     if ("error" in ctx) return c.json({ error: ctx.error }, "notFound" in ctx ? 404 : 400);
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const line = store ? bootstrapLineChoice(store) : null;
-    return c.json(inspectSeatSkills(ctx.seat, ctx.occupant, c.get("db" as never) as Database.Database, line, compareWith(await seatToday(c, ctx.seat))));
+    return c.json(inspectSeatSkills(ctx.seat, ctx.occupant, c.get("db" as never) as Database.Database, line, compareWith(await seatToday(c, ctx.seat)), ctx.running));
   });
 
   router.post("/seat/apply", async (c) => {
@@ -211,7 +212,7 @@ export function skillsRoutes(): Hono {
     // the stored selection is applied as before, and the result says why.
     const today = await seatToday(c, ctx.seat);
     const result = await applySeatSkills({
-      db, seat: ctx.seat, occupant: ctx.occupant, catalogRoot, resend: body.resend === true, ...(actor ? { actorSession: actor } : {}),
+      db, seat: ctx.seat, occupant: ctx.occupant, running: ctx.running, catalogRoot, resend: body.resend === true, ...(actor ? { actorSession: actor } : {}),
       bootstrapLine: store ? bootstrapLineChoice(store) : null,
       ...(today?.ok ? { today: today.selection } : today ? { todayUnavailable: today.reason } : {}),
       ...(typeof body.waitForIdleMs === "number" && body.waitForIdleMs > 0 ? { waitForIdleMs: body.waitForIdleMs } : {}),
@@ -227,7 +228,9 @@ export function skillsRoutes(): Hono {
     const pod = c.get("podInstantiator" as never) as SeatSkillSelector | undefined;
     if (!db || !pod?.seatSkillSelection) return undefined;
     const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
-    const nodes = db.prepare(`SELECT n.id AS nodeId, (SELECT s.session_name FROM sessions s WHERE s.node_id = n.id ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1) AS session
+    // A node's latest session is its newest by insertion order (rowid), the registry's own rule: created_at follows the wall
+    // clock, which can step back between two registrations.
+    const nodes = db.prepare(`SELECT n.id AS nodeId, (SELECT s.session_name FROM sessions s WHERE s.node_id = n.id ORDER BY s.rowid DESC LIMIT 1) AS session
       FROM nodes n WHERE n.runtime IN ('claude-code', 'codex', 'omp-tui') ORDER BY n.rig_id, n.logical_id`).all() as Array<{ nodeId: string; session: string | null }>;
     const seats: Array<{ session: string; runtime: string; comparison: NonNullable<ReturnType<typeof inspectSeatSkills>["comparison"]> }> = [];
     for (const node of nodes) {
@@ -235,7 +238,7 @@ export function skillsRoutes(): Hono {
       const resolved = resolveSeat(db, node.session);
       if (!resolved.ok || resolved.seat.nodeId !== node.nodeId) continue;
       const occupant = registry?.currentOccupantTenure(node.nodeId)?.generationUuid ?? null;
-      const inspection = inspectSeatSkills(resolved.seat, occupant, db, null, compareWith(await seatToday(c, resolved.seat)));
+      const inspection = inspectSeatSkills(resolved.seat, occupant, db, null, compareWith(await seatToday(c, resolved.seat)), seatRunning(db, node.nodeId));
       if (inspection.comparison) seats.push({ session: node.session, runtime: resolved.seat.runtime, comparison: inspection.comparison });
     }
     return seats;

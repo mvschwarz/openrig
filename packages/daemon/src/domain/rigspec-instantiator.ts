@@ -2647,9 +2647,16 @@ export class PodRigInstantiator {
       })),
       ...(resolved.config.skillLoadout ? { loadout: resolved.config.skillLoadout } : {}),
       // The startup files a launch installs as skills, each in the folder its source's own folder names (the adapters'
-      // skill_install target), so `rig skill loadout --seat` counts them as declared.
-      startupSkills: resolved.startupFiles().filter((file) => file.deliveryHint === "skill_install")
-        .map((file) => ({ id: nodePath.basename(nodePath.dirname(file.absolutePath)), source: file.absolutePath })),
+      // skill_install target), so `rig skill loadout --seat` counts them as declared. A startup file whose content decides
+      // (`auto`) and that couldn't be read is still declared, never dropped: a skill by its name alone (a SKILL.md), or maybe
+      // one, which only its content could say. Reading it as no skill would let an apply remove its saved copy.
+      startupSkills: resolved.startupFiles().flatMap((file): NonNullable<SeatSkillSelection["startupSkills"]>[number][] => {
+        const id = nodePath.basename(nodePath.dirname(file.absolutePath));
+        if (file.deliveryHint === "skill_install") return [{ id, source: file.absolutePath }];
+        if (file.deliveryHint !== "auto") return [];
+        if (resolveConcreteHint(file.path, "", file.orientation) === "skill_install") return [{ id, source: file.absolutePath, unread: "skill" }];
+        return resolveConcreteHint(file.path, "# SKILL", file.orientation) === "skill_install" ? [{ id, source: file.absolutePath, unread: "maybe" }] : [];
+      }),
       // OpenRig's own packaged plugin skills follow the packaged source by default, so an upgrade's copy comes back.
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
@@ -2705,9 +2712,10 @@ export class PodRigInstantiator {
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
     return { ok: true as const, config: config.config, collisions: resolved.collisions,
-      // The startup files a launch of this seat delivers, built as the launch builds them; read only when asked.
+      // The startup files a launch of this seat delivers, built as the launch builds them; read only when asked. One whose
+      // hint is `auto` and that can't be read keeps that hint here (a launch sends it as text), so a reader can tell it apart.
       startupFiles: () => this.buildResolvedStartupFiles(resolved.resolved.spec, specStartupRoot(resolved.resolved),
-        resolved.resolved.spec.profiles[member.profile], layers, recipe.rigRoot, context.pod, member) };
+        resolved.resolved.spec.profiles[member.profile], layers, recipe.rigRoot, context.pod, member, { keepUnreadableAuto: true }) };
   }
 
   /** Whether a persisted recipe contains enough validated source to attempt a fresh launch. */
@@ -3685,6 +3693,7 @@ export class PodRigInstantiator {
     rigRoot: string,
     pod: RigSpecPod,
     member: RigSpecPodMember,
+    opts: { keepUnreadableAuto?: boolean } = {},
   ): ResolvedStartupFile[] {
     const files: ResolvedStartupFile[] = [];
     // nodePath imported at top level (ESM)
@@ -3769,7 +3778,7 @@ export class PodRigInstantiator {
       );
     }
 
-    return this.resolveAutoHints(files);
+    return this.resolveAutoHints(files, opts.keepUnreadableAuto === true);
   }
 
   private dedupeProjectedManagedStartupFiles(
@@ -3828,9 +3837,10 @@ export class PodRigInstantiator {
   /**
    * Resolve any remaining 'auto' delivery hints to concrete hints at plan time.
    * Uses the shared resolveConcreteHint resolver (single source of truth).
-   * After this, no file should have deliveryHint === 'auto'.
+   * After this, no file should have deliveryHint === 'auto', except an unreadable one when `keepUnreadable` (a reader of
+   * the seat's declared skills, never a launch).
    */
-  private resolveAutoHints(files: ResolvedStartupFile[]): ResolvedStartupFile[] {
+  private resolveAutoHints(files: ResolvedStartupFile[], keepUnreadable = false): ResolvedStartupFile[] {
     return files.map((f) => {
       if (f.deliveryHint !== "auto") return f;
       try {
@@ -3838,7 +3848,7 @@ export class PodRigInstantiator {
         return { ...f, deliveryHint: resolveConcreteHint(f.path, content, f.orientation) };
       } catch {
         // If file can't be read, default to send_text (safest — delivered after harness ready)
-        return { ...f, deliveryHint: "send_text" as const };
+        return keepUnreadable ? f : { ...f, deliveryHint: "send_text" as const };
       }
     });
   }

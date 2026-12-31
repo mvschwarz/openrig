@@ -10,7 +10,7 @@ import {
 import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
-import { followSeatSkills, removeSeatSkillCopies, scanSeatSkills, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
+import { followSeatSkills, removeSeatSkillCopies, scanSeatSkills, seatCatalogSkillFiles, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 
 // OPR.0.7.0.13 (B) — the seat mode of `rig skill loadout`: inspect a seat's stored selection, or apply it and tell the
@@ -81,9 +81,26 @@ export interface SeatSkillInspection {
 
 /** One skill in its four states (discussion #5420): declared, resolved and projected (`seatSkillStates`), and loaded. */
 export interface SeatSkillCompared extends SeatSkillStateRow {
-  /** What the running agent loaded. No file says that, so a running seat's is `unknown` whatever its storage holds;
-   *  `not_running` when the seat has no running occupant. */
+  /** What the running agent loaded. No file says that, so it is `unknown` whatever the seat's storage holds, also when
+   *  whether the seat runs can't be told; `not_running` only when its session is recorded as ended (`seatRunning`). */
   loaded: "unknown" | "not_running";
+}
+
+/** Whether a seat's agent runs, as its newest session's recorded status says (`seatRunning`). */
+export type SeatRunning = "running" | "stopped" | "unknown";
+
+/**
+ * Whether a seat's agent runs, by its newest session's recorded status, newest by insertion order (the registry's own rule,
+ * whatever the clock did): `stopped` once that session is recorded exited or superseded, `running` while it reads running or
+ * idle, and `unknown` for any other status (detached is written for a seat whose process OpenRig doesn't own too) or a
+ * status that can't be read. Its occupant's generation says nothing here: a tenure outlives its session.
+ */
+export function seatRunning(db: Db, nodeId: string): SeatRunning {
+  try {
+    const row = db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(nodeId) as { status: string | null } | undefined;
+    if (!row) return "stopped"; // no session was ever recorded for it
+    return row.status === "running" || row.status === "idle" ? "running" : row.status === "exited" || row.status === "superseded" ? "stopped" : "unknown";
+  } catch { return "unknown"; }
 }
 
 export interface SeatSkillComparison extends Omit<SeatSkillStates, "skills"> {
@@ -94,14 +111,15 @@ export interface SeatSkillComparison extends Omit<SeatSkillStates, "skills"> {
 
 /** The seat's skills compared with what its spec declares today (or `unavailable`, why it couldn't be read). A Codex seat's
  *  skill in the list last confirmed delivered to this occupant says so, as the transport saw it; that still isn't loaded. */
-function compareSeatSkills(seat: SeatRef, paths: SeatSkillPaths, today: SeatSkillSelection | { unavailable: string }, occupant: string | null,
+function compareSeatSkills(seat: SeatRef, paths: SeatSkillPaths, today: SeatSkillSelection | { unavailable: string }, running: SeatRunning,
   listed: { at: string; folders: ReadonlySet<string> } | null): SeatSkillComparison {
   const states = seatSkillStates(paths, today);
-  const loadedNote = !occupant ? "the seat has no running agent, so nothing is loaded"
+  const stopped = running === "stopped";
+  const loadedNote = stopped ? "the seat has no running agent, so nothing is loaded"
     : seat.runtime === "claude-code" ? "Claude Code reads this seat's skills from its own plugin folder; OpenRig can't see which ones it loaded"
       : seat.runtime === "codex" ? "a Codex agent reads its skills from the list it's sent; OpenRig sees only the transport's delivery, not what the agent read"
         : "OMP reads its skills when it starts; OpenRig can't see which ones it loaded";
-  return { ...states, loadedNote, skills: states.skills.map((row): SeatSkillCompared => ({ ...row, loaded: occupant ? "unknown" : "not_running",
+  return { ...states, loadedNote, skills: states.skills.map((row): SeatSkillCompared => ({ ...row, loaded: stopped ? "not_running" : "unknown",
     ...(listed && row.folder && listed.folders.has(row.folder) ? { notes: [...row.notes, `in the skill list confirmed delivered to this agent at ${listed.at}`] } : {}) })) };
 }
 
@@ -155,18 +173,23 @@ export function recoverSeatSkillAttempts(db: Database.Database): number {
   return new OutboxHandler(db).reconcileAbandonedSending(SEAT_SKILL_ATTEMPT_PREFIX);
 }
 
-/** What a seat has on disk, and what its current occupant was last sent. Reads only. */
+/** What a seat has on disk, and what its current occupant was last sent. Reads only. `occupant` is the generation its
+ *  deliveries are recorded against; `running` (`seatRunning`) says whether its agent runs, for the comparison's loaded. */
 export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: Database.Database,
-  bootstrapLine: SeatSkillInspection["bootstrapLine"] = null, today?: SeatSkillSelection | { unavailable: string }): SeatSkillInspection {
+  bootstrapLine: SeatSkillInspection["bootstrapLine"] = null, today?: SeatSkillSelection | { unavailable: string },
+  running: SeatRunning = "unknown"): SeatSkillInspection {
   const paths = pathsOf(seat);
   const exists = fs.existsSync(paths.root);
-  const digest = (() => { try { return createHash("sha256").update(fs.readFileSync(paths.catalogPath)).digest("hex"); } catch { return null; } })();
+  const catalogText = (() => { try { return fs.readFileSync(paths.catalogPath); } catch { return null; } })();
+  const digest = catalogText ? createHash("sha256").update(catalogText).digest("hex") : null;
   // The same scan the catalog is built from, so the two agree on what was indexed and why the rest wasn't.
   const scan = exists ? scanSeatSkills(paths) : { skills: [], rejected: [] };
   const attempts = occupant && db ? attemptsFor(db, seat, occupant) : [];
   const confirmed = attempts.filter((a) => a.outcome === "delivered").at(-1) ?? null;
-  const listed = seat.runtime === "codex" && confirmed && confirmed.digest === digest
-    ? { at: confirmed.at, folders: new Set(scan.skills.map((skill) => nodePath.dirname(nodePath.resolve(skill.file)))) } : null;
+  // The skills that delivery listed are those the saved catalog names (its digest is the one delivered), never today's scan:
+  // a skill added to the storage since isn't in the list the agent was sent.
+  const listed = seat.runtime === "codex" && confirmed && catalogText && confirmed.digest === digest
+    ? { at: confirmed.at, folders: new Set(seatCatalogSkillFiles(catalogText.toString("utf8")).map((file) => nodePath.dirname(nodePath.resolve(file)))) } : null;
   return {
     seat,
     storage: exists ? paths.root : null,
@@ -179,7 +202,7 @@ export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: D
     occupant,
     delivery: attempts.at(-1) ?? null,
     confirmed,
-    ...(today ? { comparison: compareSeatSkills(seat, paths, today, occupant, listed) } : {}),
+    ...(today ? { comparison: compareSeatSkills(seat, paths, today, running, listed) } : {}),
   };
 }
 
@@ -225,6 +248,8 @@ export async function applySeatSkills(input: {
   today?: SeatSkillSelection;
   /** Why today's spec couldn't be read, when the caller tried: the inspection then compares with declared unknown. */
   todayUnavailable?: string;
+  /** Whether the seat's agent runs (`seatRunning`), for the inspection's loaded; unknown when the caller didn't read it. */
+  running?: SeatRunning;
 }): Promise<SeatSkillApplyResult> {
   const { seat, db } = input;
   const paths = pathsOf(seat);
@@ -235,7 +260,7 @@ export async function applySeatSkills(input: {
     try { writeSeatSkillRouter(paths); } catch { /* reported by the inspection: the router isn't there as written */ }
   }
   const compareWith = input.today ?? (input.todayUnavailable !== undefined ? { unavailable: input.todayUnavailable } : undefined);
-  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null, compareWith), disk, delivery });
+  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null, compareWith, input.running), disk, delivery });
   if (seat.runtime !== "codex") return result({ state: "not-sent", reason: seat.runtime === "omp-tui" ? "native skills are read at launch; reload or relaunch OMP to discover newly installed skills" : "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
   // An unreadable selection never reaches the catalog or the seat.
   if (!disk.ok) return result({ state: "not-sent", reason: disk.selection === "unreadable"
@@ -298,8 +323,9 @@ export interface NoLongerDeclaredOutcome {
 /**
  * Discussion #5420: what an explicit apply does with the skills the seat's spec no longer declares, decided here and
  * nowhere else. OpenRig's own unchanged copies are removed, each checked again as it goes (`removeSeatSkillCopies`); an
- * edited copy, or one OpenRig never wrote, is kept and named. A launch never prunes: a fresh launch keeps every copy the
- * seat's storage holds (`seatSkillsToKeep`).
+ * edited copy, or one OpenRig never wrote, is kept and named. A launch never takes this step: a fresh launch keeps each of
+ * these copies (`seatSkillsToKeep`). The managed loadout's skills aren't among them: its own reconcile, at a launch as at an
+ * apply, removes OpenRig's unchanged copy of a loadout skill no longer selected, as it always has.
  */
 function noLongerDeclaredRemoval(paths: SeatSkillPaths, found: SeatSkillStates["noLongerDeclared"]): NoLongerDeclaredOutcome {
   const gone = removeSeatSkillCopies(paths, found.openrigs);

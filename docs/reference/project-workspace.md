@@ -138,8 +138,10 @@ copy as it wrote it, behind its source, edited, or absent), and loaded, which
 OpenRig can't read from a file and so reports as unknown while the seat runs. A
 skill declared but absent is named, and so is one no longer declared: `--apply`
 removes OpenRig's unchanged copy of it and keeps a copy someone edited, naming
-both. A launch never removes one. `rig skill audit` gives the same comparison for
-every seat, outside its findings. A global or untracked copy has no install
+both. A launch doesn't remove those copies. A skill from the seat's managed
+loadout is the exception, as before: a launch, like `--apply`, removes OpenRig's
+unchanged copy of a loadout skill that's no longer selected. `rig skill audit`
+gives the same comparison for every seat, outside its findings. A global or untracked copy has no install
 record, so its origin stays unknown: ask the skill's owner, and don't move global
 skills into a project just to get one.
 
