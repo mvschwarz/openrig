@@ -27,6 +27,7 @@ const ctx = {
     H.reads++;
     const snapshot = H.messages.slice(), failing = H.fail, hold = H.hold; H.hold = null;
     if (hold) await hold;
+    if (H.holdAll) await H.holdAll;   // holdAll: every read waits until it's released (a page's first read, with whatever reads open with it)
     if (failing) return { ok: false, why: "Core isn't answering." };
     // readOnce: the next read answers ok with this record instead (a short or empty answer).
     const once = H.readOnce; H.readOnce = null; if (once) return { ok: true, canSend: H.canSend, messages: once(snapshot) };
@@ -211,7 +212,8 @@ window.harness.run = async () => {
   H.hangResolve = false;
   // 6. Another machine's agent (opts.request). Where this Studio can't type into it, the box still takes words and they
   // can only go as a request (ticked, locked); where it can, the request is unticked and a plain Send goes to the conversation.
-  const request = { hint: "lead gets this as a request.", send: async (text) => { H.requests.push(text); return { ok: true }; } };
+  // reqHold: the request hasn't answered yet (resolve it with the answer).
+  const request = { hint: "lead gets this as a request.", send: async (text) => { H.requests.push(text); const hold = H.reqHold; H.reqHold = null; return hold ? await hold : { ok: true }; } };
   const req = () => document.querySelector("#send [data-as-request]"), sendBtn = () => document.querySelector("#send button[type=submit]");
   H.messages = [msg(1)]; H.canSend = false; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing off: the box and Send are usable", !h.ta().disabled && !sendBtn().disabled, `${h.ta().disabled} ${sendBtn().disabled}`);
@@ -219,8 +221,67 @@ window.harness.run = async () => {
   const sentBeforeReq = H.sent.length; h.ta().value = "Please look at the label"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing off: Send goes as a request, never into the conversation", H.requests.at(-1) === "Please look at the label" && H.sent.length === sentBeforeReq && h.ta().value === "", `${JSON.stringify(H.requests)} ${H.sent.length - sentBeforeReq}`);
   check("typing off: still ticked and locked after a send", req()?.checked && req()?.getAttribute("aria-disabled") === "true");
+  // Send fails open. A caller that doesn't know yet (another machine's page passes no canSend): while the first read is out the box is never
+  // request-only, and Send works, as a plain message; only a successful read saying the agent can't take one makes it request-only. A read
+  // that fails never turns Send off or drops a submit.
+  { let release = () => {}; H.canSend = true; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const readsB = H.reads, opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "quick words"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
+    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true" && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
+    H.holdAll = null; release(); await opening; await h.wait(60);
+    check("once read (it takes messages): still unticked, and Send is free", !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+  { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    check("a caller that doesn't know: unticked and Send on while it reads", !!req() && !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`);
+    H.holdAll = null; release(); await opening; await h.wait(60);
+    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+  // A send before the first read (CodeRabbit J228S on #5767): its bubble shows Sending… under the loading line with the box cleared, and the
+  // first read still applies when it lands (here: the agent takes only requests), with no poll needed.
+  { let release = () => {}, answer = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendHold = new Promise((r) => { answer = r; }); h.ta().value = "early words 5767"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
+    const bubble = [...h.cv().querySelectorAll("[data-pending]")].find((n) => n.textContent.includes("early words 5767"));
+    check("sent before the first read: its bubble shows Sending…, and the box is cleared", !!bubble && bubble.textContent.includes("Sending…") && h.ta().value === "", `${bubble?.textContent} | ${h.ta().value}`);
+    const readsB = H.reads; H.holdAll = null; release(); await h.wait(80);
+    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && H.reads === readsB, `${req()?.checked} ${req()?.getAttribute("aria-disabled")} reads +${H.reads - readsB}`);
+    answer(); await opening; await h.wait(60); H.messages = H.messages.filter((m) => m.text !== "early words 5767"); }
+  // A message refused before the read said request-only: its button sends exactly those words as one request, never natively again, and
+  // never over what was typed since.
+  { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendFail = true; h.ta().value = "refused early 5767"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60); H.sendFail = false;
+    H.holdAll = null; release(); await opening; await h.wait(80);
+    const btn = h.cv().querySelector("[data-pending-failed] [data-resend]");
+    check("refused, then request-only: the bubble offers Send as a request, not Retry", btn?.textContent === "Send as a request", btn?.textContent);
+    h.ta().value = "newer draft"; h.ta().dispatchEvent(new Event("input"));
+    const sentB = H.sent.length, reqB = H.requests.length; btn?.click(); await h.wait(80);
+    check("it goes as exactly one request, no message, and the newer draft stays", H.requests.length === reqB + 1 && H.requests.at(-1) === "refused early 5767" && H.sent.length === sentB && h.ta().value === "newer draft"
+      && ![...h.cv().querySelectorAll("[data-pending]")].some((n) => n.textContent.includes("refused early 5767")), `${H.requests.slice(reqB)} ${H.sent.length - sentB} ${h.ta().value}`); }
+  // The same, but the person leaves while the request is on its way, and it's accepted: back on the page, the failed bubble is gone, and
+  // nothing offers those words again. A refused one keeps them.
+  for (const [answer, gone] of [[{ ok: true }, true], [{ ok: false, why: "No." }, false]]) {
+    let release = () => {}, reply = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const words = `left early 5767 ${answer.ok}`;
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendFail = true; h.ta().value = words; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60); H.sendFail = false;
+    H.holdAll = null; release(); await opening; await h.wait(80);
+    const sentB = H.sent.length, reqB = H.requests.length;
+    H.reqHold = new Promise((r) => { reply = r; }); h.cv().querySelector("[data-pending-failed] [data-resend]")?.click(); await h.wait(40);
+    h.leave(); reply(answer); await h.wait(80);
+    await h.open({ request }); await h.wait(120);
+    const still = [...h.cv().querySelectorAll("[data-pending]")].some((n) => n.textContent.includes(words));
+    check(`left while its request was on its way, ${answer.ok ? "accepted: the bubble is gone" : "refused: the words stay"}; one request, no message`,
+      still === !gone && H.requests.length === reqB + 1 && H.sent.length === sentB, `still ${still} requests +${H.requests.length - reqB} sent +${H.sent.length - sentB}`);
+  }
+  h.leave(); store.clear(); localStorage.clear(); _forgetConversations();   // the refused one's kept words go, so later cases start clean
+  { H.canSend = true; H.fail = true; h.leave(); _forgetConversations(); await h.open({ request, canSend: undefined }); await h.wait(60);
+    const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "still goes"; h.ta().dispatchEvent(new Event("input"));
+    check("a read that fails: Send stays on", sendBtn()?.disabled === false && !h.ta().disabled, `${sendBtn()?.disabled} ${h.ta().disabled}`);
+    sendBtn()?.click(); await h.wait(60);
+    check("a read that fails: the words go as a message, never dropped", H.sent.at(-1) === "still goes" && H.sent.length === sentB + 1 && H.requests.length === reqB, `${H.sent.length - sentB} ${H.requests.length - reqB}`);
+    H.fail = false; }
   H.canSend = true; h.leave(); _forgetConversations(); await h.open({ request });
-  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && !req().disabled);
+  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true");
   const reqBefore = H.requests.length; h.ta().value = "plain hello"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing on: a plain Send goes to the conversation", H.sent.at(-1) === "plain hello" && H.requests.length === reqBefore, `${H.sent.at(-1)} ${H.requests.length - reqBefore}`);
   // An unknown outcome: the words stay and Send stays off until they're edited (no double send).
@@ -270,6 +331,26 @@ window.harness.run = async () => {
   h.leave(); replies[1]({ ok: true }); await h.wait(50);
   await h.open({ request, requestPendingMs: 100 });
   check("a request settled while the view was closed: back, its outcome shows, never 'Sending…'", document.querySelector("#sent")?.textContent === "Added to lead's queue.", document.querySelector("#sent")?.textContent);
+  // 7. Every message starts with its sender's name (#5355). Where the look has no name (your own bubble, a follow-on reply) it's there for
+  // screen readers only and takes no room. An unmarked input could be anyone's, so it never reads "You".
+  const from = (who, m) => [who, { text: "Hi.", at: new Date(Date.UTC(2026, 10, 21, 20, 0)).toISOString(), ...m }];
+  const said = [from("You, ", { from: "me", by: "you" }), from("lead · ", { from: "agent" }), from("lead, ", { from: "agent" }), from("To lead, ", { from: "me" }),
+    from("Sam · ", { from: "me", byName: "Sam" }), from("From reviewer · ", { from: "other", sender: "reviewer" }), from("You", { from: "me", by: "you", at: undefined })];
+  H.messages = said.map(([, m]) => m); await h.reload();
+  const names = h.rows().map((r) => r.firstElementChild.textContent);
+  check("every message starts with its sender's name, and its time where it has one", names.length === said.length
+    && said.every(([who, m], i) => (m.at ? names[i].startsWith(who) && /\d:\d\d/.test(names[i].slice(who.length)) : names[i] === who)), names.join(" | "));
+  const unheard = h.rows().map((r) => r.firstElementChild).filter((n) => n.closest('[aria-hidden="true"]') || !n.checkVisibility({ visibilityProperty: true })).length;
+  check("no name is hidden from screen readers", unheard === 0, unheard);
+  const roomless = h.rows().filter((r) => r.offsetHeight === r.querySelector(".bub").offsetHeight).length;
+  check("a name the look leaves out takes no room", roomless === 4, roomless);
+  // A long earlier session scrolls in its own box: the names hidden in it don't stretch the page.
+  await h.open({ api: { sessions: async () => ({ ok: true, supported: true, current: {}, earlier: [{ id: "s1" }] }),
+    earlier: async () => ({ ok: true, messages: Array.from({ length: 60 }, (_, i) => msg(i)) }) } });
+  await h.wait(50); document.querySelector("[data-earlier-toggle]")?.click(); await h.wait(300);
+  const hidden = [...document.querySelectorAll("[data-earlier-msgs] .vh")], pageHeight = () => document.scrollingElement.scrollHeight, withNames = pageHeight();
+  for (const n of hidden) n.style.display = "none";
+  check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
   h.leave();
   return out;
 };

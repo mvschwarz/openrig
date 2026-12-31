@@ -18,6 +18,9 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "../src/domain/wake-records.js";
+import { WakeGate } from "../src/domain/wake-gate.js";
+import { sendReceipt, type SendResult } from "../src/domain/session-transport.js";
 
 // A send bound to an original conversation: the native record check is the expected-identity suite's; here it passes,
 // so the only question is whether the bridge takes the send.
@@ -268,6 +271,153 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.writes).toContain("paste");
     expect(new OutboxHandler(s.db).getById(id)?.deliveryState).not.toBe("sending");
   });
+  // A plain message handed back for typing whose fallback met a tmux server that didn't answer while its paste was prepared
+  // (nothing typed: tmux_unavailable, not_reached) goes back to the bridge's queue, and the next sweep after the server
+  // answers types it once, with every check. Before, it ended failed and nothing sent it again.
+  /** What the real send does before its lease is released: it tells a hook-bridge fallback its result. */
+  const underLease = <R,>(sendOpts: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } } | undefined, result: R): R => {
+    sendOpts?.hookBridgeFallback?.whileLeased?.(result);
+    return result;
+  };
+  const notAnswering = (sessionName: string) => ({ ok: false as const, sessionName, sent: false, inputPhase: "not_reached" as const,
+    reason: "tmux_unavailable", error: `The tmux server for '${sessionName}' is not answering. Nothing was typed into '${sessionName}'.` });
+  it.each(["released", "still queued"] as const)("keeps a plain message whose typed fallback met a frozen tmux (%s), and types it once after", async (when) => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" });
+    const id = queued.outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      if (when === "released") s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture: handed back, then the paste's buffer step froze");
+      return underLease(sendOpts, notAnswering(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("sending");
+    expect(s.bridge.queued(s.nodeId).map((row) => row.outboxId)).toEqual([id]);
+    expect(s.writes).toEqual([]);
+    vi.mocked(s.transport.send).mockRestore();
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map((t) => t.outboxId)).toEqual([id]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).not.toBe("sending");
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+  });
+
+  // A plain message handed back for typing whose fallback is refused because the seat is at a prompt or dialog (nothing
+  // typed: target_needs_input, not_reached) stays the bridge's, as for a tmux that didn't answer: the sender already has its
+  // bridged receipt, so ending it failed would lose it. It's tried again at the bridge's next turn boundary or sweep, each
+  // typing nothing while the prompt holds; the seat's loop stops at it, so nothing behind it overtakes it.
+  const atPrompt = (sessionName: string) => ({ ok: false as const, sessionName, sent: false, inputPhase: "not_reached" as const,
+    reason: "target_needs_input", error: `Refused: '${sessionName}' is at an interactive prompt (selection_prompt). No text was sent.` });
+  it.each(["released", "still queued"] as const)("keeps a plain message whose typed fallback met a dialog (%s), and types it once after it closes", async (when) => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" });
+    const id = queued.outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      if (when === "released") s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture: handed back, then the dialog held the send");
+      return underLease(sendOpts, atPrompt(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("sending");
+    expect(s.bridge.queued(s.nodeId).map((row) => row.outboxId)).toEqual([id]);
+    expect(s.writes).toEqual([]);
+    vi.mocked(s.transport.send).mockRestore();
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map((t) => t.outboxId)).toEqual([id]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+  });
+
+  // A queue wake isn't kept: the wake ladder sends a wake for its row again, so keeping it too could wake the seat twice.
+  it("ends a queue wake whose typed fallback met a frozen tmux as today; the wake ladder sends it again", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const repo = queueOn(s);
+    const { id } = await handoffTo(s, repo);
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return underLease(sendOpts, notAnswering(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("failed");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
+  // An explicit notification is a queue wake sent drain-exempt (not "automatic" for the drain): its ladder sends it again
+  // too, so it isn't kept either.
+  it("ends an explicit (drain-exempt) queue wake whose typed fallback met a frozen tmux as today", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nexplicit notice\n---", { actorSession: "peer@team", queueWake: true, drainExempt: true } as never);
+    const id = queued.outboxIds![0]!;
+    expect(queued.outcome).toBe("bridged");
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return underLease(sendOpts, notAnswering(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("failed");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
+  // A queue wake queued before receipts named it one (an explicit, drain-exempt wake has neither queueWake nor automatic) is
+  // still a wake, by its durable wake-intent id: it isn't kept either.
+  it("ends a queue wake from before its receipt said so, recognised by its wake-intent id", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const repo = queueOn(s);
+    const { id } = await handoffTo(s, repo);
+    expect(id.startsWith("wake-intent-")).toBe(true);
+    s.db.prepare("UPDATE outbox_entries SET guard_delivery = json_remove(guard_delivery, '$.queueWake', '$.automatic') WHERE outbox_id = ?").run(id);
+    expect(s.bridge.queued(s.nodeId).find((row) => row.outboxId === id)?.queueWake).toBe(true);
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return underLease(sendOpts, notAnswering(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("failed");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
+  // The kept message is back in the bridge's queue, ahead of the one behind it, before the seat's lease is released: a poll
+  // waiting for that lease can't claim the later one first.
+  it("puts a kept message back ahead of the next one while the seat's lease is still held", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const first = (await s.transport.send(s.sessionName, "From: peer@team\n---\nfirst\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    const second = (await s.transport.send(s.sessionName, "From: peer@team\n---\nsecond\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    let atRelease: string[] = [];
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, first, "fixture: handed back, then the paste's buffer step froze");
+      const result = underLease(sendOpts, notAnswering(s.sessionName));
+      atRelease = s.bridge.queued(s.nodeId).map((row) => row.outboxId);
+      return result as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(atRelease).toEqual([first, second]);
+  });
+
+  it("ends a handed-back message whose write may have happened as today, not queued again", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const id = (await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return underLease(sendOpts, { ok: false, sessionName: s.sessionName, reason: "send_failed", inputPhase: "attempted", error: "tmux did not answer; the write may still have happened." }) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("indeterminate");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
   // #3270 round 1: exactly once on the fallback.
   it("types each queued message once when two sweeps overlap", async () => {
     const s = await seat();
@@ -296,6 +446,27 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(typed).toHaveLength(1);
     expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
     expect(new OutboxHandler(s.db).getById(second.outboxIds![0]!)?.deliveryState).toBe("sending"); // the bridge's, claimed
+  });
+  it("records a typed fallback that a waiter claimed first under its own entry, so the bridge's end settles that attempt", async () => {
+    const s = await seat();
+    const attempts = new WakeAttemptsStore(s.db);
+    const gate = new WakeGate({ attempts, reader: wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(s.db), drainHolds: () => false }),
+      seatOf: (name) => ({ nodeId: s.nodeId, generation: s.occupant, sessionName: name }), readSendResult: (r) => sendReceipt(r as SendResult) });
+    s.transport.attachWakeGate(gate);
+    s.optInAndArm();
+    await s.transport.send(s.sessionName, "From: peer@team\n---\none\n---", { actorSession: "peer@team" });
+    const second = (await s.transport.send(s.sessionName, "From: peer@team\n---\ntwo\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    s.hooks.onPaste = () => {
+      const { armId } = s.bridge.arm({ nodeId: s.nodeId, sessionName: s.sessionName, generation: s.occupant, hookEvent: "Stop" });
+      s.bridge.poll(s.nodeId, armId);
+    };
+    await s.transport.sweepHookBridge();
+    // The sweep's typed fallback for the second found the waiter had it: nothing typed, and the result named no entry.
+    const fallback = () => s.db.prepare("SELECT fact, route, outbox_id FROM wake_attempts WHERE decider = 'hook-bridge-fallback' AND subject = ?").get(second);
+    expect(fallback()).toEqual({ fact: "queued-not-started", route: "hook-bridge", outbox_id: second });
+    gate.bridgeEnded({ outboxId: second, kind: "handed-to-hook" });
+    expect(fallback()).toMatchObject({ fact: "accepted", outbox_id: second });
   });
   // #3270 round 2.
   /** A queue whose wakes go through this seat's real transport, as startup wires it. */

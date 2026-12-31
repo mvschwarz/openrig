@@ -24,6 +24,24 @@ import { remoteUpLeaf } from "../domain/topology/remote-up-leaf.js";
 import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import type { HttpHostEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { tmuxAttachCommand } from "../adapters/tmux-server.js";
+import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
+import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
+import type { SpecLibraryEntry, SpecLibraryService } from "../domain/spec-library-service.js";
+
+/** The library rig spec a bare name names, as `rig up <name>` resolves it: one entry of that name (a user's spec ahead of a
+ *  built-in of the same name), and `first-project`, the built-in starter's alias. None when the name is ambiguous. */
+function libraryRigSpec(lib: SpecLibraryService | undefined, name: string): { entry: SpecLibraryEntry; canonical: string } | undefined {
+  if (!lib) return undefined;
+  const rigs = lib.list({ kind: "rig" });
+  if (name === "first-project") {
+    const starter = rigs.find((e) => e.name === "starter" && e.sourceType === "builtin");
+    return starter ? { entry: starter, canonical: "starter" } : undefined;
+  }
+  const named = rigs.filter((e) => e.name === name);
+  const user = named.filter((e) => e.sourceType !== "builtin");
+  const pick = user.length === 1 ? user[0] : named.length === 1 ? named[0] : undefined;
+  return pick ? { entry: pick, canonical: name } : undefined;
+}
 
 export const upRoutes = new Hono();
 
@@ -230,6 +248,40 @@ upRoutes.post("/", async (c) => {
     const route = upRouter.route(sourceRef);
     sourceKind = route.sourceKind;
 
+    // A bare name with no active rig of that name that names a library rig spec launches that spec fresh, as `rig up <name>`
+    // does: someone naming a library spec expects the library, so an archived rig of that name is named in the
+    // answer, with the way to bring it back, and is not restored. With rigName the launch is under the new name.
+    let libraryNotes: string[] = [];
+    if (sourceKind === "rig_name") {
+      const { rigRepo } = getDeps(c);
+      // `existing: true` (rig up --existing) means the name is a rig's, never a library spec's.
+      const library = body["existing"] === true ? undefined
+        : libraryRigSpec(c.get("specLibraryService" as never) as SpecLibraryService | undefined, sourceRef);
+      const names = library ? [...new Set([sourceRef, library.canonical])] : [];
+      if (library && names.every((n) => rigRepo.findUnarchivedRigsByName(n).length === 0)) {
+        const archived = rigName !== undefined ? [] : names.flatMap((n) => rigRepo.findRigsByName(n).map((r) => ({ name: n, id: r.id })));
+        libraryNotes = archived.map(({ name, id }) =>
+          `Note: an archived rig named "${name}" exists (${id}); this launches the library's ${library.entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
+        // A built-in spec's seats work in the caller's directory, which rig up supplies; a client with none names one.
+        if (library.entry.sourceType === "builtin" && !cwdOverride) {
+          return c.json({
+            error: `"${sourceRef}" is the library's ${library.entry.name} spec, so it launches fresh. A built-in spec needs a working directory for its seats: pass cwd (MCP rig_up) or cwdOverride (the API), as rig up passes the directory it runs in.`,
+            code: "library_cwd_required", librarySpec: { name: library.entry.name, sourcePath: library.entry.sourcePath },
+            ...(libraryNotes.length > 0 ? { warnings: libraryNotes } : {}),
+          }, 400);
+        }
+        sourceKind = "rig_spec";
+        resolvedSourceRef = library.entry.sourcePath;
+        // Every answer from here on carries the notes, as the rig-name branch's answer wrapper does for its own note.
+        if (libraryNotes.length > 0) {
+          const json = c.json.bind(c);
+          (c as { json: typeof c.json }).json = ((data: unknown, status?: number) => json(data && typeof data === "object" && !Array.isArray(data)
+            ? { ...(data as Record<string, unknown>), warnings: [...(((data as Record<string, unknown>)["warnings"] as string[] | undefined) ?? []), ...libraryNotes] }
+            : data, status as never)) as typeof c.json;
+        }
+      }
+    }
+
     // Rig name: restore from latest auto-pre-down snapshot
     if (sourceKind === "rig_name") {
       const { rigRepo } = getDeps(c);
@@ -245,12 +297,33 @@ upRoutes.post("/", async (c) => {
       const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
         ? (body["freshLogicalIds"] as unknown[]).filter((v): v is string => typeof v === "string")
         : undefined;
+      // #513: with no active rig of that name, a sole archived one is restored. It is unarchived as it is restored, so the
+      // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
+      const sole = rigs[0]!;
+      let answer: { json: (data: unknown, status?: number) => Response } = c;
+      if (activeRigs.length === 0) {
+        const note = plan
+          ? `Rig "${sourceRef}" is archived; restoring it by name would also unarchive it, so it shows in rig ps again.`
+          : `Rig "${sourceRef}" was archived; restoring it by name unarchived it, so it shows in rig ps again. To hide it again: rig archive ${sole.id}.`;
+        if (!plan) {
+          const eventBus = c.get("eventBus" as never) as EventBus;
+          const done = eventBus.db.transaction(() => {
+            const changed = rigRepo.unarchiveRig(sole.id);
+            return changed ? eventBus.persistWithinTransaction({ type: "rig.unarchived", rigId: sole.id }) : null;
+          })();
+          if (done) eventBus.notifySubscribers(done);
+        }
+        answer = { json: (data, status) => c.json(data && typeof data === "object" && !Array.isArray(data)
+          ? { ...(data as Record<string, unknown>), unarchived: { rigId: sole.id, applied: !plan },
+              warnings: [...(((data as Record<string, unknown>)["warnings"] as string[] | undefined) ?? []), note] }
+          : data, status as never) };
+      }
       // `rig up <rig> --existing --cwd <dir>`: the launch directory for every restored seat, this run only.
-      return restoreByRigId(rigs[0]!.id, sourceRef, getDeps(c), c, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
+      return restoreByRigId(sole.id, sourceRef, getDeps(c), answer, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
     }
 
-    // File-based: resolve path now
-    resolvedSourceRef = nodePath.resolve(sourceRef);
+    // File-based: resolve path now (a library spec named above already has its path)
+    if (resolvedSourceRef === sourceRef) resolvedSourceRef = nodePath.resolve(sourceRef);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -285,7 +358,7 @@ upRoutes.post("/", async (c) => {
     // environment, same topology). Bare names pass through untouched.
     const manifestDir = nodePath.dirname(resolvedSourceRef);
     const resolveEntrySource = (source: string): string =>
-      source.includes("/") || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
+      /[\\/]/.test(source) || /\.(ya?ml|rigbundle|rigtopology)$/i.test(source)
         ? nodePath.resolve(manifestDir, source)
         : source;
 
@@ -352,10 +425,27 @@ upRoutes.post("/", async (c) => {
 
   // Concurrency lock
   if (!bootstrapOrchestrator.tryAcquire(sourceRef)) {
-    return c.json({ error: "Already in progress for this source", code: "conflict" }, 409);
+    return c.json({ error: `Already in progress for this source: another rig up of ${sourceRef} is still running on this daemon, so this one started nothing. Wait for it to finish (rig ps shows its rig), then retry only if you still need to.`, code: "conflict" }, 409);
   }
 
   try {
+    // A .rigbundle takes the install route's checks here too, so `rig up <file>`, `rig up --host` and MCP
+    // rig_up check it as `rig bundle install` does: manifest safety, compatibility and a running rig of that name.
+    const cliVersion = typeof body["cliVersion"] === "string" ? body["cliVersion"] : undefined;
+    let bundleMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } | undefined;
+    if (sourceKind === "rig_bundle") {
+      const checked = await bundleInstallChecks(resolvedSourceRef, {
+        skipVersionCheck: body["skipVersionCheck"] === true, onVersionShortfall: "warn", force: body["force"] === true, cliVersion, rigRepo: getDeps(c).rigRepo, rigName,
+      });
+      if (!checked.ok) return c.json(checked.body, checked.status);
+      bundleMeta = checked.installMeta;
+    }
+    const audit = (outcome: "success" | "failed" | "partial", rigId?: string, routingFailures?: Array<{ kind: string; error: string }>) => {
+      if (bundleMeta) writeInstallAudit({ bundlePath: resolvedSourceRef, outcome, targetRigId: rigId, targetRigName: rigName ?? bundleMeta.rigName,
+        cliVersion, bundleManifest: bundleMeta.bundleManifest, routingFailures });
+    };
+    const withBundleWarnings = (warnings: string[] | undefined) => [...(bundleMeta?.warnings ?? []).filter((w) => !warnings?.includes(w)), ...(warnings ?? [])];
+
     if (plan) {
       // Plan mode — no run lifecycle
       const result = await bootstrapOrchestrator.bootstrap({
@@ -369,16 +459,19 @@ upRoutes.post("/", async (c) => {
 
       if (result.status === "planned") {
         eventBus.emit({ type: "bootstrap.planned", runId: result.runId, sourceRef, stages: result.stages.length });
-        return c.json(result, 200);
+        return c.json(bundleMeta?.warnings ? { ...result, warnings: withBundleWarnings(result.warnings) } : result, 200);
       }
       // Plan failed
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "plan failed" });
       const failure = bootstrapFailureResponse(result, "plan");
-      return c.json(failure.body, failure.status);
+      // A spec that fails still says the bundle's version fell short of its minimum, or wasn't checked.
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     }
 
     // Apply mode — full lifecycle
     const run = bootstrapRepo.createRun(sourceKind, resolvedSourceRef);
+    // Set once the launch's own outcome is recorded, so a later failure while answering never records a second, failed one.
+    let launchAudited = false;
     bootstrapRepo.updateRunStatus(run.id, "running");
     eventBus.emit({ type: "bootstrap.started", runId: run.id, sourceRef });
 
@@ -395,6 +488,22 @@ upRoutes.post("/", async (c) => {
         targetRoot,
         runId: run.id,
       });
+
+      // A pod-aware (v2) bundle routed its contents before launch; a legacy v1 bundle routes them once it has
+      // installed, as POST /api/bundles/install does. Routing never fails the launch.
+      if (bundleMeta && (result.status === "completed" || result.status === "partial")) {
+        const routing = result.bundleRouting
+          ?? (result.status === "completed" ? await bootstrapOrchestrator.routeBundleContents(resolvedSourceRef, rigName) : undefined);
+        const warnings = withBundleWarnings(result.warnings);
+        if (!result.bundleRouting) warnings.push(...(routing?.warnings ?? []).filter((w) => !warnings.includes(w)), ...routingFailureWarnings(routing));
+        // The routing at the top level as the install route answers it, so a client prints one routing summary for both.
+        Object.assign(result, routing ?? {}, { warnings });
+        audit(result.status === "completed" ? "success" : "partial", result.rigId, routing?.routingFailures);
+        launchAudited = true;
+      } else if (bundleMeta) {
+        audit("failed", undefined, result.bundleRouting?.routingFailures);
+        launchAudited = true;
+      }
 
       if (result.status === "completed") {
         eventBus.emit({ type: "bootstrap.completed", runId: result.runId, rigId: result.rigId!, sourceRef });
@@ -440,10 +549,11 @@ upRoutes.post("/", async (c) => {
       }
       eventBus.emit({ type: "bootstrap.failed", runId: result.runId, sourceRef, error: result.errors[0] ?? "failed" });
       const failure = bootstrapFailureResponse(result, "apply");
-      return c.json(failure.body, failure.status);
+      return c.json(bundleMeta?.warnings ? { ...failure.body, warnings: withBundleWarnings(failure.body.warnings) } : failure.body, failure.status);
     } catch (err) {
       bootstrapRepo.updateRunStatus(run.id, "failed");
       eventBus.emit({ type: "bootstrap.failed", runId: run.id, sourceRef, error: (err as Error).message });
+      if (!launchAudited) audit("failed");
       return c.json({ runId: run.id, status: "failed", error: (err as Error).message }, 500);
     }
   } finally {

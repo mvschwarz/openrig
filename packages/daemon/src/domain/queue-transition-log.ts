@@ -4,6 +4,7 @@ import type { ClosureReason } from "@openrig/work-rules/hot-potato-enforcer";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
+import { isRecognisedDateOrTime } from "./time-bound-advisory.js";
 
 /** Keep byte-identical to the WHERE of migration 239's partial indexes, which let a read that includes it skip every
  *  other transition. */
@@ -387,9 +388,18 @@ function recentTarget(row: RecentQueueTransitionRow): Pick<RecentQueueTransition
   } catch {
     // An invalid legacy tag field cannot turn prose into a target; retain qitem identity.
   }
-  const slice = tags.find((tag) => tag.startsWith("slice:"))?.slice("slice:".length).trim();
+  // Where the row is now: the newest tag of each level, as queue-repository.ts placeTagOf reads it (tags are add-only, so a
+  // re-file or a handoff that names a new mission leaves the older tag before it). That module imports this one, hence no import.
+  const newest = (prefix: string): string | undefined => {
+    for (let i = tags.length - 1; i >= 0; i--) {
+      const value = tags[i]!.startsWith(prefix) ? tags[i]!.slice(prefix.length).trim() : "";
+      if (value) return value;
+    }
+    return undefined;
+  };
+  const slice = newest("slice:");
   if (slice) return { targetKind: "slice", target: slice };
-  const mission = tags.find((tag) => tag.startsWith("mission:"))?.slice("mission:".length).trim();
+  const mission = newest("mission:");
   if (mission) return { targetKind: "mission", target: mission };
   return { targetKind: "qitem", target: row.qitem_id };
 }
@@ -427,6 +437,11 @@ function qualifiesAsRecent(row: Pick<RecentQueueTransitionRow, "state" | "closur
 /** The prefix `rig queue block --continuation` writes on the park transition, matched exactly. */
 export const CONTINUATION_MARKER = "continuation: ";
 
+export type CurrentParkHistory =
+  | { status: "recorded"; startedAt: string; recordedRearms: number }
+  | { status: "unknown"; startedAt: string | null; recordedRearms: null; reason:
+      "current-park-not-recorded" | "park-boundary-not-recorded" | "invalid-park-timestamp"
+      | "wake-history-not-recorded" | "initial-wake-not-recorded" };
 
 export class QueueTransitionLog {
   readonly db: Database.Database;
@@ -439,6 +454,7 @@ export class QueueTransitionLog {
   private readonly historySource: string;
   private readonly localHistorySource: string;
   private readonly hasTransferOrigins: boolean;
+  private readonly hasParkWakeHistory: boolean;
   /** The history tables this schema has: the live table, and the archive where it exists. */
   private readonly historyTables: { table: string; hasWriterRuntime: boolean; hasProvenance: boolean }[];
 
@@ -454,6 +470,8 @@ export class QueueTransitionLog {
     this.hasOwnerNotificationColumns = columns.has("owner_notification_kind") && columns.has("owner_notification_level");
     this.hasIdentityPrincipalColumn = columns.has("identity_principal");
     this.hasWriterRuntimeColumn = columns.has("writer_runtime");
+    const wakeColumns = new Set((db.prepare("PRAGMA table_info(queue_transition_wakes)").all() as Array<{ name: string }>).map((c) => c.name));
+    this.hasParkWakeHistory = ["qitem_id", "transition_id", "phase"].every((column) => wakeColumns.has(column));
     // One explicit projection for all history readers, including old nullable schemas.
     // SELECT * cannot union the archive's extra archived_at column with the live table.
     const fields = ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session",
@@ -623,6 +641,35 @@ export class QueueTransitionLog {
       if (row.transition_note?.startsWith(CONTINUATION_MARKER)) return row.transition_note.slice(CONTINUATION_MARKER.length);
     }
     return null;
+  }
+
+  /** Recorded facts about the trailing blocked run, including archived history. A prior
+   * non-blocked transition establishes its boundary; row timestamps cannot replace it.
+   * Count armed transitions, not notes, fired receipts, or currently live wake jobs.
+   * Imported history remains history: these facts make no claim about local custody. */
+  currentParkHistory(qitemId: string): CurrentParkHistory {
+    const armed = this.hasParkWakeHistory
+      ? "EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.qitem_id = t.qitem_id AND w.transition_id = t.transition_id AND w.phase = 'armed')"
+      : "0";
+    const rows = this.db.prepare(`SELECT t.state, t.ts, ${armed} AS armed
+      FROM ${this.historySource} t WHERE t.qitem_id = ? ORDER BY t.transition_id DESC`);
+    let first: { ts: string; armed: number } | null = null;
+    let arms = 0;
+    let hasBoundary = false;
+    for (const row of rows.iterate(qitemId) as Iterable<{ state: string; ts: string; armed: number }>) {
+      if (row.state !== "blocked") {
+        hasBoundary = true;
+        break;
+      }
+      first = row;
+      arms += row.armed;
+    }
+    if (!first) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "current-park-not-recorded" };
+    if (!hasBoundary) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "park-boundary-not-recorded" };
+    if (!isRecognisedDateOrTime(first.ts) || !Number.isFinite(Date.parse(first.ts))) return { status: "unknown", startedAt: null, recordedRearms: null, reason: "invalid-park-timestamp" };
+    if (!this.hasParkWakeHistory) return { status: "unknown", startedAt: first.ts, recordedRearms: null, reason: "wake-history-not-recorded" };
+    if (!first.armed) return { status: "unknown", startedAt: first.ts, recordedRearms: null, reason: "initial-wake-not-recorded" };
+    return { status: "recorded", startedAt: first.ts, recordedRearms: arms - 1 };
   }
 
   /** Bounded source adapter: apply the time window and limit before materializing rows. */

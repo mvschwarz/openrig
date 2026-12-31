@@ -10,28 +10,36 @@ import { markdown, limited } from "../../shell/markdown.mjs";
 // One template layer (shell/tpl.mjs: lit-html, escaping by default; keyed rows update in place).
 import { html, render, nothing, repeat, trusted, mount, appIcon } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { splitRosterName, isTeamLeadLabel } from "./names.mjs";
+import { splitRosterName, isTeamLeadLabel, listedName } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody, quitAgents } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
-import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
+import { groupOf } from "../../kit/topology.mjs";   // an agent's group: its network's, else its app's
+import { asksFrom, hereSubOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
+import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
+import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+/** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
+import { threadRequest, workLine, workOf, workAnsweredNone, UNREAD_WORK, READING_WORK } from "./network-requests.mjs";   // its requests with other agents and people
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
 export { splitRosterName };
@@ -45,10 +53,14 @@ export const ago2 = (iso, now = Date.now()) => {
 /** Who a Chat line is from, in words: the person, the agent, or an incoming delivery by its sender. */
 // A person's own Studio send (box-chat's mark, labelled by the host per viewer) reads "You"; another person's, their name; an unmarked
 // input keeps the caller's words (the Conversation says "To <agent>": in a shared workspace it could be anyone's).
-export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
-import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
+export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
+import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
+/** This machine's terminal socket asks for Talk's lines as frames (Core routes/terminal-ws.ts ?talk=1; Studio's host passes the flag). */
+const withTalk = (p) => `${p}${p.includes("?") ? "&" : "?"}talk=1`;
+/** How long a Talk refusal stays in the hint box. */
+const TALK_LINE_MS = 8000;
 export const chatLabel = (m, name, mine = "You") => m.from === "me" ? (m.by === "you" ? "You" : m.byName ? m.byName : mine) : m.from === "other" ? `${m.handoff ? "Handoff from" : "From"} ${m.sender}` : name;
 export const when = (iso, now = new Date()) => {
   const d = new Date(iso); if (Number.isNaN(d.getTime())) return "";
@@ -65,6 +77,15 @@ export const when = (iso, now = new Date()) => {
  *    or a line they typed straight into the seat's terminal before it spoke, shows as theirs.
  *  - And it ends at anyone else's message (from another sender than OpenRig): only OpenRig's own notices are part of a start.
  *  @param {any[]} messages */
+/** The thread's entries: a seat's startup run first (startupRun), then OpenRig's notices folded (foldEntries). gap: where an unread stretch
+ *  sits (pages let go below the loaded run, before the newest window), as an index into messages, or 0: nothing folds across it, while
+ *  adjacent loaded pages still fold together. @param {any[]} messages @param {string[]} keys @param {number} gap */
+export function foldThread(messages, keys, gap = 0) {
+  const lead = gap > 0 ? Math.min(startupRun(messages), gap) : startupRun(messages);
+  const part = (/** @type {number} */ i, /** @type {number} */ j) => (i < j ? foldEntries(messages.slice(i, j), keys.slice(i, j)) : []);
+  const rest = gap > lead ? [...part(lead, gap), ...part(gap, messages.length)] : part(lead, messages.length);
+  return lead ? [{ key: `started:${keys[0]}`, started: messages.slice(0, lead) }, ...rest] : rest;
+}
 export function startupRun(messages) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   if (!(messages[0]?.from === "other" && messages[0]?.sender === "OpenRig")) return 0;
@@ -91,9 +112,12 @@ const pi = appIcon;
 export const stateWord = (a) => ({ running: "Running", starting: "Starting", detached: "Detached", exited: "Exited", working: "Working", waiting: "Waiting", idle: "Idle", stopped: "Stopped" }[a.state] ?? "Unknown");
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
-const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
+// "What it was told", what reached it when it last started and where each piece came from (told.mjs; Studio's own: the kit's list is
+// the network's too, which shows no local tabs).
+const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["told", "What it was told", null], ["about", "About", null]];
 // Conversation always shows (it never silently disappears): without one, it says why (CONV_WHY).
-export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap]).map(([id, lab]) => [id, lab]);
+// An agent that dropped to its shell (about.agentGone) keeps its Terminal: Talk says it quit there, and Full terminal types into the shell.
+export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap] || (cap === "terminal" && a?.about?.agentGone === true)).map(([id, lab]) => [id, lab]);
 /** The tab a page opens on: the first that has something to show (Conversation only when there is one; else Terminal, then the rest). */
 export const firstTab = (a) => tabsFor(a).find(([id]) => id !== "conv" || a?.capabilities?.conversation)?.[0] ?? "about";
 /** A stopped agent's header line and its kept draft, word for word (pinned by two tests). */
@@ -169,16 +193,20 @@ function leadNetworkWords(ab) {
 }
 
 // A network agent's name without the network's label suffix, wherever it shows.
-export const netName = (a) => splitRosterName(a?.name ?? "").name || String(a?.name ?? "");
+// A kernel row's name is Studio's own ("<Name> · <its machine>"), kept whole: its machine part is another person's text, never a label.
+export const netName = (a) => listedName(a?.name, a?.address);
 // Whose it is: the structured owner first, then the network's label suffix, else null ("Not known"). Never the agent's own name.
 export function netWhose(a) {
   if (a?.owner?.role === "shared") return "The network's shared agent";
   if (a?.owner?.role === "yours") return "Yours";
   if (a?.owner?.label) return `${a.owner.label}'s`;
-  return splitRosterName(a?.label ?? "").whose ?? splitRosterName(a?.name ?? "").whose ?? null;
+  return splitRosterName(a?.label ?? "").whose ?? (kernelRow(a) ? null : splitRosterName(a?.name ?? "").whose) ?? null;
 }
+// A kernel agent's name is Studio's own ("Advisor · <its machine>", kernelNetName), with another person's machine name in it: never
+// evidence of whose it is or of a team lead. Only the network's label is, as for every agent.
+const kernelRow = (a) => !!kernelNameOf(String(a?.address ?? ""));
 // An OpenRig team lead is told about new work by OpenRig while its machine runs; nothing else is known about how others pick up.
-const isTeamLead = (a) => [a?.label, a?.name].some(isTeamLeadLabel);
+const isTeamLead = (a) => [a?.label, kernelRow(a) ? null : a?.name].some(isTeamLeadLabel);
 // Its app: the structured field first (the module's agentApp, when the hub gives one), else the network's fixed '<App> · ' label prefix
 // (names.mjs APP_PREFIXES), else null ("Not shared"). One source for the header line, the icon and About's App.
 export function netApp(a) {
@@ -223,14 +251,55 @@ function signinCurrentOf(ctx, signal) {
   if (!r) { r = Promise.resolve(ctx.api("/api/signin", { signal })).then(signinEvidence, () => null); signinReads.set(signal, r); }
   return r;
 }
-async function roster(ctx, signal) {
-  const r = await ctx.api("/api/studio/agents", { signal });
+async function roster(ctx, signal, { fresh = false } = {}) {
+  const r = await ctx.api("/api/studio/agents", { signal, ...(fresh ? { fresh: true } : {}) });
   if (r.ok === false) return { agents: [], why: r.why };
   // The host's roster has Core facts only. Combine the person's ordinary app read in this page, never in the shared host cache.
   const heldHere = (a) => a.about?.thisMachine === true && ["claude", "codex"].includes(a.about?.signinNeeded);
   const current = (r.agents ?? []).some(heldHere) ? await signinCurrentOf(ctx, signal) : null;
   return { ...r, agents: distinctNames((r.agents ?? []).map((a) => heldHere(a)
     ? { ...a, about: { ...a.about, signinLost: signinLostWithAccount(a, current) } } : a)) };
+}
+/** How long an agent page keeps checking for an agent this Studio doesn't list, and how often it reads the roster again meanwhile. A rig
+ *  that just started is listed once the roster reads it again, seconds later (longer on a busy machine), so a page opened at once said
+ *  "doesn't list this agent" and never looked again. The browser harness shortens both. */
+export const ADDING = { waitMs: 60_000, pollMs: 2000 };
+export const ADDING_WORDS = Object.freeze({ adding: "Studio is adding this agent…", long: "A rig that just started can take a minute to show here.",
+  notListed: "This Studio doesn't list this agent." });
+/** The page for an address the roster doesn't list: "Studio is adding this agent…" (or, while the roster can't be read, why) as the
+ *  roster is read again every pollMs; the agent's own page once it's listed (this address drawn again); after waitMs, what the last read
+ *  said. Drawn again only when its words change, so the waiting line keeps its place. Leaving the page stops it.
+ *  @param {any} el @param {any} route @param {any} ctx @param {AbortSignal} signal @param {any} last the read that didn't list it */
+function addingAgent(el, route, ctx, signal, last) {
+  const rig = route.agent.split("@")[1];
+  const why = (/** @type {any} */ r) => r?.why || r?.unreadRigs?.find((/** @type {any} */ g) => g.rig === rig)?.why || "";
+  const page = (/** @type {any} */ body) => render(html`<div class="pad"><h2 class="t">${route.agent}</h2>${body}<p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+  /** @type {string | null} */ let shown = null;
+  const checking = () => {
+    const w = why(last);
+    if (w === shown) return;
+    shown = w;
+    page(w ? html`<p class="muted">${w}</p>` : trusted(waiting(ADDING_WORDS.adding, { long: ADDING_WORDS.long })));
+  };
+  // The page keeps itself current: a shell redraw (another place's read changing the cache) would start its minute again.
+  ctx.live?.();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */ let timer;
+  let done = false;
+  const stop = () => { done = true; clearTimeout(timer); clearTimeout(deadline); };
+  // The wait ends on time, its own timer, even while a read is still pending; a read that answers later draws nothing.
+  const deadline = setTimeout(() => { if (done || signal.aborted) return; stop(); page(html`<p class="muted">${why(last) || ADDING_WORDS.notListed}</p>`); }, ADDING.waitMs);
+  const read = async () => {
+    if (signal.aborted || done) return;
+    const r = await roster(ctx, signal, { fresh: true }).catch(() => null);
+    if (signal.aborted || done) return;
+    if (r?.agents?.some((/** @type {any} */ x) => x.id === route.agent)) { stop(); ctx.go(location.pathname + location.search, { replace: true }); return; }
+    if (r) last = r;
+    checking();
+    timer = setTimeout(read, ADDING.pollMs);
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  checking();
+  timer = setTimeout(read, Math.min(ADDING.pollMs, ADDING.waitMs));
 }
 /** All-rigs desk: the seat (member@rig) is the identity; a short name two rigs share reads 'name · rig' everywhere it's
  *  shown, so equal names in different rigs never look like one agent. Single-rig rosters are unchanged. */
@@ -247,7 +316,7 @@ export function rigGroups(agents, lead) {
 // Pins and unsent drafts are kept per workspace in THIS browser (localStorage), so they survive reload, new tabs and the
 // wall's drawer switches. The tab store (sessionStorage) is still read once, so an older tab's draft or pins aren't lost.
 export const kept = (ctx) => {
-  const k = (key) => `studio:${ctx.workspace || "-"}:agents:${key}`;
+  const k = (key) => `studio:${(ctx.workspaceKey ?? ctx.workspace) || "-"}:agents:${key}`;
   return {
     get(key, d) { try { const v = localStorage.getItem(k(key)); if (v !== null) return JSON.parse(v); } catch { /* storage off: the tab store */ } return ctx.store.get(key, d); },
     set(key, v) { try { if (v === "" || v === null || v === undefined) localStorage.removeItem(k(key)); else localStorage.setItem(k(key), JSON.stringify(v)); } catch { /* storage off */ } ctx.store.set(key, v); },
@@ -291,19 +360,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (segments.length > 1) return null;
     const agent = segments[0] ?? "";
     // Add a location's own step: tab=computer is the Connect a computer you run flow (views.mjs addLocationView).
-    const tab = ["conv", "term", "work", "knows", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
+    const tab = ["conv", "term", "work", "knows", "told", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
     // The Agents page's own scope, view and card size (views.mjs agentsLink). The old Wall and Everything addresses still open: as
     // Cards and as Table.
     const legacy = agent === "wall" ? "cards" : agent === "everything" ? "table" : "";
     const view = legacy || (["cards", "table", "graph"].includes(params.view) ? params.view : "");
     // restart=1: Needs you's "Restart <agent>" opens a stopped agent's page with its Restart confirm already open.
     return { agent: legacy ? "" : agent, tab, about: params.about ?? "", folder: params.folder ?? "", kind: params.kind ?? "", ref: params.ref ?? "", title: params.title ?? "", restart: params.restart === "1" ? "1" : "",
+      // check=1: a repair's receipt in Needs you opens What it was told with the check run, so the person sees the gap count drop.
+      check: params.check === "1" ? "1" : "",
       in: legacy ? "" : params.in ?? "", view, size: ["smaller", "default", "larger"].includes(params.size) ? params.size : "" };
   },
   // about=<queue item id> asks about an item; folder=<root>:<path> asks about a proposed Work slice (or, with kind=release, a proposed
   // release) by its folder.
   // A network agent's link carries its address, never Studio's own id for it (netHref).
-  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
+  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "", check: r.tab === "told" && r.check === "1" ? "1" : "" })}` : ""; },
 
   // One sidebar for every Agents address: the kit's tree (views.mjs), with what's open ringed.
   sidebar(el, route, ctx, signal) { return agentsSidebar(el, route, ctx, signal); },
@@ -322,8 +393,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
-    const a = agents.find((x) => x.id === route.agent);
-    if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
+    const listed = agents.find((x) => x.id === route.agent);
+    // This page's terminal said the agent quit before Core's reading (about.agentGone) caught up: read it as gone, the same one reading.
+    const a = listed && quitAgents.has(listed.id) && listed.about?.agentGone !== true && !OFFLINE_STATES.has(listed.state)
+      ? { ...listed, about: { ...listed.about, agentGone: true } } : listed;
+    if (!a) return addingAgent(el, route, ctx, signal, { why, unreadRigs });
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
     const tab = tabs.some(([id]) => id === route.tab) ? route.tab : firstTab(a);
@@ -337,7 +411,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A stopped agent's fix where the person is, on every tab: the same Restart as About's.
     // A stopped agent that's also signed out shows the sign-in line instead (Restart alone won't help it). Its kept draft is said, and comes
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
-    const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
+    // An agent that has dropped to its shell (Core's about.agentGone) is stopped too: Stopped, never a live state, with the same line and
+    // Restart in place (where this machine offers no shell, about.shellBlocked, its terminal also takes no typing).
+    const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true || x?.about?.agentGone === true;
+    const stopped = !need && canSend && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
     const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
@@ -400,11 +477,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || !OFFLINE_STATES.has(a.state) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
-        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && OFFLINE_STATES.has(x.state))) ctx.go(location.pathname + location.search, { replace: true });
+        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && stoppedNow(x))) ctx.go(location.pathname + location.search, { replace: true });
       }, () => { stopRead = false; });
     };
     el.addEventListener("focusout", () => queueMicrotask(refreshStopped), { signal });
@@ -416,14 +493,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
+        if (!stopped && !need && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
     followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
-    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
-    if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => chip() });
+    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS, tab === "term");
+    if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => { quitAgents.delete(a.id); chip(); } });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
     if (el.querySelector("#pin")) el.querySelector("#pin").onclick = () => { const p = pinsOf(ctx); const i = p.indexOf(a.id); if (i >= 0) { if (a.id !== ctx.lead) p.splice(i, 1); } else p.push(a.id); kept(ctx).set("pins", p); ctx.go(location.pathname + location.search, { replace: true }); };
     const body = el.querySelector("#ab");
@@ -432,7 +509,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const rigCount = agents.filter((x) => (x.about?.rigName || x.rig) === (a.about?.rigName || a.rig)).length;
       const drawAbout = () => { render(aboutCards(a, ctx, { APP, appIcon: pi, machine: hereName(ctx), machineSub: hereSubOf(ctx), asks, rigCount }), body); };
       // A Restart re-reads this agent when it's answered; its state, last active and Started then redraw here and in the header's chip.
-      drawAbout(); aboutWrites(body.querySelector("#awrites"), a, ctx, signal, { canSend, folder: aboutFolder(a, ctx), onAgent: () => { chip(); drawAbout(); } });
+      drawAbout(); aboutWrites(body.querySelector("#awrites"), a, ctx, signal, { canSend, folder: aboutFolder(a, ctx), onAgent: () => { quitAgents.delete(a.id); chip(); drawAbout(); } });
       aboutSignin(body.querySelector("[data-about-signin]"), a, ctx, signal);   // whose account it signs in with (Sign in's list)
       needs.then(() => { if (!signal.aborted) drawAbout(); });
       el.addEventListener("agent-state", drawAbout, { signal });
@@ -450,18 +527,69 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (tab === "conv") { const ia = inlineAsks(a, ctx, signal, needs, settled); onAsks = ia.update; return conversation(body, a, route, ctx, signal, { canSend, asks: ia }); }
     if (tab === "term") return terminal(body, a, ctx, signal, needs);
     if (tab === "knows") return knowsTab(body, a, ctx, signal);
+    if (tab === "told") return toldView(body, a, ctx, signal, { check: route.check === "1" });
     return workTab(body, a, ctx, signal, needs);
   },
 });
 
-/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px) is marked data-short, and the header keeps only the name,
- *  its state and the tabs (studio.css), so the Terminal's prompt row stays in view. Measured, not a size container: on a phone the page's
- *  height comes from its content. @param {Element | null} view @param {AbortSignal} signal */
+/** The box that scrolls a thread: the thread itself, or the page where the page scrolls as a whole (a short one: markShort, below).
+ *  @param {any} thread */
+function scrollViewport(thread) {
+  for (let box = thread; box; box = box.parentElement) if (box.scrollHeight > box.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) return box;
+  return thread;
+}
+/** What scrolls below the thread with it: the composer, where the page scrolls. @param {any} thread @param {any} box */
+const underThread = (thread, box) => (box === thread ? 0 : thread.nextElementSibling?.offsetHeight ?? 0);
+/** What stays over the top of that box: the tabs, where they do (its scroll padding, studio.css). @param {any} box */
+const overTop = (box) => parseFloat(getComputedStyle(box).scrollPaddingTop) || 0;
+/** Show the thread's end. left: stay that far above the bottom; without it, the bottom, or the newest message alone where the composer
+ *  would leave it under three lines. @param {any} thread @param {number} [left] */
+function toThreadEnd(thread, left) {
+  const box = scrollViewport(thread), under = underThread(thread, box);
+  box.scrollTop = box.scrollHeight - box.clientHeight - (left ?? (box.clientHeight - overTop(box) - under < 72 ? under : 0));
+}
+/** Asked before a draw: what to do after it to follow the newest message, or null for a reader who is reading back. Where the page scrolls,
+ *  the composer is below the thread's end, and the reader stays as far down it as they were. @param {any} thread
+ *  @param {boolean} [jump] go to the end from anywhere (the first draw, a send) @returns {(() => void) | null} */
+function followEnd(thread, jump = false) {
+  const box = scrollViewport(thread), under = underThread(thread, box), left = box.scrollHeight - box.clientHeight - box.scrollTop;
+  return jump ? () => toThreadEnd(thread) : left <= under + 12 ? () => toThreadEnd(thread, Math.min(left, under)) : null;
+}
+/** Where the reader is, as a function that puts them back there once a resize has moved it: the thread's end, or the first message in view,
+ *  as far down it. @param {any} thread @returns {() => void} */
+function readerPlace(thread) {
+  if (followEnd(thread)) return () => toThreadEnd(thread);
+  const top = (/** @type {any} */ box) => box.getBoundingClientRect().top + overTop(box);
+  const from = top(scrollViewport(thread)), row = [...thread.querySelectorAll(".msg")].find((r) => r.getBoundingClientRect().bottom > from);
+  if (!row) return () => {};
+  const was = row.getBoundingClientRect(), at = was.top - from;
+  return () => {
+    const box = scrollViewport(thread), now = row.getBoundingClientRect();   // its lines wrap anew, so part way down it is a share of its height
+    if (row.isConnected) box.scrollTop += now.top - top(box) - (at < 0 ? at * now.height / was.height : at);
+  };
+}
+/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px, or any window zoomed in) is marked data-short: the header
+ *  keeps only the name, its state and the tabs, so the Terminal's prompt row stays in view, and a Conversation scrolls with the page
+ *  (studio.css). Measured on the main area, never the view: the view then grows with its content. A resize keeps the reader's place,
+ *  whichever box scrolls before and after it. @param {Element | null} view @param {AbortSignal} signal */
 export const SHORT_PX = 520;
 function markShort(view, signal) {
-  if (!view || typeof ResizeObserver !== "function") return;
-  const ro = new ResizeObserver(() => view.toggleAttribute("data-short", view.clientHeight > 0 && view.clientHeight < SHORT_PX));
-  ro.observe(view); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
+  const page = /** @type {HTMLElement | null} */ (view?.closest?.(".vmain") ?? null);
+  if (!view || !page || typeof ResizeObserver !== "function") return;
+  const thread = () => view.querySelector(".conv-b");
+  // Kept as they scroll: after a resize it's too late to tell, and the browser's own scroll as it lays the new size out isn't the reader's.
+  // (A click can open a long message, which moves the end.)
+  const size = () => `${page.offsetWidth}x${page.offsetHeight}`;
+  let at = "", back = () => { const t = thread(); if (t) toThreadEnd(t); };
+  const keep = () => { const t = thread(); if (t && size() === at) back = readerPlace(t); };
+  page.addEventListener("scroll", keep, { capture: true, passive: true, signal });
+  page.addEventListener("click", () => requestAnimationFrame(keep), { signal });
+  const ro = new ResizeObserver(() => {
+    const t = at ? null : thread(); if (t && !followEnd(t)) back = readerPlace(t);   // the first run: a Work link has already gone to its exchange
+    view.toggleAttribute("data-short", page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX);
+    at = size(); back();
+  });
+  ro.observe(page, { box: "border-box" }); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
 }
 /** What it knows (web/places/agents/knows.mjs). */
 export const knowsTab = (/** @type {HTMLElement} */ el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal) => knowsView(el, a, ctx, signal);
@@ -475,6 +603,20 @@ export const _forgetConversations = () => conversations.clear();
 // once as their own dimmed bubble, 'Sending…' then 'Sent', until a read of the record has them; past ECHO_LATE_MS it adds a line. Client
 // side only: no extra daemon reads.
 export const ECHO_LATE_MS = 60_000;
+/** Where a search's lowercased needle falls in the original text, as [start, end) offsets into it: lowercasing can change a string's length
+ *  ("İ" lowercases to two code units), so the match is found in a folded copy and mapped back, never applied to the original as is.
+ *  @param {string} t @param {string} needle @returns {[number, number][]} */
+export function foldedHits(t, needle) {
+  if (!needle) return [];
+  let folded = ""; const at = /** @type {number[]} */ ([]);   // for each folded code unit, where its character starts in t
+  for (let i = 0; i < t.length;) { const ch = String.fromCodePoint(/** @type {number} */ (t.codePointAt(i))), lo = ch.toLowerCase(); for (let j = 0; j < lo.length; j++) at.push(i); folded += lo; i += ch.length; }
+  const out = /** @type {[number, number][]} */ ([]);
+  for (let k = folded.indexOf(needle); k >= 0; k = folded.indexOf(needle, k + needle.length)) {
+    const last = at[k + needle.length - 1] ?? t.length, end = last + String.fromCodePoint(/** @type {number} */ (t.codePointAt(last) ?? 0)).length;
+    out.push([at[k] ?? t.length, Math.min(end, t.length)]);
+  }
+  return out;
+}
 /** At most this many unconfirmed messages are kept per conversation (the newest). */
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
@@ -488,7 +630,7 @@ export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "N
   lateTwice: "Not in the conversation yet. It may still arrive, so sending it again could send it twice.", againAnyway: "Send again anyway",
   // A send the agent refused stays in the thread with Retry, and while
   // the agent answers, the thread says so.
-  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…` };
+  failed: "Not sent.", retry: "Retry", asRequest: "Send as a request", backToBox: "Put it back in the box", working: (/** @type {string} */ name) => `${name} is working…` };
 /** The working sign shows this long after the person's newest message even when Studio hasn't heard the agent is working (its activity is
  *  read every 15 s; a reply usually starts within it). */
 export const WORKING_SIGN_MS = 3 * 60_000;
@@ -552,8 +694,12 @@ export function threadFlow(entries, asks = [], now = new Date()) {
   const atOf = (/** @type {any} */ e) => e.m?.at ?? e.started?.at(-1)?.at ?? e.run?.at(-1)?.at ?? e.stuck?.at(-1)?.at ?? e.replies?.at(-1)?.at ?? e.guidance?.at(-1)?.at ?? null;
   const pending = asks.map((x) => ({ x, t: ms(x.at) })).sort((p, q) => (p.t ?? Infinity) - (q.t ?? Infinity));
   /** @type {any[]} */ const out = []; const used = new Set(); let day = "";
+  // One day's words are worked out once per day seen (dayWords formats a date; a long thread has thousands of entries and few days).
+  const days = new Map();
+  const dayOf = (/** @type {any} */ iso) => { const t = new Date(iso ?? ""); if (Number.isNaN(t.getTime())) return "";
+    const k = t.toDateString(); let d = days.get(k); if (d === undefined) { d = dayWords(iso, now); days.set(k, d); } return d; };
   const put = (/** @type {any} */ e, /** @type {any} */ iso) => {
-    const d = dayWords(iso, now);
+    const d = dayOf(iso);
     if (d && d !== day) { day = d; let k = `day:${d}`; while (used.has(k)) k += "+"; used.add(k); out.push({ key: k, day: d }); }
     out.push(e);
   };
@@ -571,6 +717,17 @@ export function threadFlow(entries, asks = [], now = new Date()) {
 export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read keeps the old 2 s clock: the same cost as before the full read
 /** A conversation read that hasn't answered in this long is said as not read just now; the next poll reads again. */
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
+/** A first read cut by a slow link to the agent's machine (box-chat's conversation_too_slow): the link, the machine, and that it's trying
+ *  again; after CONV_LINK_SLOW_LONG_MS of it, that it can take a while. */
+export const CONV_LINK_SLOW = (/** @type {string} */ machine) => `The link to ${machine} is too slow to read this conversation just now. Trying again…`,
+  CONV_LINK_SLOW_MORE = "This can take a while over a slow link. Studio keeps trying.", CONV_LINK_SLOW_LONG_MS = 60_000;
+/** The line for a conversation read that failed: a slow link's own words (naming the machine), else "couldn't be read" with the reason.
+ *  @param {any} r @param {string | undefined} machine @param {number | null} since when the slow answers began @param {number} now */
+export function readFailWords(r, machine, since, now) {
+  if (r?.error !== "conversation_too_slow") return `The conversation couldn't be read: ${r?.why ?? ""}`;
+  const first = CONV_LINK_SLOW(machine || "that machine");
+  return since !== null && now - since >= CONV_LINK_SLOW_LONG_MS ? `${first} ${CONV_LINK_SLOW_MORE}` : first;
+}
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
   const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a);
@@ -578,8 +735,37 @@ export function convWhyTpl(a, ctx) {
     a.capabilities?.terminal ? html`<p><a class="or-link" href=${ctx.href({ agent: a.id, tab: "term" })}>Open its terminal →</a></p>` : nothing}</div>`;
 }
 /** Where Core reports this agent started a new session (conversation continuity). */
-/** Core's earlier-session refusals that a retry can't change (its routes/sessions.ts). record_unreadable isn't one. */
-export const EARLIER_FOR_GOOD = new Set(["session_not_for_node", "record_identity_mismatch", "record_truncated", "unsupported_runtime", "invalid_session_ref", "invalid_since_bytes"]);
+/** Core's earlier-session refusals that a retry can't change (its routes/sessions.ts). record_unreadable isn't one. Two are the conversation
+ *  provider's own, for a page back: record_changed (the record was replaced since the first page) and invalid_before (a place in it that can't be read). */
+export const EARLIER_FOR_GOOD = new Set(["session_not_for_node", "record_identity_mismatch", "record_truncated", "unsupported_runtime", "invalid_session_ref", "invalid_since_bytes",
+  "record_changed", "invalid_before"]);
+/** Search in one conversation: its words. */
+export const SEARCH_WORDS = Object.freeze({
+  open: "Search", label: "Search this conversation", go: "Search", searching: "Searching…", close: "Close search",
+  tools: "Include tool output", none: "No matches.", noneSoFar: "No matches so far.",
+  count: (/** @type {number} */ n, /** @type {boolean} */ done) => `${n} ${n === 1 ? "match" : "matches"}${done ? "" : " so far"}`,
+  more: "More results, keep going?", moreBusy: "Searching further back…",
+  cant: "Couldn't search this conversation just now.", openCant: "Couldn't open that place in the conversation just now.",
+  tooLong: "A message too long to show here matches.", tool: "Tool output",
+  back: "Back to where you were",
+  // While nothing has matched yet, the search goes on by itself (up to SEARCH_ON_MS): how far back it has looked, and Stop.
+  further: (/** @type {string} */ day, /** @type {string} */ done, /** @type {string} */ of) => `Searching further back${day ? ` to ${day}` : ""}${done ? ` · ${done}${of ? ` of ${of}` : ""}` : ""}…`,
+  stop: "Stop",
+  // After a hit opens, the search folds to one line so the thread has the room; this opens the list again.
+  show: "Show results",
+  // A hit clicked before the thread's first read has come back: it opens as soon as it does.
+  waiting: "Opening it once the conversation has loaded…",
+  // The agent started a new conversation: hits found in the old one no longer lead anywhere.
+  ended: "This conversation started again since that search. Search again to look through it.",
+  // A hit in tool output, which the thread doesn't show: the message nearest before it is outlined instead.
+  toolNear: "Tool output isn't shown in the thread; this is the message just before it.",
+  toolAfter: "Tool output isn't shown in the thread; this is the message just after it.",
+  toolOnly: "Tool output isn't shown in the thread.",
+});
+/** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
+export const SEARCH_ON_MS = 30_000;
+/** A size as a person reads it: 1.2 GB, 340 MB. @param {number} n */
+export const sizeWords = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 export const SESSION_WORDS = Object.freeze({
   boundary: (/** @type {string} */ n, /** @type {string} */ t) => `${n} started a new session at ${t}.`,
   noMemory: "It doesn't remember anything above this line.",
@@ -591,13 +777,92 @@ export const SESSION_WORDS = Object.freeze({
   gone: (/** @type {string} */ n) => `${n}'s earlier session is no longer available.`,
   // Core said no for good (not this agent's, a different record, cut short, a kind it can't read): no Try again.
   cantOpen: (/** @type {string} */ n) => `${n}'s earlier session can't be opened here.`,
+  // Core kept no native record of that session (unsupported_runtime: no runtime or native id was recorded for it).
+  noRecord: (/** @type {string} */ n) => `${n}'s earlier session can't be opened here: no record of it was kept.`,
   // "until" only from Core's own end time; one Core derived (a file's last write, an adoption) can be long after the last turn, so that
   // reads "Earlier session" alone ("until 12:12 PM" today over a session whose newest turn was 13 Nov).
   earlier: (/** @type {string} */ t) => (t ? `Earlier session · until ${t}` : "Earlier session"), show: "Show", hide: "Hide",
   // The toggle's own name says what it shows (its visible word alone, "Show", named nothing).
   showEarlier: "Show the earlier session", hideEarlier: "Hide the earlier session",
   cant: (/** @type {string} */ n) => `Couldn't read ${n}'s earlier session just now.`, again: "Try again",
+  // Paging back through a long record (an earlier session, or another machine's agent's conversation): a window at a time, above.
+  older: "Show earlier messages", olderReading: "Reading earlier messages…",
+  olderCant: "Couldn't read the earlier messages just now.",
+  olderTooSlow: "Couldn't read further back on this machine: its OpenRig sends up to 8 MB a read, more than this link carries in time. Updating OpenRig on that machine lets it page back.",
+  olderSlowLink: "Couldn't read further back on this machine: the link was too slow for that read.", olderCantOpen: "These earlier messages can't be opened here.",
+  // Below pages read back, when the ones between them and the newest messages were let go to keep the page light: read again on request.
+  later: "Show later messages", laterReading: "Reading later messages…", laterCant: "Couldn't read the later messages just now.",
+  // A page this machine's conversation reader sent without saying where it belongs (an older reader): shown, never counted as read.
+  unsure: "These messages may be out of order, and some earlier ones may be missing: this computer couldn't tell where they belong.",
+  unsureGap: "Some messages may be missing here: this computer couldn't tell where its newest messages begin.",
 });
+/** Only name a terminal the person can actually open from this agent's page. */
+export const skippedMessageWords = (terminal) => "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : "");
+/** An earlier session that didn't open, as the person reads it: [words, whether Try again can help]. Core's code decides.
+ *  @param {{ error?: string, gone?: boolean, supported?: boolean } | null} r @param {string} n @returns {[string, boolean]} */
+export function earlierSaid(r, n) {
+  // Core kept no record of that session at all: said as that, for good.
+  if (r?.error === "unsupported_runtime") return [SESSION_WORDS.noRecord(n), false];
+  // "just now" with no way to read again stranded the person when the record came back (a file moved aside and
+  // put back: Core said gone/unreadable, then readable again). the line always has [Try again]; a read that fails again says so.
+  // A refusal a retry can't change (not this agent's session, a different record, ...) has no Try again.
+  // Gone, record_unreadable, a relay that didn't answer, or no code keep it (a record moved aside and put back reads again).
+  if (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)) return [SESSION_WORDS.cantOpen(n), false];
+  // Gone (Core's record_gone, or gone on an older relay): its own words, never "just now"; Try again stays for a record put back.
+  if (r?.gone === true || r?.error === "record_gone") return [SESSION_WORDS.gone(n), true];
+  return [SESSION_WORDS.cant(n), r?.supported !== false];
+}
+/** A page back's failure, as the person reads it: [words, whether Try again can help].
+ *  @param {{ error?: string, gone?: boolean } | null} r @returns {[string, boolean]} */
+// Gone (record_gone, or gone on an older relay) keeps Try again, as earlierSaid does: Core's generation is the file's device, inode and birth
+// time, so a record moved aside and put back reads again under the same generation. A copy is a new record: record_changed.
+export const olderWords = (r) => (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)
+  ? [SESSION_WORDS.olderCantOpen, false] : [r?.error === "older_core_too_slow" ? SESSION_WORDS.olderTooSlow : r?.error === "read_too_slow" ? SESSION_WORDS.olderSlowLink : SESSION_WORDS.olderCant, true]);
+/** Windows a press of Show earlier messages reads past ones with no messages in them (one long tool output), before it stops. */
+export const OLDER_READS = 8;
+/** One page back: the window ending at page.before (and any empty ones before it, up to OLDER_READS). read(page) answers as the earlier
+ *  routes do. -> { ok: true, messages, olderFrom? } or { ok: false, error?, gone? }. @param {(page: any) => Promise<any>} read @param {any} page
+ *  @returns {Promise<{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }>} */
+export async function olderPage(read, page) {   // -> also unconfirmed: true (see below)
+  let got = /** @type {any[]} */ ([]), r = null, before = page.before;
+  for (let n = 0; n < OLDER_READS; n++) {
+    r = await Promise.resolve(read({ ...page, before })).catch(() => null);
+    if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // Not said where it belongs (an older reader): shown as it came, with no place further back, so the stretch asked for stays unread.
+    if (r.unconfirmed === true) return { ok: true, unconfirmed: true, messages: r.messages };
+    got = [...r.messages, ...got];
+    if (got.length || !Number.isSafeInteger(r.olderFrom)) break;
+    before = r.olderFrom;
+  }
+  return { ok: true, messages: got, ...(Number.isSafeInteger(r?.olderFrom) ? { olderFrom: r.olderFrom } : {}) };
+}
+
+/** At most this many pages fill one gap under the newest window; a longer gap starts the paging again instead. */
+export const GAP_PAGES = 64;
+/** Read the whole gap between before and after (a line the caller already has), page by page: { ok, messages, pages }. ok only when
+ *  the pages reached after. A failed read, a page that doesn't move toward after, or a gap longer than GAP_PAGES is not ok, and its
+ *  partial messages are never used: a hole is never shown as if nothing were missing. pages: each read's window, oldest first, so it can
+ *  be read again exactly: from is its olderFrom (after, or 0, for the last one read), to the before it was read with. A failed read's
+ *  code (error, gone) comes back with it.
+ *  @param {(page: any) => Promise<any>} read @param {{ before: number, after?: number, generation?: string }} page
+ *  @returns {Promise<{ ok: boolean, messages: any[], pages?: { from: number, to: number, messages: any[] }[], error?: string, gone?: boolean, unconfirmed?: boolean, shown?: any[] }>} */
+export async function gapPages(read, page) {
+  let got = /** @type {any[]} */ ([]), before = page.before;
+  const pages = /** @type {{ from: number, to: number, messages: any[] }[]} */ ([]);
+  for (let n = 0; n < GAP_PAGES; n++) {
+    const r = await Promise.resolve(read({ ...page, before })).catch(() => null);
+    if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, messages: [], ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // A page not said where it belongs (an older reader): the gap isn't read (never filled), and what came back is offered to be shown.
+    if (r.unconfirmed === true) return { ok: false, messages: [], unconfirmed: true, shown: r.messages };
+    got = [...r.messages, ...got];
+    if (!Number.isSafeInteger(r.olderFrom)) { pages.unshift({ from: page.after ?? 0, to: before, messages: r.messages }); return { ok: true, messages: got, pages }; }
+    if (r.olderFrom >= before || (page.after !== undefined && r.olderFrom <= page.after)) return { ok: false, messages: [] };
+    pages.unshift({ from: r.olderFrom, to: before, messages: r.messages });
+    before = r.olderFrom;
+  }
+  return { ok: false, messages: [] };
+}
+
 /** The boundary line, saying only what Core reports: none when it resumed; the summary line only when Core saw the summary consumed (an
  *  accepted or unconfirmed send never reads as "it has a summary"); seen in the new session's own record says it was added at its
  *  start, never that it was read; "doesn't remember" only on a fresh start with no recap;
@@ -626,12 +891,16 @@ export function netReadOf(r) {
  *  good requests read is drawn as it is (and kept); when the requests can't be read, the messages read is still drawn, beside the last
  *  requests that could be (none yet: none), so a good messages read is never hidden and a later one replaces the old. null: nothing new.
  *  @param {any} r @param {any} kept @returns {{ r: any, kept: any }} */
+/** A network agent's Conversation is the viewer's own exchanges with it. When its host says other people have exchanges with it too
+ *  (othersInWork), the foot of the tab says where they are: Work, filtered to that agent. Null otherwise.
+ *  @param {any} r the requests read @param {string} name the agent's shown name */
+export const othersInWork = (r, name) => (r?.othersInWork === true && typeof name === "string" && name ? { before: `${name}'s requests with other people are in `, link: "Work" } : null);
 export function threadRead(r, kept) {
   if (netReadOf(r).rows) return { r, kept: r };
-  if (!r?.dms) return { r: null, kept };
+  if (!r?.dms && !r?.work) return { r: null, kept };
   // requestsUnread: these requests are the last that could be read (or none yet), shown, never read now. Nothing settles a send from
-  // them, and an empty list here is unknown, never "no messages".
-  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, requestsUnread: true }, kept };
+  // them, and an empty list here is unknown, never "no messages". The agent's requests with others (work) are drawn the same way.
+  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, ...(r.work ? { work: r.work } : {}), requestsUnread: true }, kept };
 }
 /** How often an open network agent's Conversation reads its messages with other agents while it polls. Each read can wait on the account
  *  (Core gives it up to 8 s), so it is off the requests' 2 s poll: read when the page opens, on Check again, and then at most this often. */
@@ -774,16 +1043,32 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // means no cheap change check there, so the page re-reads on its plain clock.
   const encA = encodeURIComponent, base = `/api/studio/agents/${encA(a.id)}`;
   const api = { read: (/** @type {any} */ o) => ctx.api(`${base}/conversation`, o), send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body }),
-    sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o), earlier: (/** @type {string} */ id, /** @type {any} */ o) => ctx.api(`${base}/earlier?session=${encA(id)}`, o),
+    sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
+    earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${encA(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
+    // A page back through the current conversation: its read is the newest window of the agent's native record, and olderFrom says where
+    // it goes further back (another machine's agent's comes from machine-seat.mjs). With a provider that sends no olderFrom, nothing pages.
+    older: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${pageQuery(page)}`, o)),
+    // Search in the current conversation, and a page forward from a place (a hit opened in place, then Show later messages below it).
+    search: /** @type {null | ((ask: any, o: any) => Promise<any>)} */ ((ask, o) => ctx.api(`${base}/conversation?${searchQuery(ask)}`, o)),
+    later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
+    machineName: /** @type {string | undefined} */ (undefined),   // the agent's machine, for a slow link's words (another machine's agent)
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
-  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
+  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
     v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}<span class="v2a-asreq-tip" role="tooltip" id=${`v2a-asreq-tip-${++tipSeq}`}></span></label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
   if (v2 && globalThis.document) { const off = installCopy(root); signal.addEventListener("abort", off, { once: true }); }   // the ask cards' ref chips
   const cv = root.querySelector("#cv"), cmp = root.querySelector("#cmp");
+  // A full agent page scrolls in the shell's viewport; a wall tile scrolls in its thread. Find the actual scrolling box after layout,
+  // rather than treating a thread that grows with its messages as permanently at the end.
+  const scrollViewport = () => {
+    for (let box = cv; box; box = box.parentElement) {
+      if (box.scrollHeight > box.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) return box;
+    }
+    return cv;
+  };
   const form = cmp.querySelector("#send"), out = cmp.querySelector("#sent"), readStatus = cmp.querySelector("#read-status");
   const drafts = kept(ctx);
   form.text.value = drafts.get(draftKey, "");
@@ -809,9 +1094,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
     const h = drafts.get(requestKey, "");
     if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
-  // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
-  let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
-  let typing = /** @type {string | null} */ (null), typingMachine = "";   // why it can't be typed into, when its read says (a paired agent: "off" or "unknown"), and its machine
+  // Send fails open: it starts on, and only an answer that says this Studio can't send to the agent turns it off (the roster's canSend: false,
+  // or a successful conversation read saying so); a caller that doesn't know yet passes none. A read that's slow, fails or never answers
+  // never takes it away. So the box is never request-only before that answer: a quick typer's words went as a queue request while the
+  // page read, ticked, then unticked.
+  let canSend = opts.canSend !== false, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  let typing = /** @type {string | null} */ (null), typingMachine = "";   // why it can't be typed into, when its read says (a paired agent: "off"), and its machine
   // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
   // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
   let readSettled = false;
@@ -878,7 +1166,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const signinHint = (m) => !claudeNow && m === lastBanner && a.app === "claude-code" && m.from === "agent" && isNotSignedInBanner(m.text)
     ? html`<p class="sub" data-signin-hint style="margin:4px 0 0"><a class="lnk" href="/accounts">${SIGNIN_HINT.link}</a></p>` : nothing;
   // Each message's Markdown is rendered once per conversation view and kept, so a 2-second read that adds one row renders one.
-  const md = new Map(), links = new Map();
+  const md = new Map(), links = new Map(), mdKeep = new Set();
   const aboutLink = (m) => m.about?.kind === "slice" || m.about?.kind === "release"
     ? (m.about.file ? html`<a class="about" href=${ctx.href({ file: m.about.file })}>About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</a>` : html`<span class="about">About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</span>`)
     : m.about ? html`<a class="about" href=${ctx.href({ item: m.about.item })}>About ${m.about.ref ? m.about.ref : html`<span class="gi" aria-hidden="true">▭</span> ${oneLine(m.about.title) || "an item"}`}</a>` : nothing;
@@ -916,23 +1204,28 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // attribute, so a redraw of the kept row never collapses what the person opened.
   const lines = (m) => (m.from === "agent" && typeof m.text === "string" ? m.text.split("\n").length : 0);
   const showAll = (e) => { const b = /** @type {HTMLElement} */ (e.currentTarget), bub = b.previousElementSibling; if (bub instanceof HTMLElement) { bub.style.maxHeight = "none"; bub.style.overflow = "visible"; } b.remove(); };
-  // Your own messages are right bubbles with no label (another person's carry their name); the agent's read "<name> · <time>", then
+  // Your own messages are right bubbles with no visible label (another person's carry their name); the agent's read "<name> · <time>", then
   // plain text; a delivery from someone else keeps "From <sender>". The time is on every message (your own: on hover).
   const time = (m) => (m.at ? (opts.relTimes ? ago2(m.at) : when(m.at)) : "");
-  const label = (m) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + time(m) : ""}</span>`
-    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${time(m)}` : ""}</span>` : nothing)
+  // Where the look has no name, a screen reader still gets one, by the wall's rule: "You" only for a marked own send.
+  const unseenLabel = (m, t) => html`<span class="vh">${chatLabel(m, a.name, `To ${a.name}`) + (m.at ? `, ${t}` : "")}</span>`;
+  const label = (m, t) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + t : ""}</span>`
+    : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${t}` : ""}</span>` : unseenLabel(m, t))
     // The agent's own messages carry its mark beside its name (they had no face); a run of them within ten minutes
     // reads under one name (cont), each still with its time on hover.
-    : cont.has(m) ? nothing
-    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${time(m)}` : ""}</span>`;
+    : cont.has(m) ? unseenLabel(m, t)
+    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${t}` : ""}</span>`;
   /** Messages that continue the one before: the same agent, within ten minutes, no day line or card between. */
   let cont = new WeakSet();
+  // t: its time, formatted once here (slow) for both its name and its hover.
+  const said = (m, t) => html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" data-mid=${typeof m.id === "string" ? m.id : nothing} title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? t : nothing}>${label(m, t)}${aboutLink(m)}${
+    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // An OpenRig event (a Core nudge about the agent's own work): one muted line that names OpenRig itself, no sender label. What Core
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
-  const row = (m) => m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
-    : html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? time(m) : nothing}>${label(m)}${aboutLink(m)}${
-    lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
+  const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message data-mid=${typeof m.id === "string" ? m.id : nothing}>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
+    : m.event ? html`<div class="msg other event" data-event data-mid=${typeof m.id === "string" ? m.id : nothing}>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
+    : said(m, time(m));
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
   // "Yesterday", "3 Dec") starts each day.
   const asks = opts.asks ?? null;
@@ -941,12 +1234,371 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // record's copy arrives), last in the thread.
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
-    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${ECHO_WORDS.retry}</button></span></div>`
+    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
+  // Paging back through the current conversation (api.older; its read is the newest window of the native record), in pages
+  // (history-pages.mjs). pages: the loaded run above the newest window, oldest first, each an exact window of the record with its
+  // messages; above / below: the windows of pages let go above and below the loaded run (windows only: each is read again exactly on
+  // request); from: where a new page back ends (undefined at the record's start); frontier: the line where the newest window starts; gen:
+  // the record's generation. Loaded history stays near HISTORY_CAP messages: past it, the pages farthest from the reader are let go. The
+  // newest window moves forward as the conversation grows: what it leaves behind (frontier up to its new start) is read again, stopped at
+  // frontier, and joins the end of the loaded run (or, with windows let go below it, becomes more of them), so nothing goes missing between
+  // them. A widening window removes only its overlap; a new record starts the paging again. epoch changes whenever a press in flight no
+  // longer fits. Only the full Conversation pages back; a wall's tile keeps to the newest window.
+  const paging = v2 && typeof api.older === "function";
+  let pageIds = 0;
+  const mint = (/** @type {number} */ from, /** @type {number} */ to, /** @type {any[]} */ messages) => ({ id: ++pageIds, from, to, messages, v: 0 });
+  // A page an older reader sent without saying where it belongs: shown at an edge of the loaded run (one at each at most), as wide as
+  // nothing (from = to = the place asked), so the stretch it was asked for stays to be read; replaced by the next page read at that edge.
+  const mintUnsure = (/** @type {number} */ at, /** @type {any[]} */ messages) => ({ ...mint(at, at, messages), unconfirmed: true });
+  /** The loaded run without its unconfirmed page at that edge (forgotten), before a page joins there. @param {"top" | "bottom"} edge */
+  const dropUnsure = (edge) => {
+    const p = edge === "top" ? older.pages[0] : older.pages.at(-1);
+    if (!p?.unconfirmed) return older.pages;
+    const rest = edge === "top" ? older.pages.slice(1) : older.pages.slice(0, -1); older.pages = rest; forget([p]); return rest;
+  };
+  const older = { pages: /** @type {HistoryPage[]} */ ([]), above: /** @type {HistoryWindow[]} */ ([]), below: /** @type {HistoryWindow[]} */ ([]),
+    from: /** @type {number | undefined} */ (undefined), frontier: /** @type {number | undefined} */ (undefined), gen: "",
+    busy: /** @type {"" | "earlier" | "later"} */ (""), reading: /** @type {HistoryWindow | null} */ (null),
+    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0, loaded: false,
+    // unsure: the reader couldn't say where its newest window begins (no token), so what lies between the loaded run and it may be missing.
+    unsure: false };
+  // Markdown kept for messages no longer loaded goes with them (an earlier session's own, mdKeep, stays).
+  const forget = (/** @type {HistoryPage[]} */ gone, /** @type {any[]} */ newest = shown) => {
+    if (!gone.length) return;
+    const keep = new Set(mdKeep);
+    for (const m of newest) keep.add(`${m.from}|${m.text}`);
+    for (const p of older.pages) for (const m of p.messages) keep.add(`${m.from}|${m.text}`);
+    for (const p of gone) for (const m of p.messages) { const k = `${m.from}|${m.text}`; if (!keep.has(k)) md.delete(k); }
+  };
+  const olderReset = (/** @type {number | undefined} */ from, /** @type {string} */ gen, /** @type {any[]} */ newest = shown) => {
+    const gone = older.pages;
+    // A new record (the agent started a new conversation): a search made in the old one, its hits and the place Back returns to, end here.
+    if (gen !== older.gen && older.gen) searchEnded();
+    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1, unsure: false });
+    forget(gone, newest);
+  };
+  /** Pages past the cap, let go: only their windows stay, above or below the loaded run. @param {ReturnType<typeof capPages>} c */
+  const keepCapped = (c) => {
+    // An unconfirmed page let go is only dropped: it was never a window of the record, and the place it was asked for is still to read.
+    const real = (/** @type {any} */ p) => !p.unconfirmed;
+    older.pages = c.pages; older.above = [...older.above, ...c.top.filter(real).map(windowOf)]; older.below = [...c.bottom.filter(real).map(windowOf), ...older.below];
+    forget([...c.top, ...c.bottom]);
+  };
+  /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
+  // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
+  let waitingHit = /** @type {any} */ (null);
+
+  // After each read: where the history stands (olderSyncStep), then the conversation counts as loaded, and a hit that waited for it opens,
+  // whether or not this read said where it goes further back (a short conversation's newest window is all of it: no olderFrom).
+  const olderSync = (/** @type {any} */ r) => {
+    olderSyncStep(r);
+    older.loaded = true;
+    if (waitingHit && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+  };
+  const olderSyncStep = (/** @type {any} */ r) => {
+    const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
+    // A read with no token while pages are held (an older reader now answers): it can't say whether this is the same record or where its
+    // window begins, so nothing is dropped and nothing counts as read; the page says the history there may be incomplete. A read with a
+    // token again picks up from where the paging stood (a different token is a new record: reset below).
+    if (!gen && older.gen && (older.pages.length || older.above.length || older.below.length)) { if (!older.unsure) { older.unsure = true; older.v++; } return; }
+    const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
+    if (step.kind === "none" && older.unsure) { older.unsure = false; older.v++; }
+    if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
+    if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
+    if (step.kind === "none") return;
+    // A newest window that moves on again while a gap is being read is kept, and synced once that gap lands, so the stretch between them
+    // is read too and never shown as a silent hole.
+    if (older.filling) { older.next = r; return; }
+    // The newest window moved on: read what it left behind, from its new start back to frontier, and put it under the loaded run.
+    older.filling = true;
+    const target = step.before, stop = step.after, epoch = older.epoch;
+    (async () => {
+      const gap = await gapPages((page) => api.older?.(page, { signal }), { before: target, after: stop, ...(gen ? { generation: gen } : {}) });
+      if (signal.aborted) return;
+      older.filling = false;
+      // Its result is thrown away (the epoch moved), but the page still redraws: a Back drawn disabled while it read comes back, and a hit
+      // that waited for it opens (review on #5312's fold 7).
+      if (epoch !== older.epoch) { older.next = null; if (!signal.aborted) void draw({ local: true }); return; }
+      // A newest window that moved on again while this gap was read (queued in older.next): taken now, before a reset below could clear it,
+      // and synced after, so the stretch between the two windows is read too, whether this gap was read or not.
+      const again = older.next; older.next = null;
+      // A gap an older reader answered without saying where (unconfirmed): kept unread, and said as possibly incomplete; the pages stay.
+      if (gap.unconfirmed && older.frontier === stop) { older.unsure = true; older.v++; }
+      // A gap that can't be read is never left as a silent hole: the paging starts again from the newest window.
+      else if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
+      else {
+        Object.assign(older, addGap(older, gap.pages ?? [], mint, older.reading)); older.frontier = target; older.unsure = false; older.v++;
+        // Past the cap, the pages farthest from the reader go; a press in flight does that itself when it lands.
+        if (!older.busy) keepCapped(capPages(older.pages, { reader: readerAt() }));
+      }
+      if (again) olderSync(again);
+      // While the queued window's own gap is being read, the history isn't drawn against it (it would sit beside the newer window across
+      // messages not read yet); that fill draws when it lands.
+      if (!signal.aborted && !older.filling) draw({ local: true });
+    })();
+  };
+  const readOlder = (/** @type {any} */ page) => api.older?.(page, { signal });
+  // Show earlier messages above the thread: the last page let go above the loaded run, read again exactly, or else the page ending where
+  // the earliest one began. Past the cap, pages at the bottom of the loaded run go. The reader stays where they were (draw's anchor).
+  const olderMore = async () => {
+    const next = paging && !older.busy ? earlierRead(older) : null; if (!next) return;
+    const epoch = older.epoch, w = next.window, before = older.from;
+    older.busy = "earlier"; older.reading = w; older.err = ""; older.v++; draw({ local: true });
+    const p = /** @type {{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }} */ (w ? await gapPages(readOlder, next.page) : await olderPage(readOlder, next.page));
+    if (signal.aborted) return;
+    older.busy = ""; older.reading = null; older.v++;
+    if (epoch !== older.epoch || (w ? older.above.at(-1) !== w : older.from !== before)) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the top, from and the windows above unchanged (the next press asks the same place again).
+    if (p.unconfirmed) { const rest = dropUnsure("top"); older.pages = [mintUnsure(w ? w.to : /** @type {number} */ (before), (/** @type {any} */ (p).shown ?? p.messages) ?? []), ...rest]; older.v++; await draw({ local: true }); return; }
+    if (!p.ok) { [older.err, older.retry] = olderWords(p); draw({ local: true }); return; }
+    const page = w ? mint(w.from, w.to, p.messages ?? []) : mint(p.olderFrom ?? 0, /** @type {number} */ (before), p.messages ?? []);
+    if (w) older.above = older.above.slice(0, -1); else older.from = p.olderFrom;
+    keepCapped(capPages([page, ...dropUnsure("top")], { end: "bottom", reader: 0 }));
+    await draw({ local: true });
+  };
+  // Show later messages: the page let go nearest below the loaded run, read again exactly (its own window), joins its end. Past the cap,
+  // pages at the top go, and Show earlier messages reads those again before reading further back.
+  const laterMore = async () => {
+    const next = paging && !older.busy ? laterRead(older) : null; if (!next) return;
+    const epoch = older.epoch, w = next.window;
+    older.busy = "later"; older.reading = w; older.laterErr = ""; older.v++; draw({ local: true });
+    // An open window (never read: below a search hit opened in place) is read forward, a page at a time; the rest of it stays open.
+    const p = next.forward ? await Promise.resolve(api.later?.(next.page, { signal })).catch(() => ({ ok: false })) ?? { ok: false }
+      : await gapPages(readOlder, /** @type {{ before: number, after?: number, generation?: string }} */ (next.page));
+    if (signal.aborted) return;
+    older.busy = ""; older.reading = null; older.v++;
+    if (epoch !== older.epoch || older.below[0] !== w) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the bottom, the windows below unchanged (the next press reads the same window again).
+    if (p.unconfirmed) { const rest = dropUnsure("bottom"); older.pages = [...rest, mintUnsure(w.from, (p.shown ?? p.messages) ?? [])]; older.v++; await draw({ local: true }); return; }
+    if (!p.ok) { older.laterErr = SESSION_WORDS.laterCant; draw({ local: true }); return; }
+    const to = next.forward && Number.isSafeInteger(p.laterFrom) && p.laterFrom > w.from && p.laterFrom < w.to ? p.laterFrom : w.to;
+    older.below = to < w.to ? [{ ...w, from: to }, ...older.below.slice(1)] : older.below.slice(1);
+    const kept = dropUnsure("bottom");
+    keepCapped(capPages([...kept, mint(w.from, to, p.messages ?? [])], { end: "top", reader: kept.length }));
+    await draw({ local: true });
+  };
+  // Search in this conversation: nothing runs until the person searches. Each search is one bounded scan of the record (newest first);
+  // "keep going" scans on from where it stopped. A hit opens in place (jumpTo): the page forward from it, the newest window kept, and
+  // the stretch between them read forward on Show later messages; Show earlier messages pages back from the hit. Back returns to the
+  // loaded history and the place the person left.
+  const searching = paging && typeof api.search === "function" && typeof api.later === "function";
+  const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
+    done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
+    // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false, note: "",
+    // How many times a search has ended (its record replaced): a scan that was under way then answers about the old record, and is dropped.
+    ended: 0 };
+  const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
+  function searchEnded() {
+    if (!search.asked && !search.saved) return;
+    Object.assign(search, { hits: [], gen: "", until: undefined, done: true, on: false, saved: null, hitId: "", folded: false, err: search.asked ? SEARCH_WORDS.ended : "", ended: search.ended + 1 });
+    waitingHit = null; marked = null;
+    renderSearch();
+  }
+  const searchRun = async (/** @type {boolean} */ more, /** @type {boolean} */ itself = false) => {
+    if (!searching || search.busy) return;
+    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined, folded: false }); }
+    else if (!itself) search.on = false;   // the person's own "keep going": one scan, then it waits again
+    const asked = search.asked, ended = search.ended;
+    search.busy = true; search.err = ""; renderSearch();
+    const ask = { find: search.asked, ...(more && search.until !== undefined ? { findUntil: search.until } : {}), ...(more && search.gen ? { generation: search.gen } : {}), ...(search.tools ? { tools: true } : {}) };
+    const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    search.busy = false;
+    if (ended !== search.ended) { renderSearch(); return; }   // the record was replaced while it scanned: its answer is about the old one (the box redrawn, no longer busy)
+    if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
+    if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
+    if (asked !== search.asked) return;   // the words changed while it scanned
+    search.gen = typeof r.generation === "string" ? r.generation : "";
+    search.hits = [...search.hits, ...(Array.isArray(r.hits) ? r.hits : [])];
+    search.until = Number.isSafeInteger(r.scannedFrom) && r.scannedFrom > 0 ? r.scannedFrom : undefined;
+    search.done = r.done === true || search.until === undefined;
+    search.at = typeof r.scannedAt === "string" ? r.scannedAt : search.at;
+    search.total = Number.isSafeInteger(r.total) ? r.total : search.total;
+    // Nothing yet: go on by itself, one bounded scan at a time, until a hit, the record's start, SEARCH_ON_MS, Stop, a closed search, new
+    // words or the page left.
+    search.on = search.on && !search.hits.length && !search.done && search.open && Date.now() < search.onUntil;
+    renderSearch();
+    if (search.on) queueMicrotask(() => { if (!signal.aborted && search.on && search.asked === asked) searchRun(true, true); });
+  };
+  /** The hit's row, marked: scrolled to the middle, its matches highlighted. A hit with no row of its own (too long, tool output) shows
+   *  the top of the page that opens at it. @param {any} hit */
+  let marked = /** @type {any} */ (null);
+  const markHit = (/** @type {any} */ hit, scroll = true) => {
+    marked = hit;
+    for (const el of cv.querySelectorAll(".v2a-hit")) el.classList.remove("v2a-hit");
+    for (const el of cv.querySelectorAll("mark[data-hit]")) el.replaceWith(...el.childNodes);
+    const page = older.pages.find((p) => hit.offset >= p.from && hit.offset < p.to);
+    // A message shown in parts carries its id with a part suffix (id:0, id:1, ...): the first such row.
+    // A hit with no row of its own (tool output): a page opened at the hit starts just after it; otherwise the last shown message written at
+    // or before it, by time, within what holds it (its page, or the newest window).
+    const opened = !!page && page.from === hit.offset, newest = !page && (older.frontier === undefined || hit.offset >= older.frontier);
+    // A row that shows: a message's own row (or its first part), not one inside a closed fold.
+    const rowOf = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      return r && !r.closest("details:not([open])") ? r : null;
+    };
+    // The hit's own row, opening any closed fold around it (a message folded under OpenRig's notices is still the one found).
+    const ownRow = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      for (let d = r?.closest("details:not([open])"); d; d = d.parentElement?.closest("details:not([open])")) /** @type {HTMLDetailsElement} */ (d).open = true;
+      return r;
+    };
+    const tool = hit.from === "tool";
+    let near = /** @type {HTMLElement | null} */ (null);
+    if (tool && !hit.id && !opened && typeof hit.at === "string") {
+      // The last message written at or before the hit, within what holds it, that has a row of its own: walk back past events and folds.
+      const t = Date.parse(hit.at), list = page ? page.messages : newest ? shown : [];
+      for (const m of list.filter((x) => typeof x?.id === "string" && Date.parse(x.at ?? "") <= t).reverse()) if ((near = rowOf(m.id))) break;
+    }
+    // The first message row of what holds the hit (never a day line): only where the hit is known to sit before it.
+    const firstOf = (/** @type {HTMLElement | null | undefined} */ box) => /** @type {HTMLElement | null} */ (box?.querySelector(".msg[data-mid]") ?? null);
+    const after = tool && !hit.id && !near && (opened ? firstOf(blocks.get(page.id)?.el) : newest && typeof hit.at === "string" && shown.length && Date.parse(shown[0]?.at ?? "") > Date.parse(hit.at) ? firstOf(frame?.newest) : null);
+    // Not tool output: the hit's own row; with no id (a message too long to show), the opened page's first row, which is its notice.
+    const el = !tool ? (hit.id ? ownRow(hit.id) : null) ?? (page ? /** @type {HTMLElement | null} */ (blocks.get(page.id)?.el.querySelector(".msg") ?? null) : null) : near ?? after;
+    search.note = !tool ? "" : near ? SEARCH_WORDS.toolNear : after ? SEARCH_WORDS.toolAfter : SEARCH_WORDS.toolOnly;
+    renderSearch();
+    if (!el) return;
+    el.classList.add("v2a-hit");
+    const needle = search.asked.toLowerCase(), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (needle && n.textContent?.toLowerCase().includes(needle)) found.push(n);
+    for (const n of found) {
+      const t = n.textContent ?? "", frag = document.createDocumentFragment();
+      let at = 0;
+      for (const [k, z] of foldedHits(t, needle)) {
+        frag.append(t.slice(at, k)); const m = document.createElement("mark"); m.dataset.hit = ""; m.textContent = t.slice(k, z); frag.append(m); at = z;
+      }
+      frag.append(t.slice(at)); n.parentNode?.replaceChild(frag, n);
+    }
+    if (scroll) el.scrollIntoView({ block: "center" });
+  };
+  // A redraw (the row's Markdown arriving, a poll) replaces its text: the mark is put back, where the row still is, without moving the reader.
+  const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
+  const jumpTo = async (/** @type {any} */ hit) => {
+    if (!searching) return;
+    // Before the first read, or while one is in flight (the first page's fill, a press, a gap fill): opened once it lands. Opened mid-fill,
+    // it would move the epoch and throw the fill's stretch away (review on #5312's fold 7).
+    if (!older.loaded || older.busy || older.filling) { waitingHit = hit; search.err = ""; renderSearch(); return; }
+    if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
+    waitingHit = null;
+    // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
+    // Where the reader was, kept once per run of jumps before the hit moves them, so Back returns there (an already-loaded hit too).
+    const savePlace = () => { if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier: older.frontier, top: scrollViewport().scrollTop }; };
+    if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
+    search.err = ""; search.hitId = hit.id ?? "";
+    // Already on the page: the newest window, or a loaded page that holds it.
+    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
+    const epoch = older.epoch, frontier = older.frontier;
+    older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
+    const gen = search.gen || older.gen;   // the record the hit was found in; a replaced one is refused (record_changed)
+    const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(gen ? { generation: gen } : {}) }, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    older.busy = ""; older.v++;
+    if (epoch !== older.epoch || frontier !== older.frontier || !p?.ok) { if (!p?.ok) search.err = SEARCH_WORDS.openCant; renderSearch(); draw({ local: true }); return; }
+    // The history the person had, kept once per run of jumps, so Back returns to it.
+    if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier, top: scrollViewport().scrollTop };
+    const to = Number.isSafeInteger(p.laterFrom) && p.laterFrom > hit.offset && p.laterFrom < frontier ? p.laterFrom : frontier;
+    const gone = older.pages.filter((x) => !search.saved.pages.includes(x));
+    // Not said where it belongs (a page sent without its token): shown marked at the hit, and the whole stretch to the newest window stays
+    // to be read, as laterMore keeps it; never an ordinary page that counts it as read.
+    const page = p.unconfirmed ? mintUnsure(hit.offset, (p.shown ?? p.messages) ?? []) : mint(hit.offset, to, p.messages ?? []);
+    Object.assign(older, jumpHistory(frontier, page), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone);
+    search.folded = true;
+    renderSearch();
+    await draw({ local: true });
+    markHit(hit);
+  };
+  const backFromJump = async () => {
+    // Not while a gap fill is pending either: Back would restore the saved pages without the stretch it's reading and move the epoch, so the
+    // fill's result (and the newer window queued behind it) would be thrown away, leaving an unmarked gap (CodeRabbit on #5312). It waits.
+    const was = search.saved; if (!was || older.busy || older.filling) return;
+    search.saved = null; search.hitId = ""; marked = null; search.folded = false;
+    const gone = older.pages;
+    // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
+    let pages = was.pages, below = was.below;
+    if (older.frontier !== undefined && was.frontier < older.frontier) below = joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]);
+    else if (older.frontier !== undefined && older.frontier < was.frontier) {
+      // The newest window widened back over what the person had (a burst of new messages): trim the kept history to where it now starts,
+      // or, where that can't be placed, start again from the newest window. Never the same messages twice.
+      const t = trimToWindow({ pages: was.pages, below: was.below }, older.frontier, shown[0]?.id);
+      if (!t) { olderReset(older.frontier, older.gen); forget(gone); renderSearch(); await draw({ local: true }); return; }
+      ({ pages, below } = t);
+    }
+    Object.assign(older, { pages, above: was.above, below, from: was.from, err: "", laterErr: "", epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone.filter((x) => !pages.includes(x)));
+    renderSearch();
+    await draw({ local: true });
+    scrollViewport().scrollTop = was.top;
+  };
+  const who = (/** @type {any} */ h) => (h.from === "user" ? "You" : h.from === "tool" ? SEARCH_WORDS.tool : a.name);
+  let searchBusy = false;
+  function renderSearch() {
+    searchBusy = !!older.busy || !!older.filling;   // what its Back shows (disabled while a read is in flight); draw redraws it once that's stale
+    if (!searchEl || !searching) return;
+    if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
+    if (search.folded) {
+      // Folded after a hit opened: one line, so the thread around the hit has the room.
+      render(html`${search.note ? html`<p class="sub" role="status" data-search-note>${search.note}</p>` : nothing}<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
+      return;
+    }
+    const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
+    render(html`<form class="v2a-search-form" role="search" @submit=${(/** @type {Event} */ e) => { e.preventDefault(); searchRun(false); }}>
+      <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; if (search.q.trim() !== search.asked) search.on = false; }}>
+      <button class="or-btn small" type="submit" ?disabled=${search.busy}>${search.busy && !search.hits.length ? SEARCH_WORDS.searching : SEARCH_WORDS.go}</button>
+      <label class="sub"><input type="checkbox" data-search-tools .checked=${search.tools} @change=${(/** @type {any} */ e) => { search.tools = e.target.checked; }}> ${SEARCH_WORDS.tools}</label>
+      <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
+      ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
+      ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
+      ${waitingHit ? html`<p class="sub" role="status" data-search-waiting>${SEARCH_WORDS.waiting}</p>` : nothing}
+      ${search.asked && !search.err && !search.on && !(search.busy && !search.hits.length) ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
+      ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
+      ${search.on && !search.err ? html`<p class="sub" role="status" data-search-further>${SEARCH_WORDS.further(search.at ? when(search.at) : "", search.total !== undefined && search.until !== undefined ? sizeWords(search.total - search.until) : "", search.total !== undefined ? sizeWords(search.total) : "")} <button class="or-link" type="button" data-search-stop @click=${() => { search.on = false; renderSearch(); }}>${SEARCH_WORDS.stop}</button></p>`
+        : search.asked && !search.done && search.gen ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
+  }
+  renderSearch();
+  const olderBar = () => (!paging ? nothing : older.err
+    ? html`<p class="sub" role="status" data-older-cant>${older.err}${older.retry ? html` <button class="or-link" type="button" @click=${olderMore}>${SESSION_WORDS.again}</button>` : nothing}</p>`
+    : older.from !== undefined || older.above.length ? html`<p class="sub" data-older><button class="or-link" type="button" data-older-show ?disabled=${!!older.busy} @click=${olderMore}>${older.busy === "earlier" ? SESSION_WORDS.olderReading : SESSION_WORDS.older}</button></p>` : nothing);
+  // Between the loaded pages and the newest window, while pages below the loaded run were let go.
+  const laterBar = () => (!paging || !older.below.length ? nothing : older.laterErr
+    ? html`<p class="sub" role="status" data-later-cant>${older.laterErr} <button class="or-link" type="button" @click=${laterMore}>${SESSION_WORDS.again}</button></p>`
+    : html`<p class="sub" data-later><button class="or-link" type="button" data-later-show ?disabled=${!!older.busy} @click=${laterMore}>${older.busy === "later" ? SESSION_WORDS.laterReading : SESSION_WORDS.later}</button></p>`);
+  // The thread draws in blocks, each its own element (display: contents, so the thread's layout is the same): the bars, one block per
+  // loaded page, the newest window's block, then the bubbles still on their way. A draw renders only the blocks whose entries changed.
+  /** @type {null | { earlier: HTMLElement, hello: HTMLElement, pages: HTMLElement, later: HTMLElement, newest: HTMLElement, tail: HTMLElement }} */
+  let frame = null;
+  const blocks = /** @type {Map<number, { el: HTMLElement, sig: string }>} */ (new Map());
+  let newestSig = "";
+  const framed = () => {
+    if (frame) return frame;
+    render(html`<div style="display:contents" data-older-bar></div><div style="display:contents" data-hello-box></div><div style="display:contents" data-pages></div><div style="display:contents" data-later-bar></div><div style="display:contents" data-newest></div><div style="display:contents" data-tail></div>`, cv);
+    const q = (/** @type {string} */ sel) => /** @type {HTMLElement} */ (cv.querySelector(sel));
+    return (frame = { earlier: q("[data-older-bar]"), hello: q("[data-hello-box]"), pages: q("[data-pages]"), later: q("[data-later-bar]"), newest: q("[data-newest]"), tail: q("[data-tail]") });
+  };
+  /** The reader's place: the first row (in a page's block or the newest window's) showing at the top of the thread, and how far below the
+   *  top it is. A draw that changes what's above it puts it back there. */
+  const visibleAnchor = () => {
+    if (!frame) return null;
+    const top = scrollViewport().getBoundingClientRect().top;
+    for (const box of [...frame.pages.children, frame.newest]) {
+      const kids = box.children, last = kids[kids.length - 1];
+      if (!last || last.getBoundingClientRect().bottom <= top) continue;
+      let lo = 0, hi = kids.length - 1;   // the first row whose bottom is below the top
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].getBoundingClientRect().bottom > top) hi = mid; else lo = mid + 1; }
+      return { el: kids[lo], at: kids[lo].getBoundingClientRect().top - top, box };
+    }
+    return null;
+  };
+  /** Where the reader is, as a page index: older.pages.length when it's the newest window (or nothing is in view). */
+  const readerAt = () => { const box = visibleAnchor()?.box; const i = box ? older.pages.findIndex((p) => blocks.get(p.id)?.el === box) : -1; return i < 0 ? older.pages.length : i; };
   const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
+  // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
+  const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
   // Conversation continuity: above the thread, where Core reports this agent started a new session, the earlier session (folded,
   // its own list: the send matching below never sees it) and the boundary line. Read once per open; an older Core shows nothing new.
@@ -962,6 +1614,18 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (s.supported !== true || !Array.isArray(s.earlier) || !s.earlier.length) return;
     const prev = s.earlier[0], line = boundaryWords(a.name, s.current, whenWords(s.current?.startedAt)), until = prev.endedAtDerived === true ? "" : whenWords(prev.endedAt ?? s.current?.startedAt);
     /** @type {any[] | null} */ let got = null; let open = false, err = "", retry = false;
+    // A long session comes a window at a time: olderFrom is where it goes further back (with the generation the first window named).
+    /** @type {number | undefined} */ let olderFrom; let gen = "", olderBusy = false, olderErr = "", olderRetry = false; let unsureGot = /** @type {any[] | null} */ (null);
+    // The bubble's body is the markdown cache (body()), which draw() fills only for the current thread: these are filled before they paint.
+    const renderAll = async (/** @type {any[]} */ list) => {
+      for (const m of list) {
+        if (m.from === "other") continue;
+        mdKeep.add(`${m.from}|${m.text}`);   // kept when loaded pages let go of theirs
+        if (md.has(`${m.from}|${m.text}`)) continue;
+        md.set(`${m.from}|${m.text}`, await markdown(m.text, { ctx, signal, cache: links, breaks: true, toFile, seat: a.seat ?? a.id, pathLinks: api.pathLinks, localFiles: api.localFiles, appLinks: api.appLinks }));
+        if (signal.aborted) return;
+      }
+    };
     // A fresh start (no resume) that left the person's last message unanswered says so, and "Ask <agent>
     // again" puts those words in the composer. Nothing is sent until they press Send, so nothing is sent twice. Gone once anything is sent.
     let again = "";
@@ -980,29 +1644,38 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       form.text.value = next; drafts.set(draftKey, next); opts.onDraft?.(next); again = ""; paint(); form.text.focus?.();
     };
     const load = async () => {
-      err = ""; got = null; paint();
+      err = ""; got = null; olderErr = ""; paint();
       const r = await Promise.resolve(api.earlier(prev.id, { signal })).catch(() => null);
       if (signal.aborted) return;
       // The bubble's body is the markdown cache (body()), which draw() fills only for the current thread, so the
       // earlier session's agent replies drew empty. Fill it for these too before they paint (same rendering as the thread).
       if (r?.ok === true && Array.isArray(r.messages)) {
-        for (const m of r.messages) {
-          if (m.from === "other" || md.has(`${m.from}|${m.text}`)) continue;
-          md.set(`${m.from}|${m.text}`, await markdown(m.text, { ctx, signal, cache: links, breaks: true, toFile, seat: a.seat ?? a.id, pathLinks: api.pathLinks, localFiles: api.localFiles, appLinks: api.appLinks }));
-          if (signal.aborted) return;
-        }
-        got = r.messages;
+        await renderAll(r.messages); if (signal.aborted) return;
+        got = r.messages; olderFrom = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined; gen = typeof r.generation === "string" ? r.generation : "";
       }
-      // "just now" with no way to read again stranded the person when the record came back (a file moved aside and
-      // put back: Core said gone/unreadable, then readable again). the line always has [Try again]; a read that fails again says so.
-      // Core's code decides: a refusal a retry can't change (not this agent's session, a different record, ...) has no Try again.
-      // Gone, record_unreadable, a relay that didn't answer, or no code keep it (a record moved aside and put back reads again).
-      else if (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)) { err = SESSION_WORDS.cantOpen(a.name); retry = false; }
-      // Gone (Core's record_gone, or gone on an older relay): its own words, never "just now"; Try again stays for a record put back.
-      else if (r?.gone === true || r?.error === "record_gone") { err = SESSION_WORDS.gone(a.name); retry = true; }
-      else { err = SESSION_WORDS.cant(a.name); retry = r?.supported !== false; }
+      // Core's code decides the words and whether Try again can help (earlierSaid).
+      else [err, retry] = earlierSaid(r, a.name);
       paint();
     };
+    // Show earlier messages: the window ending where this one began goes above, and the reader stays where they were.
+    const more = async () => {
+      if (olderBusy || olderFrom === undefined) return;
+      olderBusy = true; olderErr = ""; paint();
+      const p = await olderPage((page) => api.earlier(prev.id, { signal }, page), { before: olderFrom, ...(gen ? { generation: gen } : {}) });
+      if (signal.aborted) return;
+      if (p.ok) await renderAll(p.messages ?? []);
+      if (signal.aborted) return;
+      olderBusy = false;
+      if (!p.ok) { [olderErr, olderRetry] = olderWords(p); paint(); return; }
+      // Not said where it belongs: shown above, said so, and olderFrom unchanged (the next press asks the same place; it replaces these).
+      if (p.unconfirmed) { unsureGot = p.messages ?? []; paint(); return; }
+      unsureGot = null;
+      const box = earlierEl.querySelector("[data-earlier-msgs]"), fromEnd = box ? box.scrollHeight - box.scrollTop : 0;
+      got = [...(p.messages ?? []), ...(got ?? [])]; olderFrom = p.olderFrom; paint();
+      if (box) box.scrollTop = box.scrollHeight - fromEnd;
+    };
+    const olderBar = () => (olderErr ? html`<p class="sub" role="status" data-older-cant>${olderErr}${olderRetry ? html` <button class="or-link" type="button" @click=${more}>${SESSION_WORDS.again}</button>` : nothing}</p>`
+      : olderFrom !== undefined ? html`<p class="sub" data-older><button class="or-link" type="button" data-older-show ?disabled=${olderBusy} @click=${more}>${olderBusy ? SESSION_WORDS.olderReading : SESSION_WORDS.older}</button></p>` : nothing);
     const toggle = () => { open = !open; if (open && !got && !err) load(); else paint(); };
     // What Core said about the earlier record when the list was read: gone (readable false) is said under the fold as a note; can't tell
     // (null) says nothing. Show still asks Core each time (a record moved aside and put back reads again).
@@ -1010,31 +1683,40 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const paint = () => render(html`<div class="v2a-earlier-h" data-earlier><span class="sub">${SESSION_WORDS.earlier(until)}</span> <button class="or-link" type="button" data-earlier-toggle aria-expanded=${open ? "true" : "false"} aria-label=${open ? SESSION_WORDS.hideEarlier : SESSION_WORDS.showEarlier} @click=${toggle}>${open ? SESSION_WORDS.hide : SESSION_WORDS.show}</button></div>${
       note && !open ? html`<p class="sub" role="status" data-earlier-said>${note}</p>` : nothing}${
       !open ? nothing : err ? html`<p class="sub" role="status" data-earlier-cant>${err}${retry ? html` <button class="or-link" type="button" @click=${load}>${SESSION_WORDS.again}</button>` : nothing}</p>`
-        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
+        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${unsureGot ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>${unsureGot.map(row)}` : nothing}${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
       line ? html`<p class="v2a-day v2a-boundary" role="separator" data-session-boundary>${line}</p>` : nothing}${
       again && !shown.some((m) => m?.from === "me") ? html`<p class="sub" role="status" data-ask-again>${ASK_AGAIN.why(a.name)} <button class="or-link" type="button" @click=${askAgain}>${ASK_AGAIN.go(a.name)}</button></p>` : nothing}`, earlierEl);
     paint(); findAgain();
   })();
+  let slowSince = /** @type {number | null} */ (null);
   const draw = async ({ local = false } = {}) => {
-    const thisDraw = ++drawId;
-    if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
-    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    // Whether it can be typed into rides along with a failed read too (typing on, the conversation unreadable): never a locked box then.
-    if (r.ok !== false || typeof r.canSend === "boolean") canSend = r.canSend === true;
-    // Why it can't be typed into, whether or not the conversation itself could be read (a failed read still carries it).
-    if (!local && (r.ok !== false || typeof r.typing === "string")) { typing = r.typing === "off" || r.typing === "unknown" ? r.typing : null; typingMachine = typeof r.machine === "string" ? r.machine : ""; }
+    // A local repaint stays outside the read generation: counting it dropped a read already on its way, the first one included, with its
+    // word on whether the agent takes messages (CodeRabbit J228S on #5767). Only a newer read makes an older one stale.
+    const thisDraw = local ? drawId : ++drawId;
+    if (local && previous === null) { if (unread) unreadView(); else loadingView(); return; }   // nothing read yet: the first read paints the thread
+    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || (!local && thisDraw !== drawId)) return;
+    // When a slow link's answers began (readFailWords adds that it can take a while once they've gone on a minute); any other answer ends it.
+    if (!local) slowSince = r?.ok === false && r.error === "conversation_too_slow" ? (slowSince ?? Date.now()) : null;
+    // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
+    if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
+    // Why it can't be typed into, where the read says (the locked box's tooltip): only "off" locks it now, since an unknown leaves Send on.
+    if (!local && r.ok !== false) { typing = r.typing === "off" ? "off" : null; typingMachine = typeof r.machine === "string" ? r.machine : ""; }
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : (r.ok === false ? `The conversation couldn't be read: ${r.why}` : r.why || ""), readStatus);
+      : (r.ok === false ? readFailWords(r, api.machineName, slowSince, Date.now()) : r.why || ""), readStatus);
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }
     unread = false;
     const messages = r.messages ?? [];
+    if (!local && paging) olderSync(r);
+    // What the thread shows: the pages read above the newest window, then the window. Send matching keeps to the window (messages).
+    const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
+    const view = loaded.length ? [...loaded, ...messages] : messages;
     // Only a read that's at least as long as the last one can have slid (a full window keeps its length); a short or
     // empty answer isn't a slide, or its old copy coming back would read as the bubble's arrival.
     const mayHaveSlid = messages.length > 0 && messages.length >= shown.length;
@@ -1045,43 +1727,96 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
-    const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
-    const next = JSON.stringify([messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
+    const ready = view.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
+    const today = new Date().toDateString();   // day lines and times say "Today": a new day draws again
+    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
-    fillMarkdown(messages);
+    fillMarkdown(view);
     // Follow the newest message only when the reader was already at the end (or just sent); otherwise the rows change in place and
     // their scroll position simply holds.
-    const atEnd = previous === null || state.followSent === true || cv.scrollTop + cv.clientHeight >= cv.scrollHeight - 12;
-    lastBanner = messages.findLast((m) => bannerWords(a.app, m)) ?? null;
-    const keys = messageKeys(messages);
+    const follow = followEnd(cv, previous === null || state.followSent === true), atEnd = !!follow;
+    lastBanner = view.findLast((m) => bannerWords(a.app, m)) ?? null;
+    const keys = messageKeys(view);
     // A lead's conversation used to open on a stack of OpenRig maintenance notices. They fold (foldEntries);
     // opened, each reads as before.
-    const lead = startupRun(messages);
-    const entries = lead ? [{ key: `started:${keys[0]}`, started: messages.slice(0, lead) }, ...foldEntries(messages.slice(lead), keys.slice(lead))] : foldEntries(messages, keys);
+    // Pages let go below the loaded run leave an unread stretch before the newest window: nothing folds or continues across it.
+    const gap = older.below.length && loaded.length ? loaded.length : 0, gapAt = gap ? view[gap] : null;
+    const entries = foldThread(view, keys, gap);
     const flow = v2 ? threadFlow(entries, asks?.items ?? []) : entries;
     cont = new WeakSet();
     if (v2) for (let i = 1; i < flow.length; i++) { const p = flow[i - 1]?.m, m = flow[i]?.m;
-      if (p && m && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
+      if (p && m && m !== gapAt && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
     const stuckFold = (run) => { const last = run.at(-1);
-      return html`<div class="msg other" data-stuck-checks=${run.length}><details class="orig"><summary>${stuckWorkWords(run.length)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub">${body(n)}</div>`)}</details></div>`; };
+      return html`<div class="msg other" data-stuck-checks=${run.length}><details class="orig"><summary>${stuckWorkWords(run.length)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>`)}</details></div>`; };
     // A guidance fold: the notices, then the lead's own reply to them (as its usual row), all behind one quiet line, muted like an
     // OpenRig event (the team's housekeeping, not the person's conversation). It still opens: the lead's replies stay readable.
     const guidanceEntry = (e) => { const last = e.replies?.at(-1) ?? e.guidance.at(-1);
-      return html`<div class="msg other event" data-guidance=${e.guidance.length} data-guidance-replies=${e.replies?.length ?? nothing}><details class="orig"><summary class="sub">${guidanceWords(e.by, a.name)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub">${body(n)}</div>` : row(n)))}</details></div>`; };
+      return html`<div class="msg other event" data-guidance=${e.guidance.length} data-guidance-replies=${e.replies?.length ?? nothing}><details class="orig"><summary class="sub">${e.instructions ? instructionsWords(a.name) : guidanceWords(e.by, a.name)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>` : row(n)))}</details></div>`; };
     // A seat's start: one muted line, its time the first message's; opened, each message reads as its usual row.
     const startedEntry = (e) => html`<div class="msg other event" data-started=${e.started.length}><details class="orig"><summary class="sub">${STARTED_WORDS.started(e.started[0]?.at ? when(e.started[0].at) : "")}</summary>${e.started.map((m) => row(m))}</details></div>`;
     const fold = (run, replies = []) => { const last = replies.at(-1) ?? run.at(-1);
-      return html`<div class="msg other" data-sys-notes=${run.length}><details class="orig"><summary>${run.length} ${run.length === 1 ? "notice" : "notices"} from OpenRig${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub">${body(n)}</div>`)}${replies.map(row)}</details></div>`; };
+      return html`<div class="msg other" data-sys-notes=${run.length}><details class="orig"><summary>${run.length} ${run.length === 1 ? "notice" : "notices"} from OpenRig${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>`)}${replies.map(row)}</details></div>`; };
     const echo = echoTpl(isLate);
     const working = workingSign({ messages, echoes: state.echoes, a }) ? html`<div class="msg other" data-working aria-live="polite"><div class="bub muted">${ECHO_WORDS.working(a.name)}</div></div>` : nothing;
     const entry = (e) => (e.day ? html`<p class="v2a-day" role="separator">${e.day}</p>` : e.ask ? asks?.card(e.ask) : e.stuck ? stuckFold(e.stuck) : e.started ? startedEntry(e) : e.guidance ? guidanceEntry(e) : e.run ? fold(e.run, e.replies) : row(e.m));
     const hello = helloShows({ a, lead: ctx.lead, canSend, messages, echoes: state.echoes })
       ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
-    render(messages.length || state.echoes.length || flow.some((e) => e.ask) ? html`${hello}${repeat(flow, (e) => e.key, entry)}${echo}${working}` : html`${hello}${hello === nothing ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing}`, cv);
+    // Each item to its block: an entry to the block of its first message (the pages in order, then the newest window); a day line or an
+    // ask to the block of the entry after it (at the end: the newest window's). The passes above run over the whole loaded thread (pure,
+    // and bounded by HISTORY_CAP), so a fold, a day line, a continued run or the newest banner reads the same across a block's edge; only
+    // the rendering is per block.
+    const ofEntry = (/** @type {any} */ e) => (e.m ? [e.m] : e.started ?? e.stuck ?? e.order ?? e.guidance ?? (e.run ? [...e.run, ...(e.replies ?? [])] : []));
+    const ends = /** @type {number[]} */ ([]); { let n = 0; for (const p of older.pages) ends.push(n += p.messages.length); }
+    const parts = /** @type {any[][]} */ (Array.from({ length: ends.length + 1 }, () => []));
+    { let b = 0, seen = 0, held = /** @type {any[]} */ ([]);
+      for (const e of flow) {
+        const n = ofEntry(e).length;
+        if (!n) { held.push(e); continue; }
+        while (b < ends.length && seen >= ends[b]) b++;
+        parts[b].push(...held, e); held = []; seen += n;
+      }
+      parts[ends.length].push(...held); }
+    // What a block draws from: each item's key, whether it continues the one before, its messages, how many have their Markdown, the
+    // newest banner (its hint) and the asks' version. A block whose signature is unchanged isn't rendered again.
+    const sigOf = (/** @type {any[]} */ items) => items.map((e) => {
+      if (e.day) return e.key;
+      if (e.ask) return `${e.key}@${asks?.version ?? 0}`;
+      const ms = ofEntry(e); let done = 0, banner = "";
+      for (const m of ms) { if (m.from !== "other" && md.has(`${m.from}|${m.text}`)) done++; if (m === lastBanner && !claudeNow) banner = "!"; }
+      return `${e.key}${e.m && cont.has(e.m) ? "+" : ""}:${ms.length}:${done}${banner}`;
+    }).join("|");
+    const f = framed();
+    const anchor = atEnd ? null : visibleAnchor();
+    const drawBlock = (/** @type {HTMLElement} */ el, /** @type {any[]} */ items, unsure = false) => render(html`${unsure ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>` : nothing}${repeat(items, (e) => e.key, entry)}`, el);
+    const live = new Set(older.pages.map((p) => p.id));
+    for (const [id, k] of blocks) if (!live.has(id)) { k.el.remove(); blocks.delete(id); }
+    older.pages.forEach((p, i) => {
+      let k = blocks.get(p.id);
+      if (!k) { const el = document.createElement("div"); el.style.display = "contents"; el.setAttribute("data-page", ""); k = { el, sig: "" }; blocks.set(p.id, k); }
+      if (f.pages.children[i] !== k.el) f.pages.insertBefore(k.el, f.pages.children[i] ?? null);
+      const sig = `${today}|${p.v}|${sigOf(parts[i])}`;
+      if (sig !== k.sig) { drawBlock(k.el, parts[i], !!p.unconfirmed); k.sig = sig; }
+    });
+    const nsig = `${today}|${JSON.stringify(messages)}|${sigOf(parts[ends.length])}`;
+    if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
+    render(olderBar(), f.earlier); render(hello, f.hello);
+    render(html`${laterBar()}${paging && older.unsure ? html`<p class="sub" role="note" data-history-unsure>${SESSION_WORDS.unsureGap}</p>` : nothing}`, f.later);
+    // The search bar's Back is drawn disabled while a read is in flight, and a press's end redraws only the thread: drawn during that read,
+    // Back stayed disabled after it, so Back did nothing (seen under load in the paging harness). Redrawn once stale.
+    if (searchBusy !== (!!older.busy || !!older.filling)) renderSearch();
+    remark();
+    // A hit that waited for a read in flight opens now that the paging is idle again.
+    if (waitingHit && older.loaded && !older.busy && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+    render(view.length || state.echoes.length || flow.some((e) => e.ask) ? html`${echo}${working}`
+      : hello === nothing && !(paging && (older.from !== undefined || older.above.length)) ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing, f.tail);
     previous = next;
-    if (atEnd) cv.scrollTop = cv.scrollHeight;
+    // At the end: follow the newest message. Otherwise content above the reader changed (a page read above, pages let go, the newest
+    // window's start moving under the pages): the row that was at the top goes back where it was.
+    const scroll = scrollViewport();
+    if (follow) follow();
+    else if (anchor?.el.isConnected) scroll.scrollTop += anchor.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.at;
     state.followSent = false;
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
@@ -1162,10 +1897,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
     const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
     if (mine) { state.status = words; state.statusLink = false; }
-    if (signal.aborted) return;
+    // Its outcome goes back to the caller even when the view has closed: an accepted request still clears the failed bubble it came from,
+    // so a return can't offer the same words again.
+    if (signal.aborted) return r;
     if (r?.ok && asRequest && asRequest.getAttribute("aria-disabled") !== "true") asRequest.checked = false;
     if (mine) out.textContent = words;
     controls();
+    return r;
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
@@ -1177,6 +1915,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
     // By the bubble's own id, never its place in the list (which a read can change under the click).
     const echo = b ? state.echoes.find((x) => String(x.id) === b.getAttribute("data-resend")) : null;
+    // A message refused before the read said the agent takes only requests: its button sends those words as one request (gone from the
+    // thread once it went), or, with no request route, puts them back in the box after anything typed since. Never sent again by itself.
+    if (echo?.phase === "failed" && !canSend) {
+      const leave = () => { state.echoes = state.echoes.filter((x) => x !== echo); keepUnconfirmed(); if (!signal.aborted) void draw({ local: true }); };
+      if (opts.request) void sendRequest(echo.text).then((r) => { if (r?.ok) leave(); });
+      else { const typed = form.text.value.trimEnd(); form.text.value = typed ? `${typed}\n\n${echo.text}` : echo.text; form.text.dispatchEvent(new Event("input")); leave(); form.text.focus(); }
+      return;
+    }
     if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
@@ -1224,20 +1970,28 @@ export const TERM_DOWN = Object.freeze({
   down: (/** @type {string} */ name) => `Disconnected from ${name}'s terminal. Anything you type now won't reach it.`,
   never: (/** @type {string} */ name) => `Couldn't connect to ${name}'s terminal.`,
   connecting: (/** @type {string} */ name) => `Connecting to ${name}'s terminal…`,
+  // What was typed while it connected and never reached it (term-socket.mjs 'down' info `dropped`).
+  unsent: "What you typed while it was connecting wasn't sent.",
+  // It went as the terminal opened, and the terminal closed before showing anything: it may not have reached the agent (term-socket.mjs
+  // 'down' info `unsure`).
+  unsure: "What you typed while it was connecting may not have arrived.",
   reconnect: "Reconnect",
 });
 
 // "Open in Herdr": the same agents in Herdr's own layout, in a new tab. Offered only where this Studio's apps runtime serves Herdr
 // (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
 // teaches the tool's name.
-export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab",
-  HERDR_APP_TIP = "Every agent's terminal side by side, in Herdr's layout, here in Studio";
+// One name everywhere: "Open in Herdr ↗", the real Herdr where it can open, keeping the spaces already open there. Never Studio's app.
+// A rig's own button opens the whole rig; a machine's Location keeps "Open in Herdr" (every rig there).
+export const HERDR_RIG_LABEL = "Open the rig in Herdr", HERDR_RIG_ARIA = (/** @type {string} */ rig) => `Open ${rig} in Herdr`;
+export const HERDR_LABEL = "Open in Herdr", HERDR_TIP = "This machine's Herdr, in a new tab, beside the spaces already open there",
+  HERDR_APP_TIP = "Herdr's layout of these terminals, here in Studio (Herdr itself can't be opened from this browser)";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
 // asks Core to open every rig side by side in the Herdr app here (no new tab). These words; a technical reason (a path,
 // an exit code, a code name) becomes a plain line, the raw reason stays in the host's answer for the logs; no Herdr installed: nothing.
 // The lines name the machine (the header's name), which stays true even when a tunnel makes "this computer" someone
 // else's; the tooltip says Herdr's size becomes the agents' while it's open.
-export const HERDR_DESKTOP_TIP = (/** @type {string} */ where) => `Every agent's terminal side by side, in Herdr on ${where}. While Herdr is open, your agents' terminals take its size.`,
+export const HERDR_DESKTOP_TIP = (/** @type {string} */ where, /** @type {string} */ rig = "") => `${rig ? `${rig}'s agents` : "Every agent's terminal"} side by side, in Herdr on ${where}. While Herdr is open, your agents' terminals take its size.`,
   HERDR_OPENED = (/** @type {string} */ where) => `Opened in Herdr on ${where}.`,
   HERDR_OPENED_SOME = (/** @type {string} */ where) => `Opened in Herdr on ${where}. Some agents weren't running, so they're not in it.`,
   // Said once, for every place that opens Herdr (this sidebar link, Everything, the agent page, the Wall).
@@ -1246,39 +2000,10 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
   const w = String(why ?? "").trim().replace(/\.+$/, "");
   return !w || /[/\\]|\bexit\b|\bcode\b|\berrno\b|\bspawn\b|\bE[A-Z]{3,}\b|\b[a-z]+_[a-z_]+\b|\d{2,}/i.test(w) ? "Herdr didn't open. Try again, or open Herdr yourself." : `Herdr didn't open: ${w}.`;
 };
-// The Herdr words, for Everything's groups and the agent page's '<Rig> rig in Herdr'.
+// The Herdr words, for Everything's groups and the agent page's "Open in Herdr".
 const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
-  if (!bar) return;
-  // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
-  // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
-  const { at: herdr, app } = await herdrWhere(ctx);
-  if (signal.aborted) return;
-  // The Herdr app on this Studio: this agent's rig, here, on this agent (no new tab).
-  if (app && a?.id) {
-    const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";
-    render(html`<a class="or-btn small" href=${herdrAppHref(a.about?.rigName || a.rig || "", a.id)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`, slot);
-    bar.lastElementChild?.before(slot); return;
-  }
-  if (!herdr) return;
-  if (herdr === "desktop") {
-    const where = ctx.workspace || "this computer";
-    const slot = document.createElement("span"); slot.className = "herdr row"; slot.style.marginLeft = "auto";
-    const draw = (busy, said = "") => render(html`${said ? html`<span class="lab lab2" role="status">${said}</span>` : nothing}<button class="or-btn small" type="button" title=${HERDR_DESKTOP_TIP(where)} ?disabled=${busy} aria-busy=${busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`, slot);
-    async function go() {
-      draw(true);
-      const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body: {} }).catch(() => null);
-      if (signal.aborted) return;
-      draw(false, r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why));
-    }
-    draw(false); bar.lastElementChild?.before(slot); return;
-  }
-  const place = await ctx.api("/api/studio/place", { signal }).catch(() => null);
-  if (signal.aborted || place?.team !== "/team/") return;
-  const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";   // beside Watch/Type
-  if (herdr === "forwarded") render(html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`, slot);
-  bar.lastElementChild?.before(slot);
-}
+/** What an agent's Herdr open sends (agent-page.mjs): its rig and seat, never every rig on the machine (an empty body is open-all). */
+export { herdrOpenBody };
 
 // The Terminal tab's words No Allow/Deny anywhere: the person answers in the terminal itself.
 export const TWORDS = Object.freeze({
@@ -1289,6 +2014,7 @@ export const TWORDS = Object.freeze({
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
   // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
   typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  leave: "F6 leaves the terminal.",
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
   answer: (/** @type {string} */ ref) => `Watching. Choose Type to answer in the terminal${ref ? `; the same question is ${ref} in Needs you` : ""}.`,
@@ -1340,8 +2066,77 @@ export function pairedTypedNow(key, onTerm) {
 /** Core's states for a session that isn't running (everything.mjs reads them as Offline). */
 const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
+const LOCAL_TYPING_RECHECK_MS = 2000;   // a local agent where this machine offers no shell: the host reads its pane, kept 1 s
+/** Whether a terminal's typing poll answer redraws the tab. One that opened unknown (Watch, no Type) redraws once the reading is known:
+ *  "on" brings Type back, "gone" says the agent stopped instead of that Studio can't tell (the terminal's own reading; the page's stopped
+ *  line still follows Core's). One that types redraws to Watch when typing stops. A paired machine's failed ask (null) keeps its state.
+ *  @param {string | null} said @param {boolean} unsure */
+export const typingRedraws = (said, unsure) => (unsure ? said === "on" || said === "gone" : said === "off" || said === "unknown" || said === "gone");
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
+// This machine's agent terminals: Talk (the default; Core refuses a "!" shell line, keys that leave the agent, and typing into a plain
+// terminal, each said beside the terminal) or Full terminal. One setting for everyone admitted; anyone may change it where this Studio makes
+// changes, and it says who turned Full terminal on and when.
+export const TMODE = Object.freeze({
+  mode: "Terminal mode",
+  talk: "Talk",
+  toFull: "Full terminal",
+  // Who, by their name in People; with no such name (the computer's own account), when alone.
+  full: (/** @type {string | null} */ by, /** @type {string} */ ago) => `Full terminal${by ? ` · turned on by ${by}${ago ? `, ${ago}` : ""}` : ago ? ` · turned on ${ago}` : ""}`,
+  confirm: (/** @type {string} */ machine) => `Turn on Full terminal for everyone using this Studio? What's typed then runs on ${machine} as is.`,
+  turnOn: "Turn on",
+  keep: "Keep Talk",
+  failed: "The terminal mode couldn't be changed just now.",
+  // An agent that quit (Core's Talk words, the same line), and in it the words that are the page's own Restart.
+  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
+  restartIt: "Restart it",
+});
+/** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
+export async function termModeInto(slot, ctx, signal) {
+  if (!slot) return;
+  const machine = (typeof ctx.workspace === "string" && ctx.workspace.trim()) || "this computer";
+  // Talk | Full terminal as the kit's segmented control where this Studio makes changes; turning Full on asks first, in place (what's typed
+  // then runs on the machine as is); back to Talk needs no ask. Where it makes no changes: the mode in words.
+  /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
+  const draw = (m, { why = "", asking = false } = {}) => {
+    if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
+    const full = m.mode === "full", by = m.byName ?? null;
+    const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
+    const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;
+    const ask = asking ? html`<span data-tmode-ask><span>${TMODE.confirm(machine)}</span> <button class="or-btn small" type="button" data-tmode-on>${TMODE.turnOn}</button> <button class="or-btn small ghost" type="button" data-tmode-keep>${TMODE.keep}</button></span>` : nothing;
+    render(m.canChange ? html`${seg} ${line}${ask}${why ? html` <span class="warn">${why}</span>` : nothing}` : html`<span>${full ? TMODE.full(by, m.at ? agoWords(m.at) : "") : TMODE.talk}</span>`,
+      mount(/** @type {HTMLElement} */ (slot)));
+  };
+  const readMode = () => Promise.resolve(ctx.api("/api/studio/terminal/mode", { signal, fresh: true })).catch(() => null);
+  let m = await readMode(); if (signal.aborted) return;
+  draw(m);
+  // The mode is the machine's, not this control's (CodeRabbit on #5770: two open terminals, Full turned on in one, the other kept showing
+  // Talk while Core already let its input through). A change made here is told to every control on the page; one made elsewhere (another
+  // browser) is read again when this window comes back, and before a choice that the cached mode says is already made.
+  // Each read, change and mode event takes the next turn: a read answers only if nothing came after it began, so one begun before a
+  // change can't draw the older mode back (CodeRabbit on #5770: a focus read answering Talk after Full was turned on).
+  let turn = 0;
+  const fresh = async () => { const mine = ++turn; const r = await readMode(); if (signal.aborted || !r?.ok || mine !== turn) return; if (r.mode !== m?.mode || r.at !== m?.at) { m = r; draw(m); } };
+  globalThis.addEventListener?.("studio-terminal-mode", (/** @type {any} */ e) => { if (e?.detail?.ok && !signal.aborted) { turn++; m = e.detail; draw(m); } }, { signal });
+  globalThis.addEventListener?.("focus", () => { void fresh(); }, { signal });
+  const change = async (/** @type {"talk" | "full"} */ to, /** @type {HTMLButtonElement | null} */ b) => {
+    if (b) b.disabled = true;
+    const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: to } })).catch(() => null); if (signal.aborted) return;
+    if (r?.ok) { turn++; m = r; draw(m); try { globalThis.dispatchEvent?.(new CustomEvent("studio-terminal-mode", { detail: r })); } catch { /* no DOM events */ } }
+    else draw(m, { why: TMODE.failed });
+  };
+  /** @type {HTMLElement} */ (slot).onclick = async (ev) => {
+    const t = /** @type {Element} */ (ev.target);
+    if (t.closest?.("[data-tmode-keep]")) { draw(m); return; }
+    const on = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode-on]")); if (on) { await change("full", on); return; }
+    const b = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode]")); if (!b || !m?.ok) return;
+    const to = b.dataset.tmode === "full" ? "full" : "talk";
+    // What this control shows may be old: read the machine's mode before taking the choice as already made.
+    if (to === m.mode) { await fresh(); if (signal.aborted || to === m.mode) return; }
+    if (to === "full") { draw(m, { asking: true }); return; }
+    await change("talk", b);
+  };
+}
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
   // The open terminal keeps itself current (its socket). A shell redraw would reconnect it and lose its scrollback (#5340).
   ctx.live?.();
@@ -1364,11 +2159,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   }
   // A paired agent this Studio doesn't type into (the info says typing "off", or "unknown" while its machine's list can't be read): Watch
   // only, no Type control; its socket refuses keys anyway (server/host.mjs terminalUpgrade).
-  const typingOff = !!paired && r.type === false && (r.typing === "off" || r.typing === "unknown");
+  // No shell on this machine, and the agent has dropped to its shell (typing "gone"): Watch only too, with Restart above (the stopped line).
+  const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -1377,20 +2173,39 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
   // is the connection's line too (Connecting…): it's redrawn only while the connection is open (linked below). The LIVE line says LIVE only
   // while it's open.
   let open = !r.ws;
+  // Talk's line for what's in front of the pane (Core's talk-front frame): an agent that quit, or a plain terminal. While it's there the
+  // footer says it, not "You're typing into…" (the tab used to say the agent was waiting after it quit).
+  /** @type {string | null} */ let frontLine = null;
+  /** @type {any} */ let talkTimer = null;   // a refusal is showing in the footer (onTalk below)
   const live = () => { const lv = el.querySelector("#tlive"); if (lv) render(liveTpl(a, asks, { live: open }), lv); };
-  const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
+  // The footer: what's in front (the quit line's "Restart it" is the page's own Restart, pressed here), else the typing line.
+  const showFront = () => {
+    if (!tl) return;
+    tl.classList.toggle("warn", !!frontLine);
+    const at = frontLine && (quitAgents.has(a.id) || a.about?.agentGone === true) ? frontLine.indexOf(TMODE.restartIt) : -1;
+    // "Restart it" is a button only where the page has a Restart to press (it has none when this viewer can't send, or a sign-in is asked
+    // first): otherwise the line stays words (CodeRabbit on #5770: a button that did nothing).
+    const target = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"));
+    if (at < 0 || !target()) { tl.textContent = frontLine ?? idle(); return; }
+    const b = document.createElement("button"); b.type = "button"; b.className = "or-link"; b.dataset.quitRestart = ""; b.textContent = TMODE.restartIt;
+    b.onclick = () => target()?.click();
+    tl.replaceChildren(frontLine.slice(0, at), b, frontLine.slice(at + TMODE.restartIt.length));
+  };
+  const follow = () => { live(); if (open && tl && !talkTimer) showFront(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
-  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
+  // The page's header carries the agent's one Open in menu on every tab, so the Terminal tab has no second one.
+  // Talk or Full terminal: this machine's setting (a paired machine keeps its own), off the attach path.
+  if (!paired) termModeInto(el.querySelector("#tmode"), ctx, signal);
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
@@ -1407,8 +2222,20 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // (./watch-hint.mjs). Only here, where this Studio can type at all.
     if (mode !== "type") {
       const tw = el.querySelector("#twatch");
-      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
+      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "gone" ? WATCH_WORDS.gone(a.name) : r.typing === "unknown" ? (paired ? WATCH_WORDS.unchecked(paired.machine || "that machine") : WATCH_WORDS.unsure(a.name)) : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
+      // xterm cancels Tab even with stdin disabled, which kept keyboard focus in the terminal (#5353).
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => e.key !== "Tab");
+    }
+    if (mode === "type") {
+      // Type sends every other key to the agent, so F6 is the keyboard's way out (#5353). It goes back to the Type button, beside Watch,
+      // because nothing on this tab comes after the terminal. With a modifier, F6 is still the agent's.
+      el.querySelector("#tleave").hidden = false;
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => {
+        if (e.key !== "F6" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return true;
+        if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
+        return false;
+      });
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
@@ -1431,12 +2258,14 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // In a box too short for all three, the cursor's own row wins: never scroll past its top.
       tv.scrollTop = Math.max(0, Math.min(tv.scrollHeight - tv.clientHeight, y * h, below - tv.clientHeight));
     };
+    let fitBox = { w: 0, h: 0, at: 0 };
     const refit = () => {
       const f = fitOf(term.cols, term.rows);
       if (f.font !== term.options.fontSize) term.options.fontSize = f.font;
       if (!f.bottom) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
       anchored = f.bottom || tall(); keepCursor();
       if (tw2) tw2.hidden = !wide();
+      fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
@@ -1444,7 +2273,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
     refit();
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(refit) : null;
+    // Not a refit of its own making: a font change can show or hide the box's scrollbar, which resizes the box, and refitting to that
+    // could flip the font back and forth (the same text at two sizes, alternating). A real change of window, tab or phone still refits.
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) refit(); }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
     const followSize = async () => {
@@ -1460,17 +2291,24 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Typing into a paired agent: if this Studio stops typing into it while the tab is open (its machine's list now names it, or can't be
     // read), the socket already refuses the keys (server/host.mjs terminalUpgrade). So the tab goes back to Watch too, where a key says why
     // nothing was sent, rather than keys that silently go nowhere. Asked every 5 s (the server's own cache), not while the tab is hidden.
+    // A local agent where this machine offers no shell the same (the info's typingAt): once it drops to its shell ("gone"), asked every 2 s.
+    const typingAt = paired?.typingAt ?? (typeof r.typingAt === "string" ? r.typingAt : ""), typingEvery = paired ? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;
     let typeTimer = null;
+    // A local terminal that opened while its reading was unknown (Watch, no Type) keeps asking too; once the reading is known the tab
+    // redraws: "on", its controls back; "gone", the stopped words (typingRedraws). A failed local ask is unknown (fails closed): the tab
+    // goes to Watch and says why.
+    const unsure = !paired && r.typing === "unknown";
     const recheckTyping = async () => {
       if (signal.aborted) return;
       if (!document.hidden) {
-        const t = await ctx.api(paired?.typingAt ?? "", { signal, fresh: true }).catch(() => null);
+        const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
-        if (t?.typing === "off" || t?.typing === "unknown") { pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        const said = t?.typing ?? (paired ? null : "unknown");
+        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
       }
-      typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+      typeTimer = setTimeout(recheckTyping, typingEvery);
     };
-    if (paired?.typingAt && mode === "type") typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+    if (typingAt && (mode === "type" || unsure)) typeTimer = setTimeout(recheckTyping, typingEvery);
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
@@ -1478,12 +2316,42 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
-      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : r.ws}`), term, typing,
+      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : withTalk(r.ws)}`), term, typing,
+      // Talk's lines beside the terminal, never in it (an agent's redraw wiped them there): a refusal shows in the hint box for a while; a
+      // shell in front stays said there and in the footer until the agent is back. This machine's terminal only (a paired one keeps its
+      // machine's own lines in the stream).
+      onTalk: paired ? null : (f) => {
+        if (signal.aborted || !tl) return;
+        // Quit, not a plain terminal, when this seat is an agent: one socket's own history can't tell (a socket opened after the quit reads
+        // "plain"), the seat's runtime can.
+        const agentSeat = ["claude-code", "codex", "pi"].includes(String(a.app ?? a.about?.runtime ?? ""));
+        // Said in the footer under the terminal, never over it (at 390 px the box covered the prompt line). A shell in front stays said
+        // there until the agent is back; a refusal shows for TALK_LINE_MS, and the rest of an already refused line (quiet) doesn't restart it.
+        if (f.kind === "front") {
+          // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
+          const quit = f.shell && (f.why === "quit" || agentSeat);
+          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
+          frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
+          if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
+          return;
+        }
+        if (f.quiet && talkTimer) return;
+        clearTimeout(talkTimer); tl.textContent = f.why === "plain" && agentSeat ? TMODE.quitLine : f.line; tl.classList.add("warn");
+        talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
+      },
       onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
-        if (s !== "down") { tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name); return; }
+        if (s !== "down") {
+          tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name);
+          // Opened, but more was typed while it connected than it keeps: none of that was sent, said for a while (as a Talk line is).
+          if (s === "open" && info?.dropped) {
+            clearTimeout(talkTimer); tl.textContent = TERM_DOWN.unsent; tl.classList.add("warn");
+            talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
+          }
+          return;
+        }
         // Down: the overlay says what happened, once (the footer used to say "<agent> isn't running." again under it).
         tl.textContent = "";
         // Home's Core relaying another machine's terminal says why it closed (machine-term.mjs relayClose): 'isn't answering' (4503) and a
@@ -1498,13 +2366,13 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
           tdown.style.display = "flex"; return;
         }
-        const said = info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name);
+        const said = `${info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name)}${info?.dropped ? ` ${TERM_DOWN.unsent}` : info?.unsure ? ` ${TERM_DOWN.unsure}` : ""}`;
         const reload = !info?.everOpened;
         render(html`<span>${said}</span><button class="or-btn small" type="button" @click=${() => (reload ? location.reload() : conn.reconnect())}>${TERM_DOWN.reconnect}</button>`, tdown);
         tdown.style.display = "flex";
       },
     });
-    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); clearTimeout(talkTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.
@@ -1672,13 +2540,15 @@ export const requestsEnded = (requests, id) => Array.isArray(requests) && reques
  * A network agent and the agent here it hears from (Core's binding: sentAs, by its seat sentAsAddress) when they share a short name: Live's
  * one naming rule over both addresses, so the thread and composer read them apart ("dev-build · beta sees this from dev-build · alpha").
  * The binding's own seat is that agent; this Studio's lead stands in only where an older host doesn't serve the seat, and only when its short
- * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. -> { pair: ((a) => string) | null, seat }
+ * name is sentAs. A machine with no kernel has no lead, and the binding still names its agent. This computer's own kernel member (its
+ * Operator or Advisor) needs no pair: it's "your Operator" (sentAsLine), and Live's rule would name both by their addresses' locations, ids.
+ * -> { pair: ((a) => string) | null, seat }
  * @param {{ name: string, address?: unknown, sentAs?: string | null, sentAsAddress?: unknown, lead?: unknown }} o
  */
 export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
   const bound = typeof sentAsAddress === "string" && sentAsAddress ? sentAsAddress : "";
   const seat = bound || (typeof lead === "string" && lead && sentAs && lead.split("@")[0] === sentAs ? lead : "");
-  const pair = sentAs && sentAs === name && seat && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
+  const pair = sentAs && sentAs === name && seat && !kernelNameOf(seat) && typeof address === "string" && address && address !== seat ? namesOf([address, seat]) : null;
   return { pair, seat };
 }
 /**
@@ -1686,8 +2556,12 @@ export function bindingPair({ name, address, sentAs, sentAsAddress, lead }) {
  * network; else the name the person knows, then the network's once.
  * @param {string} agent @param {string} sentAs the lead's name on the network @param {string | null | undefined} lead this Studio's lead seat
  * @param {string} network @param {boolean} [isLead] false on a machine with no lead (no kernel): the line names no title
+ * @param {unknown} [from] the binding's own seat (sentAsAddress): this computer's Operator or Advisor reads "your Operator", by its kernel
+ *   name, never as a team's lead agent
  */
-export function sentAsLine(agent, sentAs, lead, network = "", isLead = true) {
+export function sentAsLine(agent, sentAs, lead, network = "", isLead = true, from = "") {
+  const kernel = kernelNameOf(from);
+  if (kernel) return NWORDS.sentAsKernel(agent, kernel);
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
   if (!isLead) return NWORDS.sentAsPlain(agent, sentAs);
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
@@ -1739,6 +2613,16 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     dmsNow = d; if (redrawDms) await redrawDms(d);
   }, { everyMs: NET_DMS_MS });
   if (id && tab === "conv") void dms.now();
+  // Its requests with other agents and people, read the same way on a pacer of their own (each can wait on the account too): a failed read
+  // is unread, with its own line; one in flight holds nothing. workNow is the latest (READING_WORK until one answers).
+  const workUrl = `/api/studio/network/${encodeURIComponent(id)}/work`;
+  const readWork = () => Promise.resolve().then(() => ctx.api(workUrl, { signal })).then(workOf, () => UNREAD_WORK);
+  let workNow = /** @type {any} */ (READING_WORK);
+  const work = dmPacer(async () => {
+    const w = await readWork(); if (signal.aborted) return;
+    workNow = w; if (redrawDms) await redrawDms(dmsNow);
+  }, { everyMs: NET_DMS_MS });
+  if (id && tab === "conv") void work.now();
   const [list, reqs] = id ? await Promise.all([first ?? networkList(ctx), tab === "about" ? null : ctx.api(reqUrl, { signal })])
     : [first, null]; if (signal.aborted) return;
   // A stale list (the hub couldn't be read: its last good read, core.mjs lastGood) still shows the agent, greyed.
@@ -1754,7 +2638,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // This agent and the team's lead it hears from, when they share a short name (one dev-build here, another on the network): read apart by
   // Live's one rule, each by its address, wherever the thread and composer name both ("dev-build · beta sees this from dev-build · alpha").
   const { pair, seat: leadSeat } = bindingPair({ name, address: a.address, sentAs, sentAsAddress: list.sentAsAddress, lead: ctx.lead });
-  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs;
+  // This computer's own Operator or Advisor sends as "your Operator", in the thread as in the composer (sentAsLine).
+  const kernelFrom = kernelNameOf(list.sentAsAddress);
+  const shownName = pair ? pair(a.address) : name, shownSentAs = pair ? pair(leadSeat) : sentAs && kernelFrom ? `your ${kernelFrom}` : sentAs;
   // Header: the name, then only what's known, in words: its app, whose it is, which network.
   // '<App> · <Whose> · on the <network> network', leaving out absent parts; the app's own logo when known.
   const app = netApp(a);
@@ -1763,7 +2649,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Own-lead dedupe: done by the host (GET /api/studio/network drops the entry bound to this workspace's lead), never here by name.
   // The same frame as a machine's agent: breadcrumb (its network location), mark, name and the state chip in the network
   // side's words (stateOf: Active · t, Idle since, Disconnected, On), the line under it, and the kit's tabs.
-  const where = networkLocationOf(app?.id ?? a.app ?? null), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
+  const where = groupOf({ app: app?.id ?? a.app ?? null, group: a.group }), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
     : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
   // Its location: where the network's agents are listed.
   const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
@@ -1814,8 +2700,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }
+  markShort(el.querySelector(".agentview"), signal);
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
@@ -1875,7 +2762,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       q.answerTruncated ? html`<p class="sub">${q.answer?.length ? `Only the first ${q.answer.length.toLocaleString()} of ${Number(q.answerLength).toLocaleString()} characters of this answer show here.` : `This answer is too long to show here (${Number(q.answerLength).toLocaleString()} characters).`}</p>` : nothing}</div>`;
   };
   const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "", pair)
-    : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
+    : x.q.work ? threadRequest(x.q.work, x.q.at ? when(x.q.at) : "", pair) : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
   // The messages that weren't sent, or may not have been, each its own bubble; then the one being sent, last in the thread.
   const unsentTpl = (/** @type {NonNullable<typeof send.unsent>[number]} */ u) => u.phase === "sending"
     ? html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${u.text}</span></div></div>`
@@ -1886,8 +2773,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${send.echo.text}</span></div></div>`}`;
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
-    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${workLine(r.work)}${
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !workAnsweredNone(r.work) || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address && r.work?.available !== true ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
@@ -1915,10 +2802,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     const live = new Set(requests.map((q) => q.id));
     for (const id of expanded) if (!live.has(id)) expanded.delete(id);
     // One thread, oldest first, whatever order the module returns (it scrolls to the newest at the end); the agent's direct messages
-    // with other agents sit among the requests by their own time.
-    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : []);
+    // and its requests with other agents and people sit among the requests by their own time (never one this Studio sent twice).
+    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : [], r.work?.available === true ? r.work.requests : []);
     for (const { q, i } of ordered) {
-      if (q.dm) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
+      if (q.dm || q.work) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
       let md = null, long = false;
       if (q.direction !== "received" && (q.answer || q.answerTruncated)) {
         // Use the same escape-first Markdown view as conversations. Availability reads remain bounded across the list.
@@ -1936,9 +2823,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       rows.push({ q, i, md, long, message });
     }
     if (signal.aborted || version !== renderVersion) return;
-    const atEnd = !history.childElementCount || history.scrollTop + history.clientHeight >= history.scrollHeight - 12;
+    const follow = followEnd(history, !history.childElementCount);
     shown = { r, rows }; paint();
-    if (atEnd) history.scrollTop = history.scrollHeight;
+    follow?.();
     // A network item's one home is its exchange, including the answer, in this conversation.
     if (route.ref && !focused) {
       const target = [...history.querySelectorAll("[data-message-id]")].find((e) => e.dataset.messageId === route.ref);
@@ -1954,10 +2841,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const refresh = () => refreshPending ??= (async () => {
     const version = ++readVersion;
     const r = await ctx.api(reqUrl, { signal });
-    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow }); }
+    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow, work: workNow }); }
   })().finally(() => { refreshPending = null; });
-  // Check again reads both now (a messages read in flight is joined, never doubled).
-  body.querySelector("#ncheck").onclick = () => { void dms.now(); return refresh(); };
+  // Check again reads them all now (a messages or requests read in flight is joined, never doubled).
+  body.querySelector("#ncheck").onclick = () => { void dms.now(); void work.now(); return refresh(); };
   // One send, from the box or a refused message's Retry (it answers at once). The message shows in the thread now and the box
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
@@ -1966,7 +2853,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     send.pending = true; send.status = "";
     if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
     if (sentDraft !== null) { if (ndrafts.get(draftKey, "") === sentDraft) ndrafts.set(draftKey, ""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
-    controls(); paint(); history.scrollTop = history.scrollHeight;
+    controls(); paint(); toThreadEnd(history);
     const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
     const r = await ctx.api(reqUrl, { method: "POST", body: { text } });
     send.pending = false;
@@ -1991,11 +2878,20 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
     await sendNow(text, f.text.value);
   };
-  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d }, { settles: false });
-  await draw({ ...reqs, dms: dmsNow }); if (signal.aborted) return;
+  // A messages or requests read that lands redraws beside the latest requests read, settling nothing.
+  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d, work: workNow }, { settles: false });
+  await draw({ ...reqs, dms: dmsNow, work: workNow }); if (signal.aborted) return;
   // Its own lines follow the page's roster read (followRoster, above): the read notice, and the not-connected line.
   onRoster = (now) => { updateReadNotice(); const conn = el.querySelector("#nconn"); if (now && conn) conn.textContent = offlineLine(now, name); };
-  // The requests every 2 s; the messages, from the same poll, only when NET_DMS_MS has passed and none is in flight (never awaited here).
-  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); if (!signal.aborted) timer = setTimeout(poll, 2000); };
+  // The requests every 2 s; the messages and the agent's requests with others, from the same poll, each only when NET_DMS_MS has passed
+  // and none is in flight (never awaited here).
+  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) { void dms.tick(); void work.tick(); } if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }
+
+/** Whether the terminal box's new size calls for a refit of its font: not when it's within a scrollbar's width of the size the last refit
+ *  saw, less than REFIT_OWN_MS after it (that change is the refit's own: a scrollbar shown or hidden by the new font).
+ *  @param {{ w: number, h: number, at: number }} last @param {{ w: number, h: number }} box @param {number} now */
+export const REFIT_OWN_MS = 1000, REFIT_OWN_PX = 24;
+export const refitWanted = (last, box, now) =>
+  !(now - last.at < REFIT_OWN_MS && Math.abs(box.w - last.w) <= REFIT_OWN_PX && Math.abs(box.h - last.h) <= REFIT_OWN_PX);

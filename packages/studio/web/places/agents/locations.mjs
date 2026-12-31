@@ -9,11 +9,12 @@
 import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
+import { kernelNameOf } from "./kernel-team.mjs";   // a kernel row's name is Studio's own, never parsed
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
-import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
+import { buildTopology, placeOf as kitPlaceOf, groupOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
 import { foldEntries, isOpenRigNotice, isOpenRigGuidance, isGuidanceNotice, NEWS } from "./fold.mjs";   // the Conversation's fold: upkeep never becomes the card line
 
 /** A chat agent is Active when it called the network within this long. */
@@ -21,6 +22,8 @@ export const ACTIVE_MS = 10 * 60_000;
 
 /** The rig OpenRig runs itself (its advisor, operator and queue worker): Core names it "kernel". */
 export const KERNEL_RIG = "kernel";
+/** Core's launch teams (daemon/specs/rigs/launch) by the names a person reads. */
+const LAUNCH_TEAMS = /** @type {Record<string, string>} */ (Object.freeze({ starter: "Starter team", "first-project": "First project team", "first-project-claude": "First project team", "first-project-mixed": "First project team" }));
 export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
   hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", slow: "Slow right now", notReachable: "not reachable", stillReading: "still reading",
@@ -44,12 +47,18 @@ export const LWORDS = Object.freeze({
   // The kernel is the person's own team: its rig's name, "Kernel (Manager)", and the one
   // teaching line, open on this browser's first look and folded after.
   kernelGroup: "Kernel (Manager)",
+  /** A team's name for a rig: the kernel's, Core's launch teams by their names (never the spec's rig id: "Starter team", not "starter"), or a
+   *  team a person named as it is. @param {string} rig */
+  team: (rig) => (rig === KERNEL_RIG ? "Kernel (Manager)" : Object.hasOwn(LAUNCH_TEAMS, rig) ? LAUNCH_TEAMS[rig] : rig),
+  /** The kernel members folded off the first view (the Queue worker). @param {string[]} names */
+  kernelMore: (names) => `Also in your team: ${names.join(", ")}`,
   kernelTeachSummary: "What are they?",
   kernelTeach: "They come with OpenRig. Add more agents, or whole teams, any time.",
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
-  talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
-    : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
+  talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? (/\bteam$/i.test(team) ? `Talk to ${name}, the ${team}'s lead →` : `Talk to ${name}, the ${team} rig's lead →`)
+    // A team named with its own "Your" ("Your Design team") isn't given a second one: "your Design team's lead".
+    : ((t) => `Talk to ${name}, your ${/\bteam$/i.test(t) ? `${t}'s` : `${t} team's`} lead →`)(team.replace(/^\s*your\s+/i, "")),
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
@@ -104,7 +113,8 @@ export const dayMonth = (d) => `${d.getDate()} ${d.toLocaleDateString("en-GB", {
 export function idleWords(/** @type {string | null | undefined} */ iso, now = new Date()) {
   const d = new Date(iso ?? ""); if (Number.isNaN(d.getTime())) return "Idle";
   const mins = Math.floor((now.getTime() - d.getTime()) / 60_000);
-  if (mins >= 0 && mins < 60) return `Idle for ${Math.max(1, mins)} min`;
+  if (mins >= 0 && mins < 1) return "Idle"; // a team started seconds ago reads "Idle", not "Idle for 1 min" on every agent
+  if (mins >= 1 && mins < 60) return `Idle for ${mins} min`;
   if (d.toDateString() === now.toDateString()) return `Idle since ${hhmm(iso)}`;
   return `Idle since ${dayMonth(d)}`;
 }
@@ -140,9 +150,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
+ * A local agent whose session runs but whose agent doesn't (Core saw a shell in front: `gone`) is "Stopped", never Idle.
+ * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, gone?: boolean }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
+// A local agent with a shell in front of it: its terminal is open, the agent isn't in it.
+export const GONE_WORDS = Object.freeze({ words: "Stopped", detail: "Stopped: its terminal is open, but the agent isn't running in it" });
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
   const seen = (/** @type {any} */ iso) => { const t = sinceWords(iso, new Date(now)); return t ? `Last seen ${t}` : "Last seen"; };
@@ -168,6 +181,8 @@ export function stateOf(s, now = Date.now()) {
     if (s.app === "openrig") return { kind: "disconnected", cls: "offline", line: "", words: `Last seen ${agoWords(t, now)}` };
     return { kind: "idle", cls: "idle", line: "", words: idleWords(new Date(t).toISOString(), new Date(now)) };
   }
+  // Its session runs but the agent doesn't (Core saw a shell in front, rowOf's gone): nothing will pick up a message.
+  if (s.kind === "offline" && s.gone) return { kind: "offline", cls: "offline", line: "", words: GONE_WORDS.words, detail: GONE_WORDS.detail };
   if (s.kind === "offline") return { kind: "offline", cls: "offline", line: "", words: "Offline" };
   if (s.kind === "prompt") return { kind: "prompt", cls: "waiting", line: "", words: at("Waiting at a prompt", s.last) };
   if (s.kind === "asked") return { kind: "asked", cls: "waiting", line: "", words: at("Needs you", s.askAt) };
@@ -180,7 +195,7 @@ export function stateOf(s, now = Date.now()) {
 
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
- *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
+ *   whatFor?: string, needsMe: boolean, stuck: boolean, gone?: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
@@ -277,16 +292,37 @@ export function saysOf(/** @type {any[] | null | undefined} */ messages) {
   // nothing before it in this read (a window that opens mid-turn) has an unknown start, so it stays. Its lines are the agent's own work log ("Batch A is back. I'll load the filing skill…", an organizer at its pool), which the
   // Conversation shows; the card takes them only when one is for the person after all: a question, a link, or a failure.
   const starter = (/** @type {number} */ i) => { for (let j = i - 1; j >= 0; j--) if (ms[j].from !== "agent") return ms[j]; return null; };
+  // After a notice Core marked (m.notice), the Conversation's fold decides: only a reply it folded is upkeep here, so a mixed or meaningful
+  // reply it keeps ("I read the row. Your site is ready; please approve…") stays on the card too.
+  const marked = (/** @type {any} */ m) => !!m?.notice;
   const ownRun = (/** @type {any} */ m, /** @type {number} */ i) => { const s = starter(i); return m.from === "agent" && !!s && (notice(s) || folded.has(s) || (s.from === "other" && s.sender === "OpenRig" && !s.handoff))
-    && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !TOOL_NEWS.test(String(m.text)); };
+    && (!marked(s) || folded.has(m)) && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !TOOL_NEWS.test(String(m.text)); };
   const upkeep = (/** @type {any} */ m, /** @type {number} */ i) => folded.has(m) || notice(m) || isUpkeepLine(m.text) || opening(m, i) || ownRun(m, i)
-    || (m.from === "agent" && notice(ms[i - 1]) && String(m.text).length <= 300 && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !NEWS.test(String(m.text)));
+    || (m.from === "agent" && notice(ms[i - 1]) && (!marked(ms[i - 1]) || folded.has(m)) && String(m.text).length <= 300 && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !NEWS.test(String(m.text)));
   const shown = ms.filter((m, i) => !upkeep(m, i));
   const last = shown.filter((m) => m.from === "agent").at(-1);
   return { says: last ? sayOf(last.text) : "", log: shown.slice(-3).reverse().map((m) => ({ at: String(m.at ?? ""), text: sayOf(m.text) })) };
 }
 /** Queue bookkeeping in an agent's words: a queue id is never what it's doing for the person. */
 const BOOKKEEPING = /\bqitem-[A-Za-z0-9-]{6,}/;
+/** A sentence that's exactly a bare row action and nothing else: an optional "I"/"I've", what was done ("closed", "sent", "recorded"…), an
+ *  optional short object ("that reminder row"), the queue id, then at most "done", "as <state>", "to <recipient>" or "for <recipient>", and
+ *  a final mark. "I closed that reminder row (qitem-…).", "Sent qitem-… to the lead.", "Recorded qitem-… as done;" are bare; any other
+ *  words, a second clause, a question or a link ("I closed qitem-…, but the server crashed.", "Closed qitem-…: the site is live.") aren't. */
+const BARE_ROW_ACTION = new RegExp("^\\s*(?:(?:I|I've|I have|I'll|I will|I just)\\s+)?(?:closed|close|recorded|record|updated|update|marked|mark|resolved|resolve|parked|park|filed|file|acknowledged|acknowledge|noted|note|read|reopened|reopen|claimed|claim|picked up|handed(?: off)?|moved|dismissed|cleared|sent|send|created|create|returned|return|assigned|assign|queued|queue)"
+  + "\\s+(?:(?:that|the|this|its|my)\\s+(?:[A-Za-z-]+\\s+){0,2})?\\(?qitem-[A-Za-z0-9-]{6,}\\)?"
+  + "(?:\\s+(?:done|as\\s+[A-Za-z-]+|(?:to|for)\\s+(?:the\\s+)?[A-Za-z0-9@._-]+))?\\s*[.!;]?\\s*$", "i");
+const QITEM_G = /\bqitem-[A-Za-z0-9-]{6,}/g;
+/** A bare row action that says nothing more: with its queue ids set aside, no words to the person, no failure word (TOOL_NEWS) and nothing
+ *  the Conversation fold reads as news (NEWS: deadline words, a number). "Marked qitem-… as failed." or "Created qitem-… for you." show. */
+const rowActionOnly = (/** @type {string} */ x) => { const rest = x.replace(QITEM_G, " ");
+  return BARE_ROW_ACTION.test(x) && !/\b(?:you|your|please)\b/i.test(rest) && !TOOL_NEWS.test(rest) && !NEWS.test(rest); };
+/** A bare acknowledgement after a row action ("Done.", "Noted.", "All set."). */
+const ACK = /^\s*(?:done|noted|thanks|thank you|ok(?:ay)?|all set|got it|that's done)[.!]?\s*$/i;
+/** A turn that's only queue bookkeeping: it names a queue id, and every sentence is recognisably a row action with nothing more in it, or a
+ *  bare acknowledgement. When it can't tell, the turn shows: news, an unrecognised sentence that names an id, or anything else keeps it.
+ *  @param {string} s */
+const bookkeepingOnly = (s) => BOOKKEEPING.test(s) && s.split(/(?<=[.!?;])\s+|\n+/).map((x) => x.trim()).filter(Boolean).every((x) => rowActionOnly(x) || ACK.test(x));
 /** The one line OpenRig's upkeep notices ask an agent to answer with ("Got it: <skill>.", the guidance adopter's closing), exactly. */
 export const GOT_IT = /^\s*Got it: [A-Za-z0-9][\w.-]{0,79}\.\s*$/;
 /** An agent introducing itself by its seat address ("I'm workshop-lead@hosted, the lead of …", its startup self-introduction): who it is,
@@ -298,20 +334,26 @@ export const IDENTITY_CHECK = /^\s*I['’]ve (?:confirmed|checked|verified) (?:m
  *  link or question in it, that's its startup greeting (saysOf). "I'm on it" or "I'm building…" name no seat, so they stay. */
 export const OPENS_AS_SELF = /^\s*(?:(?:Hi|Hello|Hey)[,!]?\s+)?(?:I['’]m|I am)\s+(?:[A-Za-z0-9]+[.@-][\w.@-]+|(?:the|your)\s+[A-Z][\w-]*)/;
 /** A line that's upkeep, never what the agent is doing for the person: the notice answer, its self-introduction, or queue bookkeeping.
+ *  Tool talk counts only when every sentence is narrated tooling (TOOL_TALK) or a bare acknowledgement beside it: a sentence of
+ *  anything else, or words to the person (you, your, please), makes the turn theirs.
  *  @param {unknown} t */
-export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || BOOKKEEPING.test(s) || (TOOL_TALK.test(s) && !TOOL_NEWS.test(s)); };
+export const isUpkeepLine = (t) => { const s = String(t ?? ""); return GOT_IT.test(s) || introOnly(s) || bookkeepingOnly(s) || (toolTalkOnly(s) && !TOOL_NEWS.test(s) && !/\b(?:you|your|please)\b/i.test(s)); };
+/** Every sentence of the turn is narrated tooling or a bare acknowledgement ("Done."), and at least one is narrated tooling. A sentence is
+ *  tooling by how it's said (TOOL_TALK), never because it names a command or a watchdog in passing: "Done: `npm test` passes." is news.
+ *  @param {string} s */
+const toolTalkOnly = (s) => { const parts = s.split(/(?<=[.!?;])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  return parts.some((x) => TOOL_TALK.test(x)) && parts.every((x) => TOOL_TALK.test(x) || ACK.test(x)); };
 /** Words that make a command's line news the person needs ("git push failed…", "npm test: 2 failures…"); digits alone don't, since a
  *  command's arguments carry them. */
 const TOOL_NEWS = /\b(?:fail(?:ed|s|ing|ures?)?|errors?|broke(?:n)?|expired?|blocked|can't|cannot|couldn't|denied|refused|missing|down)\b/i;
-/** An agent narrating a command and its raw output ("rig stream list --limit 20 returned []…"): its tooling, not words for the person
- *  A line that opens with a command and an argument, or reports a raw empty result. */
+/** An agent narrating its tooling, by how a sentence is said ("rig stream list --limit 20 returned []…"): it opens with a command and an
+ *  argument, reports a raw empty result, "Let me check …", or setup with an internal key. Never a command or a watchdog merely named in a
+ *  sentence, so a sentence of news that mentions `npm test` isn't tooling. */
 export const TOOL_TALK = new RegExp([
-  /^\s*`?(?:rig|git|gh|npm|npx|pnpm|yarn|node|python3?|pip|curl|ls|cat|grep|tmux)\s+-{0,2}[\w./-]+/.source,   // opens with a command
-  /\breturned\s+(?:\[\s*\]|\{\s*\}|null|nothing)\B/.source,                                          // a raw empty result
-  /`(?:rig|git|gh|npm|npx|pnpm|yarn|node|python3?|curl|tmux)\s[^`]+`/.source,                              // a command in backticks
-  /^\s*Let me (?:check|run|look at|read|verify|confirm)\b/.source,                                         // "Let me check … first"
-  /\bwatchdogs?\b/.source,                                                                                // OpenRig's timers, by their name
-  /^\s*(?:Checking|Registering|Registered|Scheduling|Scheduled|Setting up|Set up)\b[^.]*\b[a-z]+-[a-z]+-[a-z]+\b/.source,  // setup with an internal key
+  /^\s*`?(?:rig|git|gh|npm|npx|pnpm|yarn|node|python3?|pip|curl|ls|cat|grep|tmux)\s+-{0,2}[\w./-]+/.source,
+  /\breturned\s+(?:\[\s*\]|\{\s*\}|null|nothing)\B/.source,
+  /^\s*Let me (?:check|run|look at|read|verify|confirm)\b/.source,
+  /^\s*(?:Checking|Registering|Registered|Scheduling|Scheduled|Setting up|Set up)\b[^.]*\b[a-z]+-[a-z]+-[a-z]+\b/.source,
 ].join("|"));
 /** A message that's only the self-introduction: one sentence, nothing after it, no link or question. "I'm workshop-lead@hosted. I've built your
  *  Run Log app: [Run Log](…)" is a real reply that opens with it, so it stays (as GOT_IT is anchored at both ends). */
@@ -334,7 +376,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
-    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
+    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen, gone: r.gone });
     const signin = a.signinNeeded ?? a.about?.signinNeeded, setup = a.contextPending ?? a.about?.contextPending ?? null;
     // An agent that needs sign-in or waits at a terminal prompt keeps the sign-in hint and the terminal's Answer; its open
     // ask replaces them only when it is that same question. Nothing ties a prompt to a Needs you item, so an ask counts as the same only when
@@ -346,7 +388,7 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
-      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
+      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false, ...(r.gone ? { gone: true } : {}),
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
         // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
@@ -391,11 +433,14 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   // A stale list: the network module's last good read, served when the hub can't be read (core.mjs lastGood), as of its time.
   const stale = net && net.stale === true && typeof net.asOf === "string" && Number.isFinite(Date.parse(net.asOf)) ? net.asOf : null;
   // Same-named network agents stay apart by when a disconnected one went, else the module's short id.
-  const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
+  // A kernel row's name ("<Name> · <its machine>", the network module's kernelNetName) carries another person's machine name: kept whole and
+  // never read for whose it is or a label's parts. Its whose comes from the network's label, as for every agent (CodeRabbit on #5330).
+  const splitOf = (/** @type {any} */ a) => (kernelNameOf(String(a?.address ?? "")) ? { name: String(a?.name ?? ""), whose: splitRosterName(a?.label ?? "").whose ?? null, app: null } : splitRosterName(a?.name ?? ""));
+  const nameCount = new Map(); for (const a of netAgents) { const k = splitOf(a).name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
   for (const a of netAgents) {
-    const split = splitRosterName(a?.name ?? "");
+    const split = splitOf(a);
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
-    const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;
+    const where = groupOf({ app, group: a.group }), last = a.lastCallAt || a.checkedInAt || null;
     // The last good read's agents (the hub couldn't be read since): greyed, "Last seen <that read>", never live words.
     const st = stale ? stateOf({ kind: "", seen: true, seenAt: stale }) : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app });
     const labelWhose = (split.whose ?? "").replace(/'s$/, "");
@@ -473,7 +518,7 @@ export function topologyOf(model, { lead = null } = {}) {
         agents: l.rows.filter((x) => x.net).map((r) => ({ id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r })) });
       for (const x of l.reached ?? []) { byId.set(`x:${x.id}`, { far: x }); machines.push({ id: `x:${x.id}`, name: x.name, through: l.key, rigs: null }); }
     } else for (const r of l.rows) {
-      const a = { id: r.id, name: r.name, app: r.app, goneSince: r.goneSince ?? null, state: r };
+      const a = { id: r.id, name: r.name, app: r.app, group: r.loc, goneSince: r.goneSince ?? null, state: r };
       if (r.whose === "shared") shared.push(a);
       // A person by their id where the network gives one, else by name: two members with the same name stay two people.
       else if (r.whose && r.whose !== "yours") { const k = r.whoseId ? `id:${r.whoseId}` : r.whose; if (!people.has(k)) people.set(k, { name: r.whose, agents: [] }); people.get(k)?.agents.push(a); }
@@ -508,11 +553,12 @@ export const inFilter = (r, f) => (f === "offline" ? r.kind === "offline" || r.k
   : f === "other" ? !["working", "needs", "stuck", "idle", "offline"].some((x) => inFilter(r, x)) : rowFilter(r, /** @type {any} */ (f)));
 /** A network agent's lost connection counts as news for a day; after that it's simply offline. */
 export const LOST_RECENT_MS = 24 * 60 * 60 * 1000;
-/** Needs a look: waiting at a prompt, asked you, stuck (however old), or a network agent disconnected in the last day; shown first whatever
- *  the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
+/** Needs a look: waiting at a prompt, asked you, stuck (however old), a local agent whose session runs but whose agent doesn't (a shell in
+ *  front: everything sent to it goes unanswered, however long; it leaves once Core sees the agent again or the agent is stopped), or a
+ *  network agent disconnected in the last day; shown first whatever the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
  *  instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
 export const needsLook = (r, now = Date.now()) => {
-  if (r.needsMe || r.stuck) return true;
+  if (r.needsMe || r.stuck || r.gone) return true;
   if (r.kind !== "disconnected") return false;
   const t = Date.parse(r.last ?? "");
   return Number.isFinite(t) && now - t <= LOST_RECENT_MS;

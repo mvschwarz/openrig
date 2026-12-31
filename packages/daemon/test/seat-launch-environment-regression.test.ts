@@ -250,7 +250,7 @@ it("Codex env-bash keeps the previous non-isolated command and logs its safe rea
   const f = fixture();
   f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\nprintf synthetic-body-secret\n");
   const previous = "codex --no-daemon resume 'old'";
-  expect(await f.launch.command("seat@rig", previous, { codexCwd: f.cwd, runtime: "codex" })).toBe(`env PATH=${shellQuote(f.env.PATH)} ${previous}`);
+  expect(await f.launch.command("seat@rig", previous, { codexCwd: f.cwd, runtime: "codex" })).toBe(`env PATH=${shellQuote(f.env.PATH)} OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0 ${previous}`);
   expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Environment correction unavailable; using the previous launch command. ${ENV_BASH_REASON}`);
 });
 
@@ -260,7 +260,7 @@ it("legacy Codex env-bash correction warns with the safe reason while retaining 
   const command = await f.launch.command("seat@rig", "codex --no-daemon resume 'old'", {
     codexCwd: f.cwd, runtime: "codex", accountHome, startOnFailedCorrection: warning,
   });
-  expect(command).toContain(`PATH=${shellQuote(f.env.PATH)} CODEX_HOME=${shellQuote(accountHome)} codex --no-daemon resume 'old'`);
+  expect(command).toContain(`PATH=${shellQuote(f.env.PATH)} CODEX_HOME=${shellQuote(accountHome)} OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0 codex --no-daemon resume 'old'`);
   expect(command).toContain("-u OPENAI_API_KEY ");
   expect(warning).toHaveBeenCalledTimes(1);
   expect(warning.mock.calls[0]![0]).toContain(`(${ENV_BASH_REASON})`);

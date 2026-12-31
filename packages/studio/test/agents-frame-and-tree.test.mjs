@@ -405,11 +405,12 @@ test("connected chat agents read as the network side words them: Active (All onl
   assert.doesNotMatch(h, /waiting for it/, "no partial count in Studio (only the network sees every ask)");
 });
 
-test("idle words: 'Idle for N min' under an hour, 'Idle since HH:MM' today, 'Idle since 3 Dec' before today", async () => {
+test("idle words: 'Idle' in the first minute, 'Idle for N min' under an hour, 'Idle since HH:MM' today, 'Idle since 3 Dec' before today", async () => {
   const { idleWords } = await import("../web/places/agents/locations.mjs");
   const now = new Date(2026, 11, 4, 12, 0);
   assert.equal(idleWords(new Date(2026, 11, 4, 11, 20).toISOString(), now), "Idle for 40 min");
-  assert.equal(idleWords(new Date(2026, 11, 4, 11, 59, 40).toISOString(), now), "Idle for 1 min");
+  assert.equal(idleWords(new Date(2026, 11, 4, 11, 59, 40).toISOString(), now), "Idle", "a team started seconds ago isn't 'Idle for 1 min'");
+  assert.equal(idleWords(new Date(2026, 11, 4, 11, 58, 50).toISOString(), now), "Idle for 1 min");
   assert.match(idleWords(new Date(2026, 11, 4, 9, 20).toISOString(), now), /^Idle since 0?9:20/, "the viewer's clock, in their own locale");
   assert.equal(idleWords(new Date(2026, 11, 3, 18, 0).toISOString(), now), "Idle since 3 Dec");
   assert.equal(idleWords(null, now), "Idle");
@@ -691,7 +692,7 @@ test("multi-machine regressions: an added machine's page adds no location; anoth
 test("a Hosted box's generic rig 'hosted' reads as its team in the tree, the rigs table and the rig page", () => {
   const v = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
   // The location is "Hosted machine <n>"; the rig is its team (l.team), else the location's name.
-  assert.match(v, /rig === HOSTED_RIG && \(l\?\.team \|\| l\?\.name\) \? String\(l\.team \|\| l\.name\) : rig/);
+  assert.match(v, /rig === HOSTED_RIG && \(l\?\.team \|\| l\?\.name\) \? String\(l\.team \|\| l\.name\) : LWORDS\.team\(rig\)/);
   assert.match(v, /import \{ HOSTED_RIG \} from "\.\/agent-page\.mjs";/, "one constant");
   assert.match(v, /label: rigName\(rig, l\) \|\| "—", text: rigName\(rig, l\),/, "the tree");
   assert.match(v, /<b>\$\{rigName\(g\.rig, l\) \|\| "—"\}<\/b><\/a>/, "the location's rigs table");

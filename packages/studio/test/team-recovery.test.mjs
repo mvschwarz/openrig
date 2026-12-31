@@ -175,6 +175,18 @@ test("the badge (and Home, which reads it) counts what a fresh read finds before
   assert.equal((await call('badge', { recovery: async () => ({ current: [cur], cleared: [] }) })).body.count, 1);
 });
 
+test("the badge on a slow, quiet machine: a kept read with nothing in it is a sure 0 while the read refreshes; an unread or missing one stays n+", async () => {
+  const cur = { id: 'recovery:prompt:here:reviewer@team', recovery: true, layer: 'current', kind: 'prompt', title: 'reviewer is at a prompt', action: null };
+  // The freshened read runs past the grace; the kept read is what answers.
+  const slowWith = (kept) => async (_c, o) => (o?.freshen ? new Promise((r) => setTimeout(() => r(kept), 3000)) : kept);
+  const badge = async (kept) => { const t = Date.now(); const b = (await call('badge', { recovery: slowWith(kept) })).body; assert.ok(Date.now() - t < 1500, `answered in ${Date.now() - t} ms`); return [b.count, b.partial ?? false]; };
+  assert.deepEqual(await badge({ current: [], cleared: [] }), [0, false], 'kept and empty: nothing is waiting, a sure 0 (Home says so)');
+  assert.deepEqual(await badge({ current: [cur], cleared: [] }), [1, false], 'a kept count above 0: as before');
+  assert.deepEqual(await badge({ current: [], cleared: [], unread: true }), [0, true], "this machine's roster unread: n+, never a sure 0");
+  assert.deepEqual(await badge({ cleared: [] }), [0, true], 'a kept read with no conditions list: unknown, n+');
+  assert.deepEqual(await badge(null), [0, true], 'nothing kept: n+, never a sure 0');
+});
+
 test('Needs you page: a condition names who can\'t work, with its one action and no Answer; a cleared one reads Cleared, with no action', async () => {
   const prev = globalThis.document; globalThis.document = { querySelector: () => ({}) };
   try {
@@ -240,7 +252,7 @@ test('a stopped agent: its header offers About\'s own Restart where the person i
   assert.equal(STOPPED_WORDS.draft('writer'), 'Your draft is kept. Restart writer to send it.', 'never a promise to send by itself');
   assert.equal(agents.parse(['w@team'], { restart: '1' }).restart, '1'); assert.equal(agents.parse(['w@team'], { restart: 'yes' }).restart, '');
   const page = fs.readFileSync(new URL('../web/places/agents/index.mjs', import.meta.url), 'utf8');
-  assert.match(page, /const stopped = !need && canSend && OFFLINE_STATES\.has\(a\.state\);/, 'signed out wins: Restart alone won\'t help it');
+  assert.match(page, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true \|\| x\?\.about\?\.agentGone === true;\n\s+const stopped = !need && canSend && stoppedNow\(a\);/, 'signed out wins: Restart alone won\'t help it (an agent dropped to its shell where this machine offers none counts as stopped)');
   assert.match(page, /if \(stopped\) aboutWrites\(el\.querySelector\("\[data-restart-here\]"\), a, ctx, signal, \{ canSend, restartOnly: true, saidEl: el\.querySelector\("\[data-restart-said\]"\), open: route\.restart === "1"/);
   const ap = fs.readFileSync(new URL('../web/places/agents/agent-page.mjs', import.meta.url), 'utf8');
   assert.match(ap, /\$\{restartOnly \? nothing : folder\}\$\{\n\s*isLead \|\| restartOnly \? nothing :/, 'no Remove beside it in the header');

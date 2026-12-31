@@ -34,21 +34,15 @@ test("the words: how many are shown and how many the read left out, and an agent
     "a missing agent in a list cut short of agents or rigs: not in the part read; a services-only cut is a whole agent list, so it's gone");
 });
 
-test("a paired agent whose conversation couldn't be read still says why it can't be typed into", async () => {
+test("a paired agent whose conversation couldn't be read leaves Send as it was (it fails open), whatever its typing check said", async () => {
   const who = { machine: "peer", seat: "work-builder@peerwork", agent: "work-builder", machineName: "Build VM" };
-  for (const typing of ["off", "unknown"]) {
+  for (const typing of ["off", "unknown", "on"]) {
     const ctx = { api: async (u) => (/\/current$/.test(u) ? { ok: false, why: "Couldn't read it." } : /only=typing$/.test(u) ? { ok: true, typing } : null) };
     const r = await pairedConversationApi(ctx, who).read({});
-    assert.equal(r.ok, false); assert.equal(r.typing, typing, typing); assert.equal(r.machine, "Build VM");
+    assert.equal(r.ok, false); assert.equal("canSend" in r, false, `${typing}: a failed read never decides Send`); assert.equal(r.typing, undefined, typing);
   }
-  // The typing read failed too: unknown, never an empty reason.
-  const none = await pairedConversationApi({ api: async () => null }, who).read({});
-  assert.equal(none.typing, "unknown");
-  // Typing is on, but the conversation couldn't be read: Send stays (it can be typed into), never a locked box with no reason.
-  const on = await pairedConversationApi({ api: async (u) => (/\/current$/.test(u) ? { ok: false, why: "Couldn't read it." } : /only=typing$/.test(u) ? { ok: true, typing: "on" } : null) }, who).read({});
-  assert.equal(on.ok, false); assert.equal(on.canSend, true, "typing on rides along with the failed read");
-  assert.match(src("index.mjs"), /if \(!local && \(r\.ok !== false \|\| typeof r\.typing === "string"\)\) \{ typing = /, "the page takes the reason whether or not the conversation was read");
-  assert.match(src("index.mjs"), /if \(r\.ok !== false \|\| typeof r\.canSend === "boolean"\) canSend = r\.canSend === true;/, "and whether it can be typed into");
+  assert.match(src("index.mjs"), /if \(r\.ok !== false && typeof r\.canSend === "boolean"\) canSend = r\.canSend;/, "only a read that says yes or no changes Send");
+  assert.match(src("index.mjs"), /if \(!local && r\.ok !== false\) \{ typing = r\.typing === "off" \? "off" : null;/, "and only a read says why it's locked");
 });
 
 test("a machine's Location page says its list was cut, as its group does", () => {
@@ -81,11 +75,11 @@ test("an agent cut beside a rig that couldn't be read says how many were left ou
   assert.match(h, /lab/, "the rig that couldn't be read is still named");
 });
 
-test("a paired agent whose typing check fails still says why its box is locked, even when its conversation was read", async () => {
+test("a paired agent whose typing check fails is unknown, so its box stays open; an explicit off locks it and says why", async () => {
   const who = { machine: "peer", seat: "work-builder@peerwork", agent: "work-builder", machineName: "Build VM" };
   const ctx = { api: async (u) => (/\/current$/.test(u) ? { ok: true, messages: [] } : /only=typing$/.test(u) ? { ok: false, status: 503 } : null) };
   const r = await pairedConversationApi(ctx, who).read({});
-  assert.equal(r.canSend, false); assert.equal(r.typing, "unknown"); assert.equal(r.machine, "Build VM");
+  assert.equal("canSend" in r, false, "a failed check: unknown, Send stays open"); assert.equal(r.typing, undefined);
   const off = await pairedConversationApi({ api: async (u) => (/\/current$/.test(u) ? { ok: true, messages: [] } : { ok: true, typing: "off" }) }, who).read({});
-  assert.equal(off.typing, "off", "an explicit off stays off");
+  assert.equal(off.canSend, false); assert.equal(off.typing, "off", "an explicit off locks it, with why"); assert.equal(off.machine, "Build VM");
 });

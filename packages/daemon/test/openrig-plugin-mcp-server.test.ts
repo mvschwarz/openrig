@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const plugin = fileURLToPath(new URL("../assets/plugins/openrig", import.meta.url));
 const launcher = join(plugin, "scripts", "run-rig.cjs");
+// The lean tool list is chosen by the environment (OPENRIG_MCP_TOOL_PROFILE), not an argument: a `rig` from before the
+// profile existed ignores the variable and serves every tool, where it would refuse an argument it doesn't know.
 const SERVER_ARGS = ["mcp", "serve", "--front-door"];
 
 let root: string;
@@ -41,17 +43,17 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     expect(manifest.mcpServers).toEqual({ openrig: {
       command: "node",
       args: ["${CLAUDE_PLUGIN_ROOT}/scripts/run-rig.cjs", ...SERVER_ARGS],
-      env: { OPENRIG_SESSION_NAME: "${user_config.seat}" },
+      env: { OPENRIG_SESSION_NAME: "${user_config.seat}", OPENRIG_MCP_TOOL_PROFILE: "lean" },
     } });
     expect(existsSync(launcher)).toBe(true);
   });
 
   it.skipIf(process.platform === "win32")("runs a `rig` installed only in the project with the same arguments on the same stdio, and passes its exit status back", () => {
     const project = join(root, "project");
-    script(join(project, "node_modules", ".bin", "rig"), 'echo "args: $*"\necho "project: $CLAUDE_PROJECT_DIR"\n/bin/cat\nexit 3\n');
-    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: project }, '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+    script(join(project, "node_modules", ".bin", "rig"), 'echo "args: $*"\necho "profile: $OPENRIG_MCP_TOOL_PROFILE"\necho "project: $CLAUDE_PROJECT_DIR"\n/bin/cat\nexit 3\n');
+    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: project, OPENRIG_MCP_TOOL_PROFILE: "lean" }, '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
     expect(run.stderr).toBe("");
-    expect(run.stdout).toBe(`args: mcp serve --front-door\nproject: ${project}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
+    expect(run.stdout).toBe(`args: mcp serve --front-door\nprofile: lean\nproject: ${project}\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
     expect(run.status).toBe(3);
   });
 
