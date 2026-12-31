@@ -524,9 +524,13 @@ export async function resolveIdentityVerifiedPiRecord(
   // exact order buildPiRunnerCommand writes pins where each value ends: the next fixed flag must
   // follow it, so an extra word after the entry path or the state root does not match.
   const command = runner.command.trim();
-  // The interpreter is the daemon's own by its absolute path (#5222), or plain `node` for a runner started before that.
+  // The interpreter is node by an absolute path (#5222: the daemon's own when it started the runner, which may since have moved with a node
+  // upgrade), or plain `node` for a runner started before that. The managed arguments after it are what identify the runner.
   const args = `${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
-  const startsAsRunner = [piRunnerInterpreter(), "node"].some((interpreter) => command.startsWith(`${interpreter} ${args}`));
+  const at = command.indexOf(` ${args}`);
+  const interpreter = at > 0 ? command.slice(0, at) : "";
+  const startsAsRunner = interpreter === "node" || interpreter === piRunnerInterpreter()
+    || (/^\/\S+$/.test(interpreter) && basename(interpreter) === "node");
   const words = native ? parseWindowsCommandLine(command) : command.split(/\s+/);
   const matchesHead = native ? runner.platform === "win32" && nativeExecutableIs(runner, "node")
     && sameWindowsObject(words[1] ?? "", input.runner.entryPath, "file")

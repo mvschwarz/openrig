@@ -429,7 +429,11 @@ export class SuccessorSessionLauncher {
     const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []),
       ...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
     const warningsNotice = warnings.length ? { warnings } : {};
-    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false);
+    // #5222: a login shell runs the seat's profile first, which can hold the foreground for a while (an initializer). That is the selected
+    // shell still starting, not another occupant, so the check waits for it, bounded by the seat's readiness timeout.
+    const startupPolls = this.tmuxAdapter.isNativeWindows ? 0
+      : Math.max(1, Math.ceil(resolveReadinessTimeoutMs(this.readinessTimeoutMs, this.readinessSettings) / Math.max(1, this.exitPollMs)));
+    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false, startupPolls);
     if (!blank.ok) {
       return {
         ok: false,
@@ -437,7 +441,7 @@ export class SuccessorSessionLauncher {
         step: "create_successor",
         replacementStarted: true,
         ...limitsNotice, ...warningsNotice,
-        message: `Fresh successor pane "${pane.id}" of "${departingSession}" is running "${blank.observed ?? "unknown"}" instead of a blank shell — refusing to launch into a non-blank pane. The pane's start command likely bakes in a harness invocation; recreate the pane (or hand over with --source discovered:<id>) and retry.`,
+        message: `Fresh successor pane "${pane.id}" of "${departingSession}" is running "${blank.observed ?? "unknown"}" instead of a blank shell — refusing to launch into a non-blank pane. Its login profile may still be running something, or the pane's start command bakes in a harness invocation; look at the pane, then recreate it (or hand over with --source discovered:<id>) and retry.`,
       };
     }
 
@@ -813,7 +817,8 @@ export class SuccessorSessionLauncher {
    *  (r2-B1: a configured tcsh/csh — or any configured default shell — is a valid blank; a
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
-  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+  /** `startupPolls`: more reads, one each `exitPollMs`, while a login shell's profile still holds the foreground (#5222). */
+  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean, startupPolls = 0): Promise<{ ok: true } | { ok: false; observed: string | null }> {
     // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
     // Only a fresh pane's processes can show its shell idle: a respawn runs it under `<shell> -Command <shell>`.
     const processRead = fresh && this.tmuxAdapter.isNativeWindows;
@@ -824,6 +829,11 @@ export class SuccessorSessionLauncher {
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
     if (named(observed)) return { ok: true };
+    for (let poll = 0; poll < startupPolls; poll++) {
+      await this.sleep(this.exitPollMs);
+      observed = await this.tmuxAdapter.getPaneCommand(paneId);
+      if (named(observed)) return { ok: true };
+    }
     if (processRead) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
     return { ok: false, observed };
   }

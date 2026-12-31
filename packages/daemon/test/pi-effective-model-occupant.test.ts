@@ -341,7 +341,7 @@ describe("Pi runner must match the supported managed-launch shape", () => {
   it("a runner from another path, through another node spelling, or with another state root stays pending", async () => {
     const shapes: Array<[Parameters<typeof runnerCommand>[2], RegExp]> = [
       [{ entryPath: "/tmp/copy/pi-runner.js" }, /managed runner arguments/],
-      [{ node: "/opt/another/bin/node" }, /managed runner arguments/],
+      [{ node: "/bin/sh -c node" }, /managed runner arguments/],
       [{ stateRoot: "/elsewhere" }, /managed runner arguments/],
     ];
     for (const [opts, reason] of shapes) {
@@ -354,7 +354,8 @@ describe("Pi runner must match the supported managed-launch shape", () => {
   // still the managed runner; any other spelling isn't (above).
   it("a runner started as plain node, from before the absolute interpreter, still matches", async () => {
     expect(runnerCommand({ entryPath: ENTRY, stateRoot: STATE_ROOT }, "L2").startsWith(`${process.execPath} `)).toBe(true);
-    for (const node of [process.execPath, "node"]) {
+    // Any node by its absolute path: a runner the daemon started before its node moved (a Homebrew upgrade, nvm) is still the managed runner.
+    for (const node of [process.execPath, "node", "/opt/homebrew/Cellar/node/22.11.0/bin/node"]) {
       const f = fixture(matching);
       const r = await pass(monitorFor({ ...f, paneChildren: [child(PANE_PID + 1, PANE_PID, runnerCommand(f, f.paneLaunchId ?? "L1", { node })),
         child(PANE_PID + 2, PANE_PID + 1, "pi --mode rpc --model anthropic/claude-fable-5")] }));

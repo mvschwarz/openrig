@@ -131,6 +131,14 @@ describe("a handed-over seat's successor starts in a login shell, as a fresh lau
     expect((await paneShell(pane, "bare-respawn")).profile).toBe("login-init");
     await allowGracefulExit();
 
+    // A login profile that runs something in the foreground first (an initializer, here a 1.5 s sleep) is the shell still starting, not
+    // another occupant: the handover waits for the shell, as a fresh pane would, and the successor gets the profile's exports.
+    writeFileSync(path.join(home, ".profile"), `sleep 1.5\nexport PROFILE_SEEN=login-init\nexport PATH="$HOME/profile-bin:$PATH"\n`);
+    expect((await handover()).ok).toBe(true);
+    expect(await paneShell(pane, "slow-profile")).toEqual(fresh);
+    await allowGracefulExit();
+    writeFileSync(path.join(home, ".profile"), `export PROFILE_SEEN=login-init\nexport PATH="$HOME/profile-bin:$PATH"\n`);
+
     // A start that fails after the previous agent has stopped says what the pane showed and how to start the seat.
     launchLine = "env OPENRIG_LAUNCH_PATH=/nowhere openrig-absent-node-5222 /runner.js";
     ready = false;

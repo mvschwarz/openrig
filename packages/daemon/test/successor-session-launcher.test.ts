@@ -964,6 +964,17 @@ describe("SuccessorSessionLauncher", () => {
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
     });
 
+    // #5222: the login shell runs its profile first, which can put an initializer in the foreground for a while. That is the selected shell
+    // still starting, so the check waits for it (bounded by the readiness timeout); a pane that never becomes a shell still refuses.
+    it("a login profile still running its initializer is waited for, then the successor starts", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(async () => (++reads <= 10 ? "nix-shell" : "zsh"));
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res.ok).toBe(true);
+      expect(reads).toBeGreaterThan(10);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+    });
+
     it("r2 B1 regression: a configured NON-listed default shell (tcsh) is a VALID blank — never a false successor_pane_not_blank after the retiree is gone", async () => {
       // r2's behavioral proof (tmux 3.6a): default-shell /bin/tcsh → pane_current_command "tcsh".
       // The verifier must accept the basename of the shell the launcher ITSELF selected — a
