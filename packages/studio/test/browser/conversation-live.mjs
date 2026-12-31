@@ -496,6 +496,8 @@ window.harness.run = async () => {
   H.requestAnswer = { ok: false, status: 0 };
   pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
   check("lost conversion response keeps the held identity and reconciliation controls", !!pending()?.querySelector("[data-cancel-held]") && /couldn't confirm.*queue/.test(statusLine()), statusLine());
+  await h.reload();
+  check("lost conversion uncertainty survives reload with the same held controls", !!pending()?.querySelector("[data-cancel-held]") && /couldn't confirm it went in the queue/.test(pending()?.textContent ?? ""), pending()?.textContent);
   H.requestDelayMs = 300;
   pending()?.querySelector("[data-request-held]")?.click(); await h.wait(30); h.leave(); await h.wait(450); await h.open();
   check("conversion settles shared state after navigation", !pending(), pending()?.outerHTML);

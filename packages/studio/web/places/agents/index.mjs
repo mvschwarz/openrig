@@ -2000,7 +2000,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         // again. Maybe filed: the words stay, with no way to send them again from here.
         else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; delete held.heldId; state.status = ""; }
         else if (r?.retired) { held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
-        else if (asReq && (!r || !r.status || r.status >= 500)) state.status = "We couldn't confirm it went in the queue. Check its queue in Work, then try again here to reconcile this same request.";
+        else if (asReq && (!r || !r.status || r.status >= 500)) { held.heldLine = HELD_WORDS.maybeQueued(a.name); state.status = held.heldLine; }
         else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
         keepUnconfirmed();
         if (signal.aborted) return;
