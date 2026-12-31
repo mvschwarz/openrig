@@ -1,3 +1,4 @@
+import { CLI_VERSION } from "./version.js";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -288,7 +289,10 @@ export function daemonNotRunningError(): DaemonNotRunningError {
   return {
     fact: "Daemon not running.",
     consequence: "This command needs a running daemon.",
-    action: "Run 'rig up' (it auto-starts the daemon), or 'rig daemon start'.",
+    // Names the daemon a start runs: this install's. While OpenRig is being upgraded, the install a command runs from may be
+    // the one being replaced, and starting it leaves the older daemon running under the new CLI.
+    action: `Run 'rig up' (it auto-starts the daemon), or 'rig daemon start': either starts this install's daemon, ${CLI_VERSION}. `
+      + "If OpenRig is being upgraded right now, let the upgrade start its daemon instead.",
   };
 }
 
