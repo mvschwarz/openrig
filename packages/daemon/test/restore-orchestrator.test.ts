@@ -3102,6 +3102,36 @@ describe("RestoreOrchestrator", () => {
     expect(tmux.createSession).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("saved skill rehydration follows the launch storage root (different %s)", async different => {
+    const seeded = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [],
+      resumeType: "claude_id", resumeToken: "conv-1", restorePolicy: "resume_if_possible" });
+    const snap = updateSnapshotData(seeded, data => { data.nodes[0].seatStorageKey = "saved-storage"; });
+    const paths = seatSkillPaths({ rigId: snap.rigId, logicalId: "worker", storageKey: "saved-storage", runtime: "claude-code" });
+    const source = path.join(paths.root, "source", "SKILL.md");
+    const target = path.join(paths.skillsRoot, "saved-skill", "SKILL.md");
+    const bytes = "---\nname: saved-skill\ndescription: a saved skill\n---\nSaved body\n";
+    for (const file of [source, target]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); }
+    recordSeatSkillWrite(paths.skillsRoot, target, source, bytes);
+    fs.rmSync(target);
+    const { live } = recreate(snap, "claude-code");
+    const liveKey = different ? "current-storage" : "saved-storage";
+    db.prepare("UPDATE nodes SET seat_storage_key=? WHERE id=?").run(liveKey, live.id);
+    const result = await createOrchestrator({ claude: mockClaudeResume() }).restore(snap.id);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("restore did not run");
+    expect(result.result.nodes[0]).toMatchObject({ nodeId: live.id });
+    if (different) {
+      expect(result.result.warnings).toContainEqual(expect.stringContaining("saved skills for worker were left out"));
+      expect(result.result.warnings.join("\n")).not.toContain("put back 1 skill file");
+      expect(fs.existsSync(target)).toBe(false);
+      const current = seatSkillPaths({ rigId: snap.rigId, logicalId: "worker", storageKey: liveKey, runtime: "claude-code" });
+      expect(fs.existsSync(path.join(current.skillsRoot, "saved-skill", "SKILL.md"))).toBe(false);
+    } else {
+      expect(fs.readFileSync(target, "utf8")).toBe(bytes);
+      expect(result.result.warnings).toContainEqual(expect.stringContaining("put back 1 skill file"));
+    }
+  });
+
   // The sessions a restore reports as it registers them name the seat's live node, where they were registered: daemon
   // start's automatic restore adopts each into the seat's keep_alive incident, and that budget row is the live node's.
   it("a recreated seat's launched session is reported on its live node", async () => {

@@ -1,3 +1,5 @@
+import { seatStorageKey } from "./seat-storage-key.js";
+import { seatReleasedAddress } from "./session-registry.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -30,10 +32,9 @@ export type AppSkillsResolver = (appId: string) => CatalogSkill[] | null;
 // interrupted mid-send stays `sending` until the daemon's next start recovers it as indeterminate, never resent. The
 // row's id is the transport's delivery id, so a typing guard's retention lands on the same row.
 
-type Db = { prepare(sql: string): { get(...params: unknown[]): unknown; all?(...params: unknown[]): unknown[] } };
-
 export interface SeatRef {
   nodeId: string;
+  storageKey?: string;
   rigId: string;
   logicalId: string;
   runtime: "claude-code" | "codex" | "omp-tui";
@@ -88,19 +89,19 @@ export function bootstrapLineChoice(settings: Pick<SettingsStore, "resolveOne">)
 
 /** The seat a session name names (its latest session), or why not. */
 /** A known seat on a runtime without seat skills carries `unsupportedRuntime`: a read reports it, a write refuses it. */
-export function resolveSeat(db: Db, sessionName: string): { ok: true; seat: SeatRef } | { ok: false; error: string; unsupportedRuntime?: string } {
+export function resolveSeat(db: Database.Database, sessionName: string): { ok: true; seat: SeatRef } | { ok: false; error: string; unsupportedRuntime?: string } {
   const row = db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId, n.runtime AS runtime, n.cwd AS cwd
     FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(sessionName) as
     { nodeId: string; rigId: string; logicalId: string; runtime: string | null; cwd: string | null } | undefined;
-  if (!row) return { ok: false, error: `no OpenRig seat has the session ${sessionName}` };
+  if (!row || seatReleasedAddress(db, row.nodeId, sessionName)) return { ok: false, error: `no OpenRig seat has the session ${sessionName}` };
   if (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui") {
     const runtime = row.runtime ?? "unknown";
     return { ok: false, error: `${sessionName} is a ${runtime} seat; seat skills are kept for Claude Code, Codex and OMP seats`, unsupportedRuntime: runtime };
   }
-  return { ok: true, seat: { nodeId: row.nodeId, rigId: row.rigId, logicalId: row.logicalId, runtime: row.runtime, sessionName, cwd: row.cwd ?? "." } };
+  return { ok: true, seat: { nodeId: row.nodeId, storageKey: seatStorageKey(db, row.nodeId), rigId: row.rigId, logicalId: row.logicalId, runtime: row.runtime, sessionName, cwd: row.cwd ?? "." } };
 }
 
-const pathsOf = (seat: SeatRef) => seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, runtime: seat.runtime });
+const pathsOf = (seat: SeatRef) => seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, storageKey: seat.storageKey, runtime: seat.runtime });
 
 /** Every attempt's outbox id starts with this. */
 export const SEAT_SKILL_ATTEMPT_PREFIX = "seat-skill-list:";

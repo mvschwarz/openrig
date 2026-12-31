@@ -243,6 +243,14 @@ describe("foreignPath", () => {
     expect(foreignPath("/home/me/wrok/a.md", exists, "/home/me")).toBe(false);
     expect(foreignPath("/home/me/work/missing.md", exists, "/home/me")).toBe(false);
   });
+  it("does not treat a '..'-prefixed file or folder under home as another user's home", () => {
+    const onlyHomeParent = new Set(["/", "/home"]);
+    const existsParent = (p: string) => onlyHomeParent.has(p);
+    expect(foreignPath("/home/me/..notes.md", existsParent, "/home/me")).toBe(false);
+    expect(foreignPath("/home/me/..dir/plan.md", existsParent, "/home/me")).toBe(false);
+    expect(foreignPath("/home/someone/a.md", existsParent, "/home/me")).toBe(true);
+    expect(foreignPath("/home/me-other/a.md", existsParent, "/home/me")).toBe(true);
+  });
   it("on a Mac, another person's /Users folder is another machine's, wherever this daemon's own home is; a typo in your own is a gap", () => {
     const mac = new Set(["/", "/Users", "/Users/maya", "/Users/maya/code", "/private/var/run/openrig-home"]);
     const onMac = (p: string) => mac.has(p);
@@ -341,6 +349,23 @@ describe("checkSeatContext", () => {
     const rigOwn = run(path.join(s.root, "rig-assets"));
     expect(rigOwn.repair?.file, "a source that isn't OpenRig's is repairable").toBe(path.join(s.root, "rig-assets", "guidance", "CULTURE-default.md"));
     expect(run(path.join(s.root, "old", "node_modules", "@openrig", "cli", "daemon", "assets")).repair, "another install's shipped file never is").toBeUndefined();
+  });
+
+  it("treats '..'-prefixed files directly inside protectedRoots as built-in while keeping outside '..'-prefixed rig files repairable", () => {
+    const s = seat(() => "# dev1-impl");
+    const text = `# Notes\nRead ${s.home}/docs/playbook.md before you start.`;
+    write(path.join(s.home, "docs", "team", "playbook.md"), "the playbook");
+    const run = (src: string, owner: string) => {
+      write(src, text);
+      fs.writeFileSync(s.guidanceFile, `# dev1-impl\n\n${block("..notes.md", text)}\n`);
+      const files = [{ path: "..notes.md", absolutePath: src, ownerRoot: owner, deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["fresh_start" as const] }];
+      return checkSeatContext(buildSeatContext({ ...s.input, startupFiles: files }), s.env())
+        .findings.find((x) => x.kind === "path" && x.severity === "gap")!;
+    };
+    const inProtected = run(path.join(s.assets, "..notes.md"), s.assets);
+    expect(inProtected.repair).toBeUndefined();
+    const outsideProtected = run(path.join(s.root, "..rig-notes", "..notes.md"), path.join(s.root, "..rig-notes"));
+    expect(outsideProtected.repair?.file).toBe(path.join(s.root, "..rig-notes", "..notes.md"));
   });
 
   it("reads a block's commands from its source as the next start writes it, not the copy the seat started with (#5439)", () => {

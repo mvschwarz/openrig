@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { WhoamiService, WhoamiAmbiguousError } from "../domain/whoami-service.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
+import { localSeatAddress } from "./require-sender-identity.js";
+import type { RigRepository } from "../domain/rig-repository.js";
 
 export function whoamiRoutes(): Hono {
   const router = new Hono();
@@ -23,12 +25,18 @@ export function whoamiRoutes(): Hono {
     }
 
     try {
-      const result = svc.resolve({
+      let result = svc.resolve({
         nodeId: nodeId ?? undefined,
         sessionName: sessionName ?? undefined,
         targetRepoOverride: targetRepo ?? undefined,
         compact,
       });
+
+      // A physical session can itself contain a host-like suffix. Preserve its exact-name precedence.
+      if (!result && !nodeId && sessionName) {
+        const local = localSeatAddress(sessionName, (c.get("rigRepo" as never) as RigRepository | undefined)?.db);
+        if (local !== sessionName) result = svc.resolve({ sessionName: local, targetRepoOverride: targetRepo ?? undefined, compact });
+      }
 
       if (!result) {
         const identifier = nodeId ?? sessionName;
