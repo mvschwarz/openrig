@@ -3,6 +3,7 @@
 //
 // Honest stages, kept apart on the hub item:
 // - a hub claim is the connector taking custody of the item, not the agent picking it up;
+// - a take whose wake was refused is given back: the hub reads it waiting, never in progress, until the seat takes it here;
 // - "picked up" is reported only once the local item is claimed;
 // - the result is the local item's own closing outcome.
 //
@@ -14,17 +15,20 @@
 // run again.
 import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
+import { readWakeOutcome } from "../connection-contract.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
+import { detectTable, QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
-import { carriedRequesterWaitNote, carriedRequesterWaitVersion, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { askingPerson, carriedRequesterWaitNote, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
-import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { recordedSeatAddress } from "../seat-address-identity.js";
+import { keyRefusedWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
+import { hubDeadline } from "./hub-deadline.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
 
 /** OpenRig's own sender: the connector creates the local item for the hub's requester, who is named first in it. */
@@ -35,6 +39,8 @@ const MAX_PAGES = 8;
  *  finish, each needing its result, so reporting keeps pace with intake at twice that. Those with something to send go
  *  first, the least recently looked at first within each kind, so a long backlog still gives every item a turn. */
 const REPORT_LIMIT = 2 * PAGE * MAX_PAGES;
+/** The most items the hub's list gives in one read (rig_queue_list caps its limit at 500). */
+const HUB_LIST_MAX = 500;
 /** How long one binding's pass may take before its connection is closed, so one slow hub can't hold the others. */
 const PASS_TIMEOUT_MS = 60_000;
 /** Reporting starts no new receipt past this share of the pass's deadline. On a slow hub the pass then ends on its own,
@@ -43,8 +49,8 @@ const REPORT_SHARE = 0.75;
 /** Taking new work stops at this share of the deadline, so a long intake never uses up reporting's window: what finished
  *  here keeps reaching the hub while new work keeps arriving. */
 const INTAKE_SHARE = 0.5;
-/** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
-const FINAL_ITEM_HOPS = 20;
+/** Up to this share of a pass, after intake, checks work whose hub item closed first (closedOnHub); the report keeps the rest. */
+const CLOSED_SHARE = 0.65;
 /** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
  *  binding that has never had contact asks again this soon, instead of backing off, for this long after it was made. */
 const SETUP_RETRY_MS = 5_000;
@@ -58,6 +64,13 @@ const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
 /** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
 const INBOUND_SEEN_LIMIT = 50;
+/** At stop, the one window shared by every list already with the account (the start's, and a pass's for a renamed seat),
+ *  counted from the stop, in which an answer still arriving is stored. Such an answer can carry a key the account gives
+ *  only once. Past it the lists are closed, so a slow or silent account holds the connector's step this long at most. */
+export const ACCOUNT_STOP_GRACE_MS = 3_000;
+/** What the window always leaves of the daemon's shutdown budget for the steps after the connector's. The window is at
+ *  most the budget left minus this, so it's shorter when little is left, and there's none when less than this is left. */
+export const ACCOUNT_STOP_MARGIN_MS = 2_000;
 
 /** The local item for a new hub item, by what it is: the seat's node, the participant's connection and the hub item. A
  *  retry, a restart, a new binding for the same seat and connection, a rename, a location fix or a new front URL lands on
@@ -98,6 +111,8 @@ export interface NetworkConnectorDeps {
   now?: () => Date;
   log?: (line: string) => void;
   passTimeoutMs?: number;
+  /** How often a hub deadline reads the wall clock (hub-deadline.ts). Default 1 s; tests make it short. */
+  deadlineCheckMs?: number;
   reportLimit?: number;
   /** How long one read of the network's sharing guidance may take (network-instructions.ts GUIDANCE_READ_TIMEOUT_MS). */
   guidanceTimeoutMs?: number;
@@ -112,10 +127,14 @@ export interface NetworkPassResult {
   bindingId: string;
   taken: number;
   pickupsSent: number;
+  /** Takes given back because their seat couldn't be woken (wakeRefused): the hub reads them waiting again. */
+  released?: number;
   resultsSent: number;
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
   findingsAnswered: number;
+  /** Local work ended because its hub item closed on the hub first (canceled by its sender, or by the network). */
+  closedOnHub?: number;
   /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` left the hub's items pending;
    *  `local` is a failure here, not the hub's. */
   error?: HubError["kind"] | "credential" | "no_session" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
@@ -144,12 +163,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
   let token: string;
   try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
   const timeoutMs = opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS;
-  const startedAt = performance.now();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too, so a machine suspended under the look ends it when it resumes (hub-deadline.ts).
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => (deps.now ?? (() => new Date()))().getTime(), checkMs: deps.deadlineCheckMs });
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -157,14 +172,13 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
-    if (deadline.signal.aborted || performance.now() - startedAt >= timeoutMs) return { error: "unavailable" };
+    if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
   } catch (error) {
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     return { error: error instanceof HubError ? error.kind : "unavailable" };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end().catch(() => {});
   }
 }
@@ -183,6 +197,95 @@ interface Receipt {
   settled_at: string | null; outcome: string | null;
 }
 
+/** How many items closedOnHub reads in one pass, at most. */
+const CLOSED_ON_HUB_READS = 20;
+/** Per binding, the hub item closedOnHub read last, so the next pass starts after it (kept for this daemon's run). */
+const closedOnHubCursor = new Map<string, string>();
+/** The words a local item closed because its hub item closed first carries: the hub's own closing words, then what it means. */
+export const closedOnHubWords = (hubWords: string): string =>
+  `Closed on the network before it was answered${hubWords ? ` (${hubWords})` : ""}. Nothing sent for it now reaches the requester.`;
+
+/**
+ * Work taken here whose hub item closed on the hub first (its sender canceled it, or the network closed it, say when the chat
+ * workspace it came from was disconnected) ends here too, so the seat doesn't answer into nothing. Only items whose local work is still open and that no
+ * longer read as held in a list read in full are checked, each by one read of its hub item; only one that reads closed ends. The
+ * local item (the end of its hand-on chain) closes as canceled with the hub's closing words, and its receipt settles as closed on
+ * the hub, which status shows (networkClosedElsewhere). A failed read changes nothing; it's read again on the next pass.
+ */
+// live: the credential is still the one this pass started with (a read that fails after it changed surfaces); timeLeft: the ms left in
+// this pass's share for these reads, and each read is held to it, so a slow one can't run into the report's time. Only live() decides a
+// rethrow: past the share the loop just stops, so a transient read failure late in the pass is skipped as before and the pass goes on to
+// report. result: each item ended counts there as it ends, so a later read that throws doesn't lose it.
+async function closedOnHub(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, heldNow: Set<string>, live: () => boolean,
+  timeLeft: () => number = () => Infinity, result?: NetworkPassResult): Promise<number> {
+  // The local item's latest change, read with its state: a close and a reopen while the hub is read leave the same state but a new
+  // change, and the item is left alone then.
+  const lastChange = (qitemId: string): number =>
+    (deps.db.prepare("SELECT MAX(transition_id) AS t FROM queue_transitions WHERE qitem_id = ?").get(qitemId) as { t: number | null } | undefined)?.t ?? 0;
+  const rows = deps.db.prepare(`SELECT r.hub_qitem_id, r.local_qitem_id FROM network_receipts r JOIN queue_items q ON q.qitem_id = r.local_qitem_id
+      WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NULL AND q.state IN ('pending', 'in-progress', 'blocked', 'handed-off')
+      ORDER BY COALESCE(r.checked_at, ''), r.created_at`).all(binding.id) as Array<{ hub_qitem_id: string; local_qitem_id: string }>;
+  let ended = 0, reads = 0;
+  // Each pass starts after the item the last one read, so a later candidate always gets its turn however many earlier ones keep
+  // reading open (or failing): the cap never starves the rest.
+  const after = closedOnHubCursor.get(binding.id);
+  const from = after ? rows.findIndex((row) => row.hub_qitem_id === after) + 1 : 0;
+  for (const row of [...rows.slice(from), ...rows.slice(0, from)]) {
+    if (heldNow.has(row.hub_qitem_id)) continue;
+    if (reads >= CLOSED_ON_HUB_READS || !live() || timeLeft() <= 0) break;
+    const local = deps.queueRepo.getById(row.local_qitem_id);
+    const end = local ? (local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local) : null;
+    if (!end || FINAL.has(end.state)) continue;
+    reads++;
+    closedOnHubCursor.set(binding.id, row.hub_qitem_id);
+    const changed = lastChange(end.qitemId);
+    let shown: HubItem;
+    let timer: ReturnType<typeof setTimeout> | undefined, late = false;
+    try {
+      const left = timeLeft();
+      shown = Number.isFinite(left)
+        ? await Promise.race([hub.show(row.hub_qitem_id), new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => { late = true; reject(new Error("past this pass's share for closed work")); }, Math.max(1, left));
+          timer.unref?.();
+        })])
+        : await hub.show(row.hub_qitem_id);
+    } catch (error) {
+      // Past its share: what's left waits for the next pass, so the report keeps its time.
+      if (late) break;
+      if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+    // The credential may have changed during the read: what it says is left for a pass on the current one.
+    if (!live()) break;
+    if (!HUB_CLOSED.has(shown.state)) continue;
+    const hubWords = String(shown.resolution ?? "").split("\n")[0]!.trim().slice(0, 300);
+    const words = closedOnHubWords(hubWords);
+    // The seat may have answered, handed it on or closed it while the hub was read, or closed and reopened it: only the item as it was
+    // read is ended. One that changed meanwhile (a new change, even in the same state) is left to the next pass. Nothing runs between
+    // this check and the write (both are synchronous), and expectState still guards the write.
+    if (lastChange(end.qitemId) !== changed) {
+      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read; left for the next pass`);
+      continue;
+    }
+    try {
+      deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, expectState: end.state, state: "done", closureReason: "canceled", resolution: words, transitionNote: words });
+    } catch (error) {
+      // Only the seat's own change is expected here (expectState is checked first); anything else surfaces, as elsewhere.
+      if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_state_changed") throw error;
+      deps.log?.(`network ${binding.id}: ${end.qitemId} changed while hub item ${row.hub_qitem_id} was read (${error.message}); left for the next pass`);
+      continue;
+    }
+    deps.db.prepare("UPDATE network_receipts SET settled_at = ?, outcome = 'closed_on_hub', last_error = ? WHERE local_qitem_id = ?")
+      .run(new Date().toISOString(), words, row.local_qitem_id);
+    deps.log?.(`network ${binding.id}: hub item ${row.hub_qitem_id} was closed on the hub (${shown.state}) before ${end.qitemId} was answered; ${end.qitemId} is closed as canceled`);
+    ended++;
+    if (result) result.closedOnHub = (result.closedOnHub ?? 0) + 1;
+  }
+  return ended;
+}
+
 /** The states a local item ends in. A handed-off local item ends at its successor, which is followed. */
 const FINAL = new Set(["done", "canceled", "denied", "failed"]);
 /** The states a local item is open in: someone here still owes it. */
@@ -190,6 +293,34 @@ const OPEN = new Set(["pending", "in-progress", "blocked"]);
 /** The states in which the hub item is closed to this connector. A hub item handed on by someone there is closed here:
  *  its successor isn't followed, and it's never written to again. */
 const HUB_CLOSED = new Set([...FINAL, "handed-off"]);
+/** Who a request is from, as its holder reads it: the requester, and for a person's request a coding agent carried for them, ", through
+ *  <agent>" (the hub's through; "From <person>, through <agent>"). */
+// A carried request names its person by name when the hub gives one, never its seat id; its address stays in the body's first line.
+// Without the hub's name for them (an older hub), the address is said as a person's, never bare: "the person at <address>".
+const personWords = (it: { sourceSession: string; through?: { forName?: string | null } | null }) => it.through?.forName || `the person at ${it.sourceSession}`;
+// A request from another network: by our own label for that contact, never its address or the other side's own name; with no label,
+// plain words (the other side's text never goes inside a sentence this side's agent reads).
+const OUTSIDE_SOURCE = /^outside:lnk[a-z2-7]{26}$/;
+const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null; outsideLabel?: string | null }) =>
+  OUTSIDE_SOURCE.test(it.sourceSession) ? (it.outsideLabel ? `${it.outsideLabel}, outside this network,` : "the agent outside this network that you connected with")
+    : it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
+/** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
+ *  of this machine's own notes crosses. */
+const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it.",
+  // An older hub that doesn't know the "held" hold: the asker reads this note instead, as before.
+  held: "Held on the connected OpenRig." });
+/** Hub items this process held for their seat's person (binding id + hub item id), so the wait's end takes them back up. In memory: after a
+ *  restart mid-wait, the hub item reads held until it closes. */
+const heldOnHub = new Map<string, HubHoldKind>();
+/** Hub items this process has seen to hold no hold of ours: a request once waiting here, now not, that the hub was read for. */
+const freeOnHub = new Set<string>();
+/** Forget this process's copy of the holds, as a restart does (tests): the next pass reads them back from the hub (its listing, or the
+ *  item itself where the listing can't say). */
+export function forgetHubHolds(): void { heldOnHub.clear(); freeOnHub.clear(); }
+/** How a hub that doesn't know the "held" hold refuses it: as an item id outside what the seat may reach, or as a bad value. */
+const HELD_UNKNOWN = new Set(["out_of_scope", "bad_request"]);
+/** This machine's own person seat: the only person whose wait is the hub's "person" (the holder's own person). */
+const OWN_PERSON = /^human@(kernel|host)$/;
 
 /** A binding made with a hub URL learns its participant's connection and network from the hub's rig_team (`you`), and
  *  checks the hub's address for it is the one it was made as. Returns the binding as it now stands, or why it still
@@ -226,9 +357,10 @@ async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, 
 }
 
 /** One pass for one binding, bounded by its deadline and the connector's stop. Never throws: a failure is recorded on
- *  the binding and returned. */
+ *  the binding and returned. `accountCutoff`: when the stop's grace for a list already with the account ends (ListStop);
+ *  without it, the stop is the cutoff. */
 export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding: NetworkBinding,
-  opts: { signal?: AbortSignal } = {}): Promise<NetworkPassResult> {
+  opts: { signal?: AbortSignal; accountCutoff?: AbortSignal } = {}): Promise<NetworkPassResult> {
   const now = deps.now ?? (() => new Date());
   const started = performance.now();
   const result: NetworkPassResult = { bindingId: binding.id, taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0, findingsAnswered: 0 };
@@ -261,10 +393,14 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       return { ...result, error: "held" };
     }
     if (deps.installations && named.local !== binding.participantName) {
-      const listed = await deps.installations.resync(deps.bindings, binding.installationId).catch(() => null);
+      // The connector's stop cuts the list short (resync) once its grace ends, so a stop isn't held by the account.
+      const listed = await deps.installations.resync(deps.bindings, binding.installationId, { signal: opts.signal, cutoff: opts.accountCutoff })
+        .catch(() => null);
       // The name this binding records differs from the seat's name here: a rename, or a binding recorded in an earlier name
       // form. Which can't be told from here, so the words say only that the names differ.
       for (const problem of listed?.problems ?? []) deps.log?.(`network ${binding.id}: this binding records ${binding.participantName ?? "no name"} and its seat is ${named.local} here, so its enrollment's list was to be sent again, and couldn't be: ${problem}`);
+      // Stopped meanwhile, whether or not the answer came within the grace: the pass goes no further, and the hub isn't reached.
+      if (opts.signal?.aborted) return { ...result, error: "unavailable" };
       const now = deps.bindings.get(binding.id);
       if (!now || now.state !== "active" || !currentRevision()) return { ...result, error: "credential_changed" };
       binding = now;
@@ -272,24 +408,32 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   }
 
   const timeoutMs = deps.passTimeoutMs ?? PASS_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
-  const onStop = () => deadline.abort();
-  if (opts.signal?.aborted) deadline.abort();
-  opts.signal?.addEventListener("abort", onStop, { once: true });
+  // Counted on the wall clock too: a machine suspended in the middle of a hub call ends the pass when it resumes, rather
+  // than after the deadline's full time awake, which a machine woken for 30 s at a time never has (hub-deadline.ts).
+  // The setup above counts toward the pass's shares, as it always has.
+  const setupMs = performance.now() - started;
+  const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => now().getTime(), checkMs: deps.deadlineCheckMs });
+  const used = () => setupMs + deadline.elapsedMs();
   // Checked before every take, and again just before a local item is made: an ended binding, the pass's deadline or
   // the connector's stop starts no local work, even when a hub answer arrives late. Nor does a binding carried to another
   // seat meanwhile (carryHeldBinding): this pass's destination is the seat it left, so nothing more is made or reported
   // there, and the next pass takes the work at the new seat (an item the hub has claimed for it comes back as held work).
   const seat = binding.nodeId;
+  const seatAddress = currentSession(deps.db, seat);
   const live = () => {
     const now = deps.bindings.get(binding.id);
-    return !deadline.signal.aborted && currentRevision() && now?.state === "active" && now.nodeId === seat;
+    return !deadline.expired() && currentRevision() && now?.state === "active" && now.nodeId === seat
+      && currentSession(deps.db, seat) === seatAddress;
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
-  const intakeUntil = started + timeoutMs * INTAKE_SHARE;
-  const taking = () => live() && performance.now() < intakeUntil;
+  const taking = () => live() && used() < timeoutMs * INTAKE_SHARE;
+  // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
+  const endedByDeadline = (): NetworkPassResult => {
+    deps.bindings.recordError(binding.id, opts.signal?.aborted
+      ? "The connector stopped during this pass and closed its connection to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+    return { ...result, error: "unavailable" };
+  };
 
   let hub: HubSession | null = null;
   try {
@@ -354,43 +498,81 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         deps.log?.(`network ${binding.id}: ${instructionsProblem}`);
       }
     }
+    // The hub items this participant still holds, as read below (closedOnHub reads only when that read was whole).
+    let heldNowAll = new Set<string>(), heldReadAll = false;
     if (destination && inbound && connection) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
+      // The hub items this participant still holds, read in full (no list at its cap, none cut short): an item taken here whose
+      // local work is open but which no longer reads as held was closed on the hub meanwhile (closedOnHub, below).
+      const heldNow = new Set<string>();
+      let heldRead = true;
+      heldNowAll = heldNow;
       for (const state of heldStates) {
-        if (!taking()) break;
-        for (const held of await hub.listOwned(state, PAGE * MAX_PAGES)) {
-          if (!taking()) break;
+        if (!taking()) { heldRead = false; break; }
+        const listed = await hub.listOwned(state, PAGE * MAX_PAGES);
+        if (listed.length >= PAGE * MAX_PAGES) heldRead = false;
+        for (const held of listed) heldNow.add(held.qitemId);
+        for (const held of listed) {
+          if (!taking()) { heldRead = false; break; }
           if (!own(held)) continue;
+          // What the hub holds for this seat is the hub's own record: after a restart, the holds are read back from it, so a resumed
+          // item still sends its release and a still-held one isn't held again (the in-memory map is only this process's copy).
+          if (held.state === "blocked" && (held.blockedOn === "person" || held.blockedOn === HUB_HELD)) heldOnHub.set(`${binding.id}\0${held.qitemId}`, held.blockedOn);
           if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
-      // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
-      for (let page = 0; page < MAX_PAGES && taking(); page++) {
-        const pending = await hub.listOwned("pending", PAGE);
+      heldReadAll = heldRead;
+      // New work, a page at a time: a claim moves an item out of pending, so each page is new items. An item left waiting there keeps
+      // its place in the hub's list (newest first, no cursor), so a read reaches past it: past every take this binding gave back (its
+      // receipts say how many, so that depth carries from pass to pass), and past what this pass leaves (not this binding's, a claim
+      // another took). The hub lists at most HUB_LIST_MAX at once. Takes per pass stay bounded (PAGE * MAX_PAGES); reads end when a
+      // read brings nothing new.
+      const givenBack = (deps.db.prepare("SELECT COUNT(*) AS n FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL AND outcome = ?")
+        .get(binding.id, GIVEN_BACK) as { n: number }).n;
+      const passed = new Set<string>();
+      let claims = 0;
+      while (taking() && claims < PAGE * MAX_PAGES) {
+        const limit = Math.min(HUB_LIST_MAX, PAGE + givenBack + passed.size);
+        const pending = await hub.listOwned("pending", limit);
+        let fresh = 0;
         for (const item of pending) {
-          if (!taking()) break;
-          if (!own(item)) continue;
+          if (!taking() || claims >= PAGE * MAX_PAGES) break;
+          if (passed.has(item.qitemId)) continue;
+          fresh++;
+          // Given back because its seat couldn't be woken (reportBack): it stays waiting on the hub until the seat takes it here.
+          if (!own(item) || wakeRefused(deps.queueRepo.getById(heldLocalId(deps.db, binding, item.qitemId)))) { passed.add(item.qitemId); continue; }
           try {
             await hub.claim(item.qitemId);
           } catch (error) {
             // Another claimant, or the item closed meanwhile: it isn't this binding's to take.
-            if (error instanceof HubError && error.kind === "refused") continue;
+            if (error instanceof HubError && error.kind === "refused") { passed.add(item.qitemId); continue; }
             throw error;
           }
+          claims++;
+          // Held now: closedOnHub doesn't spend a read on work this pass just took.
+          heldNow.add(item.qitemId);
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
           else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
-        if (pending.length < PAGE) break;
+        if (pending.length < limit || !fresh) break;
       }
     }
+    // Then work taken here that its hub item closed first (closedOnHub): after new work, so intake always has its share, and in its own
+    // slice of the pass, so the report below keeps its time.
+    if (heldReadAll && live()) {
+      result.closedOnHub = 0;
+      await closedOnHub(deps, binding, hub, heldNowAll, live, () => timeoutMs * CLOSED_SHARE - used(), result);
+    }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
-    if (live()) await reportBack(deps, binding, hub, now, result, live, started + timeoutMs * REPORT_SHARE);
+    if (live()) await reportBack(deps, binding, hub, now, result, live, () => used() >= timeoutMs * REPORT_SHARE);
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
     if (!currentRevision()) return { ...result, error: "credential_changed" };
+    // An answer that came back after the deadline passed (the wall clock moved on before the timer noticed) is no contact.
+    if (deadline.expired()) return endedByDeadline();
     deps.bindings.recordContact(binding.id, now());
     if (instructionsProblem) deps.bindings.recordError(binding.id, instructionsProblem);
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
@@ -419,12 +601,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   } catch (error) {
     // A late failure belongs to the credential used by this pass, never its replacement.
     if (!currentRevision()) return { ...result, error: "credential_changed" };
-    if (deadline.signal.aborted) {
-      deps.bindings.recordError(binding.id, opts.signal?.aborted
-        ? "The connector stopped during this pass and closed its connection to the hub."
-        : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
-      return { ...result, error: "unavailable" };
-    }
+    if (deadline.expired()) return endedByDeadline();
     // Only the hub session's own failures are the hub's (it reports them as HubError); anything else happened here.
     if (!(error instanceof HubError)) {
       deps.bindings.recordError(binding.id, `A local error stopped this pass: ${error instanceof Error ? error.message : String(error)}`);
@@ -440,7 +617,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       const named = networkLocalOf(deps.db, binding.nodeId);
       const local = named.ok ? named.local : binding.participantName ?? binding.localSession;
       try {
-        if (binding.installationId) deps.bindings.awaitReconnect(binding.id, awaitingReconnectWords(local, `The network refused this connection's key (${error.message}).`));
+        if (binding.installationId) deps.bindings.awaitReconnect(binding.id, keyRefusedWords(local, `The network refused this connection's key (${error.message}).`));
         else deps.bindings.markRevoked(binding.id, error.message);
       } catch (cleanup) {
         // The binding is revoked either way; only its credential's removal failed, and the error says how that's retried.
@@ -456,11 +633,36 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     return { ...result, error: error.kind, ...(settingUp ? { settingUp } : {}) };
   } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onStop);
+    deadline.end();
     await hub?.end();
   }
 }
+
+/** A local item this connector took whose seat couldn't be woken for it: still waiting here, nobody has it, and its last
+ *  wake was refused or failed (a seat whose agent had exited: "The bound foreground is an idle shell with no receiving
+ *  child. No text was sent.", while the hub read the take as work in progress). A wake not yet confirmed isn't refused. */
+export const wakeRefused = (local: QueueItem | null | undefined): boolean => !!local && local.state === "pending" && !local.claimedAt
+  // Core's one reading of a wake's result (readWakeOutcome): not delivered, a refusal or an address nothing holds. A hosted member
+  // whose work waits to be read (awaiting-pickup) reads it itself, so that one isn't refused.
+  && readWakeOutcome(local.lastNudgeResult)?.fact === "not-delivered" && !String(local.lastNudgeResult).startsWith("awaiting-pickup:");
+/** A receipt whose take was given back (wakeRefused): the hub item waits there, so nothing is reported for it until the
+ *  hub shows it this connector's again. Cleared then; a receipt that settles never keeps it. */
+const GIVEN_BACK = "given_back";
+/** Whose the hub item is, by the hub's own word only: "ours" and "elsewhere" each need it. Ours: an active item held by this
+ *  connection. Elsewhere: a closed item, or an active one held by another connection. An active item whose holder the hub
+ *  doesn't name, a holder this binding can't compare, or a state it doesn't know is "unknown": nothing is released, cleared or
+ *  cancelled on it, and the next pass reads it again. */
+export const custodyOf = (shown: Pick<HubItem, "state" | "claimedByConnection">, ours: string | null): "ours" | "elsewhere" | "waiting" | "unknown" => {
+  if (HUB_CLOSED.has(shown.state)) return "elsewhere";
+  if (shown.state === "pending") return "waiting";
+  if (shown.state !== "in-progress" && shown.state !== "blocked") return "unknown";
+  if (!shown.claimedByConnection || !ours) return "unknown";
+  return shown.claimedByConnection === ours ? "ours" : "elsewhere";
+};
+/** What the hub's requester reads when a take is given back: the true stage, not why the seat couldn't be woken. */
+export const NOT_WOKEN_NOTE = "Queued for the connected local seat, but its agent couldn't be woken for it, so it hasn't started. It waits here until the agent takes it.";
+/** What the local item reads when someone else on the network took or closed the request it was waiting with. */
+export const TAKEN_ELSEWHERE_NOTE = "This request was taken or closed on the network while this seat couldn't be woken for it, so it isn't this seat's to do. Nothing more is needed here.";
 
 /** The receipt for a local item, if it was taken already, perhaps through an earlier binding for this seat, hub and
  *  participant (heldLocalId): this binding reports it from now on, with what was already sent and its outcome, unknown
@@ -499,9 +701,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       sourceSession: LOCAL_SOURCE,
       destinationSession: destination,
       // Where it came from is read first: the requester and the hub, before the requester's own words.
-      summary: full.summary ? `From ${item.sourceSession} via network hub: ${full.summary}` : `From ${item.sourceSession} via network hub`,
+      summary: full.summary ? `From ${fromWords(full)} via network hub: ${full.summary}` : `From ${fromWords(full)} via network hub`,
       body: [
-        `From ${item.sourceSession} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        `From ${fromWords(full)} through the network hub ${binding.hubUrl}, as ${binding.hubSeat} (hub item ${item.qitemId}).`,
+        // A person's request a coding agent carried for them: it's that person's, so answer and ask them as you would your own team.
+        ...(full.through ? [`${((w) => w.charAt(0).toUpperCase() + w.slice(1))(personWords(full))} asked for this; ${full.through.name ?? full.through.session} carried it for them.`] : []),
         // The requester can look up only the hub's id; this item's id is this OpenRig's own.
         `The requester knows this work as ${item.qitemId}: use that id when you mention it to them or anywhere outside this OpenRig, not ${localId}.`,
         "",
@@ -519,7 +723,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
           : "Put in your answer only what this seat's sharing instructions allow.",
         // A seat kept across an upgrade can still run a rig from before --resolution-file, and these words stay on the item, so
         // they name the single-quoted form for that rig, as Studio's Ask does (machineask.mjs ANSWER_ON_ROW).
-        `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${localId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
+        `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${localId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. The answer goes in the resolution, not a note: the requester may read only that. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
         ...(takesFiles ? [`To send a file with your answer (${NETWORK_FILE_KINDS_WORDS}, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
         `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
@@ -592,18 +796,6 @@ async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding
     }
   }
   return true;
-}
-
-/** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
- *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
-function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
-  let current = start;
-  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
-    const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
-    if (next.length !== 1) return null;
-    current = next[0]!;
-  }
-  return current.state === "handed-off" ? null : current;
 }
 
 /** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
@@ -737,9 +929,29 @@ export function networkClosedElsewhere(db: Database.Database, bindingId: string)
     .map((row) => ({ hubItem: row.hub_qitem_id, localItem: row.local_qitem_id, note: row.last_error }));
 }
 
-/** `until`: on the `performance.now()` clock, the time after which no new receipt is started. */
+/** A receipt can move past an earlier wait when work is carried. Include its verified predecessors as well as the
+ *  forward result chain, without changing how that result is selected. Missing or ambiguous edges stop the history read. */
+function waitedInLocalChain(repo: QueueRepository, start: QueueItem): boolean {
+  const waited = (item: QueueItem) => repo.listTransitions(item.qitemId).some((t) => t.state === "blocked");
+  const forward = handoffChain(repo, start);
+  if (forward.some(waited)) return true;
+  const seen = new Set(forward.map((item) => item.qitemId));
+  let current = start;
+  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.handedOffFrom; hop++) {
+    const parent = repo.getById(current.handedOffFrom);
+    if (!parent || parent.state !== "handed-off" || seen.has(parent.qitemId)) break;
+    const next = repo.list({ handedOffFrom: parent.qitemId, limit: 2 });
+    if (next.length !== 1 || next[0]!.qitemId !== current.qitemId) break;
+    if (waited(parent)) return true;
+    seen.add(parent.qitemId);
+    current = parent;
+  }
+  return false;
+}
+
+/** `pastShare`: whether the pass is past reporting's share of its deadline, after which no new receipt is started. */
 async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, now: () => Date, result: NetworkPassResult,
-  live: () => boolean, until: number): Promise<void> {
+  live: () => boolean, pastShare: () => boolean): Promise<void> {
   // What closes a hub item comes first (a local item that ended, handed on, or whose record is gone), then a pickup to
   // send, then a queued note. An item still open here with every note sent has nothing to report and only takes its turn.
   // An item handed on along a chain that's still open here isn't closing yet, so it takes its turn with the open ones
@@ -768,12 +980,15 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+  // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
+  const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE local_qitem_id = ?")
+    .run(GIVEN_BACK, now().toISOString(), receipt.local_qitem_id);
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
-    if (performance.now() >= until) break;
+    if (pastShare()) break;
     deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     try {
-      const local = deps.queueRepo.getById(receipt.local_qitem_id);
+      let local = deps.queueRepo.getById(receipt.local_qitem_id);
       const unknown = async (why: string) => {
         await hub.note(receipt.hub_qitem_id, why);
         mark("settled_at", receipt, "unknown");
@@ -784,6 +999,49 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // host's receipt keeps it.
         await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
         continue;
+      }
+      // A take whose wake was refused (wakeRefused): never left reading as in progress. Still this connector's, it's given back
+      // with the true stage, and its receipt says so (GIVEN_BACK). Once given back, nothing goes out for it until the hub shows
+      // it this connector's again, even if the seat takes it here first: if someone else on the network took or closed it
+      // meanwhile, it stands down here at this pass. That's reconciliation, not a lock: a seat that took it here may have started
+      // before this pass reads the hub. Only the hub's positive word counts (custodyOf); anything else waits for the next pass.
+      const givenBack = receipt.outcome === GIVEN_BACK;
+      if (givenBack || wakeRefused(local)) {
+        const shown = await hub.show(receipt.hub_qitem_id);
+        // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
+        const current = deps.queueRepo.getById(local.qitemId) ?? local;
+        const custody = custodyOf(shown, binding.connectionId ?? null);
+        if (custody === "unknown") {
+          // Neither ours nor another's by the hub's word: left as it is, said in the log, and read again next pass.
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} reads ${shown.state || "no state"} with ${shown.claimedByConnection ? "a holder this binding can't compare" : "no holder named"}; it's left for the next pass`);
+          continue;
+        }
+        if (custody === "elsewhere") {
+          // A local item that already ended keeps its outcome; one still open stands down.
+          if (!FINAL.has(current.state) && current.state !== "handed-off") {
+            deps.queueRepo.update({ qitemId: current.qitemId, actorSession: LOCAL_SOURCE, state: "done", closureReason: "canceled", transitionNote: TAKEN_ELSEWHERE_NOTE });
+          }
+          // Status lists it with the hub items closed elsewhere (networkClosedElsewhere), saying how.
+          mark("settled_at", receipt, "closed_on_hub", `The hub item was ${HUB_CLOSED.has(shown.state) ? "closed" : "taken by someone else"} on the network (${shown.state}) while this seat couldn't be woken for it. ${current.qitemId} was closed here.`);
+          deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was taken or closed elsewhere while its seat couldn't be woken; ${current.qitemId} stands down`);
+          continue;
+        }
+        if (wakeRefused(current)) {
+          if (custody === "ours") {
+            await hub.release(receipt.hub_qitem_id, NOT_WOKEN_NOTE);
+            result.released = (result.released ?? 0) + 1;
+            giveBack(receipt);
+          } else if (shown.state === "pending" && !givenBack) giveBack(receipt);
+          continue;
+        }
+        // Taken here (or woken) since it was given back: reported as usual once the hub item is this connector's again
+        // (the take loop claims it back from pending), with its queued stage said afresh.
+        if (custody !== "ours") continue;
+        if (givenBack) {
+          deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+          receipt.queued_sent_at = null;
+        }
+        local = current;
       }
       const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
       // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",
@@ -805,10 +1063,16 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         await unknown("This item was handed off here without one successor, so its outcome is unknown. It won't be run again.");
         continue;
       }
+      // A wait on its own question to its requester: the hub item waits on that question (hub.block), never a hold.
+      let asksRequester = false;
       if (end.state === "blocked" && end.blockedOn) {
         // A requester question has an explicit receipt relation. Other local dependencies and notes stay private.
         const question = deps.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND requester_hub_qitem_id = ? AND hub_created_at IS NOT NULL AND settled_at IS NULL")
           .get(end.blockedOn, end.qitemId, receipt.hub_qitem_id) as { hub_qitem_id: string } | undefined;
+        // Any question of its own to its requester, on the hub yet or not (one still being created, or a lost reply being recovered),
+        // is its question wait, never a hold.
+        asksRequester = !!question || !!deps.db.prepare("SELECT 1 AS x FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ?")
+          .get(end.blockedOn, end.qitemId);
         if (question) {
           let advertised: boolean;
           try { advertised = await hub.offers("rig_queue_create", "requesterOf"); } catch (error) {
@@ -823,9 +1087,14 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             const current = deps.queueRepo.getById(end.qitemId);
             const localQuestion = deps.queueRepo.getById(end.blockedOn);
             if (live() && localQuestion && !FINAL.has(localQuestion.state) && !HUB_CLOSED.has(hubQuestion.state) && current?.state === "blocked" && current.blockedOn === end.blockedOn && !HUB_CLOSED.has(shown.state)
-              && (!shown.blockedOn || shown.blockedOn === question.hub_qitem_id)
+              && (!shown.blockedOn || shown.blockedOn === question.hub_qitem_id || shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)
               && (shown.state !== "blocked" || shown.blockedOn !== question.hub_qitem_id)) {
+              // A hold it had (on its person, or held here) gives way to the question's own wait.
+              heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
               await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
+            } else if (shown.state === "blocked" && shown.blockedOn === question.hub_qitem_id) {
+              // Already waiting on its question (a block that landed and lost its reply): any hold remembered from before is gone.
+              heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
             }
           } catch (error) {
             if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
@@ -834,7 +1103,85 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
         }
       }
+      // Held here, the hub holds the item too, so its asker reads the wait, never a bare "Claimed" or "hasn't started" for as long as
+      // it lasts. Two holds:
+      // - on this seat's own person (it waits on a person's address here, or on its own ask to one): "person", with one fixed reason,
+      //   so the asker reads "Claimed · waiting on <person>";
+      // - on anything else here (a local dependency, a timer) that isn't its own question: "held", with no note, since this machine's
+      //   own notes stay private. A hub that doesn't know "held" (bad_request) gets the old note instead.
+      // When the wait ends here, the hub's item is taken back up (in-progress, the hub's release). Best effort: a hub without holds,
+      // or a failed call, leaves the asker reading "Claimed", as before.
+      if (hub.hold && hub.resume && !FINAL.has(end.state)) {
+        // Its own person: this machine's own person seat only (human@host), never any person it can name: the hub's "person" names the
+        // holder's own person, so a wait on someone else is "held", with no name at all.
+        const on = end.state === "blocked" && end.blockedOn ? deps.queueRepo.getById(end.blockedOn) : null;
+        // Its own request to its person through the network (askPerson): recorded here as addressed to OpenRig itself, with the
+        // receipt's person route (network-requests' askingPerson), and asked by this seat.
+        const asked = on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession
+          ? deps.db.prepare("SELECT peer, peer_connection, requester_hub_qitem_id FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id IS NULL")
+            .get(on.qitemId) as { peer: string; peer_connection: string | null; requester_hub_qitem_id: string | null } | undefined
+          : undefined;
+        const onPerson = end.state === "blocked" && !!end.blockedOn && (OWN_PERSON.test(end.blockedOn)
+          || (!!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession)) || (!!asked && askingPerson(asked)));
+        // Its own delegated work: a wait on an open row this seat made for someone else (a lead waiting on its build, then its review).
+        // That's the request being worked on, so the hub keeps it in progress and gets nothing early; it isn't a hold.
+        const onOwnWork = !onPerson && !!on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession
+          && on.destinationSession !== end.destinationSession && !deps.queueRepo.isPersonAddress(on.destinationSession);
+        const waitingHere = end.state === "blocked" && !onOwnWork;
+        const want: HubHoldKind | null = onPerson ? "person" : waitingHere && !asksRequester ? HUB_HELD : null;
+        const key = `${binding.id}\0${receipt.hub_qitem_id}`, had = heldOnHub.get(key);
+        // A new wait here makes any earlier "free on the hub" stale at once, before a hold that may reach the hub and then lose its reply.
+        if (want) freeOnHub.delete(key);
+        // What the hub shows now, read after a hold: a hub may answer success yet keep another wait (its question's), so only what it
+        // shows is recorded, and a hold still needed is sent again once that wait has ended.
+        const confirm = async (kind: HubHoldKind) => {
+          // An unread answer is best effort (the hold is sent again next pass); a revoked one is the binding's end, as anywhere else.
+          const shown = await hub.show(receipt.hub_qitem_id).catch((error: unknown) => {
+            if (error instanceof HubError && error.kind === "revoked") throw error;
+            return null;
+          });
+          if (shown && shown.state === "blocked" && shown.blockedOn === kind) heldOnHub.set(key, kind);
+          else heldOnHub.delete(key);
+        };
+        try {
+          // A write can land and lose its reply: forget the earlier observation before trying to change it.
+          if (want === "person" && had !== "person") { heldOnHub.delete(key); await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); await confirm("person"); }
+          else if (want === HUB_HELD && had !== HUB_HELD) {
+            heldOnHub.delete(key);
+            try { await hub.hold(receipt.hub_qitem_id, "", HUB_HELD); await confirm(HUB_HELD); } catch (error) {
+              // A hub from before "held" reads it as an item id it can't reach (out_of_scope), or refuses the value (bad_request).
+              if (!(error instanceof HubError) || !HELD_UNKNOWN.has(error.code ?? "")) throw error;
+              // It may still show this item held on its person (an earlier wait): take that back up first, so it never reads as a
+              // wait on the person it no longer waits on; then the old note, once.
+              // Not remembered (a restart, and this hub lists no blocked items): read it, and release only a hold it shows on the
+              // person. A read that fails records nothing, so it's tried again next pass.
+              const onItsPerson = had === "person" || (!had && await hub.show(receipt.hub_qitem_id)
+                .then((shown) => shown.state === "blocked" && shown.blockedOn === "person"));
+              if (onItsPerson) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
+              await hub.note(receipt.hub_qitem_id, HELD_WORDS.held);
+              heldOnHub.set(key, HUB_HELD);
+            }
+          }
+          // The wait ended here, whatever the item is now (back at work, or put back to pending when its blocker closed): released.
+          // Never while it waits on its own question to its requester: that's the hub item's wait now, whatever was remembered.
+          else if (!want && had && !waitingHere && !asksRequester) { heldOnHub.delete(key); await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); }
+          // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
+          // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
+          // the hub still holds it; a failed read is tried again next pass.
+          // Its waits include verified predecessors when a carry moved the receipt: an earlier wait still made a hold.
+          else if (!want && !had && !waitingHere && !asksRequester && !freeOnHub.has(key)
+            && waitedInLocalChain(deps.queueRepo, local)) {
+            const shown = await hub.show(receipt.hub_qitem_id);
+            if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
+            freeOnHub.add(key);
+          }
+        } catch (error) {
+          if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+          deps.log?.(`network ${binding.id}: the hold on hub item ${receipt.hub_qitem_id} couldn't be reported: ${error.message}`);
+        }
+      }
       if (!FINAL.has(end.state)) continue;
+      heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`); freeOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
       // The hub item closes the way the queue closes one: done with the local closure reason, or failed. A refusal, a
       // cancel or a failure never reads as success.
       const reason = end.state === "canceled" || end.closureReason === "canceled" ? "canceled"
@@ -930,6 +1277,22 @@ function seatRetired(db: Database.Database, nodeId: string): boolean {
   return !row || row.archivedAt !== null;
 }
 
+/** What `rig network status` says under an active binding whose seat was removed or archived here (rig shrink, or rig down
+ *  and up a renamed spec), until it's carried or ended: nobody here works its network requests, which wait. Null otherwise,
+ *  and null too when its seat's name is a current seat's again (rig down and up with nothing renamed): the requests go to
+ *  that name, which the seat launched again holds, so they're worked. */
+export function retiredSeatNote(db: Database.Database, binding: Pick<NetworkBinding, "id" | "state" | "nodeId" | "localSession" | "installationId">): string | null {
+  if (binding.state !== "active" || !seatRetired(db, binding.nodeId)) return null;
+  const now = currentSession(db, binding.nodeId);
+  const live = now ? resolveSessionNodeId(db, now) : null;
+  if (live && !seatRetired(db, live)) return null;
+  const seat = binding.localSession;
+  if (!binding.installationId) {
+    return `${seat} was removed or archived here, so nobody works this binding's network requests. A binding connected with --hub isn't carried: end it with rig network disconnect ${binding.id}, then connect the seat that replaced it.`;
+  }
+  return `${seat} was removed or archived here, so nobody works this binding's network requests: they wait until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${binding.id}. To end it instead: rig network disconnect ${binding.id}.`;
+}
+
 /** `rig network connect <seat> --binding <id>`: the person carries a binding the network holds (its seat's name breaks the
  *  network's rule), or one whose seat is gone or archived, to the seat a rename in the rig spec made. The person names both;
  *  no successor is guessed. The binding keeps its id, connection, receipts, requests and history.
@@ -977,7 +1340,7 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   }
   const was = networkLocalOf(db, binding.nodeId);
   if (was.ok && !seatRetired(db, binding.nodeId)) {
-    throw new NetworkBindingError("binding_not_held", `${binding.id} isn't held: its seat ${was.local} keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`, 409);
+    throw new NetworkBindingError("binding_not_held", `${binding.id} isn't held: its seat ${was.local} keeps the network's name rule and is still current here, so its work stays with it. If ${session} is its rename, take ${was.local} away first (rig shrink, or rig down and rig up the renamed spec), then run this again.`, 409);
   }
   if (!named.ok) throw new NetworkBindingError("seat_name_not_allowed", named.message, 400);
   if (seatRetired(db, to)) throw new NetworkBindingError("seat_not_current", `${session} is in an archived rig. Name the seat the rename made, in the rig that's current now.`, 409);
@@ -987,15 +1350,28 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   }
 
   const from = currentSession(db, binding.nodeId) ?? binding.localSession;
-  // The names the old seat's work was addressed to: each session its node had, and the one it was bound as.
-  const oldNames = new Set([...(db.prepare("SELECT DISTINCT session_name AS name FROM sessions WHERE node_id = ?").all(binding.nodeId) as Array<{ name: string }>)
+  // Work keeps its historical address even after a same-node rename moved every saved session name.
+  const oldNames = new Set([...(db.prepare(`SELECT session_name AS name FROM sessions WHERE node_id = @node
+    ${detectTable(db, "seat_address_releases") ? "UNION SELECT address AS name FROM seat_address_releases WHERE node_id = @node" : ""}`).all({ node: binding.nodeId }) as Array<{ name: string }>)
     .map((row) => row.name), binding.localSession]);
   oldNames.delete(session);
   const { moved } = carryOwedWork(deps, { binding, to, session, note, from, oldNames });
   // A seat the network held had its key revoked there: after the move the binding waits for its new key, never using that one.
+  // One waiting for a new key (its owner disconnected it, or the network refused its key) still shows on the account page by
+  // the name the account lists: its words name that page name, and the seat it's on now for the connect.
+  const waitingWords = (page: string) => `Carried to ${session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${page}. If its owner disconnected it there, they reconnect ${page} on the account page; then run rig network connect ${session}, and it takes its new key.`;
+  const page = binding.participantName ?? from ?? binding.localSession;
   bindings.carry(binding.id, binding.nodeId, session, was.ok ? undefined
-    : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`);
-  return { ...(await listCarried(deps, binding.id, named.local)), from, moved };
+    : `Carried to ${session}. Its held key isn't used again, so it takes no network work until the account gives it a new key for ${named.local}: run rig network connect ${session} --binding ${binding.id} again, or restart this daemon.`,
+    waitingWords(page));
+  const listed = await listCarried(deps, binding.id, named.local);
+  // The account's answer decides the page name: once it lists the binding under the new seat, the words name that entry, not the
+  // one from before the list. With no answer under the new seat, they keep the name the account last listed.
+  if (was.ok && listed.binding.participantName === named.local && named.local !== page) {
+    bindings.rewordWaiting(binding.id, waitingWords(named.local));
+    return { ...listed, binding: bindings.get(binding.id)!, from, moved };
+  }
+  return { ...listed, from, moved };
 }
 
 /** A carry's moves (carryHeldBinding): the binding's open work at the seat it's carried from goes to `session`, each item
@@ -1008,15 +1384,24 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   from: string | null; oldNames: ReadonlySet<string> }): { moved: NetworkCarry["moved"]; collectedFrom: string | null } {
   const { db, queueRepo } = deps;
   const { binding, to, session, note, from, oldNames } = carry;
-  const atOldSeat = (item: QueueItem | null | undefined): item is QueueItem => !!item && OPEN.has(item.state) && oldNames.has(item.destinationSession);
+  const atOldSeat = (item: QueueItem | null | undefined, requestOwner?: string): item is QueueItem => {
+    if (!item || !OPEN.has(item.state) || !oldNames.has(item.destinationSession)) return false;
+    const owner = (detectTable(db, "queue_seat_owners") ? db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
+      { nodeId: string | null } | undefined : undefined) ?? (requestOwner ? { nodeId: requestOwner } : undefined);
+    return recordedSeatAddress(db, item.destinationSession, { nodeId: binding.nodeId }) === item.destinationSession
+      || owner?.nodeId === binding.nodeId;
+  };
   // Work a pass made for this binding's participant at a seat the binding has since left, gone or archived: an item whose id
   // that seat's node derived (networkLocalItemId), never handed on, still open there. A pass under way when the binding moved
   // could make one there before this version (a pass now stops at the move), and nothing else would move it.
   const leftBehind = (receipt: { local: string; hub: string }, item: QueueItem | null | undefined): item is QueueItem => {
     const connectionId = binding.connectionId;
     if (!item || !connectionId || item.qitemId !== receipt.local || !OPEN.has(item.state) || item.destinationSession === session) return false;
-    return (db.prepare("SELECT DISTINCT node_id AS nodeId FROM sessions WHERE session_name = ?").all(item.destinationSession) as Array<{ nodeId: string }>)
-      .some(({ nodeId }) => nodeId !== to && seatRetired(db, nodeId) && networkLocalItemId({ nodeId, connectionId }, receipt.hub) === receipt.local);
+    const owner = detectTable(db, "queue_seat_owners") ? (db.prepare("SELECT destination_node_id FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
+      { destination_node_id: string | null } | undefined)?.destination_node_id : null;
+    return (db.prepare(`SELECT node_id AS nodeId FROM sessions WHERE session_name = @address
+      ${detectTable(db, "seat_address_releases") ? "UNION SELECT node_id AS nodeId FROM seat_address_releases WHERE address = @address" : ""}`).all({ address: item.destinationSession }) as Array<{ nodeId: string }>)
+      .some(({ nodeId }) => (!owner || owner === nodeId) && nodeId !== to && seatRetired(db, nodeId) && networkLocalItemId({ nodeId, connectionId }, receipt.hub) === receipt.local);
   };
   const moved: NetworkCarry["moved"] = [];
   let collectedFrom: string | null = null;
@@ -1074,10 +1459,12 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   finishCarriedWork(deps, binding.id, session, note, from);
   // The waits for the answers to requests the seat sent through it, answered or not: one still waiting on its request moves in
   // place; one already released, or whose request has settled, is handed off. Its request isn't sent or opened again.
-  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt FROM network_requests
-    WHERE binding_id = ? ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string; settledAt: string | null }>) {
+  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt, node_id AS nodeId FROM network_requests
+    WHERE binding_id = ? ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string; settledAt: string | null; nodeId: string }>) {
     const wait = networkRequestContinuation(deps, request);
-    if (atOldSeat(wait)) move(wait, wait.state === "blocked" && request.settledAt === null ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
+    // An old request can have been recorded after its node retired, before queue creation could pin its address.
+    // Its deterministic continuation still belongs to the node recorded on the request; a different queue owner wins.
+    if (atOldSeat(wait, request.nodeId)) move(wait, wait.state === "blocked" && request.settledAt === null ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
   }
   return { moved, collectedFrom };
 }
@@ -1170,8 +1557,13 @@ export class NetworkConnectorService {
   private removalTimer: ReturnType<typeof setTimeout> | null = null;
   private removalInFlight: Promise<void> | null = null;
   private inFlight: Promise<void> | null = null;
+  /** The enrollments' lists sent again at start, with what follows their answer: stop gives it its grace, then cuts it short,
+   *  and waits for it. */
+  private startResync: Promise<void> | null = null;
   private stopped = false;
   private stopping: AbortController | null = null;
+  /** Aborted when the stop's grace ends: what's still with the account is closed (ListStop's cutoff). */
+  private accountCutoff: AbortController | null = null;
   /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
    *  which can equal the interval when the interval is at the backoff cap. `receivesRevision` is the credential revision
    *  whose pass found the binding takes work, or null: looks go only to that revision, so a replaced credential gets none
@@ -1216,13 +1608,17 @@ export class NetworkConnectorService {
   start(): void {
     this.stopped = false;
     this.stopping = new AbortController();
+    this.accountCutoff = new AbortController();
     // Each enrollment's identities go to the account again, so its bindings have their addresses, connections and networks
     // as the account answers them now; one brought up to date is due at once. A failure is said, and changes nothing here.
-    const resync = this.deps.installations?.resync(this.deps.bindings);
-    void resync?.then(({ resynced, problems }) => {
-      for (const problem of problems) this.deps.log?.(`network connector: an enrollment's identities couldn't be sent again at start: ${problem}`);
-      this.resultReady(this.deps.bindings.active().filter((b) => b.installationId !== null && resynced.includes(b.installationId)).map((b) => b.id));
-    }).catch((error: unknown) => this.deps.log?.(`network connector: the identities couldn't be sent again at start: ${(error as Error).message}`));
+    // A stop cuts the lists short (after its grace for one already with the account) and says so the same way, and the
+    // next start sends them again.
+    this.startResync = this.deps.installations?.resync(this.deps.bindings, undefined,
+      { signal: this.stopping.signal, cutoff: this.accountCutoff.signal })
+      .then(({ resynced, problems }) => {
+        for (const problem of problems) this.deps.log?.(`network connector: an enrollment's identities couldn't be sent again at start: ${problem}`);
+        this.resultReady(this.deps.bindings.active().filter((b) => b.installationId !== null && resynced.includes(b.installationId)).map((b) => b.id));
+      }).catch((error: unknown) => this.deps.log?.(`network connector: the identities couldn't be sent again at start: ${(error as Error).message}`)) ?? null;
     // A credential whose binding isn't active has nothing left to do here: one a stop left before its row, or one
     // whose removal failed when its binding ended.
     const swept = this.deps.bindings.sweepCredentials();
@@ -1237,7 +1633,8 @@ export class NetworkConnectorService {
     this.scheduleInbound(this.inboundTick());
   }
 
-  async stop(): Promise<void> {
+  /** `budgetMs`: what's left of the daemon's shutdown budget, which bounds the grace for lists already with the account. */
+  async stop(opts: { budgetMs?: number } = {}): Promise<void> {
     this.stopped = true;
     this.stopping?.abort();
     this.unsubscribeChanges?.();
@@ -1250,7 +1647,23 @@ export class NetworkConnectorService {
     if (this.inboundTimer) clearTimeout(this.inboundTimer);
     this.inboundTimer = null;
     const checks = [...this.inbound.values()].map((state) => { state.abort?.abort(); return state.check; });
-    await Promise.all([this.inFlight, this.removalInFlight, ...checks]);
+    // A list still waiting for its turn ended with the abort above: it has sent nothing, so there's no answer to lose. A
+    // list already with the account (the start's, or a pass's for a renamed seat) may hold a key the account gives only
+    // once, so all of them share one grace, counted from here and bounded by the shutdown budget left, for their answers
+    // to arrive and be stored. Then the cutoff closes what's still waiting, and an answer read after it is never used.
+    // This step ends only once they've all settled, so no answer is stored after it.
+    const cutoff = this.accountCutoff;
+    const graceMs = Math.max(0, Math.floor(Math.min(ACCOUNT_STOP_GRACE_MS, (opts.budgetMs ?? Infinity) - ACCOUNT_STOP_MARGIN_MS)));
+    let grace: ReturnType<typeof setTimeout> | null = null;
+    if (cutoff && graceMs > 0) grace = setTimeout(() => cutoff.abort(), graceMs);
+    else cutoff?.abort();
+    // A pass or removal that fails here doesn't end the step early: the others still settle, with their grace. The first
+    // failure is the step's once they all have, so the daemon's stop still records it.
+    const settled = await Promise.allSettled([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
+    if (grace) clearTimeout(grace);
+    cutoff?.abort();
+    const failed = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 
   /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */
@@ -1391,6 +1804,7 @@ export class NetworkConnectorService {
       this.activeBindings = active;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
       for (const id of [...this.readySignals.keys()]) if (!active.some((b) => b.id === id)) this.readySignals.delete(id);
+      for (const id of [...closedOnHubCursor.keys()]) if (!active.some((b) => b.id === id)) closedOnHubCursor.delete(id);
       for (const binding of active) {
         if (this.stopped) break;
         const due = this.due.get(binding.id);
@@ -1400,7 +1814,8 @@ export class NetworkConnectorService {
         // A look for new work still in flight for this binding is the pass's to answer now.
         this.inbound.get(binding.id)?.abort?.abort();
         let pass: NetworkPassResult;
-        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal }); } finally { this.passing = null; }
+        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal, accountCutoff: this.accountCutoff?.signal }); }
+        finally { this.passing = null; }
         // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.

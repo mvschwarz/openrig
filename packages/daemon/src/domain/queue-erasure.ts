@@ -1,5 +1,6 @@
 import { OutboxHandler } from "./outbox-handler.js";
 import { redactCoreAppSubmissions } from "./core-app-access.js";
+import { eraseExecRunEvents } from "./exec-run-events.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
@@ -213,7 +214,7 @@ export interface EraseOptions {
 
 type Stage = "ledger" | "select" | "events" | "rows" | "unlinked" | "rig";
 type CopyTable = "outbox_entries" | "inbox_entries" | "stream_reader_actions" | "stream_dispositions";
-export type EraseGap = { code: "workflow-reference" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
+export type EraseGap = { code: "workflow-reference" | "open-successor" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
 
 export interface EraseReport {
   ok: true;
@@ -286,8 +287,9 @@ const MEMBERS = "(SELECT value FROM json_each(@members))";
 const EVENT_ID_KEYS = ["qitemId", "promotedQitemId", "priorQitemId", "nextQitemId"] as const;
 /** The content keys of row-naming events; a scrubbed event keeps its type and ids. closureTarget goes too, unless it
  *  names a successor. project, mission, slice, filedFrom and gates are copies of the row's tags (queue.created and a tag-add's
- *  queue.updated carry them for Live), so they go with the tags the scrub clears. */
-const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates"] as const;
+ *  queue.updated carry them for Live), and so are a filing correction's tagsRemoved and tagsAdded, so they go with the tags the
+ *  scrub clears. */
+const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates", "tagsRemoved", "tagsAdded"] as const;
 /** instr is a cheap prefilter for row-naming events: every id key ends in "temId" (qitemId, promotedQitemId, ...). */
 const NAMES_A_ROW = "instr(payload, 'temId') > 0";
 
@@ -329,6 +331,26 @@ function workflowReferenced(st: Statements, ids: string[]): Set<string> {
       OR EXISTS (SELECT 1 FROM workflow_failure_occurrences WHERE failed_packet_id = j.value OR redrive_packet_id = j.value)
       OR EXISTS (SELECT 1 FROM workflow_instances WHERE status IN ('active', 'waiting')
                   AND current_frontier_json LIKE '%"' || j.value || '"%')`).all({ ids: JSON.stringify(ids) }) as Array<{ id: string }>;
+  return new Set(rows.map((row) => row.id));
+}
+
+/** How far down a chain of handoffs the hold below looks, as far as the connector follows one (FINAL_ITEM_HOPS). */
+const SUCCESSOR_HOPS = 20;
+
+/** Rows that were handed on or replaced with a successor still open, directly or through later handoffs (the rows whose
+ *  handed_off_from names them, and theirs, up to 20 hops): the work goes on, and its history can still be read back
+ *  through every one of them (a carried network request's refusal walks back through each row it was handed on from).
+ *  Routine retention keeps them until that work closes; a person's erase by id and an account deletion don't. */
+function openSuccessorHeld(st: Statements, ids: string[]): Set<string> {
+  if (ids.length === 0) return new Set();
+  const rows = st.get(`WITH RECURSIVE down(root, id, hop) AS (
+        SELECT value, value, 0 FROM json_each(@ids)
+        UNION ALL
+        SELECT down.root, s.qitem_id, down.hop + 1 FROM down JOIN queue_items s ON s.handed_off_from = down.id
+          WHERE down.hop < ${SUCCESSOR_HOPS})
+      SELECT DISTINCT down.root AS id FROM down JOIN queue_items q ON q.qitem_id = down.id
+        WHERE down.hop > 0 AND q.state IN ('pending', 'in-progress', 'blocked')`)
+    .all({ ids: JSON.stringify(ids) }) as Array<{ id: string }>;
   return new Set(rows.map((row) => row.id));
 }
 
@@ -395,8 +417,31 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
   }
 }
 
+/** A network request's recorded questions and tags (a request to the seat's own person, askPerson; migration 241) go with its content. */
+function clearRequestChoices(st: Statements, params: { ids: string }): void {
+  if (st.hasColumn("network_requests", "human_questions")) {
+    st.get(`UPDATE network_requests SET human_questions = NULL, forward_tags = NULL WHERE local_qitem_id IN ${IDS}`).run(params);
+    // Any other receipt whose local item is gone or erased too: an earlier Core's erasure, or a replayed deletion of a row
+    // already gone, doesn't clear these columns.
+    st.get(ORPHANED_CHOICES).run();
+  }
+}
+
+/** The receipts whose local item was deleted or had its content erased keep no questions or tags. A live request's local
+ *  item is written in the same transaction as its receipt, so only an erased one matches. */
+const ORPHANED_CHOICES = `UPDATE network_requests SET human_questions = NULL, forward_tags = NULL
+  WHERE (human_questions IS NOT NULL OR forward_tags IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM queue_items q WHERE q.qitem_id = network_requests.local_qitem_id AND q.content_erased_at IS NULL)`;
+
+/** Clears the questions and tags an earlier Core's erasure left on a receipt (run at daemon start). Returns how many. */
+export function clearOrphanedRequestChoices(db: Database.Database): number {
+  const columns = db.prepare("PRAGMA table_info(network_requests)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "human_questions")) return 0;
+  return db.prepare(ORPHANED_CHOICES).run().changes;
+}
 function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   const params = { ids: JSON.stringify(ids) };
+  clearRequestChoices(st, params);
   // A scrubbed reply's wait for the item it answers (#4345) goes with its content.
   if (st.hasTable("queue_pull_unresolved_replies")) st.get(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id IN ${IDS}`).run(params);
   // Closure targets that don't name a successor, found here: SQLite has no pattern match for the id shapes.
@@ -530,6 +575,7 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_transitions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions_archive WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
+  clearRequestChoices(st, params);
   // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
   if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
   // A pulled reply's wait for the item it answers (#4345) goes with the row.
@@ -849,8 +895,11 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     const name = (db.prepare("SELECT name FROM rigs WHERE id = ?").get(scope.rig) as { name: string } | undefined)?.name ?? null;
     if (name !== null) {
       const outside = scope.members.filter((member) => member.split("@")[1] !== name);
+      tables ??= tableNames(db);
       const rigSessions = (db.prepare(`SELECT DISTINCT s.session_name AS name FROM sessions s JOIN nodes n ON n.id = s.node_id
-          WHERE n.rig_id = ?`).all(scope.rig) as Array<{ name: string }>).map((row) => row.name);
+          WHERE n.rig_id = @rig
+          ${tables.has("seat_address_releases") ? `UNION SELECT h.address AS name FROM seat_address_releases h JOIN nodes n ON n.id = h.node_id
+          WHERE n.rig_id = @rig` : ""}`).all({ rig: scope.rig }) as Array<{ name: string }>).map((row) => row.name);
       const unlisted = rigSessions.filter((session) => !scope.members.includes(session));
       if (outside.length > 0 || unlisted.length > 0) {
         throw new EraseRefusal("erase_rig_mismatch", [
@@ -1130,7 +1179,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       if (seen === 0) break;
       const referenced = workflowReferenced(st, rows.map((row) => row.qitemId));
       for (const id of referenced) report.gaps.push({ code: "workflow-reference", qitemId: id });
-      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId)));
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, rows.map((row) => row.qitemId).filter((id) => !referenced.has(id))) : new Set<string>();
+      for (const id of held) report.gaps.push({ code: "open-successor", qitemId: id });
+      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId) && !held.has(row.qitemId)));
       if (last !== null) after = last;
       offset += seen;
       if (seen < batchSize) break;
@@ -1155,6 +1206,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           source_session AS source, destination_session AS destination FROM queue_items WHERE qitem_id IN ${IDS}`)
         .all({ ids: JSON.stringify(chunkIds) }) as Current[]).map((row) => [row.qitemId, row]));
       const referenced = workflowReferenced(st, chunkIds);
+      // Rechecked at the batch too: a row handed on after selection may have an open successor now.
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, chunkIds) : new Set<string>();
       const plan: BatchPlan = { rows: [], absent: [], dropped: [], owned: { scrub: [], delete: [] }, kept: [],
         counts: { transitions: 0, archivedTransitions: 0, missionControl: 0 }, events: { rewrite: [], remove: [], seqs: [] }, unreadable: [] };
       for (const candidate of chunk) {
@@ -1165,6 +1218,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           else plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
         } else if (referenced.has(candidate.qitemId)) {
           plan.dropped.push({ code: "workflow-reference", qitemId: candidate.qitemId });
+        } else if (held.has(candidate.qitemId)) {
+          plan.dropped.push({ code: "open-successor", qitemId: candidate.qitemId });
         } else if (scope.kind === "members" && !accountRow(now.source, now.destination)) {
           // Rerouted since selection (a fallback, say): no longer the account's own row.
           plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
@@ -1287,6 +1342,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           conversationKeys = rows.map(row => row.conversation_key);
         }
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
+        // #4903: an exec run's stored events go with its row (scrub and delete alike); a permission row's erasure strips its
+        // tool call and options from the run events that name it.
+        if (scrub.length > 0 || remove.length > 0) eraseExecRunEvents(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);
@@ -1436,7 +1494,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         stage = "rig";
         report.rig = { id: rig.id, found: rig.found, verified: rig.verified, erased: {}, left: {}, unknown: [] };
         const guard = proofMark !== undefined && tables !== undefined ? neverMemberGuard(db, tables, rig, proofMark, classifyHost) : undefined;
-        await eraseRigRecords(db, st, { ...rig, members, digest: membersDigest(scope.members) }, opts.apply, opts.nowIso, report.rig, guard);
+        await eraseRigRecords(db, st, { ...rig, members, digest: membersDigest(scope.members), erasedRows: report.qitems.map(row => row.qitemId) }, opts.apply, opts.nowIso, report.rig, guard);
       }
       // Staged pull items (#3269) the account's seats sent, still waiting for their receiver: they hold content here and
       // aren't queue rows, so the passes above don't reach them. Each is removed, its id kept as erased, and reported in
@@ -1539,9 +1597,21 @@ function eraseUnlinked(db: Database.Database, st: Statements,
 }
 
 // The account rig's own records that outlive the rig (no cascading key to it), in delete order: dependents first.
-// byRigId: keyed by the rig's id alone, so erased only for a verified id. NODES: the rig's nodes, while it has them.
+// byRigId: requires a verified rig id. NODES: the rig's nodes, while it has them.
 const NODES = "(SELECT id FROM nodes WHERE rig_id = @rig)";
-const RIG_RECORDS: Array<{ table: string; where: string; byRigId: boolean }> = [
+const renameNodes = (tables: ReadonlySet<string>) => tables.has("seat_storage_owners")
+  ? `(SELECT id FROM nodes WHERE rig_id = @rig UNION SELECT node_id FROM seat_storage_owners WHERE rig_id = @rig)` : NODES;
+const RIG_RECORDS: Array<{ table: string; where: string | ((tables: ReadonlySet<string>) => string); byRigId: boolean }> = [
+  { table: "seat_identity_carries", where: tables => `rename_id IN (${[
+    ...(tables.has("seat_renames") ? [`SELECT rename_id FROM seat_renames WHERE node_id IN ${renameNodes(tables)}`] : []),
+    ...(tables.has("seat_address_releases") ? [`SELECT rename_id FROM seat_address_releases WHERE node_id IN ${renameNodes(tables)}`] : []),
+  ].join(" UNION ") || "SELECT NULL"})`, byRigId: true },
+  { table: "seat_address_releases", where: tables => `node_id IN ${renameNodes(tables)}`, byRigId: true },
+  { table: "seat_renames", where: tables => `node_id IN ${renameNodes(tables)}`, byRigId: true },
+  { table: "slack_seat_owners", where: tables => `node_id IN ${renameNodes(tables)}
+    OR (kind='source' AND reference IN (SELECT value FROM json_each(@erasedRows)))
+    OR (kind='root' AND reference IN (SELECT json_array(channel,thread_ts) FROM thread_seat_map WHERE seat IN ${MEMBERS}))
+    OR (kind='part' AND reference IN (SELECT json_array(channel,message_ts) FROM thread_part_map WHERE seat IN ${MEMBERS}))`, byRigId: true },
   { table: "events", where: "rig_id = @rig", byRigId: true },
   { table: "events", where: `node_id IN ${NODES}`, byRigId: false },
   { table: "snapshots", where: "rig_id = @rig", byRigId: true },
@@ -1562,6 +1632,7 @@ const RIG_RECORDS: Array<{ table: string; where: string; byRigId: boolean }> = [
   { table: "stream_subscriptions", where: `reader_session IN ${MEMBERS}`, byRigId: false },
   { table: "thread_seat_map", where: `seat IN ${MEMBERS}`, byRigId: false },
   { table: "thread_part_map", where: `seat IN ${MEMBERS}`, byRigId: false },
+  { table: "seat_storage_owners", where: "rig_id = @rig", byRigId: true },
 ];
 // Records that name the account but also belong to someone or something else: counted and left. byName: matched by
 // the rig's name, which an unverified removed rig doesn't have, so those are unknown rather than zero.
@@ -1578,30 +1649,44 @@ const RIG_RECORDS_CHUNK = 1_000;
 /** The account rig's records, counted into `out` as each chunk commits, so a pass that stops partway still reports
  *  what it erased. */
 async function eraseRigRecords(db: Database.Database, st: Statements,
-  rig: { id: string; name: string | null; found: boolean; verified: boolean; completedAt: string | null; members: string; digest: string },
+  rig: { id: string; name: string | null; found: boolean; verified: boolean; completedAt: string | null; members: string; digest: string; erasedRows: string[] },
   apply: boolean, nowIso: string, out: NonNullable<EraseReport["rig"]>, guard?: (full?: boolean) => void): Promise<void> {
   const tables = tableNames(db);
-  const params = { rig: rig.id, rigName: rig.name ?? "", members: rig.members };
+  const params = { rig: rig.id, rigName: rig.name ?? "", members: rig.members, erasedRows: JSON.stringify(rig.erasedRows) };
   const add = (into: Record<string, number>, table: string, n: number) => {
     into[table] = (into[table] ?? 0) + n;
   };
+  // Surviving cross-account rows must not turn a deleted identity pin back into a released-name lookup.
+  // These writes and the release deletion share the same chunk transaction; no private history or marker is retained.
+  const clearReleasedReturns = (condition: string) => {
+    if (!tables.has("queue_seat_owners")) return;
+    const releases = `SELECT rowid FROM seat_address_releases WHERE ${condition} LIMIT ${RIG_RECORDS_CHUNK}`;
+    st.get(`UPDATE queue_items SET return_route=NULL, return_route_basis=NULL WHERE qitem_id IN (
+      SELECT o.qitem_id FROM queue_seat_owners o JOIN seat_address_releases r ON r.node_id=o.return_node_id
+      JOIN queue_items q ON q.qitem_id=o.qitem_id WHERE r.rowid IN (${releases}) AND q.return_route=r.address)`).run(params);
+    st.get(`UPDATE queue_seat_owners SET return_node_id=NULL WHERE return_node_id IN (
+      SELECT node_id FROM seat_address_releases WHERE rowid IN (${releases}))
+      AND qitem_id IN (SELECT qitem_id FROM queue_items WHERE return_route IS NULL)`).run(params);
+  };
   for (const { table, where, byRigId } of RIG_RECORDS) {
     if (!tables.has(table)) continue;
+    const condition = typeof where === "string" ? where : where(tables);
     if (byRigId && !rig.verified) {
       // An unverified id: its records are counted and left, never erased on a guess.
-      add(out.left, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, params));
+      add(out.left, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${condition}`, params));
       continue;
     }
     if (!apply) {
-      add(out.erased, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, params));
+      add(out.erased, table, st.count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${condition}`, params));
       continue;
     }
     add(out.erased, table, 0);
     // In chunks by rowid (every one of these tables has one; a declared key can be NULL), so a large table (events)
     // never holds the daemon in one statement. A guard rechecks its proof in each chunk's own transaction.
-    const chunk = st.get(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} LIMIT ${RIG_RECORDS_CHUNK})`);
+    const chunk = st.get(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${condition} LIMIT ${RIG_RECORDS_CHUNK})`);
     const run = db.transaction(() => {
       guard?.();
+      if (table === "seat_address_releases") clearReleasedReturns(condition);
       return chunk.run(params).changes;
     });
     for (let changes = run(); changes > 0; changes = run()) {

@@ -182,6 +182,23 @@ it("answers a question ask from its request view: an act per open option, reply 
   expect(replyAct(read, null, "words")).toMatchObject({ type: "notice" });
 });
 
+it("a question or option marked irreversible says so in the request view, beside its answer acts and its options", () => {
+  const questions = [{ id: "lease", question: "Sign the lease?", irreversible: true, options: [{ id: "sign", label: "Sign it", irreversible: true }, { id: "wait", label: "Not yet" }] }];
+  const asked = { id: "queue:lease", kind: "action" as const, summary: "Lease", unblocks: null, urgency: "routine", at: "2026-10-23T19:00:00Z",
+    scope: "instance · project unknown", project: null, source: "/api/queue/lease", recipient: "human-founder@kernel", asker: "orch-lead@r",
+    humanQuestions: questions, humanAnswers: {}, answer: { verb: "answer" as const, actorSession: "human-founder@kernel" } };
+  const read: AttentionRead = { scope: "instance", readAt: asked.at, items: [asked], sources: [{ source: "queue", state: "available", detail: "fixture" }],
+    detail: { item: asked, lines: [], files: [] }, detailError: null };
+  const snap = { ...emptySnapshot(), attentionRead: read, hosts: [] } as unknown as FleetSnapshot;
+  const view = createViewState({ instanceId: "attention-irreversible", getSnapshot: () => snap });
+  view.dispatch({ type: "attention-open", id: asked.id });
+  const text = attentionLines(view.get(), snap, 200).map(l => l.text).join("\n");
+  expect(text).toContain("1. Sign the lease? (can't be undone) (unanswered)");
+  expect(text).toContain("Options: Sign it (can't be undone) · Not yet");
+  expect(text).toContain(`Answer "Sign the lease?" (can't be undone): Sign it (can't be undone)`);
+  expect(text).toContain(`Answer "Sign the lease?" (can't be undone): Not yet`);
+});
+
 it("dismisses an open informational update from its detail, as the terminal's act; a closed one offers nothing", () => {
   const update = { id: "queue-update:fyi", kind: "update" as const, summary: "Build finished", unblocks: null, urgency: "routine", at: "2026-11-20T12:00:00Z",
     scope: "instance · project unknown", project: null, source: "/api/queue/fyi", recipient: "parkingmeter@external", dismiss: { actorSession: "parkingmeter@external" } };

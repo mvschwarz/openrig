@@ -36,7 +36,7 @@ Only `delegates_to` and `spawned_by` constrain the order in which nodes are laun
 - **`delegates_to`**: source launches BEFORE target. The delegator must be up before the delegate.
 - **`spawned_by`**: target (parent) launches BEFORE source (child). The parent must be up before the child it spawned.
 
-This ordering is enforced in both `PodRigInstantiator` (initial launch) and `RestoreOrchestrator` (restore from snapshot). The code uses topological sort over the dependency graph — if there's a cycle, instantiation fails with `cycle_error` (`instantiate_error` for a legacy flat spec) before the rig is created, and `rig edge add` refuses an edge that would make one (`edge_cycle`). A `delegates_to` or `spawned_by` edge from a member to itself counts as a cycle. Restore uses the same sort but has no cycle check of its own.
+This ordering is enforced in both `PodRigInstantiator` (initial launch) and `RestoreOrchestrator` (restore from snapshot). The code uses topological sort over the dependency graph — if there's a cycle, instantiation fails with `cycle_error` (`instantiate_error` for a legacy flat spec) before the rig is created, and `rig edge add` refuses an edge that would make one (`edge_cycle`). `rig spec validate` reports the same cycle before install or launch runs. A `delegates_to` or `spawned_by` edge from a member to itself counts as a cycle. Restore uses the same sort but has no cycle check of its own.
 
 All other edge kinds (`can_observe`, `collaborates_with`, `escalates_to`) do NOT constrain launch order.
 
@@ -62,6 +62,35 @@ They report only: nothing is rerouted or repaired. The daemon reads the report i
 one read-only snapshot, without waiting on database locks, and stops it after 850 ms. A part that can't be read is
 named as not checked rather than read as empty. `rig doctor` shows a partial report with what wasn't checked; `rig down`
 shows the report only when it is complete, and otherwise prints nothing extra and stops the rig as usual.
+
+### Ordinary blocker reports
+
+A team using the factory culture can choose lead-first ordinary blocker reports with an explicit outgoing
+`escalates_to` edge to a same-rig member ID (a local-node edge) for each seat that should use that preference.
+The choice lives in the rig file's existing typed edges, visible to the agent in `rig whoami --json` under `edges`;
+there is no separate lead setting or name in guidance. Deferred address targets, including cross-rig targets, are not
+projected there and do not select this ordinary-reporting preference. Their automatic recovery behavior below is unchanged.
+The shipped factory already has `delegates_to` edges, so a parent alone does not opt a seat in. Without the explicit
+choice, today's human-first reporting stays. Direct contact with a person remains available either way.
+
+```yaml
+edges:
+  - kind: escalates_to
+    from: dev.build
+    to: orch.lead
+```
+
+Keep the task's existing owner and return route. For an opted-in ordinary report, use the existing escalation-owner
+precedence: a **single incoming `delegates_to` parent wins**, including a stopped or unbound parent and one that differs
+from the `escalates_to` target. Only without a single parent does the valid, single `escalates_to` destination supply
+the fallback. Do not infer a lead from a title or pick among ambiguous targets. The operator seat and recovery
+operator are different roles; they are not repurposed by this preference.
+
+The agent whose command was refused records its exact command, context and failure on durable work, stops that
+operation, reports with the existing queue/handoff and continues unaffected work. The lead coordinates and reaches
+the person when a decision is needed. If no lead resolves, keep the existing human reporting path. A real permission
+prompt in the agent's harness still stops its turn: this guidance cannot answer it or approve anything. No permission
+or automatic recovery routing changes, and the factory values remain upstream rather than in a per-team culture fork.
 
 ### Fallback escalation across rigs
 
