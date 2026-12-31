@@ -34,7 +34,7 @@ want the reminders stopped.
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.
 
-Studio comes with three apps: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. Apps can also show a local preview of your own project, under Your product.
+Studio starts with three apps on: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. It ships other apps turned off: `rig ui apps` lists every app it ships and whether each is on, and `rig ui enable-app <id>` turns one on (Studio restarts for a moment). Apps can also show a local preview of your own project, under Your product.
 
 ### The Terminal app's Shell tab needs ttyd
 

@@ -23,6 +23,9 @@ files:
   - path: studio-local-install.md
     role: reference
     summary: "Local Studio: what its apps need, reaching it through Tailscale Serve, keeping it off the public internet, and finding the address for another computer (linked from operator guidance)."
+  - path: tailscale-fleets.md
+    role: reference
+    summary: "Joining your OpenRig machines over Tailscale, one at a time, so one machine's Studio shows the others: what to check first, joining a server, making OpenRig reachable on the tailnet, checking it from another machine, linking it, and the way back."
   - path: tmux-servers.md
     role: reference
     summary: "Choosing the daemon's tmux server, and moving an existing team onto tmux control mode (linked from rig doctor and the daemon's log)."

@@ -482,7 +482,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
-- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
+- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps (other apps it ships start off: `rig ui apps` lists them and `rig ui enable-app <id>` turns one on). Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
 - **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces
