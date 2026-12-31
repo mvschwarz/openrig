@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fixture } from "./seat-reaper-fixture.js";
 import { inputBoxMustReadEmpty } from "../src/domain/seat-reaper-eligibility.js";
 
@@ -31,6 +31,61 @@ it("a draft started during the capture keeps it up", async () => {
   expect(f.stops).toEqual([]);
   expect(f.events().some(e => e.phase === "capture")).toBe(true);
   expect(f.events().some(e => e.decision === "input-not-empty")).toBe(true);
+});
+
+/** The fixture's Claude seat, with its second box read (the one just before the stop) held until the test says. */
+function heldFinalRead() {
+  const f = claudeFixture(); f.result(stopped);
+  let reads = 0, release!: (empty: boolean) => void;
+  const held = new Promise<boolean>(resolve => { release = resolve; });
+  let waiting = false;
+  f.deps.guard.inputPositivelyEmpty = async () => {
+    if (++reads < 2) return f.inputBox.empty === true;
+    waiting = true; return held;
+  };
+  return { f, release: (empty: boolean) => release(empty), waiting: () => waiting };
+}
+
+it("the daemon shutting down during the last box read stops nothing", async () => {
+  const { f, release, waiting } = heldFinalRead();
+  const passes = f.mature();
+  await vi.waitFor(() => expect(waiting()).toBe(true));
+  f.service.stop();
+  release(true);
+  await f.service.drain(); await passes;
+  expect(f.stops).toEqual([]);
+  expect(f.events().some(e => e.phase === "effect")).toBe(false);
+});
+
+it("activity that moves during the last box read stops nothing", async () => {
+  const { f, release, waiting } = heldFinalRead();
+  const passes = f.mature();
+  await vi.waitFor(() => expect(waiting()).toBe(true));
+  f.state.seq += 1;   // a turn starts while the box is read
+  release(true);
+  await passes;
+  expect(f.stops).toEqual([]);
+  expect(f.events().some(e => e.phase === "effect")).toBe(false);
+});
+
+it("activity that moves while the stop probes the seat refuses the stop, and that isn't a failed pass", async () => {
+  const f = claudeFixture(); f.result(stopped);
+  f.hooks.duringStop = () => { f.state.seq += 1; f.hooks.duringStop = undefined; };
+  await f.mature();
+  expect(f.stops).toHaveLength(1);   // the stop was asked for, and its own recheck refused it before any effect
+  expect(f.events().some(e => e.decision === "activity-moved")).toBe(true);
+  expect(f.events().some(e => e.phase === "effect")).toBe(false);
+  expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+});
+
+it("an unchanged idle seat with an empty box is still stopped once", async () => {
+  const { f, release, waiting } = heldFinalRead();
+  const passes = f.mature();
+  await vi.waitFor(() => expect(waiting()).toBe(true));
+  release(true);
+  await passes;
+  expect(f.stops).toEqual([expect.objectContaining({ reason: "idle_reap" })]);
+  expect(f.events().filter(e => e.phase === "effect")).toHaveLength(1);
 });
 
 it("an input box that can't be read keeps it up: unknown isn't empty", async () => {
