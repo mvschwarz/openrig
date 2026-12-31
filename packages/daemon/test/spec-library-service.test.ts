@@ -137,6 +137,23 @@ describe("SpecLibraryService", () => {
     expect(id1).toBe(id2);
   });
 
+  it.each([
+    ["agent.yaml", VALID_AGENT_YAML],
+    ["rig.yml", VALID_RIG_YAML],
+  ])("rename keeps the directory entrypoint %s and its comments", (file, yaml) => {
+    const folder = join(tmpDir, "team");
+    mkdirSync(folder);
+    writeFileSync(join(folder, file), "# local guidance\n" + yaml);
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    expect(lib.rename(entry.id, "builder")).toMatchObject({
+      ok: true, entry: { id: entry.id, sourcePath: entry.sourcePath, name: "builder" },
+    });
+    expect(lib.get(entry.id)?.yaml).toContain("# local guidance");
+  });
+
   it("scan discovers nested specs and preserves relative paths in IDs", () => {
     mkdirSync(join(tmpDir, "agents", "development", "implementer"), { recursive: true });
     writeFileSync(join(tmpDir, "agents", "development", "implementer", "agent.yaml"), VALID_AGENT_YAML);
