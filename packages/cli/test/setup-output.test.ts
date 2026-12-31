@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
+import { SETUP_PERSON_NEXT, setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
 
 // Exercise the real command/result path without probing or changing this host. A case can set the doctor checks.
 const doctor = vi.hoisted(() => ({ checks: [] as Array<Record<string, unknown>> }));
@@ -334,5 +334,91 @@ describe("setup --guided leaves the next steps to its guide", () => {
     vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
     await new Command().addCommand(setupCommand(fixture(false))).parseAsync(["node", "rig", "setup", "--guided", "--json"]);
     expect((JSON.parse(logs.join("\n")) as { nextSteps: string[] }).nextSteps.length).toBeGreaterThan(0);
+  });
+});
+
+// A person who sets OpenRig up by hand (a terminal, no agent marker) ends on one plain next step, with none of the installing agent's
+// blocks; an agent's output is unchanged; when setup can't tell who reads, both.
+describe("setup's ending, by who reads it", () => {
+  const unasked = { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: () => {} } as unknown as SetupDeps["routerLineStore"];
+  const run = async (env: NodeJS.ProcessEnv, isTTY: boolean | undefined, flags: string[] = [], extra: Partial<SetupDeps> = {}): Promise<string> => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps = { ...fixture(false), env, isTTY, routerLineStore: unasked, ...extra };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
+    return logs.join("\n");
+  };
+
+  it("a person by hand: the plain next step last, and none of the installing agent's lines", async () => {
+    const text = await run({}, true);
+    expect(text.trimEnd().split("\n").at(-1)).toBe(SETUP_PERSON_NEXT);
+    expect(SETUP_PERSON_NEXT).toBe("Next: rig daemon start, then rig ui open.");
+    expect(text).not.toContain("Installing agent");
+    expect(text).not.toContain("Don't describe these steps to the person.");
+    expect(text).not.toContain("your agent recommends");
+    expect(text).toContain("Setup complete.");
+    // The Ghostty offer (macOS), said to the person.
+    expect(text).toContain("Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
+  });
+
+  it("a person by hand: every step is said to them, and a command to run again keeps the choices they gave (--no-herdr, --providers)", async () => {
+    const text = await run({}, true, ["--no-herdr", "--providers", "claude"]);
+    expect(text).toContain("Ghostty, for the OpenRig view, isn't installed: rig setup --no-herdr --providers claude --ghostty installs it, rig setup --no-herdr --providers claude --no-ghostty skips it.");
+    expect(text).not.toMatch(/rig setup --(?:no-)?ghostty\b/);   // never the bare command, which brings back Herdr and both providers
+    expect(text).toContain("Not selected: you chose Claude Code (--providers), so Codex is not installed here.");
+    expect(text).toContain("Read the line and the files below, then answer with one of the two commands after Fix.");
+    expect(text).not.toMatch(/the person|installing agent/i);
+  });
+
+  it("a person's dry run on macOS: the Ghostty offer said to them; with no --providers, the providers hint too", async () => {
+    const text = await run({}, true, ["--dry-run"]);
+    expect(text).toContain("Dry run: Ghostty, for the OpenRig view, isn't installed: rig setup --ghostty installs it, rig setup --no-ghostty skips it.");
+    expect(text).toContain("If you use only one, pass it,");
+    expect(text).not.toMatch(/the person|installing agent/i);
+  });
+
+  it("a dry run with Ghostty already installed says so, and never offers it as missing", async () => {
+    const installed = { exists: (p: string) => p === "/Applications/Ghostty.app" };
+    for (const env of [{}, { CLAUDECODE: "1" }]) {
+      const text = await run(env, true, ["--dry-run"], installed);
+      expect(text).toContain("[SKIP] ghostty_install: Dry run: Ghostty is already installed.");
+      expect(text).not.toMatch(/isn't installed|offers Ghostty once/);
+    }
+  });
+
+  it("a dry run's commands to run again carry the router-line answer it didn't save, and a person's --no-ghostty", async () => {
+    const dry = await run({}, true, ["--dry-run", "--providers", "claude", "--router-line", "no"]);
+    expect(dry).toContain("rig setup --providers claude --router-line no --ghostty installs it, rig setup --providers claude --router-line no --no-ghostty skips it.");
+    const real = await run({}, true, ["--no-ghostty"]);
+    expect(real).toContain("for example rig setup --no-ghostty --providers claude; the other then reads not selected instead of failed.");
+    // The Ghostty command itself replaces the person's Ghostty choice, never repeats or contradicts it.
+    const { setupAgain } = await import("../src/commands/setup.js");
+    expect(setupAgain({ ghostty: false, herdr: false }, "--ghostty")).toBe("rig setup --no-herdr --ghostty");
+    expect(setupAgain({ routerLine: "yes" }, "--no-ghostty")).toBe("rig setup --router-line yes --no-ghostty");
+  });
+
+  it("an agent's dry run and unanswered router line: unchanged, addressed to the installing agent", async () => {
+    const text = await run({ CLAUDECODE: "1" }, true, ["--dry-run"]);
+    expect(text).toContain("Dry run: the installing agent offers Ghostty once; only Yes installs it.");
+    expect(text).toContain("Show the person the line and files below, then save their answer.");
+    expect(text).toContain("If the person chose one, pass it,");
+  });
+
+  for (const [name, env] of [["Claude Code", { CLAUDECODE: "1" }], ["Codex", { CODEX_SANDBOX: "seatbelt" }], ["an OpenRig seat", { OPENRIG_NODE_ID: "n1" }]] as const) {
+    it(`an agent (${name}): unchanged, with its route and reminder, and no person's line`, async () => {
+      const text = await run({ ...env }, true);
+      expectConversationRoute(text);
+      expect(text).toContain("your agent recommends");
+      expect(text).not.toContain(SETUP_PERSON_NEXT);
+    });
+  }
+
+  it("can't tell (no terminal, no marker): both, the agent's reminder still last", async () => {
+    const text = await run({}, false);
+    expectConversationRoute(text);
+    expect(text).toContain(SETUP_PERSON_NEXT);
+    expect(text.trimEnd().split("\n").at(-1)).toContain("SKILL.md");
   });
 });
