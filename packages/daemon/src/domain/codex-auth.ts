@@ -926,6 +926,19 @@ function alreadySaved(paths: CodexAuthPaths, staged: ProfileState | null, name: 
   return staged !== null && saved !== null && !("absent" in staged) && !("absent" in saved) && staged.sha256 === saved.sha256;
 }
 
+/** Removes an attempt whose login the profile holds. Both happen under the profile's lock: while another command holds it,
+ *  that one may still replace the profile, and the attempt would be the only copy, so it's kept. */
+function removeSavedAttempt(
+  paths: CodexAuthPaths, attemptDir: string, staged: ProfileState | null, name: string,
+): "not_saved" | "removed" | "not_removed" | "kept_without_lock" {
+  if (!alreadySaved(paths, staged, name)) return "not_saved"; // nothing to wait for
+  return withProfileLock(path.join(paths.profileDir, `${name}.json`), (locked) => {
+    if (!locked) return "kept_without_lock";
+    if (!alreadySaved(paths, staged, name)) return "not_saved";
+    return removeAttemptHome(attemptDir) ? "removed" : "not_removed";
+  });
+}
+
 function dirIsEmpty(dir: string): boolean {
   try { return fs.readdirSync(dir).length === 0; } catch { return false; }
 }
@@ -964,7 +977,8 @@ function reconcileAttempt(
   const staged = profileState(login);
   const saved = authSave({ ...paths, activeAuth: login }, name, start);
   // Another run may have saved this same login first, and may have removed the attempt since.
-  if (!saved.ok && !alreadySaved(paths, staged, name)) {
+  const elsewhere = saved.ok ? null : removeSavedAttempt(paths, attemptDir, staged, name);
+  if (!saved.ok && elsewhere === "not_saved") {
     return { outcome: saved.reason === "profile_changed" ? "not_saved_profile_changed" : "unknown", attemptDir };
   }
   const done = {
@@ -973,8 +987,8 @@ function reconcileAttempt(
     profilePath: path.join(paths.profileDir, `${name}.json`),
   };
   // Without the lock, the other command's login may still replace this one: the attempt then holds the only copy.
-  if (saved.ok && saved.withoutLock) return { ...done, withoutLock: true, attemptDir };
-  return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
+  if ((saved.ok && saved.withoutLock) || elsewhere === "kept_without_lock") return { ...done, withoutLock: true, attemptDir };
+  return (elsewhere === null ? removeAttemptHome(attemptDir) : elsewhere === "removed") ? done : { ...done, attemptDir };
 }
 
 /** Attempts left by earlier runs, reconciled by the same rules. One that may still be signing in is left alone. */
@@ -992,9 +1006,11 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
     const attemptDir = path.join(loginRoot, entry.name);
     const record = readAttemptRecord(attemptDir);
     const name = validateProfileName(record?.name) ? record.name : null;
-    // An earlier save whose folder couldn't be removed (its login is already the profile, byte for byte), or that
-    // removal's empty remains: nothing left to report.
-    if ((name !== null && alreadySaved(paths, profileState(path.join(attemptDir, "auth.json")), name)) || (record === null && dirIsEmpty(attemptDir))) {
+    // An earlier save whose folder was kept or couldn't be removed: its login is already the profile, byte for byte.
+    // Nothing to report. One kept because another command has the profile's lock is looked at again by a later run.
+    if (name !== null && removeSavedAttempt(paths, attemptDir, profileState(path.join(attemptDir, "auth.json")), name) !== "not_saved") continue;
+    // That removal's empty remains.
+    if (record === null && dirIsEmpty(attemptDir)) {
       removeAttemptHome(attemptDir);
       continue;
     }

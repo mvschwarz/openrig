@@ -188,6 +188,10 @@ describe("authLogin", () => {
     const kept = path.join(result.attemptDir!, "auth.json");
     expect(fs.readFileSync(kept, "utf8")).toContain(SENTINEL);
 
+    // A run while the other command still holds the lock: the profile has the login, but that command may yet replace it.
+    expect((await run("fail")).result.earlierAttempts).toBeUndefined();
+    expect(fs.existsSync(kept)).toBe(true);
+
     otherSave("other login");
     fs.rmdirSync(lock);
     // The run that made the attempt has ended: its record names this test's own process, which is still alive.
@@ -224,6 +228,18 @@ describe("authLogin", () => {
     expect(result.attemptDir).toBeUndefined();
     expect(result.earlierAttempts).toBeUndefined();
     expect(fs.existsSync(path.join(fakeDir, "args"))).toBe(false); // no new sign-in
+  });
+
+  it("keeps a leftover that another run saves first while a third command holds the lock (#5262)", async () => {
+    const leftover = path.join(loginDir(), "earlier");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z", profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    holdLock();
+    vi.spyOn(Atomics, "wait").mockImplementationOnce(() => { otherSave(`{"leftover":"${SENTINEL}"}`); return "timed-out"; });
+    const { result } = await run("save");
+    expect(result).toMatchObject({ outcome: "saved", withoutLock: true, attemptDir: leftover, fromEarlierAttempt: true });
+    expect(fs.existsSync(path.join(leftover, "auth.json"))).toBe(true);
   });
 
   it("reports signed in, not saved when codex exits 0 without writing auth.json", async () => {
