@@ -84,6 +84,8 @@ export interface RelayPayloadCarry extends OutboundPostPayload {
   }>;
   quietRelease?: boolean;
   deliveryDeferralFire?: boolean;
+  /** With deliveryDeferralFire: the fire is a person's permission-alert delay (#5234), not the away deferral. */
+  permissionAlertDelay?: boolean;
 }
 
 function asRelayPayloadCarry(v: unknown): RelayPayloadCarry | null {
@@ -427,11 +429,13 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
   const binding = resolvePrimaryRelayBinding(p.destinationSession ?? decision.entityBindingRef, reg);
   if (!binding) return decision;
 
+  // The away deferral's fire is the interrupt it promised. A person's permission-alert delay (#5234) posts at the loudness
+  // their settings give now, as its Slack post does, so off stays a notify.
   const outcome: RelayDeliveryOutcome = p.deliveryDigestPost
     ? "digest"
     : p.quietRelease
       ? "notify"
-      : p.deliveryDeferralFire
+      : p.deliveryDeferralFire && p.permissionAlertDelay !== true
         ? "interrupt"
         : opts.resolveOutcome?.(p) ?? "notify";
 

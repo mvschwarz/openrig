@@ -21,7 +21,8 @@ import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from ".
 import { DispatchBuffer } from "../dispatch-buffer.js";
 import { downloadPrivateFile, isSlackHost, lookupBotApp, postChatMessage } from "./slack-api.js";
 import { botInboxProblems } from "./bot-inbox.js";
-import { effectiveInboundDestination, inboundDestinationNote, readConfig } from "./config.js";
+import { configPathFor, effectiveInboundDestination, inboundDestinationNote, readConfig } from "./config.js";
+import { previewSlackSeatRename, applySlackSeatRename, type GatewaySeatRenameMove } from "../../seat-rename-config.js";
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
@@ -33,6 +34,7 @@ import { abortableSleep, POSSIBLY_POSTED_CLASS, subsystemSlackDeliver } from "./
 import { InboundRouter, SLACK_THREAD_ROOT_TAG, handleEnvelope, type SocketEnvelope, type SlackEvent, type SlackBlockActions, type InboundFilePort, type InboundFileResult, type StoredInboundFile, type FailedInboundFile } from "./inbound.js";
 import { makeInboundSenderResolver, type RegistrySurface } from "./inbound-admission.js";
 import { ThreadSeatMap, formatPostedStamp } from "./thread-seat-map.js";
+import { pinSlackConversationOwner, slackSeatAddress } from "./seat-identity.js";
 import { makeThreadReader, makeThreadRouteResolver } from "./thread-routing.js";
 import { resolveInboundChannelDestination, resolveOutboundChannel, unsupportedChannelMapFields } from "./channel-map.js";
 import { resolveRigRepresentative } from "../../queue-owner.js";
@@ -69,6 +71,7 @@ import {
   type DeliveryDecision,
 } from "../delivery-rules-engine.js";
 import { armDeliveryDeferral } from "../../policies/delivery-deferral.js";
+import { permissionPromptOccupants } from "../../queue-wake-ladder.js";
 import { confirmReleaseAtPost, currentAskVerdict, holdForQuiet, noteQuietUnreadable } from "../../policies/quiet-release.js";
 import { noteRePresentNotPosted, noteRePresentUnconfirmed, rePresentMarks, RE_PRESENT_DECISION_PREFIX, type RePresentUnconfirmed } from "./open-asks.js";
 import { quietHoldFor } from "../human-quiet-windows.js";
@@ -393,8 +396,20 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // reply in a thread OpenRig's machinery posted there (thread-routing.ts).
   const resolveChannelReader = (channel: string | undefined) =>
     resolveInboundChannelDestination(cfg, channel, (rig) => resolveRigRepresentative(opts.queueRepo.db, rig));
-  const threadReader = makeThreadReader({ unroutedDestination: inbound.destination, resolveChannelDestination: resolveChannelReader });
+  const threadReader = makeThreadReader({ get unroutedDestination() { return inbound.destination; }, resolveChannelDestination: resolveChannelReader });
   const inboundRouting = { fallback: "local", destination: inbound.destination, destinationFrom: inbound.from, ...(inboundNote ? { destinationNote: inboundNote } : {}) };
+  const seatRenameMoves = (from: string, to: string): GatewaySeatRenameMove[] => [
+    ...previewSlackSeatRename(cfg, from, to), ...(inbound.destination === from ? [{ kind: "gateway" as const, key: "inbound", from, to }] : [])];
+  const applySeatRenameMove = (move: GatewaySeatRenameMove) => {
+    // A rebuilt wire reads the carried files; an old wire's now-absent cache entry must not be recreated.
+    if (move.key !== "inbound") {
+      applySlackSeatRename(cfg, move);
+      return;
+    }
+    if (inbound.destination !== move.from) return;
+    inbound.destination = move.to; inboundRouting.destination = move.to;
+    inboundRouting.destinationNote = inbound.from === "config" ? undefined : `Unrouted messages follow the renamed receiving seat ${move.to}.`;
+  };
   const dead = new DeadLetterStore<SlackEvent>(path.join(stateDir(opts.home), "slack-inbound-deadletter.jsonl"));
   const deadActions = new DeadLetterStore<SlackBlockActions>(path.join(stateDir(opts.home), "slack-inbound-action-deadletter.jsonl"));
   // Retained relays belong to their original host, even after forwarding configuration changes.
@@ -437,7 +452,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       deliver: async () => ({ ok: false, class: "slack-not-configured", detail: missing }),
       log,
     });
-    return { ...inert, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), ...(configProblem ? { configProblem } : {}), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
+    return { ...inert, seatRenameMoves, applySeatRenameMove, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), ...(configProblem ? { configProblem } : {}), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
   }
 
   const ports = makeQueuePorts(opts.queueRepo, {
@@ -460,6 +475,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     const human = reg.entities.find((e) => e.entityId === local);
     if (!human) return null;
     const escalation = p.humanIntent !== "update" && isEscalationClass(p.tags);
+    // #5234: the person's own delay applies only to OpenRig's alert that a seat waits at a permission prompt.
+    const permissionAlertDelayMinutes = human.prefs.permissionAlertDelayMinutes;
+    const delayed = escalation && permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(p.tags).length > 0;
     let quiet: ReturnType<typeof quietHoldFor>;
     let quietUnreadable: string | undefined;
     try {
@@ -483,6 +501,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         minimumLevelThatInterrupts: cfg.minimumLevelThatInterrupts,
       },
       quiet,
+      ...(delayed ? { permissionAlertDelayMinutes } : {}),
     });
     if (quietUnreadable === undefined || escalation || (decision.outcome !== "interrupt" && decision.outcome !== "notify")) return decision;
     return { ...decision, outcome: "notify", mention: false, quietUnreadable };
@@ -509,7 +528,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // returns the same row instead of a second one.
   // A retry that can't post the rest of an ask some of which may already be in Slack says so.
   const notifySourceUndeliverable = (p: OutboundPostPayload, detail: string, partlyPosted = false, invalidBlocks = false): void => {
-    const seat = p.sourceSession;
+    const seat = p.qitemId && p.sourceSession
+      ? slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession) : null;
     if (!p.qitemId || !seat) return;
     const human = p.destinationSession ?? "the person";
     // A prior episode's notice must not hide this explicit Slack rejection.
@@ -776,7 +796,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           // registered humans; the dial pair remains only for the null degrade.
           if ((p as { deliveryDigestPost?: boolean }).deliveryDigestPost) return undefined; // notify-class aggregate, never a mention
           if ((p as { quietRelease?: boolean }).quietRelease) return undefined; // releasing a quiet hold: posted, never a mention
-          const fire = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true;
+          // A person's permission-alert delay (#5234) posts at the loudness their settings decide now (off never mentions),
+          // not with the away deferral's promised mention.
+          const fire = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay !== true;
           // At post time the decision was just made; if it can't be re-read now, no mention. Quiet hours that can't be read
           // never mention a routine ask (the decision says so).
           let decision: DeliveryDecision | null;
@@ -966,7 +989,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         let ruled: DeliveryDecision | null = null;
         try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
         if (ruled) {
-          if (ruled.outcome === "interrupt" && ruled.deferMinutes === undefined) return "interrupt";
+          // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
+          const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
+          if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
           if (ruled.outcome === "digest") return "digest";
           return "notify";
         }
@@ -1137,6 +1163,15 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const engineDeliver: SubsystemDeliverFn = async (decision) => {
     let p = ((decision as { payload?: unknown }).payload ?? {}) as OutboundPostPayload & { deliveryDeferralFire?: boolean };
     const relay = isRelayDecision(decision, p);
+    // Admit the source before any Slack await. A close, rename and reused spelling while the post is in flight cannot
+    // change who owns its returned thread; a replay uses that same durable pin without editing the row's audit text.
+    if (!relay && p.qitemId && p.sourceSession) {
+      pinSlackConversationOwner(opts.queueRepo.db, p.qitemId, p.sourceSession);
+      const source = slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession);
+      if (source === null) return { ok: false, class: "source-seat-unavailable", detail: "The admitted source seat is unavailable; this post remains retained." };
+      p = { ...p, sourceSession: source };
+      decision = { ...decision, payload: p };
+    }
     const targetDeliver = targetDeliverFor(decision, p);
     if (relay) {
       let alreadyAttempted = false;
@@ -1149,9 +1184,12 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         return targetDeliver(decision);
       }
     }
-    // The decision-resolved notice is written at closure, so a closed row is its normal case.
+    // The decision-resolved notice is written at closure, so a closed row is its normal case. A person's permission-alert
+    // delay (#5234) still owes a try that went in after its alert closes, and only its posted receipt ends that delay, so
+    // its fire goes on to the receipt check below.
     if (replayedAtStart.has(decision.decisionId) && p.qitemId && p.ownerNotificationKind !== "human-decision-resolved"
-      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost) {
+      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost
+      && !(p.deliveryDeferralFire === true && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true)) {
       const state = opts.queueRepo.getById(p.qitemId)?.state;
       if (state && !isBlockerLive(state)) {
         dropStaleNotification(p, state);
@@ -1383,12 +1421,14 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
             entityId: (p.destinationSession ?? "").split("@")[0] ?? "unknown",
             minutes: ruled.deferMinutes,
             notificationKey: episodeKey,
+            // #5234: the person's permission-alert delay, bound to the seat occupants whose prompts this alert carries now.
+            ...(ruled.permissionAlertDelay ? { permissionAlertDelay: { occupants: permissionPromptOccupants(p.tags) } } : {}),
           });
         } catch (e) {
           log(`deferral arm failed for ${p.qitemId}: ${(e as Error).message} — falling through to immediate notify-class delivery (fail-loud beats silent loss)`);
           return targetDeliver(decision);
         }
-        outboundSeen.mark(episodeKey, "interrupt-deferred");
+        outboundSeen.mark(episodeKey, ruled.permissionAlertDelay ? "permission-alert-delayed" : "interrupt-deferred");
         releaseRef(p.qitemId);
         return { ok: true as const };
       }
@@ -1486,14 +1526,14 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       queue: ports,
       seen: inboundSeen,
       deadLetter: dead,
-      destination: inbound.destination,
+      get destination() { return inbound.destination; },
       reactions: cfg.reactions === "off" ? "off" : "route",
       resolveSender: makeInboundSenderResolver(registry, opts.home),
       // S10 — deterministic thread routing: mapped thread → exactly the mapped seat; unmapped
       // or human-initiated → the configured orchestrator slot as an unrouted-signal row.
       resolveRoute: makeThreadRouteResolver({
         map: threadMap,
-        unroutedDestination: inbound.destination,
+        get unroutedDestination() { return inbound.destination; },
         // A person's top-level message in a channel the map routes: its `inbound` seat or its rig's representative.
         resolveChannelDestination: resolveChannelReader,
         log,
@@ -1553,7 +1593,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       ...(cfg.botInbox && bot && botInboxProblems(cfg).length === 0 ? {
         botInbox: {
           channel: cfg.botInbox.channel,
-          destination: cfg.botInbox.destination,
+          get destination() { return cfg.botInbox?.destination ?? inbound.destination; },
           bots: cfg.botInbox.bots,
           lookupBot: (botId: string) => lookupBotApp(bot, botId, opts.fetchImpl),
         },
@@ -1620,6 +1660,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   let servicesLive = false;
   return {
     dispatcher: wire.dispatcher,
+    seatRenameMoves, applySeatRenameMove,
     ...(acceptForwarded ? { acceptForwarded } : {}),
     releaseOutboundKey: (key: string) => releaseRef(key),
     startServices: () => {

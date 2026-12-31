@@ -37,7 +37,7 @@ function transitionTables(db: Database.Database): Set<string> {
  * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
 function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false, hasNetworkRequests = false): string {
-  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
     ${hasNetworkRequests ? `OR (t.actor_session = 'daemon@kernel' AND EXISTS
       (SELECT 1 FROM network_requests n WHERE n.local_qitem_id = t.qitem_id))` : ""}
     ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'

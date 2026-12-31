@@ -128,6 +128,21 @@ describe("shared restore preconditions", () => {
     ]);
   });
 
+  // #5272: restore projects a saved entry whose own path exists, even when the spec directory that selected it is gone.
+  it("warns that a projection will be skipped only when the entry itself is missing", () => {
+    const snapshot = data();
+    const oldSpec = "/old-openrig/lib/node_modules/@openrig/cli/daemon/specs/agents/shared";
+    snapshot.nodeStartupContext!["node-1"]!.projectionEntries = [
+      { category: "plugin", effectiveId: "shared:openrig-core", sourceSpec: "shared", sourcePath: oldSpec, resourcePath: "p", absolutePath: "/plugins/openrig-core" },
+    ] as never;
+    expect(validatePreRestore(snapshot, { fsOps: { exists: (path) => path !== oldSpec } }).warnings).toEqual([]);
+    const gone = validatePreRestore(snapshot, { fsOps: { exists: (path) => path !== oldSpec && path !== "/plugins/openrig-core" } });
+    expect(gone.warnings).toEqual([
+      `projection_drift: source root missing for seat: ${oldSpec} (projection will be skipped at startup; session continuity is unaffected)`,
+      "projection_drift: entry missing for seat: /plugins/openrig-core (projection will be skipped at startup; session continuity is unaffected)",
+    ]);
+  });
+
   it("preserves the absent-service and default-existence behavior", () => {
     expect(validatePreRestore(data(), {})).toEqual({ blockers: [], warnings: [] });
   });
