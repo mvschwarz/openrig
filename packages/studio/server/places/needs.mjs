@@ -467,7 +467,7 @@ export async function servedWaiting(c, daemon, cfg, { note = true } = {}) {
   if (!g) return p;   // dropped by a write meanwhile
   // 'failed' still says the newest finished read failed, but a live read running behind it is a recovery
   // the page should watch (refreshing), so the mounted view picks it up when it lands.
-  return { ...g.w, readMs: g.ms, servedFrom: new Date(g.at).toISOString(), refresh: e.lastFailed ? "failed" : "running", refreshing: !!e.inflight };
+  return { ...g.w, readMs: g.ms, servedFrom: new Date(g.at).toISOString(), refresh: (live && live.failed) || e.lastFailed ? "failed" : "running", refreshing: !!e.inflight };
 }
 // "The path on the card": how a question reached the person, from the
 // queue's own record. Core has no lineage read yet (the quiet ask is GET /api/queue/:id/lineage), so the walk is ours, bounded:

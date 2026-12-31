@@ -70,6 +70,20 @@ test('a failed refresh says so (never a sure count or a stale all-clear), and th
   // Home's needs line, which read this served list too, was retired when Home became the Press.
 });
 
+test('a badge read that fails across an answer keeps the patched count partial',async()=>{
+  needsClock.schedule=null;needsClock.wait=()=>new Promise(()=>{});   // the read finishes within grace
+  const f=fake(),cfg=cfgOf(),it=(await call(needs,f.d,cfg,'items')).items[0];
+  const started=Promise.withResolvers(),gate=held();
+  const d=async(p)=>{if(p!=='/api/attention?kind=action')return f.d(p);
+    started.resolve();await gate;return{status:503,body:null};};
+  const pending=call(needs,d,cfg,'badge');await started.promise;
+  try{
+    const a=await call(needs,f.d,cfg,'answer',{method:'POST',body:{viewKey:'maya',id:A,revision:it.revision,operationId:'op-served-000005',text:'Yes'}});
+    assert.ok(a.ok,JSON.stringify(a));
+  }finally{release();}
+  const badge=await pending;assert.equal(badge.count,0);assert.equal(badge.partial,true);
+});
+
 test('an answer patches the served read: the decided item is gone at once, even while Core is slow',async()=>{
   needsClock.schedule=null;needsClock.wait=()=>Promise.resolve();
   const f=fake(),cfg=cfgOf();
