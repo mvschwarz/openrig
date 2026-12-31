@@ -3381,7 +3381,10 @@ export class SessionTransport {
         reporter: "openrig-observed", route: "terminal", transportAttemptId });
       throw err;
     }
-    gate.complete(asked.attemptId, { ...sendReceipt(result), outboxId: result.outboxIds?.[0] ?? null, transportAttemptId });
+    // A send of an entry already committed (a bridge fallback, a held message) names it even when its result doesn't (the
+    // bridge's claim returns no ids), so the bridge's later end finds this attempt by that entry.
+    gate.complete(asked.attemptId, { ...sendReceipt(result), outboxId: result.outboxIds?.[0] ?? opts.committedOutboxIds?.[0] ?? null,
+      transportAttemptId });
     return result;
   }
 

@@ -15,6 +15,7 @@ import { OutboxHandler, OutboxHandlerError, PASTE_REFUSED_TAG, STANDBY_WAKE_HELD
 import { readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { physicalSessionName } from "./session-registry.js";
 import type { SendResult } from "./session-transport.js";
+import type { WakeAsk, WakeGate } from "./wake-gate.js";
 
 export { STANDBY_WAKE_HELD_TAG };
 
@@ -115,7 +116,15 @@ export interface StandbySendDeps {
   deliverKept: (sessionName: string) => Promise<string>;
   /** The delivery guard's current target for the seat, when it has one. */
   deliveryTarget?: (sessionName: string) => NonNullable<OutboxEntry["guardBinding"]> | null;
+  /** The wake record (wake-gate.ts): a kept message is recorded as an explicit message held for the seat. */
+  wakeGate?: Pick<WakeGate, "consider" | "complete">;
   log?: (line: string) => void;
+}
+
+/** A kept message's wake identity: the sender's own explicit message, the same one when it is kept and when the held-message
+ *  pass types it, so both records name one message. Its evidence is the kept entry, never a cold start's. */
+export function keptMessageWake(sender: string, outboxId: string): Omit<WakeAsk, "sessionName" | "route"> {
+  return { decider: "rig-send", kind: "message", explicit: true, subject: sender, evidenceKey: `kept:${outboxId}` };
 }
 
 export interface KeepInput {
@@ -183,13 +192,14 @@ export class StandbySends {
       return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted", outboxIds: [outboxId],
         error: `This delivery ID's message was attempted and can't be typed into ${sessionName}${why ? ` (${why})` : ""}; it wasn't sent and won't be. It stays held, readable with: rig seat held-messages ${sessionName}` };
     }
+    let sameKept: boolean | undefined = false;
     try {
       // A kept message is never folded into the sender's other held messages, so none of them counts as room for it:
       // the seat's quota is checked against what's actually held. A retry of an ID already held is the same message.
       if (!existing) this.outbox.assertRetentionCapacity(seat.nodeId, input.text);
       // A retry of a message still kept, with the same sender, seat and words, is that message: its answer again. Its
       // binding may have moved with the seat's wake, so it isn't retained again (that would read as a conflict).
-      const sameKept = existing?.deliveryState === "retained" && existing.tags?.includes(STANDBY_WAKE_HELD_TAG)
+      sameKept = existing?.deliveryState === "retained" && existing.tags?.includes(STANDBY_WAKE_HELD_TAG)
         && existing.senderSession === (input.sender ?? "unknown") && existing.destinationSession === sessionName
         && existing.body === input.text && existing.guardBinding?.nodeId === seat.nodeId;
       if (!sameKept) this.outbox.retain({ outboxId, senderSession: input.sender ?? "unknown", destinationSession: sessionName, body: input.text,
@@ -206,6 +216,13 @@ export class StandbySends {
           // A retry of a delivery ID that already has an outcome: that earlier send stands, and this one adds nothing.
           ? `This delivery ID was already sent to ${sessionName}, and that send has its outcome; this retry kept or typed nothing more. Check it with: rig seat held-messages ${sessionName}`
           : `${where} this message couldn't be kept (${error instanceof Error ? error.message : String(error)}). It wasn't sent.` };
+    }
+    // The sender's explicit message, recorded as held for the seat: nothing was typed, and the held-message pass types it
+    // later under the same wake identity (keptMessageWake), joined by its entry. A retry of a message still kept adds no
+    // record: it is the same message.
+    if (!sameKept && this.deps.wakeGate) {
+      const asked = this.deps.wakeGate.consider({ sessionName, route: null, ...keptMessageWake(input.sender ?? "unknown", outboxId) });
+      this.deps.wakeGate.complete(asked.attemptId, { fact: "held", reporter: "openrig-observed", outboxId });
     }
     const kept = (count: number) => (count === 1 ? "" : ` (${count} kept messages for it now)`);
     if (!asleep) {

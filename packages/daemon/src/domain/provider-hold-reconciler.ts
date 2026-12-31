@@ -15,6 +15,7 @@
 // seat has a known occupant) changes nothing; and one older than the occupant's newest recovery, arriving late, opens no
 // hold.
 
+import type Database from "better-sqlite3";
 import type { AgentActivity, RigEvent } from "./types.js";
 import type { ProviderHoldKind } from "./wake-decision.js";
 import type { ProviderHoldsStore } from "./wake-records.js";
@@ -51,29 +52,103 @@ export interface ProviderHoldReconcilerDeps {
   now?: () => Date;
   /** For the reset jitter; injectable for tests. */
   random?: () => number;
+  /** As WakeAttemptsStore's: reports are read into holds after the event's own turn of the event loop, and never wait for
+   *  the database writer (startup). Off (tests, tools), each is read at once. */
+  deferWrites?: boolean;
+}
+
+type Report = { nodeId: string; sessionName: string; activity: AgentActivity };
+
+const isBusy = (err: unknown) => {
+  const code = (err as { code?: string } | null)?.code;
+  return code === "SQLITE_BUSY" || code === "SQLITE_BUSY_SNAPSHOT";
+};
+
+/** The seats a startup seed reads (ProviderHoldReconciler.seed): every Claude Code or Codex seat, named by its newest
+ *  session. */
+export function providerHoldSeedSeats(db: Database.Database): Array<{ nodeId: string; sessionName: string; runtime: string }> {
+  return db.prepare(
+    `SELECT n.id AS nodeId, n.runtime AS runtime, s.session_name AS sessionName FROM nodes n
+       JOIN sessions s ON s.rowid = (SELECT MAX(rowid) FROM sessions WHERE node_id = n.id)
+      WHERE n.runtime IN ('claude-code', 'codex')`,
+  ).all() as Array<{ nodeId: string; sessionName: string; runtime: string }>;
 }
 
 export class ProviderHoldReconciler {
   private readonly now: () => Date;
   private readonly random: () => number;
+  /** Reports not yet read into holds, oldest first, each with the time it arrived. They are read strictly in order: a hold
+   *  and the recovery after it must not swap, or a stale hold could come back. Nothing is dropped. The queue can't grow
+   *  while the writer is held elsewhere, since a report arrives only after its own event was written. */
+  private readonly waiting: Array<{ report: Report; at: Date }> = [];
+  private drainScheduled = false;
+  private busyRetries = 0;
   constructor(private readonly deps: ProviderHoldReconcilerDeps) {
     this.now = deps.now ?? (() => new Date());
     this.random = deps.random ?? Math.random;
   }
 
-  /** An event-bus subscriber: reads `agent.activity` events and ignores everything else. Never throws. */
+  /** An event-bus subscriber: reads `agent.activity` events and ignores everything else. Never throws, and never waits
+   *  for the database writer: the activity event's own write has committed, and this one waits its turn (drain). */
   readonly onEvent = (event: RigEvent): void => {
     if (event.type !== "agent.activity") return;
-    try {
-      this.observe({ nodeId: event.nodeId, sessionName: event.sessionName, activity: event.activity });
-    } catch (err) {
-      console.error("ProviderHoldReconciler: a provider report could not be read into a hold:", err);
-    }
+    this.enqueue({ nodeId: event.nodeId, sessionName: event.sessionName, activity: event.activity });
   };
 
-  observe(input: { nodeId: string; sessionName: string; activity: AgentActivity }): void {
+  /** Once at startup: a provider stop recorded before the hold store existed (an upgrade), or while the daemon was down,
+   *  that is still in force for a seat's current occupant is read into a hold as if it had just been reported. `read` is
+   *  the activity store's own restart read of a seat's held usage limit (latestHeldUsageLimit): a newer turn or a cleared
+   *  limit ends the limit there, and a limit whose occupant it can't show throws, so that seat is skipped (unknown holds
+   *  nothing). Then the usual rules apply: a predecessor's report, one older than a recovery, or a reset already past
+   *  opens nothing. */
+  seed<S extends { nodeId: string; sessionName: string }>(seats: Iterable<S>, read: (seat: S) => AgentActivity | null): void {
+    for (const seat of seats) {
+      let activity: AgentActivity | null = null;
+      try { activity = read(seat); } catch { continue; }
+      if (activity) this.enqueue({ nodeId: seat.nodeId, sessionName: seat.sessionName, activity });
+    }
+  }
+
+  private enqueue(report: Report): void {
+    this.waiting.push({ report, at: this.now() });
+    if (!this.deps.deferWrites) return this.drain();
+    this.schedule(null);
+  }
+
+  private schedule(delayMs: number | null): void {
+    if (this.drainScheduled) return;
+    this.drainScheduled = true;
+    if (delayMs === null) setImmediate(() => this.drain());
+    else setTimeout(() => this.drain(), delayMs).unref?.();
+  }
+
+  /** Reads the waiting reports into holds, oldest first. With deferred writes a busy database writer stops the pass at
+   *  once (busy timeout 0), and the same report is tried again shortly, backing off to at most a second, ahead of the
+   *  rest. Any other failure is logged and that report skipped, as before. */
+  drain(): void {
+    this.drainScheduled = false;
+    while (this.waiting.length > 0) {
+      if (this.deps.holds.closed) { this.waiting.length = 0; return; }
+      const { report, at } = this.waiting[0]!;
+      try {
+        if (this.deps.deferWrites) this.deps.holds.withoutWaiting(() => this.observe(report, at));
+        else this.observe(report, at);
+      } catch (err) {
+        if (this.deps.deferWrites && isBusy(err)) {
+          if (this.busyRetries === 0) console.error("ProviderHoldReconciler: the database writer is busy; provider reports wait:", err);
+          this.schedule(Math.min(1000, 25 * 2 ** Math.min(this.busyRetries++, 6)));
+          return;
+        }
+        console.error("ProviderHoldReconciler: a provider report could not be read into a hold:", err);
+      }
+      this.waiting.shift();
+      this.busyRetries = 0;
+    }
+  }
+
+  /** Reads one report into a hold or a recovery. `now` is when it arrived, so a report read late is judged as of then. */
+  observe(input: Report, now: Date = this.now()): void {
     const { activity } = input;
-    const now = this.now();
     const generation = activity.generation ?? null;
     const current = this.deps.currentGeneration?.(input.nodeId) ?? null;
     if (current !== null && generation !== current) return; // a predecessor's report, or one whose sender can't be told

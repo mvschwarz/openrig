@@ -1,6 +1,9 @@
 // Regressions for the inline review at the records-only head: a queue route that throws still completes its attempt, the
 // bridge's settlement finds its deposit by an index and by decision time, a hold's first attribution starts that
 // occupant's backoff from zero, and a watchdog reminder whose recipient moved keeps the transport's attempt id.
+// Then the later review's: retention orders attempts in the same millisecond as latest() does; a provider report never
+// waits for a database writer held elsewhere, and reports read late keep their order; a usage limit recorded before the
+// hold store existed is read into a hold at startup; and startup attaches the transport's wake record before its sweep.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -16,7 +19,15 @@ import { sendReceipt, type SendOpts, type SendResult } from "../src/domain/sessi
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import { PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import { ProviderHoldReconciler } from "../src/domain/provider-hold-reconciler.js";
-import type { AgentActivity } from "../src/domain/types.js";
+import type { AgentActivity, RigEvent } from "../src/domain/types.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { createDb } from "../src/db/connection.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { providerHoldSeedSeats } from "../src/domain/provider-hold-reconciler.js";
+import { activityRoutes } from "../src/routes/activity.js";
 
 const at = (s: number) => new Date(Date.parse("2026-05-16T10:00:00.000Z") + s * 1000);
 const eventTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -44,14 +55,12 @@ describe("wake records: inline review controls", () => {
     queue.attachStandbyWake(() => { throw new Error("standby read failed"); });
     const item = await queue.create({ sourceSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "task", nudge: false });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    let thrown: unknown = null;
-    try { await queue.maybeNudge(item.qitemId, item.destinationSession, true, item.sourceSession); } catch (err) { thrown = err; }
+    // The original error reaches the caller: required, not only checked when something was thrown.
+    try { await expect(queue.maybeNudge(item.qitemId, item.destinationSession, true, item.sourceSession)).rejects.toThrow("standby read failed"); }
     finally { log.mockRestore(); }
     expect(transport.send).not.toHaveBeenCalled();
     expect(db.prepare("SELECT fact, reporter, completed_at IS NOT NULL AS done FROM wake_attempts").get())
       .toEqual({ fact: "failed-effect-unknown", reporter: "openrig-observed", done: 1 });
-    // Whatever the queue did with the error before (thrown or recorded on the row), it still sees the original one.
-    if (thrown) expect((thrown as Error).message).toBe("standby read failed");
   });
 
   it("the bridge's settlement finds the deposit through an outbox index, not a scan", () => {
@@ -127,5 +136,181 @@ describe("wake records: inline review controls", () => {
       { policy: PARKED_OWNER_POLICY_NAME, jobId: "job-2", occurrenceId: "occ-2" } as never);
     expect(outcome).toMatchObject({ transportAttemptId: "transport-attempt-2" });
     expect(db.prepare("SELECT transport_attempt_id FROM wake_attempts").get()).toEqual({ transport_attempt_id: "transport-attempt-2" });
+  });
+});
+
+describe("wake records: the later review's controls", () => {
+  let db: Database.Database;
+  const cleanups: Array<() => void> = [];
+  afterEach(async () => { await eventTurn(); for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+
+  it("an uncertain attempt and an accepted one in the same millisecond age out together, as they do at distinct times", () => {
+    db = cloneAllMigrationsTestDb();
+    cleanups.push(() => db.close());
+    const attempts = new WakeAttemptsStore(db);
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    const ask = (s: number): WakeRequest => ({ seat: seat("g1"), decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "e-1", now: at(s) });
+    const attempt = (s: number, fact: "unknown" | "accepted") => {
+      const id = attempts.record({ request: ask(s), decision: decideWake(ask(s), reader), enforced: false });
+      attempts.complete(id, { fact, reporter: "openrig-observed" }, at(s));
+    };
+    const left = () => (db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all() as Array<{ fact: string }>).map((row) => row.fact);
+    const dayLater = at(86_400).toISOString();
+    attempt(0, "unknown");
+    attempt(0, "accepted");
+    expect(attempts.prune(dayLater, 100)).toBe(2);
+    expect(left()).toEqual([]);
+    attempt(1, "unknown");
+    attempt(2, "accepted");
+    expect(attempts.prune(dayLater, 100)).toBe(2);
+    // A genuinely newest uncertain attempt stays, in the same millisecond too: it was recorded after the accepted one.
+    attempt(3, "accepted");
+    attempt(3, "unknown");
+    expect(attempts.prune(dayLater, 100)).toBe(1);
+    expect(left()).toEqual(["unknown"]);
+  });
+
+  /** The daemon's own connection to a database file (busy timeout `busyMs`), and a second connection that can hold its writer. */
+  const fileDb = (busyMs: number) => {
+    const dir = mkdtempSync(join(tmpdir(), "provider-holds-"));
+    const file = join(dir, "openrig.sqlite");
+    const template = cloneAllMigrationsTestDb();
+    writeFileSync(file, template.serialize());
+    template.close();
+    db = createDb(file);
+    db.pragma(`busy_timeout = ${busyMs}`);
+    const other = new Database(file);
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }), () => db.close(), () => { if (other.inTransaction) other.exec("ROLLBACK"); other.close(); });
+    return other;
+  };
+  const report = (activity: Partial<AgentActivity>): RigEvent => ({ type: "agent.activity", nodeId: "node-1", sessionName: "seat-a@stub",
+    activity: { runtime: "claude-code", generation: "g1", ...activity } as AgentActivity } as RigEvent);
+  const limitAt = (s: number) => report({ state: "idle", reason: "usage_limit", rawEvent: "StopFailure", rawSubtype: "rate_limit",
+    resetsAt: at(3600).toISOString(), eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
+  const turnAt = (s: number) => report({ state: "running", rawEvent: "UserPromptSubmit", eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
+
+  it("a provider report never waits for a database writer held elsewhere, and is read into its hold once the writer is free", async () => {
+    const other = fileDb(400);
+    const holds = new ProviderHoldsStore(db);
+    const reconciler = new ProviderHoldReconciler({ holds, deferWrites: true, now: () => at(0), currentGeneration: () => "g1", random: () => 0.5 });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    other.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    reconciler.onEvent(limitAt(-10));
+    await eventTurn();
+    // The report's turn came while the writer was held: it gave up at once rather than wait out the 400 ms busy timeout.
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(holds.open(seat("g1"))).toEqual([]);
+    other.exec("COMMIT");
+    await vi.waitFor(() => expect(holds.open(seat("g1"))).toMatchObject([{ kind: "usage_limit", generation: "g1" }]), { timeout: 3000 });
+    log.mockRestore();
+  });
+
+  it("a hold and the recovery after it, both read late behind a busy writer, keep their order: no stale hold comes back", async () => {
+    const other = fileDb(400);
+    const holds = new ProviderHoldsStore(db);
+    const reconciler = new ProviderHoldReconciler({ holds, deferWrites: true, now: () => at(0), currentGeneration: () => "g1", random: () => 0.5 });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    other.exec("BEGIN IMMEDIATE");
+    reconciler.onEvent(limitAt(-10));
+    reconciler.onEvent(turnAt(-5));
+    await eventTurn();
+    other.exec("COMMIT");
+    const cleared = () => db.prepare("SELECT cleared_by FROM seat_provider_holds").all();
+    await vi.waitFor(() => expect(cleared()).toEqual([{ cleared_by: "seat-running" }]), { timeout: 3000 });
+    expect(holds.active(seat("g1"), at(1))).toBeNull();
+    // A report older than that recovery, arriving after it, opens nothing either.
+    reconciler.onEvent(limitAt(-8));
+    await eventTurn();
+    expect(cleared()).toEqual([{ cleared_by: "seat-running" }]);
+    expect(holds.active(seat("g1"), at(1))).toBeNull();
+    log.mockRestore();
+  });
+
+  /** A Claude Code seat whose usage limit is recorded through the real hook route and store, before any hold store or
+   *  reconciler exists (an upgrade), and the startup seed as the daemon runs it. */
+  const upgraded = async () => {
+    const clock = { now: Date.now() };
+    db = createFullTestDb();
+    cleanups.push(() => db.close());
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("limit-rig").id, "dev.lead", { runtime: "claude-code" });
+    const sessions = new SessionRegistry(db);
+    const sessionName = "dev-lead@limit-rig";
+    const session = sessions.registerSession(node.id, sessionName);
+    sessions.updateStatus(session.id, "running");
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'conv-dev-lead' WHERE node_id = ?").run(node.id);
+    const generation = () => sessions.currentOccupantTenure(node.id)?.generationUuid ?? null;
+    const eventBus = new EventBus(db);
+    const store = new AgentActivityStore({ db, eventBus, now: () => new Date(clock.now),
+      resolveOccupantGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null,
+      isRegisteredOccupantGeneration: (id, gen) => sessions.isOccupantGenerationRegistered(id, gen),
+      isOccupantContinuedByAdoption: (id, gen) => sessions.isOccupantContinuedByAdoption(id, gen) });
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("agentActivityStore" as never, store as never);
+      c.set("activityHookToken" as never, "fixture-token" as never);
+      c.set("sessionRegistry" as never, sessions as never);
+      c.set("eventBus" as never, eventBus as never);
+      await next();
+    });
+    app.route("/api/activity", activityRoutes);
+    const post = async (hookEvent: string, subtype: string | null, over: Record<string, unknown> = {}) => {
+      const response = await app.request("/api/activity/hooks", { method: "POST",
+        headers: { authorization: "Bearer fixture-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionName, nodeId: node.id, generation: generation(), runtime: "claude-code", hookEvent, subtype,
+          sessionId: "conv-dev-lead", occurredAt: new Date(clock.now).toISOString(), ...over }) });
+      expect(response.status).toBe(200);
+    };
+    const holds = new ProviderHoldsStore(db);
+    const startup = (at = clock.now) => new ProviderHoldReconciler({ holds, now: () => new Date(at), random: () => 0.5,
+      currentGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null })
+      .seed(providerHoldSeedSeats(db), (seat) => store.latestHeldUsageLimit(seat));
+    const current = () => ({ nodeId: node.id, generation: generation(), sessionName });
+    return { clock, reset: new Date(clock.now + 3 * 3600_000).toISOString(), node, sessions, sessionName, post, holds, startup, current };
+  };
+
+  it("a usage limit recorded before the hold store existed holds its seat after the upgrade's startup, until its reset", async () => {
+    const f = await upgraded();
+    await f.post("UserPromptSubmit", null);
+    f.clock.now += 1000;
+    await f.post("StopFailure", "rate_limit", { resetsAt: f.reset });
+    expect(f.holds.active(f.current(), new Date(f.clock.now))).toBeNull();
+    f.startup();
+    expect(f.holds.active(f.current(), new Date(f.clock.now))).toMatchObject({ kind: "usage_limit" });
+    expect(Date.parse(f.holds.active(f.current(), new Date(f.clock.now))!.holdUntil)).toBeGreaterThan(Date.parse(f.reset));
+  });
+
+  it("the startup seed opens nothing for a limit a newer turn ended, a predecessor's limit, or one past its reset", async () => {
+    const ended = await upgraded();
+    await ended.post("StopFailure", "rate_limit", { resetsAt: ended.reset });
+    ended.clock.now += 1000;
+    await ended.post("UserPromptSubmit", null);
+    ended.startup();
+    expect(ended.holds.open(ended.current())).toEqual([]);
+
+    const predecessor = await upgraded();
+    await predecessor.post("StopFailure", "rate_limit", { resetsAt: predecessor.reset });
+    const next = predecessor.sessions.registerSession(predecessor.node.id, predecessor.sessionName, "handover");
+    predecessor.sessions.updateStatus(next.id, "running");
+    predecessor.startup();
+    expect(predecessor.holds.open(predecessor.current())).toEqual([]);
+
+    const past = await upgraded();
+    await past.post("StopFailure", "rate_limit", { resetsAt: past.reset });
+    past.startup(Date.parse(past.reset) + 5 * 60_000);
+    expect(past.holds.open(past.current())).toEqual([]);
+  });
+
+  it("startup attaches the transport's wake record before its bridge sweep or the queue can send, and seeds the holds", () => {
+    const source = readFileSync(new URL("../src/startup.ts", import.meta.url), "utf8");
+    const built = source.indexOf("const t = new SessionTransport(");
+    const attached = source.indexOf("t.attachWakeGate(wakeGate);", built);
+    expect(built).toBeGreaterThan(-1);
+    expect(attached).toBeGreaterThan(built);
+    expect(attached).toBeLessThan(source.indexOf("queueRepoInstance.attachTransport(t);", built));
+    expect(attached).toBeLessThan(source.indexOf("t.sweepHookBridge()", built));
+    expect(source).toContain("providerHoldReconciler.seed(providerHoldSeedSeats(db), (seat) => agentActivityStore.latestHeldUsageLimit(seat));");
+    expect(source).toMatch(/new ProviderHoldReconciler\(\{ holds: providerHoldsStore, deferWrites: true,/);
   });
 });

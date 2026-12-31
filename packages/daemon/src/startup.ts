@@ -25,7 +25,7 @@ import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
 import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
-import { ProviderHoldReconciler } from "./domain/provider-hold-reconciler.js";
+import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
@@ -1291,8 +1291,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // path's own checks for now; nothing they say changes a delivery yet.
   const wakeAttemptsStore = new WakeAttemptsStore(db, { deferWrites: true });
   const providerHoldsStore = new ProviderHoldsStore(db);
-  eventBus.subscribe(new ProviderHoldReconciler({ holds: providerHoldsStore,
-    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null }).onEvent);
+  // Reports are read into holds after the event's own turn and never wait for the database writer (deferWrites).
+  const providerHoldReconciler = new ProviderHoldReconciler({ holds: providerHoldsStore, deferWrites: true,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null });
+  eventBus.subscribe(providerHoldReconciler.onEvent);
   const wakeGate = new WakeGate({
     reader: wakeDecisionReader({
       drainHolds: (sessionName, jobId) => queueRepoInstance.deliveryDrains.holds(sessionName, jobId),
@@ -1970,6 +1972,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // A usage limit recorded before the hold store existed (an upgrade), or while the daemon was down, and still in force for
+  // a Claude Code or Codex seat's current occupant, is read into a hold once, by the store's own restart read (the one the
+  // activity oracle restores the limit with).
+  try {
+    providerHoldReconciler.seed(providerHoldSeedSeats(db), (seat) => agentActivityStore.latestHeldUsageLimit(seat));
+  } catch (err) {
+    console.error("Provider holds: the recorded usage limits could not be read at startup; holds start from new reports:", err);
+  }
   // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
   const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
     agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
@@ -2277,6 +2287,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         deliverOverDraft: () => draftDeliveryAllows(() =>
           readDraftDeliverySetting(() => new ContextPackSettingsStore().resolveOne("transport.draft_delivery").value)),
       });
+      // Its wake record is attached before anything can send through it: the queue below, and the hook bridge's sweep,
+      // whose first typed fallback can come before the rest of startup finishes.
+      t.attachWakeGate(wakeGate);
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
       queueRepoInstance.attachTransport(t);
@@ -2327,7 +2340,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
       // The one held-message pass, which the draft-held messages use too.
       deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
-      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null,
+      wakeGate }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -3061,7 +3075,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // The pickup rule's other side of that evidence: a prompt the person has since answered was their time, not the claim's.
   queueRepoInstance.attachPersonWaitReader(personWaitReader);
   const sessionTransport = deps.sessionTransport;
-  sessionTransport?.attachWakeGate(wakeGate);
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {
     queueRepoInstance.attachActivityReader((session) => {

@@ -266,8 +266,10 @@ export class WakeAttemptsStore {
 
   /** Deletes up to `batchSize` attempts decided before `cutoffIso`, except one that holds a still-owed uncertain
    *  delivery: an attempt that acted with no receipt, `unknown` or `failed-effect-unknown`, whatever its verdict, is kept
-   *  until a newer attempt at the same wake was positively taken (accepted, queued, or a started turn). That newer attempt
-   *  then ages out with the window like any other, so the records remember a wake only as long as retention keeps it:
+   *  until a newer attempt at the same wake was positively taken (accepted, queued, or a started turn). Newer is as
+   *  latest() reads it: by decision time, then by when it was recorded, so attempts in the same millisecond are ordered
+   *  too. That newer attempt then ages out with the window like any other, so the records remember a wake only as long
+   *  as retention keeps it:
    *  once both are gone, the wake has no evidence and reads as never attempted. */
   prune(cutoffIso: string, batchSize: number): number {
     if (!this.available) return 0;
@@ -279,7 +281,7 @@ export class WakeAttemptsStore {
             AND NOT ((a.enforced = 0 OR a.verdict = 'deliver' OR a.fact IS NOT NULL)
                      AND (a.fact IS NULL OR a.fact IN ('unknown', 'failed-effect-unknown'))
                      AND NOT EXISTS (SELECT 1 FROM wake_attempts n WHERE n.attempt_key = a.attempt_key
-                                       AND n.decided_at > a.decided_at
+                                       AND (n.decided_at > a.decided_at OR (n.decided_at = a.decided_at AND n.rowid > a.rowid))
                                        AND n.fact IN ('accepted', 'queued-not-started', 'turn-started')))
           LIMIT ?)`,
     ).run(cutoffIso, batchSize).changes;
@@ -332,6 +334,23 @@ export class ProviderHoldsStore {
   constructor(private readonly db: Database.Database) {
     this.available = hasTable(db, "seat_provider_holds");
     this.hasRecoveries = hasTable(db, "seat_provider_recoveries");
+  }
+
+  /** The connection has closed (a shutdown): it never reopens, so nothing waiting for it can be written. */
+  get closed(): boolean {
+    return !this.db.open;
+  }
+
+  /** Runs `fn` with this connection's busy timeout at 0, as WakeAttemptsStore's deferred flush does: a hold or clear the
+   *  database writer is held for fails at once with SQLITE_BUSY instead of waiting, so its caller can try it again. */
+  withoutWaiting<T>(fn: () => T): T {
+    const busyTimeout = Number(this.db.pragma("busy_timeout", { simple: true }));
+    this.db.pragma("busy_timeout = 0");
+    try {
+      return fn();
+    } finally {
+      this.db.pragma(`busy_timeout = ${busyTimeout}`);
+    }
   }
 
   /** The hold in force for this seat now: open, not yet past its date, and for this occupant. When several kinds are
