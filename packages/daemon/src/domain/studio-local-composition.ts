@@ -34,7 +34,7 @@ export interface LocalStudioCompositionOptions {
   teamRoots?: readonly TeamFolder[];
   /** studio.json autoTeamRoots; absent: include team folders as before. */
   autoTeamRoots?: boolean;
-  /** Home's content location is independent of the Files selection. */
+  /** Home's content location when automatic Files folders are off; otherwise its implicit default stays unchanged. */
   home?: ReturnType<typeof studioHome>;
   bearerToken: string | null;
   terminalBearerToken: string | null;
@@ -235,7 +235,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots, options.autoTeamRoots),
-    home: options.home ?? studioHome(options),
+    ...(options.autoTeamRoots === false ? { home: options.home ?? studioHome(options) } : {}),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set
