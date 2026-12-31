@@ -253,16 +253,22 @@ describe("watchdog reminders reach the recipient despite earlier delivery record
 
 /** Production queue/policy/engine/delivery/transport; only terminal input is inert and recorded. */
 async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "false" | "throw",
-  readGeneration = () => resolveAddressedOccupantGeneration(f.db, new SessionRegistry(f.db), seat)) {
+  readGeneration = () => resolveAddressedOccupantGeneration(f.db, new SessionRegistry(f.db), seat), dependencyWait = false) {
   const s = scheduled(f);
   const row = await s.repo.create({ sourceSession: seat, destinationSession: seat, body: "Current owned work", nudge: false });
   s.repo.claim({ qitemId: row.qitemId, destinationSession: seat });
   const rows = [row];
+  if (dependencyWait) {
+    const dependency = await s.repo.create({ sourceSession: seat, destinationSession: "reviewer@test", body: "Review current work", nudge: false });
+    s.repo.update({ qitemId: row.qitemId, actorSession: seat, state: "blocked", blockedOn: dependency.qitemId,
+      transitionNote: "continuation: finish after review" });
+  }
   const policy = makeParkedOwnerConsumerPolicy({
-    diagnoseRig: () => ({ seats: [{ sessionName: seat, parked: true,
+    diagnoseRig: () => ({ seats: [{ sessionName: seat, parked: !dependencyWait,
       activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
-      obligations: { items: rows.map(r => ({ qitemId: r.qitemId,
-        state: s.repo.getById(r.qitemId, { waiting: false })!.state, summary: null })), held: [] } }] }),
+      obligations: { items: dependencyWait ? [] : rows.map(r => ({ qitemId: r.qitemId,
+        state: s.repo.getById(r.qitemId, { waiting: false })!.state, summary: null })),
+        held: dependencyWait ? rows.map(r => ({ qitemId: r.qitemId, healthy: true })) : [] } }] }),
     history: s.history, occupantGeneration: readGeneration,
     hasPendingPostCompactStage: session => f.hooks.pendingStage?.(session) ?? false,
     rows: {
@@ -277,6 +283,7 @@ async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "fals
       },
       recordNudgeResult: (id, result) => s.repo.recordNudgeAttempt(id, result),
       listOpenIds: session => s.repo.listOpenObligations(session, 500).map(q => q.qitemId),
+      readDependencyWait: id => s.repo.dependencyWaitView(id),
     },
   });
   const job = s.jobs.register({ policy: PARKED_OWNER_POLICY_NAME, targetSession: makeRigAnchor("test"), intervalSeconds: 120,
@@ -506,17 +513,33 @@ describe("current parked-owner reminders", () => {
     if (identity === "successor") expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
   });
 
-  it.each([false, true])("rechecks a known generation at the last pre-paste step (receipts=%s)", async withReceipts => {
+  it.each([false, true].flatMap(withReceipts => [false, true].map(dependencyWait => ({ withReceipts, dependencyWait }))))
+    ("rechecks a known generation at the last pre-paste step (receipts=$withReceipts, dependency=$dependencyWait)", async ({ withReceipts, dependencyWait }) => {
     const f = fixture(undefined, withReceipts);
     await f.enable();
     let readable = true;
-    const s = await parkedReminder(f, undefined, () => readable ? "g1" : null);
+    const s = await parkedReminder(f, undefined, () => readable ? "g1" : null, dependencyWait);
     f.hooks.stage = async () => { readable = false; };
     const first = await s.tick();
     expect(first.delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
     expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
     expect(f.pastes).toEqual([]);
     expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+  });
+
+  it("defers a dependency wait when its sampled occupant cannot be read", async () => {
+    const f = fixture(undefined, true);
+    await f.enable();
+    let fail = true;
+    const s = await parkedReminder(f, undefined, () => {
+      if (fail) throw new Error("fixture identity read failed");
+      return "g1";
+    }, true);
+    expect((await s.tick()).outcome).toMatchObject({ action: "skip", reason: "all-parked-owners-deferred" });
+    expect(f.submissions).toEqual([]);
+    fail = false;
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
   });
 
   it.each(["selection", "refresh", "pre-paste"] as const)("retries a throwing generation read at %s without failed-wake custody", async phase => {
