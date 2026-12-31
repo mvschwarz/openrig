@@ -61,7 +61,7 @@ test("Pinned shows what the person pinned, kernel or not; a kernel agent that ne
 
 test("the first action: this machine's lead; with no lead, add a team", () => {
   const m = buildModel({ hereName: "VPS (Preview)", agents: ROSTER });
-  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
   assert.deepEqual(firstAction(m, null), { kind: "add" });
   // The kernel's lead by its identity (its seat's rig), whatever its location is called and whether or not the row carries its rig.
   for (const where of ["Your Advisor and Operator", "Kernel (Manager)"]) for (const [seat, shown] of [["advisor-lead@kernel", "Advisor"], ["operator-agent@kernel", "Operator"]]) {
@@ -80,7 +80,7 @@ test("the first action: this machine's lead; with no lead, add a team", () => {
   const model = { locations: [
     { key: "here", name: "VPS (Preview)", rows: [{ id: "dev-build@starter", name: "dev-build", rig: "starter", last: ago(120) }] },
     { key: "h:w1", name: "General team", rows: [{ id: "net:a1", name: "workshop-lead", net: true, hostedLead: true, last: ago(5) }] }] };
-  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
   // A network agent is never named, even with this machine's lead id.
   assert.deepEqual(firstAction({ locations: [{ key: "internet", name: "Other agents", rows: [{ id: "net:x", name: "ana-chatgpt", net: true, last: ago(1) }] }] }, "net:x"), { kind: "add" });
 });

@@ -46,6 +46,8 @@ const EXPECTED_SKILLS = [
   "loading-addressable-markdown",
   "messaging-the-human",
   "mission-slice-sop",
+  // A person's Needs you notes, distilled from what they did with their cards (the Operator's daily reminder).
+  "needs-notes",
   "openrig-operating-model",
   "openrig-skills",
   "openrig-user",
@@ -56,7 +58,7 @@ const EXPECTED_SKILLS = [
   "running-a-service",
   "seat-continuity-and-handover",
   "session-compaction-and-restore",
-  // One-release compatibility redirect. The editable doctrine lives only in
+  // A compatibility redirect for the former name. The editable doctrine lives only in
   // agent-operated-software.
   "software-for-agents",
 ];
@@ -195,8 +197,11 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
     }
 
     expect(legacy).toContain("agent-operated-software");
-    expect(legacy).toMatch(/retire|remove/i);
-    expect(legacy).toContain("0.6.0");
+    // A kept compatibility alias for the former name, with no removal version it has already outlived.
+    expect(legacy).toMatch(/stage: deprecated/);
+    expect(legacy).toMatch(/successor: agent-operated-software/);
+    expect(legacy).not.toMatch(/remove_in|remove (?:this redirect )?in \d|one-release/i);
+    expect(legacy).not.toContain("0.6.0");
     expect(Buffer.byteLength(legacy, "utf8")).toBeLessThan(1_200);
     expect(legacy).not.toContain("# Software for agents — the markdown control plane");
   });
@@ -437,6 +442,22 @@ describe("openrig-core plugin — hooks (HG-2.6 + HG-2.7)", () => {
     expect(Object.keys(config.hooks).sort()).toEqual([
       "PermissionRequest", "PostCompact", "SessionStart", "Stop", "UserPromptSubmit",
     ]);
+  });
+
+  it("hooks/codex.json's one PermissionRequest handler invokes the pre-review wrapper, with a timeout covering the window cap plus overhead", () => {
+    const content = fs.readFileSync(nodePath.join(PLUGIN_ROOT, "hooks", "codex.json"), "utf-8");
+    const config = JSON.parse(content) as { hooks: Record<string, Array<{ hooks: Array<{ command: string; timeout: number }> }>> };
+    const groups = config.hooks["PermissionRequest"];
+    expect(groups).toBeDefined();
+    const handlers = groups!.flatMap((group) => group.hooks);
+    expect(handlers).toHaveLength(1);
+    expect(handlers[0]!.command).toMatch(/codex-permission-request\.cjs/);
+    expect(handlers[0]!.command).not.toMatch(/activity-relay\.cjs/);
+    // The window's own cap (120s, codex-permission-request.cjs's resolveWindowSeconds) plus overhead:
+    // Codex kills the hook's process group synchronously on its own static timeout (confirmed from
+    // codex-rs/hooks/src/engine/command_runner.rs, tag rust-v0.171.0), so a shorter registered timeout
+    // would truncate the wrapper's own window before it ever gets to withdraw.
+    expect(handlers[0]!.timeout).toBeGreaterThanOrEqual(125);
   });
 
   it("ships refocus as one core feature without a SessionStart refocus registration", () => {

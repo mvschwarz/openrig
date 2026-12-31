@@ -7,13 +7,12 @@ metadata:
   openrig:
     stage: deprecated
     successor: agent-operated-software
-    remove_in: 0.6.0
 ---
 
 # Renamed to agent-operated-software
 
-This is a one-release compatibility redirect. Load `agent-operated-software` for the maintained
-architecture and operating guidance. Do not extend or copy doctrine into this file.
+This is a compatibility redirect for the skill's former name. Load `agent-operated-software` for the
+maintained architecture and operating guidance. Do not extend or copy doctrine into this file.
 
-Retirement: remove this redirect in 0.6.0 after the 0.5.9 compatibility window. Until then, the old
-identifier fails forward to the one editable body instead of silently disappearing.
+It stays so that older instructions naming software-for-agents still reach the one editable body
+instead of finding nothing.

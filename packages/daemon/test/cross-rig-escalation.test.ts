@@ -586,7 +586,9 @@ describe("same-daemon escalation routes (#605)", () => {
     const spec = { version: "0.2", name: "lane", pods: [{ id: "work", label: "Work", members: [{ id: "lead", runtime: "stub", agent_ref: "local:agents/lead", profile: "default", cwd: "." }], edges: [] }],
       edges: [{ from: "work.lead", to: "advisor@coord", kind: "escalates_to" }] };
     expect(RigSpecSchema.validate(spec).errors).toEqual([]);
-    for (const target of ["advisor@coord@host", "external:thing", "human@kernel", "advisor@external"]) {
+    // A seat on another host (member@rig@host) is an escalation target too, used only where a notice can go there.
+    expect(RigSpecSchema.validate({ ...spec, edges: [{ ...spec.edges[0], to: "advisor@coord@host" }] }).valid).toBe(true);
+    for (const target of ["external:thing", "human@kernel", "advisor@external", "advisor@coord@external"]) {
       expect(RigSpecSchema.validate({ ...spec, edges: [{ ...spec.edges[0], to: target }] }).valid).toBe(false);
     }
     expect(RigSpecSchema.validate({ ...spec, edges: [{ ...spec.edges[0], kind: "delegates_to" }] }).valid).toBe(false);
