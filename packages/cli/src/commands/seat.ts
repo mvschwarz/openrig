@@ -107,6 +107,8 @@ interface SeatStatusResponse {
   activityState?: { display: string; needsInput: { count: number; reason: string | null };
     /** #99: the usage limit the activity oracle holds: when it was seen, its stated reset and where that reset stands. */
     usageLimit?: (UsageLimitFields & { rung?: string }) | null } | null;
+  /** Beside a held usage limit only: the seat's current sign-in or billing failure, which the limit's reset won't fix. */
+  agentActivity?: { reason?: string | null; rawSubtype?: string | null; eventAt?: string | null; sampledAt?: string | null } | null;
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
@@ -415,7 +417,13 @@ function printHuman(status: SeatStatusResponse): void {
     const limit = status.activityState.usageLimit;
     // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is. A question the oracle
     // counts is the activity; the limit it doesn't clear prints on its own line.
-    if (limit && !reason) console.log(`Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`);
+    // A current sign-in or billing failure beside the limit is the activity: waiting for the reset won't fix it, so the
+    // reset prints on its own line under it.
+    const failure = limit && !reason ? providerFailureWords(status.agentActivity) : null;
+    if (failure) {
+      console.log(`Activity: ${failure}; waiting for the usage limit's reset won't fix it`);
+      console.log(`Usage limit: ${usageLimitResetWords(limit!)}; seen ${limit!.observedAt}`);
+    } else if (limit && !reason) console.log(`Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`);
     else {
       console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
       if (limit) console.log(`Usage limit: ${usageLimitResetWords(limit)}; seen ${limit.observedAt}`);
@@ -3159,4 +3167,14 @@ function printClaudeRestartVerify(data: Record<string, unknown>): void {
   }
   const versions = data["versions"] as { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
   console.log(`Target version: ${versions.target ?? "unknown"}; the replacement runs ${versions.observedAfter.executable ?? "an executable that couldn't be read"}${versions.observedAfter.sameAsTarget === true ? " (the target)" : versions.observedAfter.sameAsTarget === false ? " (not the target)" : ""}.`);
+}
+
+/** The seat's current sign-in or billing failure in words, with Claude's own value when it's a plain identifier and when it
+ *  was seen; null for anything else. */
+function providerFailureWords(activity: SeatStatusResponse["agentActivity"]): string | null {
+  const what = activity?.reason === "provider_auth_error" ? "sign-in failed" : activity?.reason === "provider_billing_error" ? "billing failed" : null;
+  if (!what) return null;
+  const raw = activity!.rawSubtype && /^[a-z0-9_]{1,64}$/.test(activity!.rawSubtype) ? `, ${activity!.rawSubtype}` : "";
+  const at = activity!.eventAt ?? activity!.sampledAt;
+  return `${what} (${activity!.reason}${raw})${at ? `; seen ${at}` : ""}`;
 }

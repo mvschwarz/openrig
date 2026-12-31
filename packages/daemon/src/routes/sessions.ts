@@ -348,6 +348,8 @@ nodesRoutes.get("/:logicalId", async (c) => {
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,
     needsInputEvidence: detailWithTerminalAndWork?.needsInputEvidence,
     agentActivity: detailWithTerminalAndWork?.agentActivity,
+    // The arbitrated state with its held usage limit and reset, as the list route serves it (undefined: not attached, null: none).
+    activityState: detailWithTerminalAndWork?.activityState,
     terminalActive: detailWithTerminalAndWork?.terminalActive,
     // ARCH RULING 3a947fb1: serve the raw lastActivityAt fact on node-detail too
     // (the list route serves the whole entry wholesale) — same per-seat surface.

@@ -175,6 +175,24 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).activityState.usageLimit).toEqual(usageLimit);
   });
+  // A current sign-in or billing failure the daemon serves beside the held limit is the activity, since the reset won't fix it;
+  // the reset prints on its own line, and JSON carries both.
+  it.each([
+    ["provider_auth_error", "authentication_failed", "Activity: sign-in failed (provider_auth_error, authentication_failed); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+    ["provider_billing_error", "billing_error", "Activity: billing failed (provider_billing_error, billing_error); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+  ] as const)("names a %s served beside a held usage limit, with the reset on its own line", async (reason, raw, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const agentActivity = { state: "unknown", reason, rawSubtype: raw, eventAt: "2026-12-30T17:30:00.000Z" };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState, agentActivity } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+    expect(human.logs.join("\n")).not.toContain("Activity: usage limit");
+    const json = JSON.parse((await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined))).logs.join("\n"));
+    expect(json.agentActivity).toMatchObject({ reason });
+    expect(json.activityState.usageLimit).toEqual(usageLimit);
+  });
   // A question the oracle counts shows as the activity; the held limit stays recorded and prints on its own line.
   it("keeps a held usage limit on its own line beside a counted question in human seat status", async () => {
     const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
