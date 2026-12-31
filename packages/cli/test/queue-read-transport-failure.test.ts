@@ -1,0 +1,79 @@
+// A queue read changes nothing, so a failed one must not warn about a write. Panels show a failed command's last
+// stderr line, which made a timed-out refresh read as a write that might have happened.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { QueueDeps } from "../src/commands/queue.js";
+import { createProgram } from "../src/index.js";
+import { DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
+
+vi.mock("../src/daemon-lifecycle.js", async () => {
+  const actual = await vi.importActual<Record<string, unknown>>("../src/daemon-lifecycle.js");
+  return {
+    ...actual,
+    getDaemonStatus: vi.fn(async () => ({ state: "running", healthy: true, pid: 1234, port: 7433 })),
+    getDaemonUrl: vi.fn(() => "http://localhost:7433"),
+  };
+});
+
+describe("queue transport failures warn about a write only for a write", () => {
+  let home: string;
+  let stderr: string[];
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "queue-read-failure-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_SESSION_NAME", "lead@rig-a");
+    stderr = [];
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { stderr.push(a.join(" ")); });
+    process.exitCode = undefined;
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    fs.rmSync(home, { recursive: true, force: true });
+    process.exitCode = undefined;
+  });
+
+  async function fail(argv: string[], error: Error): Promise<void> {
+    const reject = vi.fn(async () => { throw error; });
+    const deps: QueueDeps = {
+      lifecycleDeps: {} as QueueDeps["lifecycleDeps"],
+      clientFactory: () => ({ get: reject, post: reject }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
+    };
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await expect(program.parseAsync(["node", "rig", "queue", ...argv, "--json"])).rejects.toBe(error);
+  }
+
+  const READS: string[][] = [
+    ["list"],
+    ["show", "qitem-1"],
+    ["transitions", "qitem-1"],
+    ["overdue"],
+    ["undelivered"],
+    ["whoami"],
+  ];
+
+  for (const argv of READS) {
+    it(`${argv[0]} that gets no answer says so last, with no write warning`, async () => {
+      await fail(argv, new DaemonTimeoutError("no answer within 5000ms"));
+      expect(stderr.join("\n")).not.toContain("write outcome");
+      expect(stderr.at(-1)).toBe("queue request got no answer in time: no answer within 5000ms");
+    });
+  }
+
+  it("list that can't connect has no write warning", async () => {
+    await fail(["list"], new DaemonConnectionError("connection refused"));
+    expect(stderr.join("\n")).not.toContain("write outcome");
+    expect(stderr.at(-1)).toBe("queue transport failure: connection refused");
+  });
+
+  it("claim, a write, still says its outcome is indeterminate", async () => {
+    await fail(["claim", "qitem-1"], new DaemonTimeoutError("no answer within 5000ms"));
+    expect(stderr.join("\n")).toContain("The write outcome is INDETERMINATE");
+  });
+});
