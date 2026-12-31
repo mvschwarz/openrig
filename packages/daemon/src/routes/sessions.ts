@@ -460,12 +460,26 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     // A census begun now, inside the lease after the stop's record is read: a shared one already in flight may have begun
     // before the stop recorded its server, and would show that server missing.
     const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensusNow;
-    const resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
-      const kept = await tmux.probeSession(standby.session).catch(() => null);
-      if (kept?.state === "absent") return null;
-      if (kept?.state === "transport_unavailable" && await standbyServerEnded(standby, census)) return null;
-      return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
-    }) : null;
+    // Entered: the lease admitted this request. A wake that changed the seat's occupant while it waited is refused by the
+    // guard before that (guard_target_changed): the standby this launch read is gone, which is the resume's own
+    // standby_changed refusal. Nothing is retried and no ordinary launch runs; errors after admission are left as they are.
+    let entered = false;
+    let resumed: Awaited<ReturnType<typeof restoreOrchestrator.launchSingleNode>> | null = null;
+    try {
+      resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
+        entered = true;
+        const kept = await tmux.probeSession(standby.session).catch(() => null);
+        if (kept?.state === "absent") return null;
+        if (kept?.state === "transport_unavailable" && await standbyServerEnded(standby, census)) return null;
+        return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
+      }) : null;
+    } catch (error) {
+      if (!entered && (error as { code?: string }).code === "guard_target_changed") {
+        return c.json({ ok: false, code: "standby_changed",
+          message: "The seat's standby stop changed while this launch waited (a wake resumed it, say), so nothing was launched." }, 409);
+      }
+      throw error;
+    }
     const result = resumed ?? await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));

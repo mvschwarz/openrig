@@ -1186,7 +1186,8 @@ export function launchHeldMessagesNotice(db: Database.Database, nodeId: string, 
     kept = row.kept ?? 0; held = row.held ?? 0;
   } catch { /* no held-message store: nothing to tell */ }
   const parts = [
-    kept ? `${kept} message${kept === 1 ? "" : "s"} kept while this seat slept will be typed in the order sent.` : null,
+    kept === 1 ? "1 message kept while this seat slept is next to be typed; if it isn't typed, it stays kept."
+      : kept ? `${kept} messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept.` : null,
     held ? heldSentence(held, seat) : null,
   ].filter((part): part is string => part !== null);
   return parts.length ? parts.join(" ") : null;
