@@ -256,12 +256,15 @@ export class PluginVendorService {
    * dropping executable bits on nested plugin helpers (e.g. claude-compaction-restore/
    * scripts/*.mjs, 0755). This vendor-staging hop (assets -> ~/.openrig/plugins) runs
    * UPSTREAM of the adapter CWD projection, so an unfixed mode here strands 0644 in the
-   * staged copy that the adapters then faithfully preserve. No-op when the fs adapter does
-   * not expose mode primitives (keeps existing mock-fs callers unaffected).
+   * staged copy that the adapters then faithfully preserve. The owner keeps write
+   * permission whatever the source's mode: a read-only install (a Nix store path is
+   * 0444) would otherwise leave read-only copies that the next refresh can't write
+   * over. No-op when the fs adapter does not expose mode primitives (keeps existing
+   * mock-fs callers unaffected).
    */
   private preserveMode(src: string, dest: string): void {
     if (!this.fs.statMode || !this.fs.chmod) return;
-    const srcMode = this.fs.statMode(src) & 0o777;
+    const srcMode = (this.fs.statMode(src) & 0o777) | 0o200;
     if ((this.fs.statMode(dest) & 0o777) !== srcMode) this.fs.chmod(dest, srcMode);
   }
 

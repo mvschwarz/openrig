@@ -77,6 +77,10 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  lastWokeAt?: string;
   keepAlive?: boolean;
   keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
@@ -270,6 +274,10 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "wakeState",
+  "wakeReason",
+  "wakeStartedAt",
+  "lastWokeAt",
   "keepAlive",
   "keepAliveIncident",
   "startupStatus",
@@ -905,6 +913,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    for (const key of ["wakeState", "wakeReason", "wakeStartedAt", "lastWokeAt"] as const) if (n[key]) compact[key] = n[key];
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
       const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
