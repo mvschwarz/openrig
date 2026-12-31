@@ -61,13 +61,20 @@ one (or the one whose `TMUX` the daemon started under), so these two apply to yo
 `isolated`, they stay on OpenRig's own server. (On Windows, psmux gets `set-clipboard on` on each new seat session
 instead, and no `copy-command`.)
 
-**The server the daemon starts stays while the daemon runs.** When no tmux server is running, the daemon starts one with
-`tmux -D`, which turns tmux's `exit-empty` off: the server is there before the first seat, and it stays with no session on
-it after `rig down`, keeping the settings the daemon gave it. The daemon marks that server with the user option
-`@openrig-started-server`. When the daemon stops and no session is left on a server it marked, it sets `exit-empty` back
-on, and tmux ends the server once no client is attached. A server with any session on it, and one OpenRig didn't start,
-keep running. To end an empty server yourself, run `tmux <serverArgs> set-option -g exit-empty on`, with the server
-arguments `rig terminal status --json` reports (`tmux.serverArgs`): tmux ends it only when no session is left on it.
+**The server the daemon starts stays while the daemon runs, unless another OpenRig home shares it.** When no tmux
+server is running, the daemon starts one with `tmux -D`, which turns tmux's `exit-empty` off: the server is there before
+the first seat, and it stays with no session on it after `rig down`, keeping the settings the daemon gave it. The daemon
+marks that server with the user option `@openrig-started-server`, set to the server's process id, and only when the
+server that answers is the one its own start made: a server another program started first gets no mark. When the daemon
+stops and no session is left on a server it marked, it sets `exit-empty` back on, and tmux ends the server once no
+client is attached. A server with any session on it, and one OpenRig didn't start, keep running. To end an empty server
+yourself, run `tmux <serverArgs> set-option -g exit-empty on`, with the server arguments `rig terminal status --json`
+reports (`tmux.serverArgs`): tmux ends it only when no session is left on it.
+
+Two OpenRig homes that use the same tmux server (see [Two instances on one machine](#two-instances-on-one-machine))
+share its mark too. When either daemon stops and no session is left on that server, the server ends, even while the
+other daemon still runs. That daemon starts a new server for its next seat, but it sets `set-clipboard` and
+`copy-command` on the new server only after its own next start.
 
 **To remove the config block,** delete the lines from `# OpenRig managed block` through its `# End` line in
 the file setup wrote it to. That's `~/.tmux.conf`. On Windows it's the file psmux reads: `PSMUX_CONFIG_FILE` when that's
