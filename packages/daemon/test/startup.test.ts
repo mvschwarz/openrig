@@ -146,6 +146,49 @@ function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logica
 }
 
 describe("createDaemon startup composition", () => {
+  it.each(["ordinary", "--bare"] as const)("A16 sends no oversized denied list through the daemon's %s Claude launch", async mode => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-denied-"));
+    const cwd = path.join(root, "work");
+    fs.mkdirSync(cwd);
+    let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined;
+    try {
+      daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+      const { deps } = daemon;
+      const rig = deps.rigRepo.createRig(`denied-${mode}`);
+      const node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd });
+      const session = `worker@${rig.name}`;
+      const identity: Record<string, string> = { OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: session };
+      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("claude");
+      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => identity[key]);
+      const commands: string[] = [];
+      vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => {
+        commands.push(command);
+        return { ok: true };
+      });
+      vi.spyOn(deps.tmuxAdapter, "sendText").mockImplementation(async (_session, command) => {
+        commands.push(command);
+        return { ok: true };
+      });
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const binding = { nodeId: node.id, cwd, tmuxSession: session, tmuxPane: "%1", claudeDeniedMcpServers: ["x".repeat(2_097_152)],
+        claudeExecutable: "/native/claude", claudeLaunch: { args: [...(mode === "--bare" ? [mode] : []), "--settings", "{}"],
+          configDir: null, warnings: [] } };
+      const result = await adapter.launchHarness(binding as never, { name: session, resumeToken: "previous" });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const command = commands.join(" ");
+      const staged = (command.match(/[^\s'"=]+\.json\b/g) ?? []).filter(file => file.startsWith(OPENRIG_HOME) && fs.existsSync(file))
+        .map(file => fs.readFileSync(file, "utf8")).join(" ");
+      const sent = command + staged;
+      expect(sent).toContain("--settings");
+      expect(sent.includes("deniedMcpServers")).toBe(false);
+      expect(result.appliedLaunch?.claudeDeniedMcpServers).toBeNull();
+      expect(result.warnings?.filter(warning => warning.includes("was not applied"))).toHaveLength(1);
+    } finally {
+      daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it.each([["omp", 0], ["adoption-rpc", 2]] as const)("the production %s/%i launch consumes private authority and native input through real SSE/RPC", async (runtime, runner) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rpc-input-")), bin = path.join(root, "bin"), log = path.join(root, "native.log");
     fs.mkdirSync(bin);

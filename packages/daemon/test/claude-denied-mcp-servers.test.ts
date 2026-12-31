@@ -355,6 +355,12 @@ describe("what a launch sends and records for denied MCP servers", () => {
         args[7] = "n1"; args[16] = "/native/claude"; args[19] = claudeLaunch as never; args[26] = list as never;
         result = await adapter.resume(...args) as unknown as Launched;
       }
+      const argv = [...vi.mocked(terminal.sendText).mock.calls, ...vi.mocked(terminal.sendShellCommand).mock.calls].flat().join(" ");
+      const sent = argv + (argv.match(/[^\s'"=]+\.json\b/g) ?? []).filter(file => file.startsWith(stateDir))
+        .map(file => fs.readFileSync(file, "utf8")).join(" ");
+      expect(sent.includes(earlier)).toBe(!own);
+      expect(sent).not.toContain(list[0]);
+      expect(sent.includes('"deniedMcpServers"')).toBe(!own);
       expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual(own ? null : { handwritten: [earlier] });
       expect(result.warnings!.filter(warning => warning.includes("was not applied"))).toHaveLength(1);
       expect(result.warnings!.join(" ")).not.toContain("can't set or check its denied MCP server list");
