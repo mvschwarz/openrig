@@ -528,6 +528,10 @@ export interface ClassifyPaneOptions {
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
   runtime?: string | null;
+  /** The seat's runtime when the caller knows it but classifies without one (structural polling reads most screens as an
+   *  unknown runtime's). Only Claude-only readings consult it, so a Codex, Pi or OMP seat never reads Claude's own held
+   *  message question; every other reading is as before. */
+  seatRuntime?: string | null;
   /** Only the managed compaction's post-compaction turn boundary: see SendOptions.postCompactTurnBoundary. */
   postCompactTurnBoundary?: boolean;
 }
@@ -1131,7 +1135,8 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
     ? currentClaudeMcpMenu(paneContent) : null;
   const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
-  if (!programSelection && (options.runtime === undefined || options.runtime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
+  const heldRuntime = options.runtime ?? options.seatRuntime;
+  if (!programSelection && (heldRuntime == null || heldRuntime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
     return { state: "attention", reason: "permission_prompt", evidence: "Held message from another session" };
   }
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
