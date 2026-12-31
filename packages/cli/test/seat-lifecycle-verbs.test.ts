@@ -101,6 +101,38 @@ describe("opt-in seat scope stop", () => {
 });
 
 describe("terminal interaction policy", () => {
+  it("opts in to own-team lifecycle scope and carries it into the rig's future-seat default", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true, effect: "Saved", config: { ownTeamOnly: true } } }, calls)).parseAsync([
+      "node", "rig", "seat", "set-terminal-policy", "builder@team", "--preset", "full-control",
+      "--own-team-only", "--rig-default", "--reason", "Keep team power operations local",
+    ]));
+    expect(calls).toEqual([{ path: "/api/seat/set-terminal-policy/builder%40team", body: {
+      preset: "full-control", helpers: [], exceptions: {}, ownTeamOnly: true, rigDefault: true,
+      reason: "Keep team power operations local", operator: undefined,
+    } }]);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it.each([false, true])("does not claim an older daemon applied a field it silently ignored (json=%s)", async json => {
+    const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200,
+      data: { ok: true, effect: "Saved terminal policy", config: { preset: "full-control" } } }, [])).parseAsync([
+      "node", "rig", "seat", "set-terminal-policy", "builder@team", "--preset", "full-control",
+      "--own-team-only", "--reason", "Keep team power operations local", ...(json ? ["--json"] : []),
+    ]));
+    expect(exitCode).toBe(2);
+    expect([...logs, ...errors].join("\n")).toContain("did not confirm the own-team restriction");
+    if (json) expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "team_scope_unconfirmed" });
+  });
+
+  it.each([false, true])("shows the caller-owned team choice separately from peer intervention rules (%s)", async ownTeamOnly => {
+    const { logs } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {
+      seat_ref: "builder@team", terminalPolicy: { state: "planned", label: "full-control", ownTeamOnly },
+    } }, [])).parseAsync(["node", "rig", "seat", "status", "builder@team"]));
+    expect(logs.join("\n")).toContain(`Caller's team starts/stops: ${ownTeamOnly ? "own team only" : "unrestricted (default)"}`);
+    expect(logs.join("\n")).toContain("Single-agent start, stop and restart in another team are not covered.");
+  });
+
   it("records the explicit preset and actor exceptions without changing native permissions", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200,
@@ -111,7 +143,7 @@ describe("terminal interaction policy", () => {
     expect(calls).toEqual([{ path: "/api/seat/set-terminal-policy/reviewer%40team", body: {
       preset: "help-within-instructions", helpers: ["helper@team"],
       exceptions: { peer: { model: "deny" }, openrig: { compaction: "allow" } },
-      rigDefault: false, reason: "Keep the review model", operator: undefined,
+      ownTeamOnly: false, rigDefault: false, reason: "Keep the review model", operator: undefined,
     } }]);
     expect(exitCode).toBeUndefined();
     expect(logs.join("\n")).toContain("rig seat status 'reviewer@team'");

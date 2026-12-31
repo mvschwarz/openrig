@@ -548,7 +548,7 @@ export class SeatLifecycleService {
     }
   }
 
-  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown;
+  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown; ownTeamOnly?: unknown;
     reason: string; actor: string; rigDefault?: boolean }) {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -571,7 +571,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return { ok: true as const, seat, config,
         effect: input.rigDefault ? "Saved for newly added seats in this rig only; existing seats are unchanged."
-          : "Saved for managed compaction and future saved model/effort changes. No input, relaunch, native permission or interruption-level change.",
+          : "Saved for managed compaction, future saved model/effort changes and this caller's team start/stop scope. No input, relaunch, native permission or interruption-level change.",
         account: store.account(seat.nodeId, resolved.entry.runtime ?? null) };
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };

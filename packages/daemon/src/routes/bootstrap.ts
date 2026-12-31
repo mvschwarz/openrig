@@ -6,6 +6,7 @@ import type { EventBus } from "../domain/event-bus.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
 import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 
 export const bootstrapRoutes = new Hono();
 
@@ -81,6 +82,8 @@ bootstrapRoutes.post("/plan", async (c) => {
 bootstrapRoutes.post("/apply", async (c) => {
   const { bootstrapOrchestrator, bootstrapRepo, eventBus, rigRepo } = getDeps(c);
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const policy = teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
   const sourceRef = typeof body["sourceRef"] === "string" ? body["sourceRef"] : "";
 
   if (!sourceRef) {

@@ -180,7 +180,7 @@ exceptions reads as Custom. The setter replaces the complete choice; omit
 exceptions to return to the preset's defaults. Outside a managed seat, use `--operator <address>` for
 audit attribution. This does not establish an authenticated identity.
 
-Enforcement covers managed compaction and saved model/effort changes only.
+Intervention enforcement covers managed compaction and saved model/effort changes.
 The latter take effect at the next managed continuation, not in the current
 process. Other interventions remain guidance-only. Managed compaction applies
 to Claude seats; it is not offered for Codex or Pi. A policy change during
@@ -191,6 +191,40 @@ Existing seats retain current behaviour on upgrade. To choose a default for
 newly added seats in a rig, add `--rig-default` to the setter above: existing
 seats keep their own copied choices. OpenRig's standing managed-compaction
 authority stays active unless its exception is deliberately changed.
+
+The same policy can independently limit a managed caller's **whole-team starts
+and stops** to its own team. This is opt-in and off by default:
+
+~~~sh
+rig seat set-terminal-policy builder@my-rig --preset full-control \
+  --own-team-only --reason "Keep team starts and stops within my-rig"
+rig seat status builder@my-rig
+~~~
+
+This checks the caller's stored team ID for `rig up` of an existing team,
+snapshot restore, Explorer up, `rig down` and fleet restore. Fresh teams from a
+spec, bundle, import or topology are outside that ID, even when they reuse its
+name. A fleet selection containing another team is refused before any team
+starts. Read-only plans remain available. Single-agent start, stop and restart
+in another team are not covered.
+
+A refusal names the caller's team and the requested team, with their IDs, and
+asks for a seat in the requested team or an authorised operator to do it instead.
+For a fresh team it says that a new generation is being created. A person can
+change the saved choice; repeating the setter without `--own-team-only` turns it
+off. The setter still replaces the complete policy, so include any peer preset,
+helpers and exceptions you want to keep. `--rig-default` copies this choice to
+newly added seats only. API callers use the boolean `ownTeamOnly` on the existing
+`POST /api/seat/set-terminal-policy/:seatRef` endpoint; omission means false.
+The CLI reports an unconfirmed outcome if an older daemon ignores the new field;
+other policy choices may already have been saved, so upgrade the daemon and read
+the seat account before relying on the restriction.
+
+This uses the existing cooperative transport caller, not a body `operator`
+claim or an authentication system. Missing or unresolved caller identities and
+older schemas retain current behaviour. It does not restrict direct tmux,
+individual-seat lifecycle actions, runtime handovers or automatic daemon-start recovery. It
+does not add cross-host caller authentication or a general role permission system.
 
 Caller attribution is cooperative. An unattributed caller retains current
 behaviour rather than being labelled the person or a peer. The existing

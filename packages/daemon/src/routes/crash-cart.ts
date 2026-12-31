@@ -6,6 +6,7 @@
 // would exceed any request timeout). The client polls the status endpoint for the
 // rollup + triage as rigs complete. A cancel endpoint sets stop-before-next-rig.
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { RigRepository } from "../domain/rig-repository.js";
@@ -105,6 +106,12 @@ function recompute(attempt: FleetAttempt): void {
 crashCartRoutes.post("/restore-fleet", (c) => {
   const deps = getDeps(c);
   const { rigRepo, snapshotRepo, restoreOrchestrator, runtimeAdapters } = deps;
+  // Check the entire selection before starting any team, then restore that same selection.
+  const rigs = listRigsInKernelFirstOrder({ listRigs: () => rigRepo.listRigs() });
+  for (const { rigId } of rigs) {
+    const policy = teamLifecyclePolicyResponse(c, "start", rigId);
+    if (policy) return policy;
+  }
   const fleetAttemptId = `fleet-${randomUUID()}`;
   const attempt: FleetAttempt = {
     sequence: [],
@@ -115,7 +122,7 @@ crashCartRoutes.post("/restore-fleet", (c) => {
   fleetAttempts.set(fleetAttemptId, attempt);
 
   const conductor = new RestoreConductor({
-    listRigsInOrder: () => listRigsInKernelFirstOrder({ listRigs: () => rigRepo.listRigs() }),
+    listRigsInOrder: () => rigs,
     restoreRig: createDefaultRestoreRig(
       {
         findLatestRestoreUsable: (rigId) => snapshotRepo.findLatestRestoreUsable(rigId),

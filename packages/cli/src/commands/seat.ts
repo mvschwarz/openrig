@@ -70,7 +70,7 @@ interface SeatStatusResponse {
     desiredMode?: string; effectiveMode?: string; desiredLevel?: string; effectiveLevel?: string; };
   terminalPolicy?: {
     state: string; label?: string; source?: string; actor?: string | null; instruction?: string;
-    helpers?: string[]; rules?: Record<string, Record<string, string>>;
+    helpers?: string[]; rules?: Record<string, Record<string, string>>; ownTeamOnly?: boolean;
     rigDefault?: { config: unknown; appliesTo: string };
     supported?: { compaction: string; model: string }; limits?: string; error?: string;
   };
@@ -501,10 +501,12 @@ function printHuman(status: SeatStatusResponse): void {
     for (const [scope, rules] of Object.entries(p.rules ?? {}))
       console.log(`  ${scope}: compaction=${rules.compaction}; model/effort=${rules.model}`);
     if (p.helpers?.length) console.log(`  Named helpers: ${p.helpers.join(", ")}`);
+    if (p.ownTeamOnly !== undefined) console.log(`  Caller's team starts/stops: ${p.ownTeamOnly ? "own team only" : "unrestricted (default)"}`);
     if (p.instruction) console.log(`  Instruction: ${p.instruction}${p.actor ? ` (recorded by ${p.actor})` : ""}`);
     if (p.rigDefault) console.log(`  Rig default (${p.rigDefault.appliesTo}): ${JSON.stringify(p.rigDefault.config)}`);
     if (p.supported) console.log(`  Compaction: ${p.supported.compaction}; model/effort: ${p.supported.model}`);
     console.log("  Enforced: managed compaction and saved model/effort changes. Other interventions: guidance-only.");
+    if (p.ownTeamOnly !== undefined) console.log("  Team scope: whole-team starts, stops and fleet restore. Single-agent start, stop and restart in another team are not covered.");
     if (p.limits) console.log(`  ${p.limits}`);
     if (p.error) console.log(`  Unknown: ${p.error}`);
   }
@@ -1222,6 +1224,11 @@ identity remains unverified; a version number alone cannot clear it.
       res = { ...res, status: 502, data: { ...res.data, ok: false, code: "scope_cleanup_unreported",
         message: "The daemon did not report scope cleanup; the session may have stopped. Upgrade the daemon before using --stop-scopes." } };
     }
+    if (path === "set-terminal-policy" && body["ownTeamOnly"] === true && res.status < 400
+      && (res.data["config"] as { ownTeamOnly?: unknown } | undefined)?.ownTeamOnly !== true) {
+      res = { ...res, status: 502, data: { ...res.data, ok: false, code: "team_scope_unconfirmed",
+        message: "The daemon did not confirm the own-team restriction; other terminal policy choices may have been saved. Upgrade and restart the daemon, then read rig seat status before relying on this choice." } };
+    }
     // #5036: a JSON 404 from an older daemon's missing CAS route is the same unsupported signal as a thrown 404.
     // A current daemon also answers 404 for a business error (seat_not_found) with a body code; that must surface as the
     // real error rather than being misreported as a missing route. Only a 404 without a business code means the route is absent.
@@ -1280,11 +1287,12 @@ identity remains unverified; a version number alone cannot clear it.
     .requiredOption("--preset <preset>", "no-peer-interventions, help-within-instructions, full-control")
     .option("--helper <addresses...>", "Named helpers covered by the delegated instruction")
     .option("--rig-default", "Set this rig's default for newly added seats only, leaving existing seats unchanged")
+    .option("--own-team-only", "Limit this caller's team starts and stops to its own team", false)
     .requiredOption("--reason <text>", "Delegating instruction and audit reason")
     .option("--operator <address>", "Audit attribution outside a managed seat")
     .option("--json", "JSON output for agents")
-    .description("Choose terminal interventions; managed compaction and saved model/effort changes are checked")
-    .addHelpText("after", "\nReplaces the complete choice. Exceptions take allow or deny; model covers effort too.\nPeer presets never change self/OpenRig authority unless its exception is supplied. No native permissions or interruption levels change.\nOther interventions are guidance-only. The existing dangerous send override and its guards are unchanged.");
+    .description("Choose terminal interventions and the caller's team start/stop scope")
+    .addHelpText("after", "\nReplaces the complete choice. Exceptions take allow or deny; model covers effort too.\nPeer presets never change self/OpenRig authority unless its exception is supplied. No native permissions or interruption levels change.\n--own-team-only is off when omitted. It checks this caller's whole-team starts/stops and fleet restore by team ID; fresh generations are outside its own team.\nSingle-agent start, stop and restart in another team are not covered. Other interventions are guidance-only. The existing dangerous send override and its guards are unchanged.");
   for (const scope of ["peer", "self", "openrig"]) for (const action of ["compaction", "model"])
     terminalPolicy.option(`--${scope}-${action} <decision>`, `Explicit ${scope} ${action} exception: allow or deny`);
   terminalPolicy.action(async (seat: string, opts: Record<string, unknown> & { json?: boolean }) => {
@@ -1294,7 +1302,7 @@ identity remains unverified; a version number alone cannot clear it.
       if (value !== undefined) (exceptions[scope] ??= {})[action] = value;
     }
     await runLifecycleVerb("set-terminal-policy", seat, { preset: opts.preset, helpers: opts.helper ?? [],
-      exceptions, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
+      exceptions, ownTeamOnly: opts.ownTeamOnly === true, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
       data => { console.log(String(data["effect"])); console.log(`Read the account: rig seat status ${shellQuote(seat)}`); });
   });
 

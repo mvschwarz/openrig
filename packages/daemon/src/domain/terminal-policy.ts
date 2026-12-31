@@ -11,6 +11,8 @@ export interface TerminalPolicyConfig {
   preset: TerminalPreset;
   helpers: string[];
   exceptions: Partial<Record<TerminalScope, Partial<Record<TerminalAction, Decision>>>>;
+  /** Restrict this caller's team start/stop requests; independent of peer intervention presets. */
+  ownTeamOnly?: boolean;
 }
 const CURRENT: TerminalPolicyConfig = { preset: "full-control", helpers: [], exceptions: {} };
 const SCOPES: TerminalScope[] = ["self", "openrig", "peer"];
@@ -22,6 +24,7 @@ export function parseTerminalPolicy(value: unknown): TerminalPolicyConfig {
   const v = value as Record<string, unknown>;
   if (!TERMINAL_PRESETS.includes(v.preset as TerminalPreset)) throw new Error(`preset must be ${TERMINAL_PRESETS.join(", ")}`);
   const helpers = v.helpers ?? [];
+  if (v.ownTeamOnly !== undefined && typeof v.ownTeamOnly !== "boolean") throw new Error("ownTeamOnly must be boolean.");
   if (!Array.isArray(helpers) || helpers.length > 100 || helpers.some(h => typeof h !== "string" || !h.trim() || h.length > 256))
     throw new Error("helpers must be a list of named seat addresses (at most 100).");
   const exceptions = v.exceptions ?? {};
@@ -35,7 +38,17 @@ export function parseTerminalPolicy(value: unknown): TerminalPolicyConfig {
     }
   }
   return { preset: v.preset as TerminalPreset, helpers: [...new Set(helpers.map(h => h.trim()))],
-    exceptions: JSON.parse(JSON.stringify(exceptions)) as TerminalPolicyConfig["exceptions"] };
+    exceptions: JSON.parse(JSON.stringify(exceptions)) as TerminalPolicyConfig["exceptions"], ownTeamOnly: v.ownTeamOnly === true };
+}
+
+export class TeamLifecyclePolicyRefusal extends Error {
+  readonly code = "terminal_policy_refused";
+  constructor(readonly action: "start" | "stop", readonly ownRigId: string, readonly targetRigId: string | null,
+    readonly ownRigName: string, readonly targetRigName: string | null) {
+    super(`This caller belongs to team "${ownRigName}" (${ownRigId}); its terminal policy limits team starts and stops to its own team. `
+      + (targetRigId === null ? "The request creates a fresh team, even if it reuses the same name. " : `The requested team is "${targetRigName ?? targetRigId}" (${targetRigId}). `)
+      + "Ask a seat in the requested team or an authorised operator to do it. A person can change this caller's choice with rig seat set-terminal-policy; rig seat status shows it.");
+  }
 }
 
 export class TerminalPolicyRefusal extends Error {
@@ -86,6 +99,20 @@ export class TerminalPolicyStore {
     return resolveCurrentSessionAddress(this.db, actor.session)?.nodeId === nodeId ? "self" : "peer";
   }
 
+  /** Caller-owned, opt-in choice. Compare stored rig IDs, never the spelling after @.
+   * Unattributed/unknown callers and older schemas retain the existing cooperative contract.
+   * A null target means a fresh generation, bundle or topology, not the caller's existing rig. */
+  checkTeamLifecycle(session: string | null, action: "start" | "stop", targetRigId: string | null): void {
+    if (!session || !this.available()) return;
+    const caller = resolveCurrentSessionAddress(this.db, session);
+    if (!caller || !this.read(caller.nodeId).config.ownTeamOnly) return;
+    const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id=?").get(caller.nodeId) as { rig_id: string };
+    if (node.rig_id !== targetRigId) {
+      const target = targetRigId === null ? undefined : this.db.prepare("SELECT name FROM rigs WHERE id=?").get(targetRigId) as { name: string } | undefined;
+      throw new TeamLifecyclePolicyRefusal(action, node.rig_id, targetRigId, caller.rigName, target?.name ?? null);
+    }
+  }
+
   check(nodeId: string, action: TerminalAction, actor: TerminalActor) {
     const { config, source } = this.read(nodeId);
     if (source === "schema_unavailable") return { actorClass: "unknown" as const, actor: null, preset: config.preset };
@@ -111,11 +138,11 @@ export class TerminalPolicyStore {
         { config_json: string; actor: string; instruction: string } | undefined : undefined;
     const { config: _config, ...metadata } = saved;
     return { state: saved.source === "schema_unavailable" ? "unknown" as const : "planned" as const,
-      ...metadata, preset: saved.config.preset, label, helpers: saved.config.helpers, rules,
+      ...metadata, preset: saved.config.preset, label, helpers: saved.config.helpers, rules, ownTeamOnly: saved.config.ownTeamOnly === true,
       rigDefault: { config: rigDefault ? parseTerminalPolicy(JSON.parse(rigDefault.config_json)) : CURRENT,
         actor: rigDefault?.actor ?? null, instruction: rigDefault?.instruction ?? "Current behaviour", appliesTo: "newly added seats only" },
       supported: { compaction: runtime === "claude-code" || runtime === "pi" ? "managed" : "not applicable", model: "saved setting; native effect unverified" },
-      enforced: ["managed compaction", "saved model and effort changes"],
+      enforced: ["managed compaction", "saved model and effort changes", "caller-owned team start/stop scope"],
       guidanceOnly: ["other terminal interventions", "standing instruction interpretation"],
       limits: "Cooperative caller attribution, not authentication. Unattributed callers retain current behaviour. No native permission, interruption-level or override change. OpenRig compaction authority and self behaviour remain allowed unless explicitly changed.",
     };

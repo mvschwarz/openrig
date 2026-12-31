@@ -5,6 +5,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { Hono } from "hono";
 import { bootstrapFailureResponse } from "./bootstrap-failure-response.js";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { BootstrapOrchestrator } from "../domain/bootstrap-orchestrator.js";
 import type { BootstrapRepository } from "../domain/bootstrap-repository.js";
@@ -1275,6 +1276,8 @@ bundleRoutes.post("/install", async (c) => {
 
   if (!bundlePath) return c.json({ error: "bundlePath is required" }, 400);
   if (!plan && !targetRoot) return c.json({ error: "targetRoot is required for apply mode" }, 400);
+  const policy = !plan && teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
 
   // Concurrency lock — runs BEFORE compat check so the existing 409
   // semantic (concurrent install detection) is preserved verbatim.

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import type { Context } from "hono";
 import type { RigSpecExporter } from "../domain/rigspec-exporter.js";
 import type { RigInstantiator, PodRigInstantiator } from "../domain/rigspec-instantiator.js";
@@ -124,6 +125,8 @@ rigspecImportRoutes.post("/", async (c) => {
   if (!validOperationId(header)) return c.json({ error: "Invalid X-OpenRig-Operation-Id" }, 400);
   const { instantiator, podInstantiator, rigRepo } = getDeps(c);
   const body = await c.req.text();
+  const policy = teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
 
   let raw: unknown;
   try {

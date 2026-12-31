@@ -27,6 +27,7 @@ import { tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
 import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
 import type { SpecLibraryEntry, SpecLibraryService } from "../domain/spec-library-service.js";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 
 /** The library rig spec a bare name names, as `rig up <name>` resolves it: one entry of that name (a user's spec ahead of a
  *  built-in of the same name), and `first-project`, the built-in starter's alias. None when the name is ambiguous. */
@@ -300,6 +301,8 @@ upRoutes.post("/", async (c) => {
       // #513: with no active rig of that name, a sole archived one is restored. It is unarchived as it is restored, so the
       // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
       const sole = rigs[0]!;
+      const policy = !plan && teamLifecyclePolicyResponse(c, "start", sole.id);
+      if (policy) return policy;
       let answer: { json: (data: unknown, status?: number) => Response } = c;
       if (activeRigs.length === 0) {
         const note = plan
@@ -327,6 +330,10 @@ upRoutes.post("/", async (c) => {
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
+
+  // All remaining sources create a fresh generation. A matching name is not an existing rig ID.
+  const policy = !plan && teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
 
   // ── OPR.0.4.4.11 — topology branch (FR-2..FR-5) ──────────────────────────
   if (sourceKind === "topology") {

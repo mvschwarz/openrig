@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import { RigNotFoundError } from "../domain/errors.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
@@ -167,6 +168,8 @@ restoreRoutes.post("/:snapshotId", async (c) => {
   const rigId = c.req.param("rigId")!;
   const snapshotId = c.req.param("snapshotId")!;
   const { snapshotRepo, restoreOrchestrator } = getDeps(c);
+  const policy = teamLifecyclePolicyResponse(c, "start", rigId);
+  if (policy) return policy;
 
   // Cross-rig guard: verify snapshot belongs to this rig
   const snapshot = snapshotRepo.getSnapshot(snapshotId);

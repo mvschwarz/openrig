@@ -689,7 +689,7 @@ seatRoutes.post("/set-terminal-policy/:seatRef", async c => {
   const actor = transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : "");
   if (body.rigDefault !== undefined && typeof body.rigDefault !== "boolean") return c.json({ error: "rigDefault must be boolean" }, 400);
   const result = seatLifecycleService(c).setTerminalPolicy({ seatRef: c.req.param("seatRef"),
-    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions,
+    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions, ownTeamOnly: body.ownTeamOnly,
     reason: typeof body.reason === "string" ? body.reason : "", actor, rigDefault: body.rigDefault === true });
   return c.json(result, result.ok ? 200 : result.code === "invalid_terminal_policy" || result.code === "actor_required" ? 400 : seatLifecycleStatus(result.code));
 });
