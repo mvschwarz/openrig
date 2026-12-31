@@ -260,9 +260,37 @@ test("page: after a partial answer that carried the words, they leave the box an
   await click(e, { decide: id }); await settle();
   assert.deepEqual(strip(s.posts[1]), { choices: { q2: "post" } }, "never the Q1 words again, nor Q1's pick");
   // New words with a pick: only Q2 is open, so they're Q2's, with no question asked.
-  s.box.value = "Post it at noon."; await click(e, { opt: id, q: "q2", o: "post" });
+  // Q2's pick is still pressed (pressing it again would clear it).
+  s.box.value = "Post it at noon.";
   await click(e, { decide: id }); await settle();
   assert.deepEqual(strip(s.posts[2]), { choices: { q2: "post" }, text: "Post it at noon.", textFor: "q2" });
+});
+
+test("page: pressing the picked option again clears it, in the card and its draft; Decide then sends the words alone", async () => {
+  const id = "qitem-words-unpick", it = card(id, [Q1, Q2]), s = page("v-unpick", [it]);
+  const e = await s.open(id);
+  const pressed = (q, o) => e.innerHTML.match(new RegExp(`data-q="${q}" data-o="${o}" aria-pressed="(\\w+)"`))?.[1];
+  await click(e, { opt: id, q: "q1", o: "change" }); await click(e, { opt: id, q: "q2", o: "post" });
+  await click(e, { opt: id, q: "q1", o: "change" });
+  assert.equal(pressed("q1", "change"), "false");
+  assert.equal(pressed("q2", "post"), "true", "the other question keeps its pick");
+  assert.deepEqual(JSON.parse(mem.get(draftKey(it)) ?? "{}").choices, { q2: "post" }, "a reload doesn't bring it back");
+  await click(e, { opt: id, q: "q2", o: "post" });
+  assert.equal(mem.get(draftKey(it)), undefined, "nothing picked, nothing typed: no draft");
+  s.box.value = "Neither; ask me tomorrow.";
+  await click(e, { decide: id }); await settle();
+  assert.deepEqual(strip(s.posts[0]), { text: "Neither; ask me tomorrow." });
+});
+
+test("page: clearing the last pick drops the question of which question the words are for", async () => {
+  const id = "qitem-words-unask", s = page("v-unask", [card(id, [Q1, Q2])], "Say thanks.");
+  const e = await s.open(id);
+  await click(e, { opt: id, q: "q1", o: "change" });
+  await click(e, { decide: id }); await settle();
+  assert.ok(e.innerHTML.includes(ANSWER_WORDS.wordsFor));
+  await click(e, { opt: id, q: "q1", o: "change" });
+  assert.ok(!e.innerHTML.includes(ANSWER_WORDS.wordsFor), "the words answer the whole card now");
+  assert.equal(s.posts.length, 0);
 });
 
 test("page: one Decide per card in flight: a second press on another question's button sends nothing", async () => {

@@ -2207,7 +2207,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
           if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
           pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
-        const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
+        // Pressing the picked option again clears it; with no pick left, there's nothing to ask which question the words are for.
+        const m = { ...(chosen.get(ds.opt) ?? {}) }; if (m[ds.q] === ds.o) delete m[ds.q]; else m[ds.q] = ds.o;
+        if (!Object.keys(m).length) notes.delete(`askFor:${ds.opt}`);
+        chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // One press on an open card (onePressOf), or A there: pressAnswer.
       if (ds.press) { const it = find(ds.press); if (it) pressAnswer(it, ds.q ?? "", ds.o ?? ""); return; }
