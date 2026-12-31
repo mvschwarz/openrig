@@ -4599,10 +4599,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
           // and it carries no Send facts (the thread's own read does).
           if (look) return json(res, 200, searchAnswer(code, c));
-          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req)), back));
+          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req), req), back));
           if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
-            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req))))) : { ...UNCONFIRMED_PAGE })
-            : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req)))) });
+            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req)))) : { ...UNCONFIRMED_PAGE })
+            : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.
           if (code !== 200) return json(res, code, { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...(c?.terminal === true ? { terminal: true } : {}) });

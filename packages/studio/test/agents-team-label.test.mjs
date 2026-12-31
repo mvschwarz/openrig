@@ -83,3 +83,22 @@ test("a labeled kernel's lead still reads as the kernel's: Talk to its lead by n
   assert.equal(fa.team, "kernel");
   assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Advisor →");
 });
+
+// A paired machine's agents carry their team's name the same way: the paired adapter keeps Core's rigLabel (trimmed, at most 80
+// characters, as this machine's own host keeps it), so the tree, the location's line and search name a paired team by it too.
+test("a paired machine's agent keeps its team's name from Core; a blank one falls back; the kernel keeps its own name", async () => {
+  const { agentOf } = await import("../server/places/machines.mjs");
+  const node = (seat, rigLabel) => ({ canonicalSessionName: seat, rigName: seat.split("@")[1], runtime: "claude-code", logicalId: "dev.build", ...(rigLabel !== undefined ? { rigLabel } : {}) });
+  assert.equal(agentOf(node("dev-build@starter", "  Build and check  "), "shop")?.rigLabel, "Build and check");
+  assert.equal(agentOf(node("dev-build@starter", "x".repeat(120)), "shop")?.rigLabel, "x".repeat(80));
+  assert.equal("rigLabel" in (agentOf(node("dev-build@starter", "   "), "shop") ?? {}), false, "a blank label isn't kept");
+  const paired = (agents) => buildModel({ hereName: "Office server", agents: [], others: [{ machine: { id: "shop", name: "Shop" }, agents }] });
+  const labelled = paired([agentOf(node("dev-build@starter", "Build and check"), "shop")]);
+  const shop = labelled.locations.find((l) => l.key === "m:shop");
+  assert.deepEqual(teamsOf(shop.rows), ["Build and check"]);
+  assert.equal(rigName("starter", shop), "Build and check");
+  const plain = paired([agentOf(node("dev-build@starter", ""), "shop")]).locations.find((l) => l.key === "m:shop");
+  assert.deepEqual(teamsOf(plain.rows), ["Starter team"]);
+  const kernel = paired([agentOf(node("advisor-lead@kernel", "Kernel"), "shop")]).locations.find((l) => l.key === "m:shop");
+  assert.equal(rigName("kernel", kernel), "Kernel (Manager)");
+});
