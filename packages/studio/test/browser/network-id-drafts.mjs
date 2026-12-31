@@ -8,19 +8,30 @@ export async function run() {
   const tab = new Map(), posts = [], pages = [];
   let landed = "";
   const realSetItem = Storage.prototype.setItem;
-  let storageFull = false;
+  const realGetItem = Storage.prototype.getItem;
+  let storageFull = false, storageReadsOff = false;
+  Storage.prototype.getItem = function (key) {
+    if (storageReadsOff && String(key).startsWith("studio:")) throw new DOMException("Storage is unavailable", "SecurityError");
+    return realGetItem.call(this, key);
+  };
   Storage.prototype.setItem = function (key, value) {
-    if (storageFull && String(key).startsWith(prefix)) throw new DOMException("Storage is full", "QuotaExceededError");
+    if (storageFull && String(key).startsWith("studio:")) throw new DOMException("Storage is full", "QuotaExceededError");
     return realSetItem.call(this, key, value);
   };
   const put = (key, value) => localStorage.setItem(prefix + key, JSON.stringify(value));
-  const saved = (key) => JSON.parse(localStorage.getItem(prefix + key) ?? "null");
+  const saved = (key) => JSON.parse(realGetItem.call(localStorage, prefix + key) ?? "null");
   const reset = () => { tab.clear(); posts.length = 0; landed = ""; for (const key of Object.keys(localStorage)) if (key.startsWith(prefix)) localStorage.removeItem(key); };
   const realFetch = window.fetch;
+  let refusePosts = false, legacyPostWait = null, releaseLegacyPost = () => {};
   const wire = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   window.fetch = async (url, init) => {
     if (String(url).endsWith("/requests") && init?.method === "POST") {
       posts.push({ url: String(url), ...JSON.parse(init.body) });
+      if (legacyPostWait && String(url).includes(encodeURIComponent(old))) {
+        const pending = legacyPostWait; legacyPostWait = null; await pending;
+        return new Response(JSON.stringify({ why: "Not accepted." }), { status: 403, headers: { "content-type": "application/json" } });
+      }
+      if (refusePosts) return new Response(JSON.stringify({ why: "Not accepted." }), { status: 403, headers: { "content-type": "application/json" } });
       return wire({ ok: true, id: "qitem-20260101000000-0123456789abcdef" });
     }
     if (String(url).endsWith("/requests")) return wire({ requests: landed ? [{ id: "qitem-20260101000000-0123456789abcdef", direction: "sent", text: landed, summary: landed, at: new Date().toISOString(), state: "pending" }] : [] });
@@ -87,7 +98,9 @@ export async function run() {
     check("CodeRabbit on #5917: the shared helper reports a successful durable write", kept(ctx).set("persistence-probe", "Saved words") === true && saved("persistence-probe") === "Saved words");
     put("network-draft:" + old, "The only durable draft");
     storageFull = true;
-    check("CodeRabbit on #5917: the shared helper reports a failed write and keeps its tab fallback", kept(ctx).set("persistence-probe", "Tab-only words") === false && tab.get("persistence-probe") === "Tab-only words" && saved("persistence-probe") === "Saved words");
+    const failedSave = kept(ctx).set("persistence-probe", "Tab-only words");
+    storageReadsOff = true; const fallback = kept(ctx).get("persistence-probe", ""); storageReadsOff = false;
+    check("CodeRabbit on #5917: the shared helper reports a failed write and keeps its tab fallback", failedSave === false && fallback === "Tab-only words" && saved("persistence-probe") === "Saved words");
     localStorage.removeItem(prefix + "persistence-probe");
     check("CodeRabbit on #5917: removing an entry still succeeds while nonempty writes fail", saved("persistence-probe") === null);
     page = await open();
@@ -120,6 +133,69 @@ export async function run() {
     check("CodeRabbit on #5917: the other tab's newer saved words can still be recovered", page.root.querySelector("textarea")?.value === "New words from an older tab" && posts.length === 0);
     page.close();
 
+    reset(); storageFull = true; storageReadsOff = true;
+    kept(ctx).set("network-draft:" + id, "Private words from the first workspace");
+    kept(ctx).set("network-unsent:" + id, [unsent("Private refused message from the first workspace")]);
+    page = await open();
+    check("a workspace can read its own fallback draft and refused message", page.root.querySelector("textarea")?.value === "Private words from the first workspace" && page.root.textContent.includes("Private refused message from the first workspace"));
+    page.close();
+    const reused = { ...ctx, workspaceKey: "ReusedTabWorkspace", store: ctx.store };
+    page = await open(reused, false);
+    check("a reused tab store with a colliding agent id does not expose another workspace's draft or Retry", page.root.querySelector("textarea")?.value === "" && !page.root.textContent.includes("Private refused message") && !page.root.querySelector("[data-net-retry]") && posts.length === 0);
+    page.close();
+    tab.set("network-draft:" + id, "Unscoped historical words");
+    check("an unscoped historical fallback is retained without assigning it to a workspace", kept(reused).get("network-draft:" + id, "") === "" && tab.get("network-draft:" + id) === "Unscoped historical words");
+    let workspaceNow = "OriginWorkspace";
+    const liveCtx = { ...ctx, get workspaceKey() { return workspaceNow; } }, originStore = kept(liveCtx);
+    workspaceNow = "NextWorkspace"; originStore.set("network-draft:" + id, "A late write from the originating workspace");
+    const nextWorkspaceDraft = kept(liveCtx).get("network-draft:" + id, ""); workspaceNow = "OriginWorkspace";
+    check("a late write keeps its originating workspace when the shell's live workspace getter changes", nextWorkspaceDraft === "" && kept(liveCtx).get("network-draft:" + id, "") === "A late write from the originating workspace");
+    storageFull = false; storageReadsOff = false;
+
+    reset(); put("network-draft:" + old, "Untouched recovered words");
+    page = await open(); localStorage.removeItem(prefix + "network-draft:" + old);
+    await page.root.querySelector("#ncheck").onclick();
+    check("an old-tab clear removes an untouched recovered draft from the current composer", page.root.querySelector("textarea")?.value === "");
+    page.close(); page = await open();
+    check("an old-tab clear remains cleared after a fresh page", page.root.querySelector("textarea")?.value === "" && posts.length === 0);
+    page.close();
+    reset(); put("network-draft:" + old, "Legacy words");
+    page = await open(); type(page, "Independent current-id edit"); localStorage.removeItem(prefix + "network-draft:" + old);
+    await page.root.querySelector("#ncheck").onclick(); page.close(); page = await open();
+    check("an independent current-id edit survives an old-tab clear and reload", page.root.querySelector("textarea")?.value === "Independent current-id edit" && posts.length === 0);
+    page.close();
+
+    reset();
+    const oldCtx = { ...ctx, api: async (url, opts) => {
+      const r = await api(url, opts);
+      return Array.isArray(r?.agents) ? { ...r, agents: r.agents.map((a) => ({ ...a, id: old, legacyId: null })) } : r;
+    } };
+    legacyPostWait = new Promise((resolve) => { releaseLegacyPost = resolve; });
+    const older = await open(oldCtx); type(older, "A late refusal from the old-id page"); older.root.querySelector("#nreq button[type=submit]").click();
+    await until(() => posts.length === 1); older.close();
+    page = await open(); releaseLegacyPost(); await until(() => saved("network-unsent:" + old)?.length === 1);
+    refusePosts = true; type(page, "A new-id refusal"); page.root.querySelector("#nreq button[type=submit]").click();
+    await until(() => posts.length === 2 && page.root.querySelector("[data-net-retry]"));
+    check("a late old-id refusal survives the new page's failed send", page.root.textContent.includes("A late refusal from the old-id page") && page.root.textContent.includes("A new-id refusal") && saved("network-unsent:" + old)?.length === 1 && page.root.querySelectorAll("[data-net-retry]").length === 2);
+    refusePosts = false; page.root.querySelector("[data-net-retry]")?.click();
+    await until(() => posts.length === 3 && page.root.querySelectorAll("[data-net-retry]").length === 1);
+    page.close(); page = await open();
+    check("a successful retry of the late old-id refusal is not resurrected by a later write or reload", !page.root.textContent.includes("A late refusal from the old-id page") && page.root.textContent.includes("A new-id refusal") && page.root.querySelectorAll("[data-net-retry]").length === 1 && !saved("network-unsent:" + old));
+    page.close();
+
+    reset(); const sameAt = Date.now();
+    put("network-unsent:" + old, [unsent("Separate equal words", "failed", sameAt), unsent("Separate equal words", "failed", sameAt)]);
+    page = await open();
+    put("network-unsent:" + old, [...saved("network-unsent:" + old), unsent("A distinct late refusal", "failed", sameAt + 1)]);
+    refusePosts = true; type(page, "Current refusal beside equal words"); page.root.querySelector("#nreq button[type=submit]").click();
+    await until(() => posts.length === 1 && page.root.querySelectorAll("[data-net-retry]").length >= 3);
+    check("merging a late record preserves two separate identical messages and their stored order", saved("network-unsent:" + old)?.length === 3 && saved("network-unsent:" + old)?.map((u) => u.text).join("|") === "Separate equal words|Separate equal words|A distinct late refusal");
+    refusePosts = false; page.root.querySelector("[data-net-retry]")?.click();
+    await until(() => posts.length === 2 && page.root.querySelectorAll("[data-net-retry]").length <= 3);
+    page.close(); page = await open();
+    check("retrying one of two identical messages removes only that occurrence", (page.root.textContent.match(/Separate equal words/g) ?? []).length === 1 && page.root.textContent.includes("A distinct late refusal") && saved("network-unsent:" + old)?.length === 2);
+    page.close();
+
     reset();
     const now = Date.now();
     put("network-unsent:" + old, Array.from({ length: 5 }, (_, i) => unsent("Earlier message " + i, "failed", now - 40_000 + i)));
@@ -135,6 +211,6 @@ export async function run() {
     page = await open(otherCtx, false);
     check("switching workspace in the same page module does not reuse another workspace's unsent words", !page.root.querySelector("[data-net-retry]") && !page.root.textContent.includes("Earlier message") && !page.root.textContent.includes("Current message"));
     page.close();
-  } finally { for (const page of pages) page.close(); window.fetch = realFetch; Storage.prototype.setItem = realSetItem; reset(); }
+  } finally { releaseLegacyPost(); for (const page of pages) page.close(); window.fetch = realFetch; Storage.prototype.setItem = realSetItem; Storage.prototype.getItem = realGetItem; reset(); }
   return checks;
 }
