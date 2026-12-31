@@ -10,6 +10,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
@@ -54,6 +55,7 @@ import { deriveCanonicalSessionName, isHumanSeatSessionRef, parseSessionName } f
 import { resolveExternal } from "./domain/gateway/external-admission.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "./domain/queue-destination-check.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./domain/gateway/human-registry.js";
+import { personNotifier } from "./domain/model-divergence/notify-person.js";
 import { readRosters } from "./domain/rosters.js";
 import { recordedSuccessorNotice } from "./domain/destination-successor.js";
 import { EventBus } from "./domain/event-bus.js";
@@ -836,6 +838,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let rexSeatActivity: ((sessionName: string, current: import("./domain/terminal/rex-agent-status.js").SeatActivity) => void) | undefined;
   const currentSeatActivity = (sessionName: string) => readCurrentSeatActivity({ hooks: agentActivityStore,
     structural: seatStructuralActivityService, runtimeOf: (s) => sessionRegistry.findResumeContextByName(s)?.runtime ?? null }, sessionName);
+  // Set once the app's deps exist (below); an activity reading before then has no kept messages to send.
+  let standbySends: StandbySends | undefined;
   const retryPromptWakes = (sessionName: string) => {
     const { activity, runtime, structural } = currentSeatActivity(sessionName);
     const state = activity?.state;
@@ -850,6 +854,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // A plain message held only for that draft goes then too, in order, each through the same guarded delivery.
     void queueRepoInstance.deliverDraftHeldMessagesOnIdle(sessionName, state)
       .catch(error => console.warn(`Draft-held message delivery: ${error instanceof Error ? error.name : typeof error}`));
+    // A message kept while the seat slept goes once it's awake (running or idle), behind queue work owed from before it.
+    if (state === "idle" || state === "running") void standbySends?.deliverHeld(sessionName)
+      .catch(error => console.warn(`Kept-message delivery: ${error instanceof Error ? error.name : typeof error}`));
     restoredSeatActivity?.(sessionName, state);
     rexSeatActivity?.(sessionName, { activity, runtime });
   };
@@ -2279,6 +2286,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     queueRepo: queueRepoInstance,
     inboxHandler: new InboxHandler(db, eventBus, queueRepoInstance),
     outboxHandler: outboxHandlerInstance,
+    // Wake on a send: the seat's standby wake (the queue's and the watchdog's), then the ordinary guarded send once it runs.
+    standbySends: new StandbySends({ db,
+      wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
+      wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
+      // The one held-message pass, which the draft-held messages use too.
+      deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -2417,6 +2431,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     },
   };
   Object.assign(deps, { watchdogAutoRegistration });
+  standbySends = deps.standbySends;
 
   // Copy bundled reference docs to ~/.openrig/reference/ so agents can find them at a stable path
   try {
@@ -3562,8 +3577,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
     // B8 / slice-07 A3 — the MODEL-DIVERGENCE MONITOR: cause-agnostic effective-vs-pinned
     // comparison at the earliest reliable per-runtime read, one verdict per occupant generation,
-    // LOUD four-channel proclamation on divergence (orch seats + operator + oversight + the named
-    // Slack deferral per DS2). Channel targets per the desk ruling 2026-08-21: orch = the seat's
+    // LOUD four-channel proclamation on divergence (orch seats + operator + oversight + an alert row
+    // to the default person). Channel targets per the desk ruling 2026-08-21: orch = the seat's
     // own rig's orch.* seats; operator = derived from workspace.operator_seat_name (never
     // hardcoded); oversight = the fleet judgment seat, locally resolvable or a NAMED deferral
     // (no daemon-side cross-host send seam exists yet — the deferral names that, never silence).
@@ -3609,6 +3624,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           const row = db.prepare("SELECT session_name FROM sessions WHERE session_name = ? AND status = 'running' LIMIT 1").get(OVERSIGHT_SEAT);
           return row ? OVERSIGHT_SEAT : null;
         },
+        // One alert row to the default person per occurrence (model-divergence/notify-person.ts).
+        notifyPerson: personNotifier({ loadRegistry: () => loadHumanRegistry(), queue: queueRepoInstance }),
         recordProclamation: (proclamation) => {
           eventBus.emit({
             type: "seat.model_divergence",

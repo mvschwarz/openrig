@@ -78,6 +78,8 @@ describe("reading references in text", () => {
   it.each([
     ["Read /home/me/a.md:/home/me/b.md before you start.", "/home/me/a.md"],
     ["export PATH=/usr/bin:/bin", "/usr/bin"],
+    ["export PATH=/usr/bin:node_modules/.bin", "/usr/bin"],
+    ['export PATH="/usr/bin:node_modules/.bin"', "/usr/bin"],
     ["Read /home/me/a.md:12-20", "/home/me/a.md"],
     ["Mount /srv/data:/data:ro", "/srv/data"],
     ["Run /home/me/test_x.py::test_one", "/home/me/test_x.py"],

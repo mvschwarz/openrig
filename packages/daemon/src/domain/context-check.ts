@@ -57,6 +57,8 @@ export interface ContextFinding {
   at?: { file: string; line: number };
   repair?: ContextRepair;
   candidates?: string[];
+  /** A context reference that doesn't load because more than one pack has its name: it needs qualifying, nothing is missing. */
+  ambiguous?: true;
 }
 
 export interface RoutingCase { task: string; expect: string }
@@ -80,7 +82,7 @@ export interface SeatCheck {
 export interface CheckEnv {
   /** Does a library ref resolve the way `rig context get` resolves it? */
   /** `profile`: the command is `rig context profile`, which composes from a pack's atoms, so a pack without them doesn't resolve. */
-  resolveLibrary(ref: string, verb?: "get" | "profile"): { ok: true } | { ok: false; message: string; candidates?: string[] };
+  resolveLibrary(ref: string, verb?: "get" | "profile"): { ok: true } | { ok: false; message: string; candidates?: string[]; ambiguous?: true };
   /** The seat's ROUTING.yaml, if it has one: path and text. */
   routingFile?: { path: string; text: string } | null;
   exists?: (p: string) => boolean;
@@ -167,6 +169,8 @@ export function pathsIn(text: string): Array<{ path: string; line: number }> {
     for (const m of line.matchAll(re)) {
       if (CREATES.test(sentenceAround(i, m.index ?? 0, (m.index ?? 0) + m[0].length))) continue;
       let p = m[0].replace(/[.,;:)]+$/, "").replace(/#.*$/, "");
+      // PATH values are lists even before a relative entry; ordinary namespaced filenames keep their colons.
+      if (/(?:^|[\s`])PATH=["']?$/.test(line.slice(0, m.index))) p = p.replace(/:.*/, "");
       const after = line.slice((m.index ?? 0) + m[0].length);
       if (PLACEHOLDER.test(after.slice(0, 1)) || /^[<{]/.test(after)) continue; // ~/work/wt/<name>: the path goes on as a placeholder
       if (p === "/" || p === "~/" || p.length < 3 || !/[A-Za-z]/.test(p)) continue;
@@ -417,7 +421,8 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
     add({ severity: "gap", kind: "context-ref", ref, piece: pieceRef(teller),
       ...(teller.file ? { at: { file: teller.file, line: tellerLine } } : {}),
       message: `${who} is told to run ${command}, which doesn't load: ${r.message}`,
-      ...(repair ? { repair } : {}), ...(decide ? { decide } : {}), ...(r.candidates?.length ? { candidates: r.candidates.slice(0, 10) } : {}) });
+      ...(repair ? { repair } : {}), ...(decide ? { decide } : {}), ...(r.candidates?.length ? { candidates: r.candidates.slice(0, 10) } : {}),
+      ...(r.ambiguous ? { ambiguous: true as const } : {}) });
   }
 
   // Routing evals.

@@ -1180,13 +1180,13 @@ async function observeNativePaneProcess(input: {
   /** The recorded rotation into `expectedToken` (`claudeResumeRotation`, `codexResumeRotation`). Its process
    *  may name the rotation's token instead of `expectedToken`. */
   rotation?: ClaudeResumeRotation | null;
-}, runtime: NativeRuntime): Promise<NativeProcessObservation | null> {
+}, runtime: NativeRuntime, select = (rows: NativeProcessRow[], pid: number) => selectNativeProcess(rows, pid, input.expectedToken,
+  input.requireResume, runtime, input.selectedExecutable, input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript)): Promise<NativeProcessObservation | null> {
   try {
     const pid = await input.tmux.getPanePid(input.target);
     if (!pid) return null;
     const rows = await (input.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: input.scriptLaunch === true, frozenExecutable: input.selectedExecutable })))();
-    const selected = selectNativeProcess(rows, pid, input.expectedToken, input.requireResume, runtime, input.selectedExecutable,
-      input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript);
+    const selected = select(rows, pid);
     if (rows.find(row => row.pid === pid)?.platform === "win32") {
       if (runtime === "claude-code") {
         const label = windowsClaudePaneLabel(await input.tmux.getPaneCommand?.(input.target));
@@ -1211,6 +1211,30 @@ async function observeNativePaneProcess(input: {
 
 export async function observeCodexPaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<CodexProcessObservation | null> {
   return observeNativePaneProcess(input, "codex");
+}
+
+/** Windows: the Codex that reads a pane's console. It is the outermost link of the one Codex chain
+ *  `observeCodexPaneProcess` selects, with no conversation proof: a Codex the reader runs as a tool is below it. */
+export async function observeCodexConsoleReader(input: Pick<Parameters<typeof observeNativePaneProcess>[0],
+  "target" | "tmux" | "listProcesses" | "consoleProcesses">): Promise<CodexProcessObservation | null> {
+  return observeNativePaneProcess(input, "codex", (rows, pid) => {
+    const chain = launcherChain(nativeProcessCandidates(rows, pid, "codex"), rows) ?? [];
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const links = new Set(chain.map(link => link.process.pid));
+    // The link with no other link above it, up to the pane. launcherChain's order also counts the processes above the
+    // pane, so a pane's own Codex would sort below its tool.
+    return chain.find(link => {
+      const seen = new Set([link.process.pid]);
+      for (let current = link.process; current.pid !== pid;) {
+        const parent = byPid.get(current.ppid);
+        if (!parent || seen.has(parent.pid)) return true;
+        if (links.has(parent.pid)) return false;
+        seen.add(parent.pid);
+        current = parent;
+      }
+      return true;
+    }) ?? null;
+  });
 }
 
 /** A single foreground Codex chain that explicitly forks the requested parent.
