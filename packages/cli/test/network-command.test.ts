@@ -1051,6 +1051,23 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   await cli().parseAsync(["node", "rig", "network", "sharing", "lab bell"]);
   expect(process.exitCode).toBeUndefined();
   expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in netalpha \(lab bell\)/);
+
+  // An emoji label prints as the daemon keeps it: the joiner inside one picture stays (displayLine), so the joined and the spaced
+  // spellings stay two enrollments, each named by its own printed label.
+  process.exitCode = undefined;
+  const joined = "\u{1F469}\u{200D}\u{1F4BB} Ops", spaced = "\u{1F469} \u{1F4BB} Ops";
+  const setLabel = (id: string, label: string) => db.prepare("UPDATE network_installations SET network_label = ?, network_handle = ? WHERE network_id = ?").run(label, id, id);
+  setLabel("netalpha", joined); setLabel("netbeta", spaced);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const printed = String(out.mock.calls.at(-1)?.[0]);
+  expect(printed).toContain(`in ${joined} (netalpha)`);
+  expect(printed).toContain(`in ${spaced} (netbeta)`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", spaced]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`in ${spaced} (netbeta)`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", joined]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`in ${joined} (netalpha)`);
 });
 
 it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {

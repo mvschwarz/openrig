@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { displayLine } from "@openrig/daemon/text-cut";
 import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
 import { renderCaughtTransportError } from "../cli-error.js";
 import { shellQuote, shellWord } from "../cross-host-executor.js";
@@ -65,10 +65,9 @@ function instructionsNote(b: Binding): string {
 interface Network { id: string; handle: string | null; label: string | null }
 
 /** Account-sent text as one plain line: terminal escapes gone, and control, format (bidi) and line-break characters read as a
- *  space, so a network's names can't split or restyle the line OpenRig prints them on. JSON keeps the text as sent.
- *  The daemon keeps names by this rule where it reads them (packages/daemon/src/domain/text-cut.ts displayLine, which also keeps a
- *  joiner between two emoji); a change to one belongs in the other. */
-const plainLine = (text: string): string => stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+ *  space, so a network's names can't split or restyle the line OpenRig prints them on. It is the daemon's own rule (text-cut.ts
+ *  displayLine), so an emoji keeps its joiner and the name printed here is the name the daemon matches. */
+const plainLine = (text: string): string => displayLine(text);
 /** A network as a person reads it: its label and handle, else its id. Each is the account's text, so each prints as a plain line;
  *  the daemon matches a name copied from here (displayLine). */
 const networkName = (network: Network): string => {
