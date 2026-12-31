@@ -29,7 +29,7 @@ import { configureShadowCapture } from "./domain/shadow-capture.js";
 import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddressedOccupantGeneration, resolveGuardTarget, watchdogTargetNameCarried } from "./domain/seat-delivery-guard.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
-import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
+import { withClaudeLaunchTelemetry, withoutClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
 import { makePermissionPromptReader, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
@@ -1041,7 +1041,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
-    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) return input.args;
+    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      return withoutClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session }, input.cwd, input.warnings, input.denied);
+    }
     const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
     const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
       ?? claudeManagedLaunch.configPaths(input.cwd, input.nodeId).configDir;
@@ -1089,7 +1091,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
-      onStatusLineDecision: input.onStatusLineDecision,
+      onStatusLineDecision: input.onStatusLineDecision, denied: input.denied,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);

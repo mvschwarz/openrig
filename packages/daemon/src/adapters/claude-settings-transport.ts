@@ -3,8 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { replaceWindowsPrivateTextFile } from "../domain/private-text-file.js";
 import { getOpenRigHome } from "../openrig-compat.js";
+import { claudeDeniedMcpServersDigest, type ClaudeDeniedMcpNotApplied } from "../domain/claude-denied-mcp-servers.js";
 
 export interface ClaudeSettingsSeat { openrigHome?: string | null; session: string }
+export interface ClaudeDeniedMcpSizeChoice {
+  saved: readonly string[];
+  /** The captured deniedMcpServers value that may stand in the list's place, sent as it is. */
+  previous?: { value: unknown; handwritten: boolean } | null;
+  onNotApplied?: (result: ClaudeDeniedMcpNotApplied) => void;
+}
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 // A transport margin, not a settings limit: large values use Claude's native file form on every platform.
 const INLINE_MARGIN_BYTES = 64 * 1024;
@@ -108,7 +115,8 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
   compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
-  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void): string[] {
+  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void,
+  denied?: ClaudeDeniedMcpSizeChoice): string[] {
   const selected = lastClaudeSettingsEntry(args);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -141,9 +149,42 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
     return fallback;
   }
 
-  const original = JSON.stringify(settings);
+  let original = JSON.stringify(settings);
   let privateOverlay = false;
-  const composed = JSON.stringify(compose(settings, () => { privateOverlay = true; }));
+  let composedSettings = compose(settings, () => { privateOverlay = true; });
+  let composed = JSON.stringify(composedSettings);
+  if (denied && Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) {
+    const saved = denied.saved.map(serverName => ({ serverName }));
+    if (JSON.stringify(composedSettings.deniedMcpServers) === JSON.stringify(saved)) {
+      const bytes = Buffer.byteLength(composed, "utf8");
+      const substitute = (value: Record<string, unknown>, list: unknown) => {
+        const result = { ...value };
+        if (list === undefined) delete result.deniedMcpServers;
+        else result.deniedMcpServers = list;
+        return result;
+      };
+      const earlier = denied.previous?.value;
+      const useEarlier = earlier !== undefined && (denied.previous?.handwritten
+        || Buffer.byteLength(JSON.stringify(substitute(composedSettings, earlier)), "utf8") <= MAX_SETTINGS_FILE_BYTES);
+      const sent = useEarlier ? earlier : undefined;
+      settings = substitute(settings, sent);
+      composedSettings = substitute(composedSettings, sent);
+      original = JSON.stringify(settings);
+      composed = JSON.stringify(composedSettings);
+      // An inline original that a private stage keeps must hold the list sent, for a later relaunch to read back.
+      // The person's own settings file stays the source, and stays where the fallback points.
+      if (!source || !path.isAbsolute(source)) {
+        if (source) source = original;
+        if (!fileBacked || source) {
+          raw = original;
+          fallback = replaceSelected(raw);
+        }
+      }
+      const instead = useEarlier ? denied.previous?.handwritten ? "the handwritten captured list" : "the earlier OpenRig list" : "no denied MCP server list";
+      warnings.push(`The saved denied MCP server list was not applied: Claude Code's settings would have been ${bytes} UTF-8 bytes, over its 2 MiB limit. The launch sent ${instead} instead. Save a shorter list or clear it to apply it at the next launch.`);
+      denied.onNotApplied?.({ bytes, digest: claudeDeniedMcpServersDigest(denied.saved) });
+    }
+  }
   if (composed === original) {
     onComposed?.();
     return fallback;

@@ -7,7 +7,7 @@ import type {
   CodexObservedApprovalPolicy,
 } from "./permission-drift.js";
 import type { AppliedClaudeAutoMode } from "./claude-auto-mode.js";
-import type { AppliedClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
+import type { AppliedClaudeDeniedMcpServers, ClaudeDeniedMcpNotApplied } from "./claude-denied-mcp-servers.js";
 
 /** "null" records a launch that sent no block; anything unreadable reads as unknown. */
 function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
@@ -16,6 +16,13 @@ function parseAppliedAutoMode(json: string): AppliedClaudeAutoMode | undefined {
 
 function parseAppliedDeniedMcpServers(json: string): AppliedClaudeDeniedMcpServers | undefined {
   try { return JSON.parse(json) as AppliedClaudeDeniedMcpServers; } catch { return undefined; }
+}
+
+function parseDeniedMcpNotApplied(json: string | null | undefined): ClaudeDeniedMcpNotApplied | undefined {
+  try {
+    const value = JSON.parse(json ?? "null");
+    return typeof value?.bytes === "number" && typeof value.digest === "string" ? { bytes: value.bytes, digest: value.digest } : undefined;
+  } catch { return undefined; }
 }
 
 function parseStatusLineDecision(json: string | null | undefined): StatusLineDecision | undefined {
@@ -50,13 +57,16 @@ interface ObservationRow {
   codex_version?: string | null;
   claude_auto_mode_json?: string | null;
   claude_denied_mcp_servers_json?: string | null;
+  claude_denied_mcp_not_applied_json?: string | null;
   observed_at: string;
   status_line_decision_json?: string | null;
 }
 
 function rowToStoredObservation(row: ObservationRow): StoredAppliedLaunchObservation {
   const statusLineDecision = parseStatusLineDecision(row.status_line_decision_json);
+  const deniedNotApplied = parseDeniedMcpNotApplied(row.claude_denied_mcp_not_applied_json);
   return {
+    ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}),
     ...(statusLineDecision ? { statusLineDecision } : {}),
     generationUuid: row.generation_uuid,
     runtime: row.runtime,
@@ -128,6 +138,9 @@ export class AppliedLaunchObservationStore {
             .run(JSON.stringify(block), generationUuid);
           if (deniedMcpServersColumn && denied !== undefined) this.db.prepare("UPDATE applied_launch_observations SET claude_denied_mcp_servers_json = ? WHERE generation_uuid = ?")
             .run(JSON.stringify(denied), generationUuid);
+          const notApplied = observation.claudeDeniedMcpNotApplied;
+          if (deniedMcpServersColumn && notApplied) this.db.prepare("UPDATE applied_launch_observations SET claude_denied_mcp_not_applied_json = ? WHERE generation_uuid = ?")
+            .run(JSON.stringify(notApplied), generationUuid);
           return true;
         })();
       } catch {
@@ -160,7 +173,7 @@ export class AppliedLaunchObservationStore {
         value = excluded.value,
         reason = excluded.reason,
         approval_policy = excluded.approval_policy,
-        daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}${deniedMcpServersColumn ? "\n        claude_denied_mcp_servers_json = NULL," : ""}
+        daemon_opt_out = excluded.daemon_opt_out,${autoModeColumn ? "\n        claude_auto_mode_json = NULL," : ""}${deniedMcpServersColumn ? "\n        claude_denied_mcp_servers_json = NULL,\n        claude_denied_mcp_not_applied_json = NULL," : ""}
         ${statusLineColumn ? "status_line_decision_json = excluded.status_line_decision_json," : ""}
         ${resumeFactColumns ? "network_override = excluded.network_override, codex_version = excluded.codex_version," : ""}
         observed_at = excluded.observed_at

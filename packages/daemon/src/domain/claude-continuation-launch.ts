@@ -375,6 +375,20 @@ function withoutAllowRules(args: string[], rules: readonly string[], seat?: Clau
   return result;
 }
 
+/** The record for a handwritten value that was sent: its names when it is nothing but names. Used when the settings
+ *  that carry it are too large to read back. */
+export function handwrittenClaudeDeniedMcpServers(value: unknown): AppliedClaudeDeniedMcpServers {
+  const names = Array.isArray(value) ? value.map(entry => isObject(entry) ? entry["serverName"] : undefined) : undefined;
+  return { handwritten: isWrittenList(value, names) && names!.every(name => typeof name === "string") ? names as string[] : null };
+}
+
+/** What captured arguments hold that stands in for a saved list too large to apply: OpenRig's own earlier list, or a
+ *  handwritten one. Null when they hold none or a settings file makes it unknown. */
+export function capturedClaudeDeniedMcpServers(launch: ClaudeContinuationLaunch, seat?: ClaudeSettingsSeat): { value: unknown; handwritten: boolean } | null {
+  const value = sentManagedSetting(launch.args ?? [], "deniedMcpServers", seat);
+  return value === null || value === undefined ? null : { value, handwritten: !isWrittenList(value, launch.appliedDeniedMcpServers) };
+}
+
 /** `autoMode` is the block this launch sends (null: none); undefined leaves captured settings as they are.
  *  `policy` is the composed policy of a seat that records Claude rules (SeatPermissionPolicy): it replaces the running
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)

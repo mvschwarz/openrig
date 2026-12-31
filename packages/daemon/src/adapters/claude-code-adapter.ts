@@ -1,7 +1,7 @@
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, capturedClaudeDeniedMcpServers, handwrittenClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
@@ -654,9 +654,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const deniedMcpServers = claudeDeniedMcpServersForLaunch(binding.claudeDeniedMcpServers);
     if (deniedMcpServers.warning) tokenWarnings.push(deniedMcpServers.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let deniedNotApplied: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied | undefined;
+    let capturedDenied: ReturnType<typeof capturedClaudeDeniedMcpServers> = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode,
-      claudeDeniedMcpServers: AppliedClaudeDeniedMcpServers = deniedMcpServers.names ?? null) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode, claudeDeniedMcpServers, ...(statusLineDecision ? { statusLineDecision } : {}) });
+      claudeDeniedMcpServers: AppliedClaudeDeniedMcpServers = deniedNotApplied ? null : deniedMcpServers.names ?? null) =>
+      ({ ...observeClaudePermission(posture), claudeAutoMode, claudeDeniedMcpServers, ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}),
+        ...(statusLineDecision ? { statusLineDecision } : {}) });
     // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
     // rather than its Node.
     const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
@@ -669,6 +672,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
       configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
       executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+      ...(deniedMcpServers.names ? { denied: { saved: deniedMcpServers.names, previous: capturedDenied,
+        onNotApplied: result => { deniedNotApplied = result; } } } : {}),
     }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...restorePolicy, userHome,
@@ -787,6 +792,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
       { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
       ...claudeMcpLaunchEnv(binding.claudeMcp, continuation?.openrigMcpOptOut) };
+    // Only captured arguments hold a list that can stand in for a saved one that doesn't fit.
+    if (sentNative && continuation?.args) capturedDenied = capturedClaudeDeniedMcpServers(continuation, settingsSeat);
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
@@ -802,9 +809,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const sentAutoMode = sentNative ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
     // Captured arguments sent again can hold a key OpenRig didn't send, which is recorded as such.
-    const sentDenied = continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedMcpServers.names)
-      : sentNative ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
-    if (sentDenied && "handwritten" in sentDenied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(opts.name, !!deniedMcpServers.warning));
+    // A handwritten list that was sent stays on record when its settings are too large to read back.
+    const sentDenied = deniedNotApplied && capturedDenied?.handwritten ? handwrittenClaudeDeniedMcpServers(capturedDenied.value)
+      : continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedNotApplied ? continuation.appliedDeniedMcpServers : deniedMcpServers.names)
+      : sentNative ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedNotApplied ? null : deniedMcpServers.names ?? null;
+    if (sentDenied && "handwritten" in sentDenied && !deniedNotApplied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(opts.name, !!deniedMcpServers.warning));
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode,
       sentDenied === undefined ? { unknown: "settings_file" } : sentDenied);

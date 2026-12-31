@@ -41,6 +41,27 @@ function fixture() {
 }
 
 describe("Claude seat launch telemetry", () => {
+  it.each(["--bare", "--safe-mode"])("A16.2 leaves out a list that does not fit on a %s launch, which takes no telemetry", flag => {
+    const f = fixture(), name = "x".repeat(2_097_152);
+    const args = [flag, "--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })];
+    expect(withClaudeLaunchTelemetry(args, { ...f.material, denied: { saved: [name] } }, f.warnings)).toEqual([flag, "--settings", "{}"]);
+    expect(f.warnings).toEqual([expect.stringContaining("was not applied")]);
+    const small = [flag, "--settings", JSON.stringify({ deniedMcpServers: [{ serverName: "github" }] })];
+    expect(withClaudeLaunchTelemetry(small, { ...f.material, denied: { saved: ["github"] } }, f.warnings)).toEqual(small);
+  });
+
+  it("A16.4 keeps the hooks and the status line, and leaves out the list they push over 2 MiB", () => {
+    const f = fixture(), onNotApplied = vi.fn();
+    const name = "x".repeat(2_097_152 - Buffer.byteLength(JSON.stringify({ deniedMcpServers: [{ serverName: "" }] })));
+    const args = ["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })];
+    const sent = f.read(withClaudeLaunchTelemetry(args, { ...f.material, denied: { saved: [name], onNotApplied } }, f.warnings));
+    expect(sent).not.toHaveProperty("deniedMcpServers");
+    expect(sent.hooks.SessionStart).toHaveLength(1);
+    expect(sent.statusLine.command).toContain("context");
+    expect(f.warnings).toEqual([expect.stringContaining("was not applied")]);
+    expect(onNotApplied).toHaveBeenCalledOnce();
+  });
+
   it("adds telemetry to one launch combining permissions, the hook bridge and managed compaction", () => {
     const f = fixture();
     const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true, managedCompaction: true, hookBridge: true });

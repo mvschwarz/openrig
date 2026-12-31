@@ -1,4 +1,4 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, capturedClaudeDeniedMcpServers, handwrittenClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { claudeDeniedMcpServersForLaunch, keptClaudeDeniedMcpServersWarning, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
@@ -212,11 +212,16 @@ export class ClaudeResumeAdapter {
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let deniedNotApplied: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied | undefined;
+    // Only captured arguments hold a list that can stand in for a saved one that doesn't fit.
+    const capturedDenied = sentNative && continuation?.args ? capturedClaudeDeniedMcpServers(continuation, settingsSeat) : null;
     const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
       args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
       onStatusLineDecision: decision => { statusLineDecision = decision; },
       configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
       executable: managed?.executable ?? executable, warnings: tokenWarnings,
+      ...(deniedMcpServers.names ? { denied: { saved: deniedMcpServers.names, previous: capturedDenied,
+        onNotApplied: result => { deniedNotApplied = result; } } } : {}),
     }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
@@ -233,13 +238,16 @@ export class ClaudeResumeAdapter {
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
     // Captured arguments sent again can hold a key OpenRig didn't send, which is recorded as such.
-    const sentDenied = continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedMcpServers.names)
-      : managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
-    if (sentDenied && "handwritten" in sentDenied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(tmuxSessionName, !!deniedMcpServers.warning));
+    // A handwritten list that was sent stays on record when its settings are too large to read back.
+    const sentDenied = deniedNotApplied && capturedDenied?.handwritten ? handwrittenClaudeDeniedMcpServers(capturedDenied.value)
+      : continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedNotApplied ? continuation.appliedDeniedMcpServers : deniedMcpServers.names)
+      : managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedNotApplied ? null : deniedMcpServers.names ?? null;
+    if (sentDenied && "handwritten" in sentDenied && !deniedNotApplied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(tmuxSessionName, !!deniedMcpServers.warning));
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
     const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}),
       claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,
-      claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied };
+      claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied,
+      ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}) };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;

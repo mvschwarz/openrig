@@ -24,6 +24,8 @@ export interface AppliedLaunchObservation {
   /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
   claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").AppliedClaudeDeniedMcpServers;
+  /** Beside the list sent, never in its place: the saved list this launch left out. */
+  claudeDeniedMcpNotApplied?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied;
   statusLineDecision?: import("./types.js").StatusLineDecision;
 }
 

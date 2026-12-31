@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -170,14 +171,50 @@ describe("saved denied MCP server names", () => {
     expect(f.db.prepare("SELECT claude_denied_mcp_servers_json AS saved FROM nodes WHERE id=?").get(f.claude.id)).toEqual({ saved: null });
   });
 
-  it("refuses a list over the size limit and keeps the saved one", async () => {
+  it("A16.5 status says the saved list wasn't applied until another list is saved or a launch applies one", async () => {
+    const f = fixture();
+    await f.update(names);
+    const generation = (f.db.prepare("SELECT generation_uuid AS id FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(f.claude.id) as { id: string }).id;
+    const launches = new AppliedLaunchObservationStore(f.db);
+    const status = () => new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as
+      { status: { permissions: { claudeDeniedMcpServers: { lastLaunch: unknown; notes: string[] } } } };
+    const denied = () => status().status.permissions.claudeDeniedMcpServers;
+    const notApplied = { bytes: 2_097_200, digest: createHash("sha256").update(JSON.stringify(names)).digest("hex") };
+    launches.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["earlier"],
+      claudeDeniedMcpNotApplied: notApplied });
+    expect(denied().lastLaunch).toEqual({ state: "sent", names: ["earlier"] });
+    expect(denied().notes).toEqual([expect.stringMatching(/wasn't applied.*2097200 bytes.*2 MiB/)]);
+    await f.update(["shorter"]);
+    expect(denied().notes).toEqual(["The saved list differs from the last launch's; it applies at the next managed launch or resume."]);
+    launches.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["shorter"] });
+    expect(denied().notes).toEqual([]);
+  });
+
+  it.each([
+    ["text that isn't JSON", "broken"], ["JSON null", "null"], ["a size that isn't a number", JSON.stringify({ bytes: "1", digest: "DIGEST" })],
+    ["a missing size", JSON.stringify({ digest: "DIGEST" })], ["a missing digest", JSON.stringify({ bytes: 1 })],
+  ])("reads a stored left-out record as none when it holds %s", async (_case, stored) => {
+    const f = fixture();
+    await f.update(names);
+    const generation = (f.db.prepare("SELECT generation_uuid AS id FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(f.claude.id) as { id: string }).id;
+    const launches = new AppliedLaunchObservationStore(f.db);
+    launches.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: null });
+    f.db.prepare("UPDATE applied_launch_observations SET claude_denied_mcp_not_applied_json=?")
+      .run(stored.replace("DIGEST", createHash("sha256").update(JSON.stringify(names)).digest("hex")));
+    expect(launches.readCurrent(f.claude.id)).not.toBeNull();
+    expect(launches.readCurrent(f.claude.id)).not.toHaveProperty("claudeDeniedMcpNotApplied");
+  });
+
+  it("A16.1 saves a list over 1 MiB exactly", async () => {
     const f = fixture();
     expect(await f.update(names)).toMatchObject({ ok: true });
-    const refused = await f.update(["a".repeat(1_048_576)]);
-    expect(refused).toMatchObject({ ok: false, message: expect.stringContaining("over the limit of 1048576 bytes") });
+    const longer = ["a".repeat(1_048_576)];
+    expect(await f.update(longer)).toMatchObject({ ok: true });
     expect(f.db.prepare("SELECT claude_denied_mcp_servers_json AS saved FROM nodes WHERE id=?").get(f.claude.id))
-      .toEqual({ saved: JSON.stringify(names) });
-    expect(f.events()).toHaveLength(1);
+      .toEqual({ saved: JSON.stringify(longer) });
+    expect(f.events()).toHaveLength(2);
   });
 
   it("refuses the change when the seat's runtime changes under it, and rolls back when the audit can't be written", async () => {
@@ -526,6 +563,27 @@ describe("saved denied MCP server names", () => {
       expect(body.ok).toBe(false);
       expect(body.message).toContain({ attention: "harness needs a person", "failed readiness": "Readiness check error: pane gone" }[failure]);
       expect(body.message).toContain("the saved claude_denied_mcp_servers can't be read");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([true, false])("A16.6 a retry that leaves the list out says so and nothing that contradicts it (ready: %s)", async ready => {
+    try {
+      const f = await failedFirstStart(names);
+      const warning = "The saved denied MCP server list was not applied: too large.";
+      f.launchHarness.mockImplementationOnce(async () => ({ ok: true as const, warnings: [warning], appliedLaunch: {
+        ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: null,
+        claudeDeniedMcpNotApplied: { bytes: 2_097_200, digest: "d" },
+      } }));
+      if (!ready) f.adapter.checkReady = async () => { throw new Error("pane gone"); };
+      const body = await (await f.retry(["slack"])).json() as { ok: boolean; message?: string; warnings?: string[] };
+      expect(body.ok).toBe(ready);
+      if (ready) {
+        expect(retryWarnings(body)).toEqual([]);
+        expect(body.warnings!.join(" ")).toContain(warning);
+      } else {
+        expect(body.message).toContain("Readiness check error: pane gone");
+        expect(body.message).toMatch(/not applied.*2097200 UTF-8 bytes/);
+      }
     } finally { vi.unstubAllEnvs(); }
   });
 

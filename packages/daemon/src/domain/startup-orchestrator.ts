@@ -323,8 +323,9 @@ export type StartupResult = {
   /** #4475 r2: startup's own final seat-catalog scan ran, so its rejection notes are in `warnings`. An early failure, or a
    *  catalog write that throws, leaves it unset. */
   seatCatalogScanned?: true;
-  /** The deny list a Claude harness launch was given (null: none), absent when nothing launched. */
-  claudeDeniedMcpServersLaunched?: NonNullable<NodeBinding["claudeDeniedMcpServers"]> | null;
+  /** The deny list a Claude harness launch was given (null: none), absent when nothing launched. `notApplied` says why the
+   *  saved list was left out. */
+  claudeDeniedMcpServersLaunched?: NonNullable<NodeBinding["claudeDeniedMcpServers"]> | { notApplied: string } | null;
 } & (
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
@@ -952,7 +953,10 @@ export class StartupOrchestrator {
           });
           // Kept from here, so a failure after a launch that left the harness running still reports what it was given.
           if (input.adapter.runtime === "claude-code" && (launchResult.ok || launchResult.recovery === "attention_required")) {
-            scan.deniedLaunched = input.binding.claudeDeniedMcpServers ?? null;
+            const notApplied = launchResult.ok ? launchResult.appliedLaunch?.claudeDeniedMcpNotApplied : undefined;
+            scan.deniedLaunched = notApplied
+              ? { notApplied: `The saved denied MCP server list was not applied: Claude Code's settings would have been ${notApplied.bytes} UTF-8 bytes, over its 2 MiB limit.` }
+              : input.binding.claudeDeniedMcpServers ?? null;
           }
           if (fork) {
             const rejected = !launchResult.ok && launchResult.claudeReopenRejected === true;

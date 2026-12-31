@@ -379,7 +379,7 @@ export class SeatStatusService {
       const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
         account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
       const denied = runtime === "claude-code" ? claudeDeniedMcpServersStatus(this.rigRepo.db, nodeId,
-        lastLaunchArguments?.claudeDeniedMcpServers) : undefined;
+        lastLaunchArguments?.claudeDeniedMcpServers, lastLaunchArguments?.claudeDeniedMcpNotApplied) : undefined;
       return { ...(status ? { claudeAutoMode: status } : {}), ...(denied ? { claudeDeniedMcpServers: denied } : {}) };
     };
     // Each fact is read on its own, so one that can't be read doesn't hide the others.

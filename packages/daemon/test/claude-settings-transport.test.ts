@@ -16,6 +16,106 @@ const seat = () => {
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
 describe("Claude settings file transport", () => {
+  it.each([0, 1])("A16.2 sends the final settings at the 2 MiB boundary plus %s byte", extra => {
+    const context = seat(), warnings: string[] = [], limit = 2_097_152;
+    const hooks = { Stop: [{ hooks: [{ type: "command", command: "echo kept" }] }] };
+    const statusLine = { type: "command", command: "echo status" };
+    const composed = (name: string) => ({ permissions: { deny: ["Agent"] },
+      deniedMcpServers: [{ serverName: name }], hooks, statusLine });
+    const emptyBytes = Buffer.byteLength(JSON.stringify(composed("")), "utf8");
+    const width = limit - emptyBytes;
+    const name = "é".repeat(Math.floor(width / 2)) + "x".repeat(width % 2 + extra);
+    expect(Buffer.byteLength(JSON.stringify(composed(name)), "utf8")).toBe(limit + extra);
+    const original = { permissions: { deny: ["Agent"] }, deniedMcpServers: [{ serverName: name }] };
+    const args = composeClaudeLaunchSettings(["--settings", JSON.stringify(original)], context, context.openrigHome,
+      warnings, (settings, requirePrivateFile) => { requirePrivateFile(); return { ...settings, hooks, statusLine }; }, undefined, undefined,
+      { saved: [name] });
+    expect(args[1]!.length).toBeLessThan(256);
+    const sent = JSON.parse(fs.readFileSync(args[1]!, "utf8")) as Record<string, unknown>;
+    const retained = JSON.parse(ownClaudeSettings(args[1]!, context)!) as Record<string, unknown>;
+    expect(sent).toMatchObject({ permissions: original.permissions, hooks, statusLine });
+    expect(sent.deniedMcpServers).toEqual(extra ? undefined : original.deniedMcpServers);
+    expect(retained.deniedMcpServers).toEqual(sent.deniedMcpServers);
+    expect(warnings).toHaveLength(extra);
+    if (extra) expect(warnings[0]).toContain("2097153");
+    if (extra) expect(warnings[0]).toContain("sent no denied MCP server list instead");
+  });
+
+  it.each([
+    ["OpenRig's own earlier list", [{ serverName: "earlier" }], false],
+    ["a handwritten list with another field", [{ serverName: "by-hand", note: "keep me" }], true],
+    ["a handwritten entry without a server name", [{ serverUrl: "https://example.invalid/*" }], true],
+  ])("A16.3 sends %s unchanged in place of a saved list that does not fit", (_name, value, handwritten) => {
+    const context = seat(), warnings: string[] = [], name = "x".repeat(2_097_152);
+    const args = composeClaudeLaunchSettings(["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })], context,
+      context.openrigHome, warnings, settings => ({ ...settings, fastMode: true }), undefined, undefined,
+      { saved: [name], previous: { value, handwritten } });
+    expect(JSON.parse(args[1]!)).toEqual({ deniedMcpServers: value, fastMode: true });
+    expect(warnings).toEqual([expect.stringContaining(`sent ${handwritten ? "the handwritten captured list" : "the earlier OpenRig list"} instead`)]);
+  });
+
+  it("A16.4 keeps the person's settings file as the source when the list in it doesn't fit", () => {
+    const context = seat(), name = "x".repeat(2_097_152 - 100), source = path.join(context.openrigHome, "mine.json");
+    fs.writeFileSync(source, JSON.stringify({ deniedMcpServers: [{ serverName: name }] }));
+    const args = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome, [],
+      settings => ({ ...settings, extra: "y".repeat(200) }), undefined, undefined, { saved: [name] });
+    expect(JSON.parse(fs.readFileSync(args[1]!, "utf8"))).toEqual({ extra: "y".repeat(200) });
+    expect(ownClaudeSettings(args[1]!, context)).toBeUndefined();
+    expect(fs.readFileSync(`${args[1]}.source`, "utf8")).toBe(source);
+  });
+
+  it("A16.3 keeps OpenRig's earlier list when the settings with it are exactly 2 MiB", () => {
+    const context = seat(), name = "x".repeat(2_097_152);
+    const earlier = [{ serverName: "y".repeat(2_097_152 - Buffer.byteLength(JSON.stringify({ deniedMcpServers: [{ serverName: "" }] }))) }];
+    const args = composeClaudeLaunchSettings(["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })], context,
+      context.openrigHome, [], (settings, requirePrivateFile) => { requirePrivateFile(); return settings; }, undefined, undefined,
+      { saved: [name], previous: { value: earlier, handwritten: false } });
+    expect(JSON.parse(args[1]!)).toEqual({ deniedMcpServers: earlier });
+  });
+
+  it("A16.3 leaves a list that isn't the saved one alone when the settings are too large", () => {
+    const context = seat(), warnings: string[] = [], deniedMcpServers = [{ serverName: "by-hand" }];
+    const args = composeClaudeLaunchSettings(["--settings", JSON.stringify({ deniedMcpServers })], context, context.openrigHome, warnings,
+      settings => ({ ...settings, big: "x".repeat(2_097_152) }), undefined, undefined, { saved: ["github"] });
+    expect(JSON.parse(args[1]!)).toMatchObject({ deniedMcpServers });
+    expect(warnings).toEqual([]);
+  });
+
+  it("A16.4 a private staged file keeps an inline original that holds the list sent, for the next relaunch", () => {
+    const context = seat(), name = "x".repeat(2_097_152 - 100);
+    const first = composeClaudeLaunchSettings(["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })], context,
+      context.openrigHome, [], (settings, requirePrivateFile) => { requirePrivateFile(); return { ...settings, a: 1 }; }, undefined, undefined,
+      { saved: [name] });
+    const next = composeClaudeLaunchSettings(first, context, context.openrigHome, [],
+      settings => ({ ...settings, extra: "y".repeat(200) }), undefined, undefined, { saved: [name] });
+    const retained = JSON.parse(ownClaudeSettings(next[1]!, context)!) as Record<string, unknown>;
+    expect(retained).not.toHaveProperty("deniedMcpServers");
+  });
+
+  it("A16.3b sends no list when the captured one doesn't fit either", () => {
+    const context = seat(), warnings: string[] = [], name = "x".repeat(2_097_152);
+    const args = composeClaudeLaunchSettings(["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })], context,
+      context.openrigHome, warnings, settings => settings, undefined, undefined,
+      { saved: [name], previous: { value: [{ serverName: name }], handwritten: false } });
+    expect(JSON.parse(args[1]!)).toEqual({});
+    expect(warnings).toEqual([expect.stringContaining("no denied MCP server list")]);
+  });
+
+  it.each([false, true])("A16.7 does what it does with no list saved when the other settings alone are over the limit (private: %s)", isPrivate => {
+    const name = "github", other = { env: { BIG: "x".repeat(2_097_152) } };
+    const run = (denied: boolean) => {
+      const context = seat(), warnings: string[] = [];
+      const value = { keep: true, ...(denied ? { deniedMcpServers: [{ serverName: name }] } : {}) };
+      const args = composeClaudeLaunchSettings(["--settings", JSON.stringify(value)], context, context.openrigHome, warnings,
+        (settings, requirePrivateFile) => { if (isPrivate) requirePrivateFile(); return { ...settings, ...other }; },
+        undefined, undefined, denied ? { saved: [name] } : undefined);
+      return { args, warnings };
+    };
+    const without = run(false), withList = run(true);
+    expect(withList.args).toEqual(without.args);
+    expect(withList.warnings).toEqual([expect.stringContaining("was not applied"), ...without.warnings]);
+  });
+
   it.each([false, true])("keeps file-backed settings private while adding launch settings (equals form %s)", inline => {
     const context = seat(), warnings: string[] = [];
     const source = path.join(context.openrigHome, "operator.json");

@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { composeClaudeLaunchSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 
 // Opt-in: OPENRIG_REAL_CLAUDE_BIN=/path/to/claude. The hermetic setup puts a stub `claude` first on PATH, so the
@@ -15,12 +16,18 @@ const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
 
 /** The MCP servers a real Claude lists at startup for a seat launch composed exactly as OpenRig composes it. */
-function serversAtInit(claudeDeniedMcpServers?: string[]): string[] {
+function serversAtInit(claudeDeniedMcpServers?: string[], applied = claudeDeniedMcpServers !== undefined): string[] {
   const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true, managedCompaction: true,
     claudePermissions: { allow: [], deny: ["Read(./private/**)"] }, ...(claudeDeniedMcpServers ? { claudeDeniedMcpServers } : {}) });
-  const settings = args[args.indexOf("--settings") + 1]!;
-  expect(Object.keys(JSON.parse(settings)).includes("deniedMcpServers")).toBe(claudeDeniedMcpServers !== undefined);
   const home = mkdtempSync(join(tmpdir(), "claude-denied-mcp-")); homes.push(home);
+  // Composed and transported as a launch does it, so a large value goes to Claude as a file.
+  const seat = { openrigHome: join(home, "openrig"), session: "native@test" }, warnings: string[] = [];
+  const composed = composeClaudeLaunchSettings(args, seat, home, warnings, value => value, undefined, undefined,
+    claudeDeniedMcpServers ? { saved: claudeDeniedMcpServers } : undefined);
+  const sent = transportClaudeSettings(composed, seat, warnings);
+  const settings = sent[sent.indexOf("--settings") + 1]!;
+  const value = JSON.parse(settings.startsWith("{") ? settings : readFileSync(settings, "utf8")) as object;
+  expect("deniedMcpServers" in value).toBe(applied);
   const configDir = join(home, ".claude"); mkdirSync(configDir);
   // No inherited credentials: the fixture home must stay logged out.
   const result = spawnSync(claude!, ["-p", "probe", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", mcpConfig, "--settings", settings],
@@ -37,5 +44,13 @@ describe.skipIf(!claude)("a seat's denied MCP servers reach real Claude", () => 
     const servers = serversAtInit(["probe-a"]);
     expect(servers).toContain("probe-b");
     expect(servers).not.toContain("probe-a");
+  }, 150_000);
+
+  it("A16.8 applies a list of about 1.5 MiB, and starts without one of about 2.5 MiB", () => {
+    const list = (bytes: number) => ["probe-a", "x".repeat(bytes)];
+    const fits = serversAtInit(list(1_500_000));
+    expect(fits).toContain("probe-b");
+    expect(fits).not.toContain("probe-a");
+    expect(serversAtInit(list(2_500_000), false)).toEqual(expect.arrayContaining(["probe-a", "probe-b"]));
   }, 150_000);
 });

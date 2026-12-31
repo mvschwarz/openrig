@@ -1,14 +1,15 @@
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 
 export type ClaudeDeniedMcpServers = string[];
 /** What a launch sent. `handwritten` is a key OpenRig didn't send and a relaunch kept (its names, or null when an entry
  *  holds more than a serverName), so that a later relaunch doesn't take it for OpenRig's own and remove it. */
 export type AppliedClaudeDeniedMcpServers = ClaudeDeniedMcpServers | null | { unknown: "settings_file" } | { handwritten: string[] | null };
+/** A launch left the saved list out because Claude's settings would have been `bytes` long. The digest says which list. */
+export interface ClaudeDeniedMcpNotApplied { bytes: number; digest: string }
+export const claudeDeniedMcpServersDigest = (names: readonly string[]) => createHash("sha256").update(JSON.stringify(names)).digest("hex");
 export interface UnreadableClaudeDeniedMcpServers { unreadable: string }
 export type ClaudeDeniedMcpServersChoice = ClaudeDeniedMcpServers | UnreadableClaudeDeniedMcpServers;
-
-/** Claude Code refuses a settings file over 2 MiB. Half is left for the seat's rules and other settings in that file. */
-const MAX_SETTINGS_BYTES = 1_048_576;
 
 export function validateClaudeDeniedMcpServers(value: unknown, label = "claude_denied_mcp_servers"): ClaudeDeniedMcpServers {
   if (!Array.isArray(value) || value.length === 0) {
@@ -21,10 +22,6 @@ export function validateClaudeDeniedMcpServers(value: unknown, label = "claude_d
     if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${label}[${index}]: control characters are not allowed`);
     return name;
   });
-  const bytes = Buffer.byteLength(JSON.stringify(names.map(serverName => ({ serverName }))), "utf8");
-  if (bytes > MAX_SETTINGS_BYTES) {
-    throw new Error(`${label}: the list is ${bytes} bytes in Claude's settings, over the limit of ${MAX_SETTINGS_BYTES} bytes`);
-  }
   return names;
 }
 
@@ -64,7 +61,7 @@ export interface ClaudeDeniedMcpServersStatus {
 }
 
 export function claudeDeniedMcpServersStatus(db: Database.Database, nodeId: string,
-  applied: AppliedClaudeDeniedMcpServers | undefined): ClaudeDeniedMcpServersStatus | undefined {
+  applied: AppliedClaudeDeniedMcpServers | undefined, notApplied?: ClaudeDeniedMcpNotApplied): ClaudeDeniedMcpServersStatus | undefined {
   let saved: ClaudeDeniedMcpServersStatus["saved"];
   try {
     const names = readClaudeDeniedMcpServers(db, nodeId);
@@ -80,7 +77,9 @@ export function claudeDeniedMcpServersStatus(db: Database.Database, nodeId: stri
     : lastLaunch.state === "handwritten" ? saved.state === "recorded" && JSON.stringify(saved.names) === JSON.stringify(lastLaunch.names)
       : JSON.stringify(saved.state === "recorded" ? saved.names : null) === JSON.stringify(lastLaunch.state === "sent" ? lastLaunch.names : null);
   const notes: string[] = [];
-  if (lastLaunch.state === "handwritten") {
+  if (saved.state === "recorded" && notApplied?.digest === claudeDeniedMcpServersDigest(saved.names)) {
+    notes.push(`The saved list wasn't applied at the last launch: Claude Code's settings would have been ${notApplied.bytes} bytes, over the 2 MiB that a settings file may have. Save a shorter list or clear it.`);
+  } else if (lastLaunch.state === "handwritten") {
     if (matchesLastLaunch !== true) notes.push("The last launch kept a deniedMcpServers that OpenRig didn't send. A saved list replaces it at the next managed launch or resume.");
   } else if (matchesLastLaunch === false) notes.push("The saved list differs from the last launch's; it applies at the next managed launch or resume.");
   return { saved, lastLaunch, matchesLastLaunch, notes };

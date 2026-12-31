@@ -2637,6 +2637,20 @@ describe("StartupOrchestrator", () => {
     expect(row.startup_status).toBe("attention_required");
   });
 
+  it("A16.6 reports a saved list the launch left out as not applied, not as what the harness was given", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({ launchHarness: vi.fn(async () => ({ ok: true as const, appliedLaunch: {
+      runtime: "claude-code" as const, axis: "permission_mode" as const, state: "unknown" as const, value: null,
+      claudeDeniedMcpServers: null, claudeDeniedMcpNotApplied: { bytes: 2_097_200, digest: "d" },
+    } })) });
+    const input = makeInput(seed, { adapter });
+    input.binding = { ...input.binding, claudeDeniedMcpServers: ["github"] };
+    const result = await createOrchestrator().startNode(input);
+    expect(result.claudeDeniedMcpServersLaunched).toEqual({
+      notApplied: expect.stringMatching(/not applied.*2097200 UTF-8 bytes.*2 MiB/),
+    });
+  });
+
   it("injects the session identity into the first fresh send_text prompt", async () => {
     const seed = seedSession();
     const deliverStartup = vi.fn(async (_files: ResolvedStartupFile[]) => ({ delivered: 0, failed: [] }));
