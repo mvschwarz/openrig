@@ -13,6 +13,8 @@
 import { Command } from "commander";
 import { DaemonGuardError } from "../daemon-reachability.js";
 import { statusGuardCode } from "../daemon-lifecycle.js";
+import { interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { networkInterfaces } from "node:os";
 import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
@@ -125,6 +127,9 @@ interface PreviewWire {
 
 /** A write the OS refused for this process: a sandboxed seat's writable roots don't include the topology tree. */
 const WRITE_REFUSED_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+
+/** A project id the profile route takes (its bounded segment, as the route checks it). */
+const PROFILE_PROJECT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function assertLocalGitClient(client: DaemonClient): void {
   if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(client.baseUrl).hostname)) {
@@ -805,9 +810,12 @@ Examples:
           // mission. Only when it can't (the mission isn't there) does a scoped profile take the project work-install selects (the
           // seat's rig, else the working directory), when that project has the mission, and it says so. Neither has it: the request
           // goes as before, and the warning names the --project to pass.
+          // Only for a daemon on this machine: this machine's paths say nothing about another host's workspace, so a remote
+          // profile goes as it is.
           const store = new ConfigStore();
           const slicesRoot = String(store.resolveWithSource("workspace.slices_root").value);
-          if (!existsSync(join(slicesRoot, opts.mission))) {
+          const daemonHere = interfacesWhenLocal(new URL(client.baseUrl).hostname, networkInterfaces()) !== undefined;
+          if (daemonHere && !existsSync(join(slicesRoot, opts.mission))) {
             const selection = resolveWorkProject({
               workspaceRoot: String(store.resolveWithSource("workspace.root").value),
               catalogPath: String(store.resolveWithSource("workspace.catalog_path").value),
@@ -815,14 +823,20 @@ Examples:
               ...(process.env["OPENRIG_SESSION_NAME"] ? { sessionName: process.env["OPENRIG_SESSION_NAME"] } : {}),
             }, []);
             const chosen = "error" in selection || selection.selectedBy === "workspace" || !selection.projectId ? null : selection;
-            if (chosen && existsSync(join(chosen.missionsRoot, opts.mission))) {
-              params.set("project", chosen.projectId!);
-              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; using project '${chosen.projectId}' (selected by ${chosen.selectedBy}, as work-install selects it).`);
+            // An id the profile request can't carry (its bounded segment) is said, and the request goes as before.
+            const carried = chosen && PROFILE_PROJECT_SEGMENT.test(chosen.projectId!) ? chosen : null;
+            if (chosen && !carried) {
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; the selected project's id '${chosen.projectId}' isn't one a request can carry, so none was sent: pass --project.`);
+            } else if (carried && existsSync(join(carried.missionsRoot, opts.mission))) {
+              params.set("project", carried.projectId!);
+              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; using project '${carried.projectId}' (selected by ${carried.selectedBy}, as work-install selects it).`);
             } else {
-              const pass = chosen ? `the selected project is '${chosen.projectId}', which doesn't have it either: pass --project <the project that has it>`
+              // Why no project was chosen, in the selection's own words, then what to pass.
+              const why = "error" in selection ? ` (${selection.error.code}: ${selection.error.message})` : "";
+              const pass = carried ? `the selected project is '${carried.projectId}', which doesn't have it either: pass --project <the project that has it>`
                 : "error" in selection && selection.error.candidates?.length ? `pass --project, one of: ${selection.error.candidates.join(", ")}`
                 : "pass --project <the project that has it>";
-              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; ${pass}.`);
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}${why}; ${pass}.`);
             }
           }
         }

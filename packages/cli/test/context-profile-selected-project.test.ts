@@ -12,9 +12,10 @@ import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-
 import type { DaemonClient } from "../src/client.js";
 
 let requests: URL[] = [];
+let baseUrl = "http://127.0.0.1:7433";
 function deps() {
   const client = {
-    baseUrl: "http://127.0.0.1:7433",
+    baseUrl,
     get: async (path: string) => {
       const url = new URL(path, "http://daemon");
       requests.push(url);
@@ -53,6 +54,7 @@ describe("rig context profile with --mission and no --project", () => {
   let root: string, cwd: string;
   const saved = { ws: process.env["OPENRIG_WORKSPACE_ROOT"], cat: process.env["OPENRIG_WORKSPACE_CATALOG_PATH"], session: process.env["OPENRIG_SESSION_NAME"] };
   beforeEach(() => {
+    baseUrl = "http://127.0.0.1:7433";
     root = realpathSync(mkdtempSync(join(tmpdir(), "profile-project-")));
     for (const id of ["acme", "other"]) mkdirSync(join(root, id, "missions", "reports", "slices", "01-weekly"), { recursive: true });
     process.env["OPENRIG_WORKSPACE_ROOT"] = root;
@@ -122,5 +124,28 @@ describe("rig context profile with --mission and no --project", () => {
     const r = await profile(scoped);
     expect(r.project).toBeNull();
     expect(r.errs.join("\n")).toMatch(/isn't under .*; pass --project, one of: acme, other/);
+    // The selection's own reason is in the warning: its code and its words.
+    expect(r.errs.join("\n")).toMatch(/project_required: rig 'shared' is listed under several projects/);
+  });
+
+  // A daemon on another host has no use for this machine's paths: a remote profile is sent as it is, project-less.
+  it("a daemon on another host: no local inference, the request as before", async () => {
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
+    baseUrl = "http://10.9.8.7:7433";
+    const r = await profile(scoped);
+    expect(r.project).toBeNull();
+    expect(r.errs.join("\n")).not.toMatch(/using project|pass --project/);
+  });
+
+  // An inferred id a request can't carry (the catalog allows ids the profile route's bounded segment doesn't): said, and the
+  // request goes as before. The catalog is neither refused nor rewritten.
+  it("an inferred project whose id a request can't carry: said, and the request as before", async () => {
+    writeFileSync(join(root, "workspace.yaml"), `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: "acme team"\n    root: acme\n    rigs: [team-a]\n  - id: other\n    root: other\n`);
+    mkdirSync(join(root, "acme", "missions", "reports"), { recursive: true });
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
+    const r = await profile(scoped);
+    expect(r.project).toBeNull();
+    expect(r.errs.join("\n")).toMatch(/the selected project's id 'acme team' isn't one a request can carry/);
   });
 });
