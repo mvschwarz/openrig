@@ -446,8 +446,10 @@ back to Claude.
   occupant's launch sent, so the two differ until the next managed launch or restore.
 
 If the saved list can't be read, the seat still launches, resumes, forks and exports without it.
-The launch result, `rig seat status`, the fork result and the exported file say the list wasn't
-sent or carried. Set it again with `--denied-mcp-servers`, or clear it with
+The launch result, `rig seat status`, the fork result and the export say the list wasn't sent or
+carried. A YAML export says it in a comment at the top of the file. A JSON file has no comments and a
+template drops them, so `rig spec show --json` and `--as-template` print it as a warning on stderr and
+the file itself doesn't show it. Set the list again with `--denied-mcp-servers`, or clear it with
 `--clear-denied-mcp-servers`.
 
 ### Per-member Codex permissions
