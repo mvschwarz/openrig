@@ -223,8 +223,9 @@ the seat account before relying on the restriction.
 This uses the existing cooperative transport caller, not a body `operator`
 claim or an authentication system. Missing or unresolved caller identities and
 older schemas retain current behaviour. It does not restrict direct tmux,
-individual-seat lifecycle actions, runtime handovers or automatic daemon-start recovery. It
-does not add cross-host caller authentication or a general role permission system.
+individual-seat lifecycle actions, runtime handovers, automatic daemon-start recovery or
+explicit kernel boot (`POST /api/kernel/boot`). It does not add cross-host caller
+authentication or a general role permission system.
 
 Caller attribution is cooperative. An unattributed caller retains current
 behaviour rather than being labelled the person or a peer. The existing
