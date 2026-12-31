@@ -443,24 +443,35 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
   return out.sort((a, b) => a.until - b.until);
 }
 
+/** The rig of a seat's address (member@rig), and of the seat that wrote a filed post (null when the file can't be read). */
+export const rigOf = (seat) => String(seat ?? "").split("@")[1] ?? null;
+function rigOfPost(pressDir, rel, press) {
+  try {
+    const file = path.join(pressDir, rel), st = fs.statSync(file), got = press.parsePiece(rel, fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
+    return got.ok ? rigOf(got.piece.author) : null;
+  } catch { return null; }
+}
+
 /**
  * Where a team's unposted work starts (ms): the end of the window its last daily post covered, within 7 days of `now`, from the records
  * folder (`records`). Another post the team or anyone writes later (a story about one finished piece) doesn't move it. No record (none
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
- * Press path, or null), from: "daily" | "post" | "day" }.
+ * Press path, or null), from: "daily" | "post" | "day" }. `own` ({ slug, rig }), for a team whose id names its rig: what was filed under
+ * its bare pod name by a seat of that rig is this team's too, never the same-named pod's in another rig.
  */
-export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null }, press) {
+export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, own = null }, press) {
   const week = now - 7 * DAY_MS;
   // `date`: the owner day the new post files under. The team's post already in that day's slot is the post this one corrects (a .r2), so
   // the window never starts at its end (a correction would narrow to "since this morning" and replace the day's post with less): it starts
   // where the team's last post from an EARLIER day ended, or, with none, where this day's own post started.
   const sameDay = (/** @type {string} */ rel) => !!date && String(rel ?? "").startsWith(`${date}/`);
-  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => r.team === team);
+  const all = dailyPosts(pressDir, { since: week, until: now, records })
+    .filter((r) => r.team === team || (!!own && r.team === own.slug && rigOfPost(pressDir, r.post, press) === own.rig));
   const daily = all.filter((r) => !sameDay(r.post)).at(-1);
   if (daily) return { since: daily.until, post: daily.post, from: "daily" };
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
-  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => x.slug === team && !sameDay(x.rel)).at(-1);
+  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => (x.slug === team || (!!own && x.slug === own.slug && rigOf(x.author) === own.rig)) && !sameDay(x.rel)).at(-1);
   return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 

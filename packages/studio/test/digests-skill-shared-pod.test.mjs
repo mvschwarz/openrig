@@ -1,0 +1,132 @@
+// Two rigs on one machine whose teams have the same pod name: each team keeps its own post, window and line on the front page. Checked
+// with Studio's own Press module and the script itself against a fake `rig`. Names are invented.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { loadPress, fileNext } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+
+const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
+const press = await loadPress(STUDIO_DIR);
+const skip = press ? false : "needs OPENRIG_STUDIO_UI_DIR with server/places/lib/press.mjs";
+const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+const run$ = promisify(execFile);
+const D0 = "2030-01-14", D1 = "2030-01-15";
+
+const node = (rig) => ({ logicalId: "dev.lead", canonicalSessionName: `dev-lead@${rig}`, rigId: `r-${rig}` });
+const reminder = (rig) => ({ jobId: `post-${rig}`, policy: "periodic-reminder", state: "active", targetSession: `dev-lead@${rig}`, intervalSeconds: 86400,
+  specYaml: "message: \"Write today's post for dev: node /s/digests.mjs draft post --pod dev, write each line's sentence.\"" });
+const row = (rig, id, at) => ({ qitemId: id, destinationSession: `dev-lead@${rig}`, sourceSession: `dev-lead@${rig}`, state: "done", closureReason: "no-follow-on", summary: `Work ${id}`, tags: [], tsUpdated: at });
+
+/** A fake `rig` on disk; TEST_SEAT_RIG says whose seat is calling. */
+function world(t, { rigs = ["starter", "build"], jobs, rows = [] } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shared-pod-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const data = path.join(dir, "rig.json"), bin = path.join(dir, "rig.mjs"), pressDir = path.join(dir, "press"), cfg = path.join(dir, "studio.json");
+  const fx = { nodes: rigs.map(node), rows, jobs: jobs ?? rigs.map(reminder) };
+  const save = () => fs.writeFileSync(data, JSON.stringify(fx));
+  save();
+  fs.writeFileSync(bin, `#!${process.execPath}
+import fs from "node:fs";
+const a = process.argv.slice(2), fx = JSON.parse(fs.readFileSync(process.env.TEST_RIG, "utf8")), val = (k) => a[a.indexOf(k) + 1];
+const mine = process.env.TEST_SEAT_RIG;
+const since = a.includes("--updated-since") ? Date.parse(val("--updated-since")) : -Infinity;
+const rows = fx.rows.filter((r) => Date.parse(r.tsUpdated) > since);
+let out;
+if (a[0] === "whoami") out = { identity: { sessionName: "dev-lead@" + mine, rigName: mine, logicalId: "dev.lead", podNamespace: "dev" } };
+else if (a[0] === "ps") { const rig = a.includes("--rig") ? val("--rig") : null; out = { entries: fx.nodes.filter((n) => !rig || n.canonicalSessionName.endsWith("@" + rig)) }; }
+else if (a[0] === "watchdog" && a[1] === "list") out = fx.jobs;
+else if (a[0] === "watchdog") out = { ok: true, jobId: "new" };
+else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) out = rows;
+else if (a[0] === "queue" && a[1] === "list") out = rows.filter((r) => r.destinationSession === val("--destination"));
+else if (a[0] === "queue" && a[1] === "show") out = fx.rows.find((r) => r.qitemId === a[2]) ?? {};
+else if (a[0] === "queue" && a[1] === "transitions") out = [];
+else if (a[0] === "config") out = "1";
+else { process.stderr.write("unexpected " + a.join(" ")); process.exit(1); }
+console.log(JSON.stringify(out));
+`, { mode: 0o700 });
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data"), pressDuties: false }));
+  const where = ["--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--folder", path.join(dir, "editions"), "--tz", "UTC"];
+  const env = (rig, now) => ({ ...process.env, RIG_BIN: bin, TEST_RIG: data, TEST_SEAT_RIG: rig, HOME: dir, OPENRIG_PORT: "1", OPENRIG_DIGESTS_NOW: now });
+  const out = path.join(dir, "draft.json");
+  const draft = async (rig, now, kind = "post") => {
+    await run$(process.execPath, [script, "draft", kind, ...(kind === "post" ? ["--pod", "dev"] : []), ...where, "--out", out], { env: env(rig, now) });
+    return JSON.parse(fs.readFileSync(out, "utf8"));
+  };
+  const post = async (rig, now) => {
+    const d = await draft(rig, now);
+    fs.writeFileSync(out, JSON.stringify({ ...d, title: `${rig} news`, summary: "Done.", lines: [{ who: `dev-lead@${rig}`, what: `The ${rig} team finished work.`, links: [] }] }));
+    await run$(process.execPath, [script, "write", "post", out, ...where], { env: env(rig, now) });
+    return d;
+  };
+  /** A post as the earlier skill filed it: under the bare pod name, with its daily record. */
+  const oldPost = (rig, date, since, until) => {
+    const text = `---\nkind: post\ndate: ${date}\nauthor: dev-lead@${rig}\ntitle: ${rig} old news\nsummary: Done.\nat: ${until}\n---\nThe ${rig} team.\n`;
+    const got = fileNext(pressDir, { kind: "post", date, slug: "dev" }, text, press);
+    const rel = got.rel, file = path.join(dir, "data", "press-daily", "dev.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const before = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
+    fs.writeFileSync(file, JSON.stringify([{ team: "dev", post: rel, since, until }, ...before]));
+    return rel;
+  };
+  const posts = (date) => { const d = path.join(pressDir, date, "posts"); return fs.existsSync(d) ? fs.readdirSync(d).sort() : []; };
+  return { dir, fx, save, draft, post, oldPost, posts, pressDir };
+}
+
+test("two rigs' teams with the same pod name post side by side, each under its rig", { skip }, async (t) => {
+  const w = world(t);
+  const a = await w.post("starter", `${D0}T05:00:00Z`), b = await w.post("build", `${D0}T05:01:00Z`);
+  assert.deepEqual([a.id, b.id], ["starter-dev", "build-dev"]);
+  assert.deepEqual(w.posts(D0), ["build-dev.md", "starter-dev.md"]);
+});
+
+test("after posts under the bare pod name, each team's window starts at its own last post, and the old files stay as they are", { skip }, async (t) => {
+  const w = world(t);
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  w.oldPost("build", D0, "2030-01-13T05:02:00.000Z", `${D0}T05:02:00.000Z`);   // the correction slot: it hides starter's
+  const before = w.posts(D0).map((n) => fs.readFileSync(path.join(w.pressDir, D0, "posts", n), "utf8"));
+  const a = await w.draft("starter", `${D1}T05:00:00Z`), b = await w.draft("build", `${D1}T05:01:00Z`);
+  assert.equal(a.since, `${D0}T05:00:00.000Z`, "starter's own, though its post is hidden behind build's");
+  assert.equal(b.since, `${D0}T05:02:00.000Z`);
+  assert.deepEqual([a.id, b.id], ["starter-dev", "build-dev"]);
+  assert.ok(!(b.otherPosts ?? []).some((p) => p.author === "dev-lead@build"), "a team's own old post isn't another agent's");
+  assert.deepEqual(w.posts(D0).map((n) => fs.readFileSync(path.join(w.pressDir, D0, "posts", n), "utf8")), before);
+});
+
+test("a same-day correction stays in the team's visible post; a team hidden that day gets its own", { skip }, async (t) => {
+  const w = world(t);
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  w.oldPost("build", D0, "2030-01-13T05:02:00.000Z", `${D0}T05:02:00.000Z`);
+  assert.equal((await w.draft("build", `${D0}T09:00:00Z`)).id, "dev", "build's is the one shown: correct it in place, never a second copy");
+  const a = await w.draft("starter", `${D0}T09:00:00Z`);
+  assert.deepEqual([a.id, a.since], ["starter-dev", "2030-01-13T05:00:00.000Z"]);
+});
+
+test("a team keeps its rig-named post after the other rig stops posting", { skip }, async (t) => {
+  const w = world(t);
+  await w.post("starter", `${D0}T05:00:00Z`);
+  w.fx.jobs = [reminder("starter")]; w.save();
+  const a = await w.draft("starter", `${D1}T05:00:00Z`);
+  assert.deepEqual([a.id, a.since], ["starter-dev", `${D0}T05:00:00.000Z`]);
+});
+
+test("one rig's team keeps the bare pod name, even when another rig has a pod of that name that posts nothing", { skip }, async (t) => {
+  const w = world(t, { jobs: [reminder("starter")] });
+  const a = await w.post("starter", `${D0}T05:00:00Z`);
+  const next = await w.draft("starter", `${D1}T05:00:00Z`);
+  assert.deepEqual([a.id, next.id, next.since], ["dev", "dev", `${D0}T05:00:00.000Z`]);
+});
+
+test("the front page tells each same-named team's later work under its own name, from its own last post", { skip }, async (t) => {
+  const w = world(t, { rows: [row("starter", "s1", `${D0}T05:30:00Z`), row("build", "b1", `${D0}T05:30:00Z`)] });
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  w.oldPost("build", D0, "2030-01-13T06:00:00.000Z", `${D0}T06:00:00.000Z`);   // after s1 and b1: it told build's, never starter's
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.deepEqual((fp.sinceLastPost ?? []).map((x) => [x.team, x.since]), [["starter-dev", `${D0}T05:00:00.000Z`]]);
+  assert.match(fp.sinceLastPost[0].label, /starter/);
+  assert.doesNotMatch(JSON.stringify(fp), /next daily post/, "neither team's reminder is missing");
+});
