@@ -143,6 +143,53 @@ describe("isTerminalSeat — active rig precedence over archived same-name rigs"
   });
 
   it.each([
+    ["terminal", "claude-code"],
+    ["claude-code", "terminal"],
+  ] as const)(
+    "active composed collision with no session history (%s then %s) returns false rather than guessing by recency",
+    (firstRuntime, secondRuntime) => {
+      const liveRig = rigs.createRig("acme");
+      rigs.addNode(liveRig.id, "a-b.c", { runtime: firstRuntime });
+      rigs.addNode(liveRig.id, "a.b-c", { runtime: secondRuntime });
+
+      expect(isTerminalSeat(db, "a-b-c@acme")).toBe(false);
+    },
+  );
+
+  it.each([
+    ["terminal", "claude-code"],
+    ["claude-code", "terminal"],
+  ] as const)(
+    "archived-only same-rig composed collision with no session history (%s then %s) returns false",
+    (firstRuntime, secondRuntime) => {
+      const oldRig = rigs.createRig("acme");
+      rigs.addNode(oldRig.id, "a-b.c", { runtime: firstRuntime });
+      rigs.addNode(oldRig.id, "a.b-c", { runtime: secondRuntime });
+      rigs.archiveRig(oldRig.id);
+
+      expect(isTerminalSeat(db, "a-b-c@acme")).toBe(false);
+    },
+  );
+
+  it.each([
+    ["terminal", "claude-code"],
+    ["claude-code", "terminal"],
+  ] as const)(
+    "archived-only cross-generation composed collision between different seats with no session history (%s then %s) returns false",
+    (firstRuntime, secondRuntime) => {
+      const firstRig = rigs.createRig("acme");
+      rigs.addNode(firstRig.id, "a-b.c", { runtime: firstRuntime });
+      rigs.archiveRig(firstRig.id);
+
+      const secondRig = rigs.createRig("acme");
+      rigs.addNode(secondRig.id, "a.b-c", { runtime: secondRuntime });
+      rigs.archiveRig(secondRig.id);
+
+      expect(isTerminalSeat(db, "a-b-c@acme")).toBe(false);
+    },
+  );
+
+  it.each([
     ["team@west", "terminal", "claude-code", false],
     ["team@west", "claude-code", "terminal", true],
     ["team@", "terminal", "claude-code", false],
@@ -264,9 +311,15 @@ describe("isTerminalSeat — active rig precedence over archived same-name rigs"
         INSERT INTO rigs VALUES ('r1', 'mini');
         INSERT INTO nodes VALUES ('n1', 'r1', 'dev.shell', 'terminal');
         INSERT INTO nodes VALUES ('n2', 'r1', 'dev.agent', 'claude-code');
+        INSERT INTO nodes VALUES ('n3', 'r1', 'a-b.c', 'terminal');
+        INSERT INTO nodes VALUES ('n4', 'r1', 'a.b-c', 'claude-code');
+        INSERT INTO nodes VALUES ('n5', 'r1', 'x-y.z', 'claude-code');
+        INSERT INTO nodes VALUES ('n6', 'r1', 'x.y-z', 'terminal');
       `);
       expect(isTerminalSeat(minimal, "dev-shell@mini")).toBe(true);
       expect(isTerminalSeat(minimal, "dev-agent@mini")).toBe(false);
+      expect(isTerminalSeat(minimal, "a-b-c@mini")).toBe(false);
+      expect(isTerminalSeat(minimal, "x-y-z@mini")).toBe(false);
     } finally {
       minimal.close();
     }

@@ -19,10 +19,22 @@ export function isBoundTerminalSeat(db: Database.Database, sessionName: string):
   }
 }
 
+type ComposedRow = { nodeId: string; logicalId: string; rigName: string; runtime: string | null };
+
+/** Composed matches resolve only when every matching row names the same logical seat `(rigName, logicalId)`.
+ *  When distinct seats compose to the same address (e.g. `a-b.c` and `a.b-c`), return `false` rather than
+ *  guessing by recency, matching `resolveGuardTarget`'s unique-seat requirement. */
+function isUniqueComposedTerminal(rows: readonly ComposedRow[]): boolean {
+  if (rows.length === 0) return false;
+  const first = rows[0]!;
+  if (rows.some((row) => row.rigName !== first.rigName || row.logicalId !== first.logicalId)) return false;
+  return first.runtime === "terminal";
+}
+
 /** A `runtime: terminal` node, by its newest session row or else its composed canonical name
  *  (`<logical id with dashes>@<rig>`). Active (unarchived) rigs win over archived rigs sharing
- *  the same name; archived rigs answer only when no active rig matches. A database that can't
- *  answer reads as not terminal. */
+ *  the same name; archived rigs answer only when no active rig matches. Ambiguous composed
+ *  matches naming different seats return `false`. A database that can't answer reads as not terminal. */
 export function isTerminalSeat(db: Database.Database, sessionName: string): boolean {
   try {
     const rigCols = new Set(
@@ -40,11 +52,12 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
       if (exact) return exact.runtime === "terminal";
       if (!hasComposed) return false;
       const composed = db.prepare(
-        `SELECT n.runtime AS runtime FROM nodes n JOIN rigs r ON r.id = n.rig_id
+        `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
+          FROM nodes n JOIN rigs r ON r.id = n.rig_id
           WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ?
-          ORDER BY ${rigRecency}, n.rowid DESC LIMIT 1`,
-      ).get(sessionName) as { runtime: string | null } | undefined;
-      return composed?.runtime === "terminal";
+          ORDER BY ${rigRecency}, n.rowid DESC`,
+      ).all(sessionName) as ComposedRow[];
+      return isUniqueComposedTerminal(composed);
     }
 
     const activeExact = db.prepare(
@@ -58,12 +71,13 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
 
     if (hasComposed) {
       const activeComposedRows = db.prepare(
-        `SELECT n.id AS nodeId, n.runtime AS runtime FROM nodes n JOIN rigs r ON r.id = n.rig_id
+        `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
+          FROM nodes n JOIN rigs r ON r.id = n.rig_id
           WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ? AND r.archived_at IS NULL
           ORDER BY ${rigRecency}, n.rowid DESC`,
-      ).all(sessionName) as Array<{ nodeId: string; runtime: string | null }>;
-      const activeComposed = activeComposedRows.find((row) => !hasOtherSeatHistory(db, sessionName, row.nodeId));
-      if (activeComposed) return activeComposed.runtime === "terminal";
+      ).all(sessionName) as ComposedRow[];
+      const eligible = activeComposedRows.filter((row) => !hasOtherSeatHistory(db, sessionName, row.nodeId));
+      if (eligible.length > 0) return eligible.length === 1 && eligible[0]!.runtime === "terminal";
     }
 
     const archivedExact = db.prepare(
@@ -76,13 +90,14 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
     if (archivedExact) return archivedExact.runtime === "terminal";
 
     if (!hasComposed) return false;
-    const archivedComposed = db.prepare(
-      `SELECT n.runtime AS runtime FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    const archivedComposedRows = db.prepare(
+      `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
+        FROM nodes n JOIN rigs r ON r.id = n.rig_id
         WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ? AND r.archived_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM rigs active WHERE active.name = r.name AND active.archived_at IS NULL)
-        ORDER BY ${rigRecency}, n.rowid DESC LIMIT 1`,
-    ).get(sessionName) as { runtime: string | null } | undefined;
-    return archivedComposed?.runtime === "terminal";
+        ORDER BY ${rigRecency}, n.rowid DESC`,
+    ).all(sessionName) as ComposedRow[];
+    return isUniqueComposedTerminal(archivedComposedRows);
   } catch {
     return false;
   }
