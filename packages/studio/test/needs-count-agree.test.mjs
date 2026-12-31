@@ -153,6 +153,45 @@ test("the quick closed count grows only for a local card addressed to the viewed
   }
 });
 
+test("a late answer response does not recount a card already in History", async () => {
+  const { default: isolated } = await import("../web/places/needs/index.mjs?late-answer-history-count");
+  const previous = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
+  globalThis.document = { querySelector: () => ({}) };
+  globalThis.location = { pathname: "/needs", search: "" };
+  globalThis.CSS = { escape: (s) => s };
+  try {
+    const id = "qitem-late-answer", q = { id: "q1", question: "Proceed?", options: [{ id: "yes", label: "Yes" }] };
+    const item = { id, title: "Local decision", revision: "r1", layer: "current", open: true,
+      assignee: { kind: "you", address: "maya@external" }, from: { kind: "agent", name: "helper", address: "helper@team" },
+      ask: { intent: "decision", questions: [q], answers: null } };
+    const closed = { ...item, layer: "decided", open: false, ask: { ...item.ask, recorded: { text: "Yes" } } };
+    let release;
+    const response = new Promise((resolve) => { release = resolve; });
+    const ctx = { api: async (url, options) => {
+      if (options?.method === "POST") return response;
+      if (url.includes("layer=decided")) return { known: true, viewKey: "maya", window: { days: 14 }, count: 1, items: [closed], counts: { decided: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true };
+      if (url.includes("count=1")) return { known: true, viewKey: "maya", count: 0, countScope: "local-cards", items: [] };
+      if (url.includes("/sent")) return { known: true, items: [] };
+      return { known: true, viewKey: "maya", viewAddress: "maya@external", items: [item], counts: { current: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true };
+    }, href: () => "/needs", go() {}, badge() {}, refreshSidebar: async () => {}, store: { get: (_key, fallback) => fallback ?? null, set() {} } };
+    const element = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null,
+      addEventListener(type, listener) { this.listeners[type] = listener; } });
+    const page = element();
+    await isolated.main(page, { layer: "current", stream: "all", open: id }, ctx, new AbortController().signal);
+    await page.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: id, q: "q1", o: "yes" } }) } });
+    const pending = page.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: id } }) } });
+    const history = element();
+    await isolated.main(history, { layer: "decided", stream: "all", window: 14 }, ctx, new AbortController().signal);
+    release({ ok: true, outcome: "recorded", item: closed });
+    await pending;
+    const side = element();
+    await isolated.sidebar(side, { layer: "current", stream: "all" }, ctx, new AbortController().signal);
+    assert.match(side.innerHTML, /History<\/span><span class="or-tree-count">1</);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+  }
+});
+
 test("History count follows the selected person and window", async () => {
   const { default: isolated } = await import("../web/places/needs/index.mjs?history-perspective");
   const previous = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };

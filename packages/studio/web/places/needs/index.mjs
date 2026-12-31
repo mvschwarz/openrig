@@ -182,7 +182,7 @@ const noteHistory = (x, quickKey = null) => {
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
   historyCount.scope = x.countScope === "closed-items" || x.countScope === "local-cards" ? x.countScope : "history";
   historyCount.key = key;
-  if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
+  if (quickKey === null && Array.isArray(x.items)) historyRead = x;   // a quick count never replaces the full list, even when that list is empty
   return historyCountWords() !== was;
 };
 let primingHistory = /** @type {Promise<boolean> | null} */ (null);
@@ -1803,7 +1803,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Both quick scopes count local cards for the viewed person, not every card this team view can answer.
         const person = d.viewAddress ?? `${d.viewKey}@external`;
         const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
-        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope === "history" || countedHere)) historyCount.since++;
+        const alreadyInHistory = historyCount.scope === "history" && historyRead?.viewKey === d.viewKey
+          && historyKey(historyRead.viewKey, historyRead.window?.days ?? 14) === historyCount.key
+          && historyRead.items?.some((card) => keyOf(card) === keyOf(i));
+        if (historyCount.key === historyKey(d.viewKey, 14) && !alreadyInHistory && (historyCount.scope === "history" || countedHere)) historyCount.since++;
         ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
