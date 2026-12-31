@@ -770,7 +770,8 @@ export async function handle(req, res, args) {
     const dir = await projectDirOf(cfg?.roots, id).catch(() => null);
     const file = dir ? resolveFileReference(cfg?.roots, nodePath.join(dir, "project.yaml")) : null;
     const target = file && typeof rel === "string" && rel && !rel.startsWith("/") ? resolveFileReference(cfg?.roots, nodePath.join(dir, rel)) : null;
-    const inProject = target && cfg?.roots?.[target.root] && !nodePath.relative(dir, nodePath.join(cfg.roots[target.root], target.path)).startsWith("..");
+    const targetRel = target && cfg?.roots?.[target.root] ? nodePath.relative(dir, nodePath.join(cfg.roots[target.root], target.path)) : null;
+    const inProject = targetRel !== null && targetRel !== ".." && !targetRel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(targetRel);
     const answer = !file ? { ok: false, why: "That project's folder isn't in this Studio's Files." }
       : rel != null && !inProject ? { ok: false, why: "That file isn't in this project's folder." } : { ok: true, file };
     if (projectBases.size > 200) projectBases.clear();
