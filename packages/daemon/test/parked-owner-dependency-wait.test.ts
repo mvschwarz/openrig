@@ -928,8 +928,8 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect((await noticeHarness.tick()).outcome).toMatchObject({ action: "skip", reason: "no-parked-owner" });
   });
 
-  it("defers while a background shell is within grace, aborts if new open work arrives at delivery boundary, skips self-blocks, and rotates fairly with parked seats", async () => {
-    // 1. Background shell within grace -> deferred quietly; past ceiling -> sends.
+  it("defers while a background shell is recorded, aborts if new open work arrives at delivery boundary, skips self-blocks, and rotates fairly with parked seats", async () => {
+    // 1. A recorded background shell stays quiet at any age; clearing it makes the idle wait eligible.
     const bg = make({ extraDeps: { backgroundShellGraceMs: 10 * 60_000 } });
     await createBlockedOnTask(bg.repo, { continuation: "merge" });
     bg.setSeatState(OWNER, seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 3_600_000).toISOString(), {
@@ -941,8 +941,14 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(bg.deliveries).toHaveLength(0);
     bg.advance(6 * 60_000);
     const afterBg = await bg.tick();
-    expect(afterBg.outcome.action).toBe("send");
-    expect(afterBg.outcome.notes?.["evidence"]).toBe("arbitrated-idle-at-prompt; dependency-wait; background-shell-past-ceiling");
+    expect(afterBg.outcome).toMatchObject({ action: "skip", reason: "no-parked-owner" });
+    expect(afterBg.history).toBeNull();
+    expect(bg.deliveries).toHaveLength(0);
+    bg.setSeatState(OWNER, seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 3_600_000).toISOString()));
+    const clearedBg = await bg.tick();
+    expect(clearedBg.outcome.action).toBe("send");
+    expect(clearedBg.outcome.notes?.["evidence"]).toBe("arbitrated-idle-at-prompt; dependency-wait");
+    expect(bg.deliveries).toHaveLength(1);
 
     // 2. Delivery-boundary recheck: if a new open task arrives between diagnosis and listOpenIds, abort quietly.
     const race = make();
@@ -1389,7 +1395,7 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(h.deliveries[0]!.message).toContain(waitingId);
   });
 
-  it("does not remind a timer-held owner when a deeper blocker-loop read is unavailable", async () => {
+  it("reminds a timer-held owner when a deeper blocker-loop read is unavailable and says so", async () => {
     const h = make({ contextYaml: "  owner_min_interval_s: 0\n" });
     const { waitingId, depId } = await createBlockedOnTask(h.repo, {
       wakeAfterSeconds: 3600,
@@ -1422,16 +1428,18 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
         qitemId: waitingId,
         dependency: { qitemId: depId, state: "blocked", owner: REVIEWER },
       });
-      expect((await h.tick()).outcome.action).toBe("skip");
-      expect(h.deliveries).toHaveLength(0);
+      expect((await h.tick()).outcome.action).toBe("send");
+      expect(h.deliveries).toHaveLength(1);
+      expect(h.deliveries[0]?.message).toContain(waitingId);
+      expect(h.deliveries[0]?.message).toContain("The deeper dependency chain could not be checked.");
+      expect(h.deliveries[0]?.message).not.toMatch(/no (?:dependency |blocker )?loop/i);
     } finally {
       lookup.mockRestore();
     }
 
-    // Same healthy timer and dependency, now readable: normal reminder delivery remains possible.
+    // The same wait was already reminded: recovering the read does not send it again.
     expect(h.diagnoseOwner().obligations.held[0]?.wake?.blockerLoopUnavailable).toBeUndefined();
-    expect((await h.tick()).outcome.action).toBe("send");
+    expect((await h.tick()).outcome.action).toBe("skip");
     expect(h.deliveries).toHaveLength(1);
-    expect(h.deliveries[0]?.message).toContain(waitingId);
   });
 });

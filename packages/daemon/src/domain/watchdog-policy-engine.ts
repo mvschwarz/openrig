@@ -524,10 +524,11 @@ export class WatchdogPolicyEngine {
 
   private inactiveJobResult(jobId: string): EvaluationResult | null {
     const job = this.jobsRepo.getByIdOrThrow(jobId);
-    if (job.state === "active") return null;
+    if (job.state === "active" && job.pausedAt === null) return null;
     return {
       job,
-      outcome: { action: "skip", reason: "job_not_active" },
+      // #5132: a paused job is active but is left alone until it resumes, as a stopped one is.
+      outcome: { action: "skip", reason: job.state === "active" ? "job_paused" : "job_not_active" },
       history: null,
       delivery: null,
       meaningful: false,
@@ -557,7 +558,7 @@ export class WatchdogPolicyEngine {
   private dispatchTarget(job: WatchdogJob, evaluatedSession: string, checkGeneration = true): string | null {
     if (!this.dispatchRecheckApplies(job)) return evaluatedSession;
     const current = this.jobsRepo.getById(job.jobId);
-    if (!current || current.state !== "active" || current.policy !== job.policy) return null;
+    if (!current || current.state !== "active" || current.pausedAt !== null || current.policy !== job.policy) return null;
     // Queue waits keep the live-owner target resolved by their own rule; a spec refresh must not put them back on the
     // row's historical target_session.
     if (current.policy === "periodic-reminder" && isQueueWait(current.specYaml)) return evaluatedSession;
@@ -1075,6 +1076,12 @@ export class WatchdogPolicyEngine {
         // the current recipient below.
         const stored = this.jobsRepo.getById(held.job.jobId);
         if (stored?.specYaml !== held.job.specYaml && !sameSpecApartFromRecipient(stored?.specYaml, held.job.specYaml)) {
+          finished.add(held);
+          continue;
+        }
+        // A job paused and resumed since it was evaluated has a new schedule boundary (#5132): this send would write the
+        // old evaluation over it. Like a changed spec, it isn't sent, and the schedule decides when it is next due.
+        if (stored?.lastEvaluationAt !== held.job.lastEvaluationAt) {
           finished.add(held);
           continue;
         }

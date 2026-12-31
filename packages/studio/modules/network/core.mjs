@@ -14,6 +14,8 @@
 // seats), so they're never read from here.
 import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
+import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
@@ -50,6 +52,8 @@ export const WHY = Object.freeze({
   held: "This agent is held on the network: its name doesn't fit the network's naming rule (pod-seat, one dash, lowercase letters and digits), so it takes no network work until it's renamed in its rig.",
   // A binding that hasn't learned the hub's ids for its agent yet (its connection and network): nothing to rename.
   waiting: "This agent is still waiting for the network's ids for it (its connection and network), so it takes no network work yet. OpenRig keeps checking.",
+  // A pinned network with no binding of its own here, while another binding hasn't learned its network yet: it may or may not be this one.
+  unverified: "This machine is still setting up a network connection, and it isn't confirmed yet whether it's this network. OpenRig keeps checking.",
 });
 
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
@@ -66,6 +70,7 @@ const fallbackName = (session) => {
   const rest = String(session).split("@")[0].replace(/^cus-[a-z0-9]+-/i, "");
   return rest && !/cus-|cus_|@/i.test(rest) ? rest : "Unnamed agent";
 };
+// A kernel's member on the network: kernelNetName (names.mjs), one rule for this module and the hub module (server.mjs).
 /** The network a binding is on: Core's networkId for it (the hub's answer), or null until the hub has said it. */
 const networkOf = (b) => (typeof b?.networkId === "string" && NETWORK_ID.test(b.networkId) ? b.networkId : null);
 /** Is this roster session on network `id`. The roster is the bound network's own (rig_team through Core's binding), so a three-part address
@@ -163,8 +168,16 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
     if (!Array.isArray(list)) return { why: WHY.unreachable, unread: true };
     const valid = list.filter((b) => b && typeof b.id === "string");
-    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    // A pinned network: its own bindings, as confirmed. Only when it has none here, an active binding still waiting for its ids (no
+    // network yet) stands in, so it reads as waiting, never as "not on this machine"; it never displaces the pin's own (an ended one
+    // included), and another network's known binding is never shown.
+    const own = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    const usable = pinned && !own.length && !/^netb-/.test(pinned) ? valid.filter((b) => networkOf(b) === null && b.state === "active") : own;
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
+    // Standing in for a pin with none of its own: the waiting state, said as unverified, with none of that binding's own diagnostics (its
+    // held reason or last error, which can name a local file) until it's confirmed as the pinned network's.
+    // Still not on the network yet, as any binding waiting for its ids is (notYet): a send waits for the join, never the no-seat path.
+    if (pinned && !own.length) return { why: WHY.unverified, held: true, unverified: true, waiting: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
     // - waiting: it hasn't learned the hub's ids for its agent yet (its connection and network), whatever its seat looks like (a seat
@@ -200,7 +213,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (held) return { why: heldWords(held), held: true, ...(keptOf(held)?.held === false ? { waiting: true } : {}) };
     if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true, ...(kept.every((b) => keptOf(b)?.held === false) ? { waiting: true } : {}) };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
-    const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
+    // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
+    const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
+    const leads = usable.filter((b) => lead && b.localSession === lead);
+    const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
 
@@ -253,11 +269,13 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const r = await get(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/peers`);
     const team = r?.status === 200 ? r.body?.team : null;
     if (!team || typeof team !== "object") return { why: r?.status === 200 ? WHY.answer : WHY.unreachable, network: b.network, asOf: roster?.at ?? null };
-    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map();
+    const seats = new Map(), listed = new Map(), connections = new Map(), byConnection = new Map(), own = ownSeats(), conns = ownConnections();
     for (const s of membersOf(team)) {
       const session = typeof s.session === "string" && onNetwork(s.session, b.network.id) ? s.session : null;
       if (!session) continue;
-      const name = text(s.label, 200) || fallbackName(session);
+      // This workspace's own by its address or its binding's connection (ownSeat, as the list uses), so one listed under a new address
+      // keeps its plain kernel name, never another computer's "<Name> · <place>".
+      const name = kernelNetName(s, text(s.label, 200), session === b.binding.hubSeat || ownSeat(own, conns, session, s.connection)) || text(s.label, 200) || fallbackName(session);
       listed.set(session, name);
       // The member's join-issued connection, from the hub's team read (0.8.2): the key its id, work and messages are kept under,
       // which a rename or a reused address never moves. Opaque: kept exactly as the hub gave it, never parsed.
@@ -344,7 +362,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   function agentListOf(t) {
     const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
-      ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      // A kernel member by its kernel name alone, as the server module names its own (memberName): About reads the same on both.
+      ownNames[s.session] = kernelNetName(s, text(s.label, 200), true) || text(s.label, 200) || fallbackName(s.session);
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
@@ -356,7 +375,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

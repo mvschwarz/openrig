@@ -25,10 +25,10 @@ test("the rows are the kit's table; Changed and Size only when some row has them
   assert.doesNotMatch(roots, /Changed|Size/);
 });
 
-test("the sidebar: Pinned (when any), then Locations: this location with its shared folders; no folder's contents", () => {
+test("the sidebar: Pinned (when any), then Machines: this location with its shared folders; no folder's contents", () => {
   const h = toHtml(sidebarTpl({ roots: [{ id: "work", name: "work" }, { id: "media" }] }, { root: "work", path: "docs" }, ctx));
   assert.doesNotMatch(h, /Pinned/);
-  assert.match(h, /<h3 class="or-tree-head">Locations<\/h3><div class="or-tree-row" data-level="0" data-key="here"><a class="or-tree-item" href="\/files">.*<b>harbor-box<\/b><\/span>/s);
+  assert.match(h, /<h3 class="or-tree-head">Machines<\/h3><div class="or-tree-row" data-level="0" data-key="here"><a class="or-tree-item" href="\/files">.*<b>harbor-box<\/b><\/span>/s);
   assert.match(h, /data-key="root:work"><a class="or-tree-item" href="\/files\/work" aria-current="true">/);
   assert.match(h, /data-key="root:media"><a class="or-tree-item" href="\/files\/media">/);
   const pinned = toHtml(sidebarTpl({ roots: [] }, { root: "work", path: "docs" }, { ...ctx, store: { get: (k) => (k === "files:pins" ? [{ root: "work", path: "docs" }] : null), set() {} } }));
@@ -53,10 +53,11 @@ test("the host passes a file's last change (studio-host's mtime) as 'changed'; n
   assert.deepEqual(JSON.parse(body).entries, [{ name: "flow", dir: true }, { name: "a.md", dir: false, size: 12, changed: "2026-12-03T09:21:00.000Z" }, { name: "b.md", dir: false, size: 3 }]);
 });
 
-test("a web page a team made shows as the page in a fully sandboxed frame, with Open the page and its source one click away", () => {
+test("a web page a team made shows as the page in a sandboxed frame (its scripts, never same-origin), with Open the page and its source one click away", () => {
   assert.equal(KIND("project/booking.html"), "page"); assert.equal(KIND("a/INDEX.HTM"), "page"); assert.equal(KIND("a/site.css"), "text");
   const h = toHtml(pageTpl("booking.html", "/api/studio/files/raw?root=work&path=booking.html", '<h1>Bikes</h1><script>alert(1)</script>'));
-  assert.match(h, /<iframe title="booking\.html" src="\/api\/studio\/files\/raw\?root=work&amp;path=booking\.html" sandbox="" referrerpolicy="no-referrer"/);
+  assert.match(h, /<iframe title="booking\.html" src="\/api\/studio\/files\/raw\?root=work&amp;path=booking\.html" sandbox="allow-scripts" referrerpolicy="no-referrer"/);
+  assert.doesNotMatch(h, /allow-same-origin/, "never both: a page's scripts never run as Studio");
   assert.match(h, /<a class="or-link" href="\/api\/studio\/files\/raw\?root=work&amp;path=booking\.html" target="_blank" rel="noopener">Open the page/);
   assert.match(h, /<details><summary>Show the source<\/summary><pre[^>]*>&lt;h1&gt;Bikes&lt;\/h1&gt;&lt;script&gt;/, "the source is text, never markup");
   assert.doesNotMatch(h, /<script>/);

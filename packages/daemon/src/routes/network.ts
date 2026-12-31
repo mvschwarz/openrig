@@ -1,12 +1,12 @@
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
-import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
-import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
-import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
+import { NetworkBindingError, NetworkBindingStore, seatGone } from "../domain/network/network-bindings.js";
+import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
+import { directAddressProblem, goneSeatWords, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
 import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
-import type { HubConnect } from "../domain/network/hub-client.js";
+import { connectMcpHub, hubFirstContact, type HubConnect } from "../domain/network/hub-client.js";
 import type { AllowlistRoot } from "../domain/files/path-safety.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
@@ -21,7 +21,7 @@ import type { SettingsStore } from "../domain/user-settings/settings-store.js";
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
 export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
-  hubConnect?: HubConnect; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
+  hubConnect?: HubConnect; hubProbeTimeoutMs?: number; hostname?: () => string; osDisplayName?: () => Promise<string | null> }): Hono {
   const router = new Hono();
   const requireAuth = authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null });
   router.use("/bindings", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
@@ -32,6 +32,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/installations", requireAuth);
   router.use("/installations/:id/unenroll", requireAuth);
   router.use("/installations/:id/sharing", requireAuth);
+  router.use("/invite", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -72,9 +73,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const named = networkLocalOf(db(c), b.nodeId, true);
       return named.ok ? null : named.message;
     };
+    // An active binding whose seat was removed or archived here (a rename's rig down and up): `retired` says what to do.
     // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
+      network: enrolled.networkOf(b), held: held(b), retired: retiredSeatNote(db(c), b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
@@ -108,11 +110,28 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
         return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
-      // The address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
+      // A seat confirmed removed or in an archived rig is refused as it is through the account; a stopped or unknown one connects.
+      // Then the address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
       const bindings = store(c);
-      const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
+      const seat = bindings.freeSeat(body.session);
+      const gone = seatGone(db(c), seat.nodeId);
+      if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
+      const problem = directAddressProblem(db(c), seat.nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
       if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
-      return c.json(bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
+      // The binding's own checks first (the URL's scheme and --allow-http among them), so a token is never sent where the
+      // binding would refuse it. Then one first contact, and the binding is saved whatever it found: one answer doesn't prove a
+      // real hub is the wrong endpoint. Anything but a hub's answer comes back as firstContact (what happened, in its own words),
+      // so the person hears "saved", never "connected", with the problem.
+      const checked = bindings.checkDirect({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token,
+        allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
+      const contact = await hubFirstContact(opts?.hubConnect ?? connectMcpHub, checked.hubUrl, checked.token, opts?.hubProbeTimeoutMs);
+      // Removed or archived while the hub answered: refused the same way, so no binding is saved for a seat nobody serves. The
+      // seat is resolved again as the create resolves it.
+      const atCreate = bindings.freeSeat(body.session);
+      const goneNow = seatGone(db(c), atCreate.nodeId);
+      if (goneNow) throw new NetworkBindingError("seat_not_current", goneSeatWords(atCreate.session, goneNow), 409);
+      const made = bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal });
+      return c.json({ ...made, ...(contact && contact.result !== "hub" ? { firstContact: { result: contact.result, why: contact.why } } : {}) }, 201);
     } catch (error) { return refused(c, error); }
   });
 
@@ -156,6 +175,15 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       (c.get("fleetInventory" as never) as { kick(installation: string, opts?: { fresh?: boolean }): void } | undefined)?.kick(result.id, { fresh: true });
       return c.json(result);
     } catch (error) { return refused(c, error); }
+  });
+
+  // An invitation to an enrollment's network for this computer's person (`rig network invite`): the link to give them, never mailed.
+  // Body { network?, name, opId, agent? }; network names the enrollment as the others do, and may be left out with one enrollment.
+  router.post("/invite", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try { return c.json(await installations(c).invite(body.network, { name: body.name, opId: body.opId, agent: body.agent })); }
+    catch (error) { return refused(c, error); }
   });
 
   // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.

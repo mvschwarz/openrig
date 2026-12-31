@@ -22,6 +22,11 @@ level only changes how OpenRig's notices reach the seat, so managed compaction a
 seat still compacts when its context runs out. Each write they make is checked as at `draft-aware`, so it never types
 over a person's draft or an input it can't read (it waits for a later attempt), but an active seat isn't refused the
 way `draft-aware` refuses lifecycle work. Binding reconciliation stays refused, as at every level but `off`.
+`rig down` asks each seat's agent to exit before it closes the seat's terminal. Once the agent is seen to exit, or was
+already gone, the close goes ahead past the shell prompt the agent leaves, which doesn't read as an input box; text in
+the input box still stops it. When OpenRig couldn't ask the agent (its input box held text or couldn't be read), or
+didn't see it exit (it was still running, or its process couldn't be checked), the close is checked as before: it
+leaves copy mode to read the input box, and text there or an input box it can't read stops it.
 
 At `queue-only` a watchdog reminder never types. One about the seat's parked rows (a park timer, a wait, a
 `--wake-watchdog` attachment) is noted on each row of the seat whose current park that job wakes, with the reminder's
@@ -277,10 +282,22 @@ and effective modes and retains the text `Typing guard: on (hold)` for hold.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below). `rig send` to several seats and `rig broadcast` print a held
-recipient as `retained, not delivered; inspect with rig seat held-messages`, never
-as sent, and their summary adds the held count (`1/3 delivered, 1 held`). A held
-recipient alone doesn't make the command fail. The reasons are:
+for a draft" below). A held message isn't delivered, so `rig send` exits 1 for it,
+as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
+changes: the saved message, its reason and outbox ids stay as they are, and it isn't
+retried, retired or marked failed because of it. `rig send` to several seats and
+`rig broadcast` print a held recipient as `retained, not delivered; inspect with rig
+seat held-messages`, never as sent, and their summary adds the held count
+(`1/3 delivered, 1 held`). One held recipient makes the command exit 1, without
+counting as delivered or failed, and the other recipients' sends stand. Exit 0
+alone still doesn't prove the agent took a message: it covers `Typed into <seat>,
+unconfirmed` too. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do. The
+daemon's HTTP answer and MCP `rig_send` don't change: a held send is still a
+successful request whose `outcome` is `retained`, so read the outcome there. Over an
+ssh host the remote `rig send` decides the exit, so a remote running an older version
+still exits 0 for it. The reasons are:
 
 - `typing_guard_enabled`: the seat's mode holds this send (`hold`, or a level that
   holds this kind of message).

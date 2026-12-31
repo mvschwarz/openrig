@@ -89,17 +89,23 @@ const healthOf = (f: Fixture) => readdirSync(join(f.home, "refocus")).filter((n)
   .map((n) => JSON.parse(readFileSync(join(f.home, "refocus", n), "utf8")) as { failures?: number });
 
 describe("refocus: the registrations' outer bound", () => {
-  it("allows refocus.cjs 60 s on both harnesses and leaves every other hook at 5 s", () => {
+  it("allows refocus.cjs 60 s on both harnesses, the two Claude UserPromptSubmit hooks 15 s, and every other hook 5 s", () => {
     for (const file of ["claude.json", "codex.json"]) {
       const hooks = JSON.parse(readFileSync(join(PLUGIN, "hooks", file), "utf8")).hooks as Record<string, Array<{ hooks: Array<{ command: string; timeout: number }> }>>;
-      const entries = Object.values(hooks).flat().flatMap((g) => g.hooks);
+      const entries = Object.entries(hooks).flatMap(([event, groups]) => groups.flatMap((g) => g.hooks.map((h) => ({ event, ...h }))));
       const refocus = entries.filter((h) => h.command.includes("refocus.cjs"));
       expect(refocus.length).toBeGreaterThan(0);
       for (const h of refocus) expect(h.timeout).toBe(60);
+      // The two short Claude UserPromptSubmit hooks get 15 s (#5685): on a loaded host
+      // 5 s kills them before they finish. Same scripts under other events stay at 5 s.
+      const promptHooks = entries.filter((h) => file === "claude.json" && h.event === "UserPromptSubmit"
+        && (h.command.includes("activity-relay.cjs") || h.command.includes("compaction-restore-bridge.cjs")));
+      expect(promptHooks).toHaveLength(file === "claude.json" ? 2 : 0);
+      for (const h of promptHooks) expect(h.timeout).toBe(15);
       // Claude's permission-answer hook waits as long as its prompt is open, which costs the terminal nothing (its dialog
       // stays answerable): its own bound is checked in permission-answer-hook.test.ts.
       for (const h of entries.filter((e) => !e.command.includes("refocus.cjs") && !e.command.includes("precompact-hook")
-        && !e.command.includes("permission-answer.cjs"))) expect(h.timeout).toBe(5);
+        && !e.command.includes("permission-answer.cjs") && !promptHooks.includes(e))) expect(h.timeout).toBe(5);
     }
   });
 });

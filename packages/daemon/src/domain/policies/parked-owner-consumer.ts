@@ -100,6 +100,10 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
+    /** recoveryOwnedAmong with each owned row's owner, in the same pass: a recovery row, or the wake ladder's own retry and
+     *  confirmation with no recovery row. The skip names the owner it read. Preferred over recoveryOwnedAmong when present;
+     *  absent, the skip keeps its recovery wording. */
+    recoveryOwnersAmong?: (qitemIds: string[]) => ReadonlyMap<string, "recovery" | "ladder">;
     /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
      *  while the pool is not draining and has a live agent within `max`, those it owns by its tag whatever its capacity;
      *  past the window, only until an agent has been free for a whole evaluation or a few more evaluations have passed.
@@ -387,7 +391,7 @@ function formatDependencyWaitActivity(dep: DependencyWaitView["dependency"]): st
   return dep.activity;
 }
 
-function formatDependencyWaitMessage(waits: DependencyWaitView[], allWorkNamed: boolean): string {
+function formatDependencyWaitMessage(waits: DependencyWaitView[], allWorkNamed: boolean, deeperChainUnavailable: boolean): string {
   const lines = waits.map((w) => {
     const title = w.summary?.trim() ? ` (${w.summary.trim().replace(/\s+/g, " ")})` : "";
     const recorded = w.continuation?.trim();
@@ -405,6 +409,7 @@ function formatDependencyWaitMessage(waits: DependencyWaitView[], allWorkNamed: 
     : "Neither task, the dependency, nor any required review was changed";
   return `${header}\n`
     + `${lines.join("\n")}\n`
+    + (deeperChainUnavailable ? "The deeper dependency chain could not be checked. " : "")
     + `Can anything go ahead while ${plural ? "these dependencies remain" : "this dependency remains"}? `
     + `Leave everything waiting if not — you decide. `
     + `${unchangedClause}; this reminder is sent once per occupant while the wait is unchanged. `
@@ -717,8 +722,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
       const nowMs = () => deps.now?.() ?? Date.now();
 
-      /** Shared pre-delivery seat guards (sign-out, compaction, background-shell grace, idle grace) used by both
-       *  ordinary parked-owner reminders and #5289 dependency-wait reminders so both lanes stay in lockstep. */
+      /** Shared pre-delivery cadence guards. Dependency-wait reminders also exclude every recorded background shell,
+       *  while the ordinary parked-owner lane retains its background-shell grace ceiling. */
       const checkSeatCadenceGuards = (
         seat: ParkedSeatDiagnosisView,
         applyIdleGrace: boolean,
@@ -848,12 +853,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 s.parked === false &&
                 s.activity.value === "idle-at-prompt" &&
                 s.activity.needsInput.count === 0 &&
+                s.activity.backgroundWork == null &&
                 !/usage.?limit/i.test(s.activity.needsInput.reason ?? "") &&
                 s.obligations.complete !== false &&
                 s.obligations.items.length === 0 &&
                 s.obligations.held.length > 0 &&
                 s.obligations.held.every(
-                  (h) => h.healthy === true && !h.wake?.blockerLoop?.length && !h.wake?.blockerLoopUnavailable,
+                  (h) => h.healthy === true && !h.wake?.blockerLoop?.length,
                 );
               if (!isDependencyWaitCandidate(seat)) return undefined;
 
@@ -946,10 +952,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
               const waitFingerprints = Object.fromEntries(unreminded.map((u) => [u.wait.qitemId, u.fp]));
               const allWorkNamed = unreminded.length === freshOpen.length;
+              const deeperChainUnavailable = currentSeat.obligations.held.some(
+                h => namedIds.includes(h.qitemId) && h.wake?.blockerLoopUnavailable === true,
+              );
               return {
                 action: "send",
                 target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
-                message: formatDependencyWaitMessage(unreminded.map((u) => u.wait), allWorkNamed),
+                message: formatDependencyWaitMessage(unreminded.map((u) => u.wait), allWorkNamed, deeperChainUnavailable),
                 notes: {
                   episodeKey,
                   episodeSeat: seat.sessionName,
@@ -961,9 +970,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                   encodedRetentionState: retention.encoded,
                   ...(generation === null ? {} : { occupantGeneration: generation }),
                   ...(interval.last ? { ownerMinIntervalS: interval.minIntervalS } : {}),
-                  evidence: cadence.backgroundShellPastCeiling
-                    ? "arbitrated-idle-at-prompt; dependency-wait; background-shell-past-ceiling"
-                    : "arbitrated-idle-at-prompt; dependency-wait",
+                  evidence: "arbitrated-idle-at-prompt; dependency-wait",
                   episodeClosures: closures,
                   skippedSeats: skipped,
                 },
@@ -1001,7 +1008,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             // an obligation closed after diagnosis must not be named or woken.
             const fresh = new Set(deps.rows.listOpenIds(seat.sessionName));
             const stillOpen = ids.filter((id) => fresh.has(id));
-            const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
+            const owners = deps.rows.recoveryOwnersAmong?.(stillOpen);
+            const owned: ReadonlySet<string> = owners ? new Set(owners.keys()) : deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
             let generation: string | null;
             try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
@@ -1024,7 +1032,11 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             if (namedIds.length === 0) {
               const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
                 ? "pool-dispatch-window"
-                : ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake";
+                : ids.some(id => fresh.has(id))
+                  // The owner read with the rows: a recovery row, or the wake ladder's own retry or confirmation (a failed or
+                  // unconfirmed wake with no recovery row), which is named as that and not as a recovery or a failure.
+                  ? (!owners || stillOpen.some((id) => owners.get(id) === "recovery") ? "recovery-already-owns-wake" : "wake-ladder-owns-wake")
+                  : "obligation-closed-between-derive-and-wake";
               skipped.push({ seat: seat.sessionName, why });
               return undefined;
             }
