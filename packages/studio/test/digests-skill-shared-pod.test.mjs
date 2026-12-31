@@ -8,7 +8,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadPress, fileNext, readDay, unpostedSince, recordDaily } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { loadPress, fileNext, readDay, unpostedSince, recordDaily, keepDraft, keptDraft } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const press = await loadPress(STUDIO_DIR);
@@ -261,3 +261,13 @@ for (const drop of [[], ["id", "date"]]) {
     assert.equal((await w.draft("starter", `2030-01-16T05:00:00.000Z`)).since, GATHERED);
   });
 }
+
+test("writers whose addresses differ only in punctuation or case each keep their own draft window", { skip }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kept-drafts-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const records = path.join(dir, "press-daily"), authors = ["dev-a_b@starter", "dev-a-b@starter", "dev-a-B@starter", "dev-a@b-starter"];
+  authors.forEach((author, i) => keepDraft(records, { team: "starter--dev", pod: "dev", date: D0, author, since: `${D0}T0${i}:00:00.000Z`, until: `${D0}T1${i}:00:00.000Z` }));
+  const got = authors.map((author) => keptDraft(records, { id: "starter--dev", date: D0, author, now: Date.parse(`${D0}T20:00:00Z`) })?.until);
+  assert.deepEqual(got, authors.map((_, i) => `${D0}T1${i}:00:00.000Z`));
+  assert.equal(new Set(fs.readdirSync(`${records}-drafts`).map((n) => n.toLowerCase())).size, authors.length, "distinct even where file names ignore case");
+});

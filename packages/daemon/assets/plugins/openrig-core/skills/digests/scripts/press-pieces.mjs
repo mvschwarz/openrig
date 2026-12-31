@@ -2,6 +2,7 @@
 // are Studio's own (server/places/lib/press.mjs, imported, never copied); this file only gathers drafts, renders a post, and files a
 // piece as its next version. Journals and front pages are pages the lead writes (HTML); the skill checks and files them, it doesn't
 // write them. Link shapes come from press.mjs's header comment.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -441,7 +442,8 @@ function draftsKept(records) {
 /** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped.
  *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
 export function keepDraft(records, { team, pod, date, author, since, until }) {
-  const who = String(author ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  // A digest of the exact address: seats may differ only in "_", "-" or case, and each keeps its own.
+  const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
   if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
   const dir = draftsOf(records), name = `${team}.${who}.${date}.json`, file = path.join(dir, name);
   const had = draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
