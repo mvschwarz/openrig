@@ -3948,7 +3948,9 @@ export class ClaudeCompactionEnforcer {
     this.lastAutoCompactAt.set(session, this.now());
     this.triggeredAboveThreshold.add(session);
     if (record.mode === "manual") {
-      this.setManualStage(session, phase === "compliance_prompt" ? "restore-sent" : "compact-sent", undefined, record.operatorInitiated);
+      // The internal completion-wait phase can also hold an unconfirmed submission; it isn't delivery proof.
+      const restoreSent = phase === "compliance_prompt" && record.restoreDeliveryCaveat !== "restore_submission_unconfirmed";
+      this.setManualStage(session, restoreSent ? "restore-sent" : "compact-sent", undefined, record.operatorInitiated);
     }
   }
 

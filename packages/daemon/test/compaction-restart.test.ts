@@ -210,9 +210,17 @@ it('a combined attempt reports completion as a combined restore delivery, before
  expect(audits(f)).toHaveLength(0);
 });
 
-it('a combined restore left unconfirmed stays held across ready polls and restart without a second paste',async()=>{
+it.each([false,true])('a combined restore left unconfirmed stays held across ready polls and restart without a second paste (manual=%s)',async manual=>{
  const f=fixture(true);f.policy.postRestoreAuditMode='with_restore';const completed=vi.fn(async()=>{});
- const e=await compactedBy(f,{onRestoreDeliveryComplete:completed});await staleTick(e);
+ const options={onRestoreDeliveryComplete:completed};
+ const e=manual?f.daemon(undefined,options):await compactedBy(f,options);
+ if(manual){
+  f.policy.enabled=false;
+  f.hooks.onWrite=text=>{if(text.includes('Write a restore map.'))completeMap(e);};
+  expect(await e.triggerManualCompact({...high,cwd:null},{operatorInitiated:true})).toMatchObject({triggered:true});
+  f.hooks.onWrite=undefined;
+ }
+ await staleTick(e);
  const record=recordFile(e),send=vi.spyOn(f.transport,'send');
  // tmux acknowledges every Enter, but the synthetic Claude seat never takes the restore. Its collapsed
  // paste frame makes the real transport exhaust its guarded Enter retries, without another text write.
@@ -233,13 +241,27 @@ it('a combined restore left unconfirmed stays held across ready polls and restar
  expect(ready).toHaveBeenCalled();expect(completed).not.toHaveBeenCalled();
  expect(e.getOwedRestore(seat)).toMatchObject({held:true,lastDelivery:{ok:false,reason:'restore_submission_unconfirmed',sent:true}});
  expect(e.getOwedRestore(seat)?.detail).toContain('submission is unconfirmed');
+ if(manual)expect((await stateOf(e)).state).toMatchObject({stage:'compact-sent',operatorInitiated:true});
  const restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
  for(let i=0;i<3;i++)await staleTick(restarted);
  expect(completed).not.toHaveBeenCalled();expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(f.body()).toBe(staged);
  expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'compliance_prompt',restoreDeliveryCaveat:'restore_submission_unconfirmed',lastDelivery:{ok:false,reason:'restore_submission_unconfirmed'}});
  expect(restarted.getOwedRestore(seat)).toMatchObject({held:true});
+ if(manual)expect((await stateOf(restarted)).state).toMatchObject({stage:'compact-sent',operatorInitiated:true});
  restarted.cancelPreparation(seat);expect(restarted.getOwedRestore(seat)).toBeNull();
  expect(completed).not.toHaveBeenCalled();expect(enter).toHaveBeenCalledTimes(3);expect(f.body()).toBe(staged);
+});
+
+it('a delivered manual combined restore recovers restore-sent and can complete with automatic compaction off',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='with_restore';f.policy.enabled=false;const e=f.daemon();
+ f.hooks.onWrite=text=>{if(text.includes('Write a restore map.'))completeMap(e);};
+ expect(await e.triggerManualCompact({...high,cwd:null},{operatorInitiated:true})).toMatchObject({triggered:true});
+ f.hooks.onWrite=undefined;await staleTick(e);await staleTick(e);
+ expect((await stateOf(e)).state).toMatchObject({stage:'restore-sent',operatorInitiated:true});
+ const restarted=f.daemon();expect(restarted.hasPendingPostCompactStage(seat,{cwd:null,runtime:'claude-code'})).toBe(true);
+ expect((await stateOf(restarted)).state).toMatchObject({stage:'restore-sent',operatorInitiated:true});
+ await staleTick(restarted);expect(restarted.getManualCompactionState(seat)?.stage).toBe('audit-sent');
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(restarted.getOwedRestore(seat)).toBeNull();
 });
 
 it.each([DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,` ${DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION} `])('combined mode replaces the factory audit with a short note, including a saved default: %s',async instruction=>{
