@@ -13,7 +13,7 @@ test("a box change within a scrollbar's width just after a refit is that refit's
   assert.equal(refitWanted({ w: 0, h: 0, at: 0 }, { w: 900, h: 400 }, 5), true, "the first fit");
 });
 
-test("the box's observer guards both refit and the held size update", () => {
+test("the first box report refits, then the observer guards both refit and the held size update", () => {
   const src = readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /new ResizeObserver\(\(\) => \{\s*if \(refitWanted\(fitBox, \{ w: tv\.clientWidth, h: tv\.clientHeight \}, Date\.now\(\)\)\) \{ refit\(\); resizeHeld\(\); \}\s*\}\)/);
+  assert.match(src, /new ResizeObserver\(\(\) => \{\s*if \(!boxObserved \|\| refitWanted\(fitBox, \{ w: tv\.clientWidth, h: tv\.clientHeight \}, Date\.now\(\)\)\) \{ boxObserved = true; refit\(\); resizeHeld\(\); \}\s*\}\)/);
 });

@@ -2400,8 +2400,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
     // While this page holds the size, a real box change refits and resizes it. Ignore scrollbar changes caused by the fit itself,
     // which otherwise flip the font back and forth (the same text at two sizes, alternating).
+    // Its first report settles the initial footer/scrollbars: even a small change can make the whole screen readable.
+    let boxObserved = false;
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
-      if (refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) { refit(); resizeHeld(); }
+      if (!boxObserved || refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) { boxObserved = true; refit(); resizeHeld(); }
     }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
