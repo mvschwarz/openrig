@@ -1260,7 +1260,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,3} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,100}\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1271,6 +1271,9 @@ export const NUDGE_WORDS = { parked: "OpenRig reminded it about its open work.",
 // reminder (with or without the guidance paragraph and the "at most once" tail), a park's default wake (optionally with the continuation
 // preview), the several-rows wake, and the resolved blocker. Any other wording is an ordinary notice, never an event.
 const QID = "qitem-[A-Za-z0-9-]{8,80}", QIDS = `${QID}(?:, ${QID}){0,99}`;
+// What a row waited on, as Core names it in a resolved blocker's wake: another row, a seat, or an event (external:<name>),
+// any one word.
+const BLOCKER = "[^\\s;]{1,200}";
 const esc = (/** @type {string} */ x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PARK_HELP = esc("If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first "
   + "(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with "
@@ -1289,7 +1292,8 @@ const NUDGES = [
   [new RegExp(`^Wake timer fired for parked qitem ${QID}\\. Resume the recorded continuation and update the row\\.`
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
-  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  [new RegExp(`^Blocker ${BLOCKER} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
+  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,3} parked qitems are pending:(?:\\n- ${QID}){1,100}\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·
