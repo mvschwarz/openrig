@@ -84,6 +84,10 @@ In `inherit` mode, a new instance uses the launching shell's `TMUX` socket, or t
 default socket under `TMUX_TMPDIR` (otherwise `/tmp`) when outside tmux. Native
 commands retain tmux's existing environment-based selection. Printed attachments
 and terminal metadata name a non-default server so a new terminal can reach it.
+A later start whose launching shell names a different server keeps the previous one
+while this home's seats still run there (see "Existing teams and deferred migration"):
+a restart from inside another home's tmux session, or a restart from a plain shell of
+a daemon first started inside a tmux session, keeps reaching this home's seats.
 The default mode does not require a server record or an additional instance
 identity check to start the daemon or use existing attachment paths.
 
@@ -133,8 +137,16 @@ the old server cannot be inspected, the daemon also keeps it and reports why.
 Stop the listed sessions deliberately, then restart the daemon again to apply the
 new selection. Merely editing the setting or waiting for the last seat to stop
 does not switch a running daemon. The same rule applies when returning to
-`inherit` from isolation. A normal inherited start continues to follow its launching
-environment, as before. No
+`inherit` from isolation, and to an inherited start whose launching environment names
+a different server: a restart from inside another home's tmux session, or a restart
+from a plain shell (no `TMUX`, so the default server) of a daemon first started inside
+a tmux session, as an agent that installs OpenRig does. While
+this home's seats are listed on the server it last used, the daemon keeps that server,
+so their capture, saved transcripts and input stay with them, and it says so in the
+daemon log and under `rig status`'s `Kernel:` line. For an inherited start only this
+positive evidence keeps the old server: one that's gone, holds only another home's
+sessions, or can't be inspected leaves the start following its launching environment,
+as before, and the record stays advisory (unpinned). No
 live pane is moved, restarted or killed by server selection. Old viewing windows
 can be closed separately after their conversations have stopped.
 
@@ -225,8 +237,11 @@ instance. A shell outside tmux can still attach as `external_cli`.
 `rig destroy --all` reads the recorded effective server before stopping the daemon
 or removing its state when isolation or a deferred migration pins it. Ordinary
 `inherit` cleanup uses the invoking environment's normal tmux selection, as before;
-an old advisory socket is not used to redirect it. Cleanup kills only registered
-session names on the selected server.
+an old advisory socket is not used to redirect it. That includes an inherited home
+whose daemon kept its seats' server at a restart inside another home's tmux session:
+run its `rig destroy --all` from the seats' own tmux server, or with `TMUX` set to it,
+since from inside the other home's session it would stop that home's seats with the same names. Cleanup
+kills only registered session names on the selected server.
 
 Dedicated selection requires POSIX tmux. On native Windows (not a supported platform;
 the [README](../../README.md) covers WSL2), psmux retains its existing server behavior; requesting `isolated` produces a status note and a pending choice.
@@ -347,6 +362,22 @@ existed comes back with `rig up kernel --existing`. A home started with
 `--no-kernel` that still has no seats can isolate itself at a later daemon start
 that boots its kernel. A starting daemon doesn't take a session that another home
 started for one of its own seats: that seat reads as not on this server.
+
+Restarting one home's daemon from inside another home's tmux session doesn't move it
+onto that home's server while its own seats still run on the server it last used: it
+keeps that server, as described under "Existing teams and deferred migration", and
+`rig status` says which server it kept and why. If a start still finds this home's seats
+aren't on the daemon's server (their processes run elsewhere), or finds another home's
+session under a seat's name, `rig status` names them under its `Kernel:` line, and this
+home's transcripts leave that home's sessions out. `rig capture` and input by those
+names still reach the other home's sessions; restart the daemon from inside the seats'
+own tmux server, or with `TMUX` set to it. While any of this home's seats still run on
+the daemon's current server, that restart keeps the current server, as above, so stop
+those seats first. That restart follows `TMUX` only for a home on `inherit`: a home on a
+server of its own (`isolated`, whether set or chosen at its first kernel boot) keeps that
+server whatever `TMUX` says, so run `rig config set terminal.tmux_server inherit` first.
+If `OPENRIG_TMUX_SERVER` sets isolation where the daemon starts, change it to `inherit`
+there instead.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the

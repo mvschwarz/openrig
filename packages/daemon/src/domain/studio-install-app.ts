@@ -8,6 +8,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { restartRefusal } from "./studio-enable-app.js";
 
 export type StudioAppInstall = {
   id: string;
@@ -67,8 +68,9 @@ export function studioInstallerPath(workspace: string): string {
  */
 export async function installStudioApp(opts: {
   workspace: string; source: string; provider?: string; replace?: boolean; run?: RunInstaller; waitMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<unknown>;
+  platform?: NodeJS.Platform;
 }): Promise<StudioAppInstall> {
-  const { workspace, run = runNode, waitMs = 8_000, pollMs = 250, sleep = sleepFor } = opts;
+  const { workspace, run = runNode, waitMs = 8_000, pollMs = 250, sleep = sleepFor, platform = process.platform } = opts;
   const source = path.resolve(opts.source);
   const provider = opts.provider ? path.resolve(opts.provider) : undefined;
   if (!fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) throw new StudioAppRefused(`There's no app folder at ${source}.`, "");
@@ -89,9 +91,12 @@ export async function installStudioApp(opts: {
   if (r.code !== 0) {
     const raw = (r.stderr || r.stdout).trim();
     // An app Studio already ships: the SDK refuses to shadow it and names --keep-local, which this command doesn't have (and --replace
-    // gets the same refusal). A shipped app is turned on in studio.json instead, so say that.
+    // gets the same refusal). A shipped app is turned on with rig ui enable-app, so say that; where enable-app can't restart Studio
+    // (restartRefusal: Windows), the way that works there: its id in studio.json, then a daemon restart.
     if (/replaces a shipped app\/provider|--keep-local/.test(raw))
-      throw new StudioAppRefused(`${name} ships with Studio: add its id, "${id}", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`, output);
+      throw new StudioAppRefused(restartRefusal(platform, name)
+        ? `${name} ships with Studio: add its id, "${id}", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`
+        : `${name} ships with Studio: turn it on with rig ui enable-app ${id}.`, output);
     // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
     const words = (raw || `The installer stopped (exit ${r.code}).`)
       .replace("Use --force to replace it.", "Add it again with --replace to replace it.")

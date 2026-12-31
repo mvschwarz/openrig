@@ -4,6 +4,11 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { codexCommandResumeToken } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 
+vi.mock("../src/domain/readiness-timeout.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/domain/readiness-timeout.js")>()),
+  resolveCodexPrereviewWindowSeconds: vi.fn(() => 45),
+}));
+
 const CODEX_FLOOR_EFFECT = {
   runtime: "codex",
   axis: "sandbox",
@@ -538,6 +543,7 @@ describe("CodexResumeAdapter launch_wrapper", () => {
       target: {
         codexCwd: "/repo",
         runtime: "codex",
+        prereviewWindowSeconds: 45,
         codexHome: "/seat/codex-home",
         launchWrapper: wrapper,
         startOnFailedCorrection: expect.any(Function),
@@ -560,7 +566,23 @@ describe("CodexResumeAdapter launch_wrapper", () => {
     const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
       false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
     expect(res.ok).toBe(true);
-    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", prereviewWindowSeconds: 45, nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
+  });
+
+  // The fresh-launch adapter (CodexRuntimeAdapter.seatCommand) resolves this window the same way
+  // on every launch; a resume that omits the key is indistinguishable from an explicit 0 (see
+  // seat-launch-environment.test.ts), so a resume with a configured non-zero window must carry it.
+  it("passes the resolved Codex pre-review window to the launch environment, same as a fresh launch", async () => {
+    const targets: unknown[] = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (_session: string, cmd: string, target: unknown) => { targets.push(target); return cmd; }),
+    } as never;
+    const adapter = new CodexResumeAdapter(mockTmux({ sendText: vi.fn(async () => ({ ok: true as const })) }), { seatLaunchEnvironment });
+
+    const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
+      false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
+    expect(res.ok).toBe(true);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", prereviewWindowSeconds: 45, startOnFailedCorrection: expect.any(Function) }]);
   });
 
   // #3703 (Root, 12-08): the legacy resume opts in to starting when its launch correction fails, and the launch's warning

@@ -72,7 +72,7 @@ export function assertDestinationNamespaceContained(targetRoot: string, installN
 
 // Kept in lockstep with the daemon parser's ALLOWED_FILE_SUFFIXES (manifest-parser.ts).
 // Helper scripts are served as text, never executed by the install validator.
-const ALLOWED_CONTEXT_PACK_SUFFIXES = new Set([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"]);
+const ALLOWED_CONTEXT_PACK_SUFFIXES = new Set([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"]);
 
 export function validateContextPackManifestForInstall(manifestPath: string): void {
   let parsed: unknown;
@@ -125,7 +125,7 @@ export function validateContextPackManifestForInstall(manifestPath: string): voi
     if (relPath.split(/[\\/]/).includes("..") || isAbsolute(relPath) || relPath.startsWith("\\")) {
       throw new Error(`manifest at ${manifestPath} files[${i}].path '${relPath}' must be a relative path inside the pack (no '..' segments, no leading '/')`);
     }
-    if (!ALLOWED_CONTEXT_PACK_SUFFIXES.has(extname(relPath))) {
+    if (/[\\/]$/.test(relPath) || !ALLOWED_CONTEXT_PACK_SUFFIXES.has(extname(relPath).toLowerCase())) {
       throw new Error(`manifest at ${manifestPath} files[${i}].path '${relPath}' has an unsupported suffix; allowed: ${Array.from(ALLOWED_CONTEXT_PACK_SUFFIXES).join(", ")}`);
     }
     if (typeof file["role"] !== "string" || file["role"].length === 0) {
