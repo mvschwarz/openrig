@@ -621,6 +621,12 @@ describe("QueueRepository", () => {
       expect((await handOn(["needs:tests", ...place], tags)).created.tags).toEqual(["project:p", ...tags]);
     });
 
+    it("replaces a source's one real mission with a named one, whatever blank or repeated mission tags it carries; two real ones stay", async () => {
+      expect((await handOn(["project:p", "mission:a", "mission:", "mission:a"], ["mission:c"])).created.tags).toEqual(["project:p", "mission:c"]);
+      expect((await handOn(["project:p", "mission:a", "mission:b"], ["mission:c"])).created.tags)
+        .toEqual(["project:p", "mission:a", "mission:b", "mission:c"]);
+    });
+
     it("keeps both missions of a source filed under two, once each where each last appears, when the caller names no place", async () => {
       const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
       // The source's newest mission is build (its last mission tag), and so is the successor's.
@@ -704,6 +710,11 @@ describe("QueueRepository", () => {
     const repeated = handoffSuccessorTags(["gate:review"], ["mission:build", "mission:service", "mission:build"])!;
     expect(repeated).toEqual(["mission:service", "mission:build", "gate:review"]);
     expect(placeTagOf(repeated, "mission:")).toBe("build");
+    // Missions are counted as missionsOfTags counts them: a bare "mission:" isn't one, and a repeated one counts once. So a
+    // source in one real mission has it replaced by the named one, whatever else its mission tags say.
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:"])).toEqual(["mission:c"]);
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:a"])).toEqual(["mission:c"]);
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:", "mission:b"])).toEqual(["mission:a", "mission:", "mission:b", "mission:c"]);
   });
 
   it("reads a place in tags as the scope check does: comma-separated entries split, each trimmed", () => {

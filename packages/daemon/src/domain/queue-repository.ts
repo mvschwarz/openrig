@@ -1394,8 +1394,8 @@ function placeLevel(tag: string): number {
 export function inheritedPlaceTags(given: readonly string[], sourceTags: readonly string[] | null): string[] {
   const named = given.map(placeLevel).filter((level) => level >= 0);
   const highest = named.length > 0 ? Math.min(...named) : PLACE_LEVELS.length;
-  const missions = new Set((sourceTags ?? []).filter((tag) => placeLevel(tag) === 1));
-  const keepMissions = highest === 1 && missions.size > 1;
+  // Its missions counted as the mission reader counts them (missionsOfTags): each value once, and a bare "mission:" not at all.
+  const keepMissions = highest === 1 && missionsOfTags(JSON.stringify(sourceTags ?? [])).missions.length > 1;
   return (sourceTags ?? []).filter((tag, index, all) => {
     const level = placeLevel(tag);
     return level >= 0 && (level < highest || (keepMissions && level === 1)) && all.lastIndexOf(tag) === index && !given.includes(tag);
