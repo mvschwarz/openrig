@@ -511,6 +511,93 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
     } finally { warn.mockRestore(); await b.dispose(); }
   });
 
+  it.each(["release", "teardown", "orphan"] as const)("failed %s give-back preserves the original dimensions for the next fit", async (path) => {
+    const name = `fit-retry-${path}`;
+    await tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40");
+    const adapter = new TmuxAdapter(exec), phone = viewer();
+    const restore = adapter.restoreWindowOption.bind(adapter), resize = adapter.resizeWindow.bind(adapter);
+    let fail = false;
+    vi.spyOn(adapter, "restoreWindowOption").mockImplementation(async (target, option, value) => {
+      if (option === "window-size" && fail) { fail = false; return { ok: false, code: "injected", message: "give-back failed" }; }
+      return restore(target, option, value);
+    });
+    const make = () => new TerminalSessionBroker(name, adapter, { pollMs: 20, livenessMs: 60_000, fitLeaseMs: 60_000 });
+    const first = make(); let next = first;
+    let unblock = () => {}; let pending: Promise<boolean> | null = null;
+    try {
+      await first.attach(phone.sub);
+      if (path === "orphan") {
+        let entered!: () => void;
+        const atResize = new Promise<void>((r) => { entered = r; });
+        const gate = new Promise<void>((r) => { unblock = r; });
+        vi.spyOn(adapter, "resizeWindow").mockImplementationOnce(async (...args) => {
+          const result = await resize(...args); entered(); await gate; return result;
+        });
+        pending = first.fitTo(phone.sub, 46, 30, "phone");
+        await atResize;
+        fail = true;
+        // Cancel without starting another holder: the recorded pin is released as an orphan.
+        expect(await first.releaseFit(phone.sub, "released")).toBe(false);
+        unblock();
+        expect(await pending).toBe(false);
+      } else {
+        expect(await first.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+        fail = true;
+        if (path === "teardown") await first.dispose();
+        else expect(await first.releaseFit(phone.sub, "released")).toBe(true);
+      }
+      expect(await size(name)).toBe("46x30");
+      expect(await record(name)).not.toBe("");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", `=${name}:`, "@openrig-fit-before")).toBe("120x40");
+      if (path === "teardown") { next = make(); await next.attach(phone.sub); }
+      expect(await next.fitTo(phone.sub, 60, 20, "retry")).toBe(true);
+      expect(await next.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size(name)).toBe("120x40");
+      expect(await record(name)).toBe("");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", `=${name}:`, "@openrig-fit-before")).toBe("");
+    } finally {
+      unblock(); await pending?.catch(() => {});
+      await next.dispose(); if (next !== first) await first.dispose();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("successful give-back clears saved dimensions inside the window queue before a newer fit", async () => {
+    const name = "fit-clear-queued";
+    await tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "40");
+    const adapter = new TmuxAdapter(exec), first = viewer(), second = viewer();
+    const restore = adapter.restoreWindowOption.bind(adapter);
+    let entered!: () => void, unblock!: () => void, held = false;
+    const atClear = new Promise<void>((r) => { entered = r; });
+    const gate = new Promise<void>((r) => { unblock = r; });
+    vi.spyOn(adapter, "restoreWindowOption").mockImplementation(async (target, option, value) => {
+      if (option === "@openrig-fit-before" && value === null && !held) {
+        held = true; entered(); await gate;
+      }
+      return restore(target, option, value);
+    });
+    const b = new TerminalSessionBroker(name, adapter, { pollMs: 20, livenessMs: 60_000, fitLeaseMs: 60_000 });
+    let releasing: Promise<boolean> | null = null, fitting: Promise<boolean> | null = null;
+    try {
+      await b.attach(first.sub); await b.attach(second.sub);
+      expect(await b.fitTo(first.sub, 46, 30, "first")).toBe(true);
+      releasing = b.releaseFit(first.sub, "released");
+      await atClear;
+      expect(await ownSizing(name)).not.toBe("manual");
+      fitting = b.fitTo(second.sub, 60, 20, "second");
+      await sleep(30);
+      expect(await size(name)).toBe("46x30"); // the new fit cannot pass the queued cleanup
+      unblock();
+      expect(await releasing).toBe(true); expect(await fitting).toBe(true);
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", `=${name}:`, "@openrig-fit-before")).toBe("120x40");
+      expect(await b.releaseFit(second.sub, "released")).toBe(true);
+      expect(await size(name)).toBe("120x40");
+    } finally {
+      unblock(); await Promise.all([releasing, fitting]).catch(() => {});
+      await b.dispose(); vi.restoreAllMocks();
+    }
+  });
+
   it("after a daemon crashed mid-fit, the next fit's give-back restores the size that fit recorded, not the phone's", async () => {
     await tmux("new-session", "-d", "-s", "fit-crash", "-x", "120", "-y", "40");
     // What a crash leaves: the window pinned at the phone's size, its record naming a holder that's gone, and the recorded size.

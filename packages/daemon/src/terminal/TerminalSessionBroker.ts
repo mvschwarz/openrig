@@ -1410,7 +1410,7 @@ export class TerminalSessionBroker {
       return true;
     });
     if (!done) return false;
-    const result = await releasePin(this.tmux, f.window, f.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, undefined, { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
     this.handSizeOn(f, result);
     // This broker's own fixed geometry still holds the window: put its size back (no other fit has started meanwhile).
     if (result === "kept-by-another-holder" && this.pinnedWindow === f.window && !this.fit) {
@@ -1427,7 +1427,7 @@ export class TerminalSessionBroker {
     if (!f) return;
     if (f.timer) clearTimeout(f.timer);
     this.fit = null;
-    const result = await releasePin(this.tmux, f.window, f.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, undefined, { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
     this.handSizeOn(f, result);
     if (result === "failed") this.onCleanup?.(`window:${f.window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`));
   }
@@ -1443,14 +1443,9 @@ export class TerminalSessionBroker {
    *  the last holder it gives the window back as a fit's give-back does. */
   private async releaseOrphan(window: string, o: { holder: string; before: { width: number; height: number } | null }, size: { cols: number; rows: number }): Promise<void> {
     const f = { window, before: o.before, size };
-    const result = await releasePin(this.tmux, window, o.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, window, o.holder, undefined, { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
     if (result === "failed") { this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`)); return; }
     this.handSizeOn(f, result);
-  }
-
-  /** As the last holder, before the window gets its own sizing back: the record of the size from before the fit goes. */
-  private clearFitBefore(f: { window: string }): () => Promise<void> {
-    return async () => { await this.tmux.restoreWindowOption?.(f.window, FIT_BEFORE_OPTION, null).catch(() => {}); };
   }
 
   /** Once the window has its own sizing back: when nothing resized it from the fit's size (no client sizes it, or the person's tmux has
@@ -1459,6 +1454,9 @@ export class TerminalSessionBroker {
    *  for a moment, and the agent redraws for every size it's given. */
   private sizeBack(f: { window: string; before: { width: number; height: number } | null; size: { cols: number; rows: number } }): (own: string | null) => Promise<void> {
     return async (own) => {
+      // Still inside releasePin's window queue, and only after its window-size restoration succeeded.
+      // A failed give-back must keep these durable dimensions for the next holder's recovery.
+      await this.tmux.restoreWindowOption?.(f.window, FIT_BEFORE_OPTION, null).catch(() => {});
       const before = f.before;
       if (!before || (before.width === f.size.cols && before.height === f.size.rows)) return;
       // This window's own size (the session may have moved to another window since: a fit that moved gives this one back).
