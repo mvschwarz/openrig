@@ -23,6 +23,9 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
+import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
+import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
@@ -142,7 +145,7 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
 import { getSelfHostId as getSelfHostIdNow, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { makeIdleLeadNoticePolicy } from "./domain/policies/idle-lead-notice.js";
@@ -155,7 +158,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
+import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -649,7 +652,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Transport is wired after SessionTransport instantiation below via
   // attachTransport().
   // A queue wake's end at the hook bridge goes on its own row's nudge record (#3270).
+  // The wake gate is built below; a bridge's end only arrives once the daemon runs.
+  let bridgeWakeGate: WakeGate | null = null;
   hookBridge.onEnd = (end) => {
+    // Every deposit's end settles the wake attempt that deposited it, whatever path sent it.
+    bridgeWakeGate?.bridgeEnded(end);
     if (end.auditPointer && /^(wake-intent-|guard-nudge-)/.test(end.outboxId)) queueRepoInstance.recordBridgedWakeEnd(end.auditPointer, end);
   };
   const queueRepoInstance = new QueueRepository(db, eventBus, {
@@ -1276,6 +1283,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const seatColdStarter = new SeatColdStarter({
     deliveryGuard,
     db,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     launchSingleNode: (rigId, logicalId, standby) => coldStartLaunch
       ? coldStartLaunch(rigId, logicalId, standby)
       : Promise.resolve({ ok: false, code: "launcher_not_ready", message: "cold-start launcher is not ready" }),
@@ -1284,6 +1292,33 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   });
   queueRepoInstance.attachWakeWithoutReceiverNotifier((destination, pass) => seatColdStarter.notify(destination, pass));
   queueRepoInstance.attachStandbyWake((destination, owed) => seatColdStarter.wakeStandby(destination, owed));
+
+  // The one wake decision (wake-decision.ts) and its two records: each wake attempt, and each seat's dated provider hold,
+  // read into holds from the seat's own provider reports as they are recorded. Verdicts are recorded beside each wake
+  // path's own checks for now; nothing they say changes a delivery yet.
+  const wakeAttemptsStore = new WakeAttemptsStore(db, { deferWrites: true });
+  const providerHoldsStore = new ProviderHoldsStore(db);
+  // Reports are read into holds after the event's own turn and never wait for the database writer (deferWrites).
+  const providerHoldReconciler = new ProviderHoldReconciler({ holds: providerHoldsStore, deferWrites: true,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+    continuedByAdoption: (nodeId, generation) => sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+  eventBus.subscribe(providerHoldReconciler.onEvent);
+  const wakeGate = new WakeGate({
+    reader: wakeDecisionReader({
+      drainHolds: (sessionName, jobId) => queueRepoInstance.deliveryDrains.holds(sessionName, jobId),
+      holds: providerHoldsStore,
+      attempts: wakeAttemptsStore,
+    }),
+    attempts: wakeAttemptsStore,
+    readSendResult: (result) => sendReceipt(result as SendResult),
+    // The seat the send itself reaches, and its current occupant as the hold reconciler reads it.
+    seatOf: wakeSeatResolver(db, (nodeId) => {
+      try { return sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null; } catch { return null; }
+    }),
+  });
+  queueRepoInstance.attachWakeGate(wakeGate);
+  seatColdStarter.attachWakeGate(wakeGate);
+  bridgeWakeGate = wakeGate;
 
   // Connect to cmux at startup — degrades gracefully if absent
   await cmuxAdapter.connect();
@@ -1453,6 +1488,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter,
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
+  startupOrchestrator.attachWakeGate(wakeGate);
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
@@ -1957,6 +1993,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // A usage limit recorded before the hold store existed (an upgrade), or while the daemon was down, and still in force for
+  // a Claude Code or Codex seat's current occupant, is read into a hold once, by the store's own restart read (the one the
+  // activity oracle restores the limit with).
+  try {
+    providerHoldReconciler.seed(providerHoldSeedSeats(db), (seat) => agentActivityStore.latestHeldUsageLimit(seat));
+  } catch (err) {
+    console.error("Provider holds: the recorded usage limits could not be read at startup; holds start from new reports:", err);
+  }
   // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
   const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
     agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
@@ -2280,6 +2324,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         deliverOverDraft: () => draftDeliveryAllows(() =>
           readDraftDeliverySetting(() => new ContextPackSettingsStore().resolveOne("transport.draft_delivery").value)),
       });
+      // Its wake record is attached before anything can send through it: the queue below, and the hook bridge's sweep,
+      // whose first typed fallback can come before the rest of startup finishes.
+      t.attachWakeGate(wakeGate);
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
       queueRepoInstance.attachTransport(t);
@@ -2330,7 +2377,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
       // The one held-message pass, which the draft-held messages use too.
       deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
-      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null,
+      wakeGate }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -3153,7 +3201,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       jobsRepo: watchdogJobsRepoInstance,
       historyLog: watchdogHistoryLogInstance,
       eventBus,
-      deliver: makeWatchdogDeliver({
+      deliver: recordWatchdogWakes(makeWatchdogDeliver({
         sessionTransport,
         outbox: outboxHandlerInstance,
         wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
@@ -3182,7 +3230,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
-      }),
+      }), wakeGate),
       // (i-c) fire-time target-generation gate: resolve the target's LIVE occupant-generation (P12
       // occupant_tenures) so a generation-bound wake is refused once the target has handed over.
       // UNKNOWN (null) fails open → deliver. A drop of this line disables the gate silently (gen-bound
@@ -3675,7 +3723,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           try {
             const previous = deliveryId ? outboxHandlerInstance.getById(deliveryId) : null;
             const payload = previous?.guardBinding ? previous.body : message;
-            const result = await sessionTransport.send(target, payload, { deliveryId, actorSession: "model-monitor@system", openrigNotice: true, auditPointer: deliveryId });
+            const result = await sessionTransport.send(target, payload, { deliveryId, actorSession: "model-monitor@system", openrigNotice: true, auditPointer: deliveryId,
+              wake: { decider: "model-divergence-notice", kind: "notice", subject: target, evidenceKey: deliveryId ?? createHash("sha256").update(payload).digest("hex").slice(0, 32) } });
             return result.ok ? { ok: true, outcome: result.outcome } : { ok: false, error: result.error };
           } catch (err) {
             return { ok: false, error: err instanceof Error ? err.message : String(err) };
