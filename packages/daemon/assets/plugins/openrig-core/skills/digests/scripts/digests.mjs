@@ -273,7 +273,8 @@ export const studioLink = {
     // The most specific root that holds it, as Studio's own Files resolve picks (host.mjs seatFolder): with a root for the home's work folder
     // and another inside it, the file is the inner root's.
     const hit = Object.entries(roots ?? {}).map(([name, root]) => [name, realOr(root)]).map(([name, root]) => [name, root, path.relative(root, abs)])
-      .filter(([, , rel]) => rel && !rel.startsWith("..") && !path.isAbsolute(rel)).sort((a, b) => b[1].length - a[1].length)[0];
+      // Outside the root is a parent component (.. itself, or ../…), not a name that starts with two dots (..notes).
+      .filter(([, , rel]) => rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)).sort((a, b) => b[1].length - a[1].length)[0];
     return hit ? { kind: "file", target: `/files/${encodeURIComponent(hit[0])}/${hit[2].split(path.sep).map(encodeURIComponent).join("/")}`, text: "The file" } : null;
   },
 };
@@ -284,16 +285,20 @@ export const studioLink = {
  * the library is below it). A /files/... link written by hand is kept only when that file is there.
  * -> { target } (the link to write), { why } (it names nothing here), or null (not a file link: kept as it is).
  */
+const STUDIO_HOME_ROUTE = /^\/home\/?(?:\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[^/?#]+|posts\/[^/?#]+))?\/?)?(?:[?#].*)?$/;
 export function fileTarget(target, roots, { exists = (p) => fs.existsSync(p) } = {}) {
   const t = String(target ?? "").trim();
   if (!roots || !Object.keys(roots).length) return null;   // this Studio's roots unknown: nothing is checked or changed
   const m = /^\/files\/([^/?#]+)\/([^?#]*)([?#].*)?$/.exec(t);
   if (m) {
     let name, rel; try { name = decodeURIComponent(m[1]); rel = decodeURIComponent(m[2]); } catch { return { why: `${t} isn't a file in Files` }; }
-    const root = roots?.[name];
+    // Only a root of this Studio's own, named by a string: an inherited name (constructor) is none.
+    const root = Object.prototype.hasOwnProperty.call(roots, name) && typeof roots[name] === "string" ? roots[name] : undefined;
     return root && !rel.split("/").includes("..") && exists(path.join(root, rel)) ? { target: t }
       : { why: `${t} isn't a file in Files${root ? ` (nothing at ${rel} under the root ${name})` : ` (no Files root is called ${name})`}` };
   }
+  // Studio's Home routes are routes, also where /home is a real folder (Linux); a file under someone's home still converts below.
+  if (STUDIO_HOME_ROUTE.test(t)) return null;
   if (!path.isAbsolute(t) || !exists(t)) return null;   // a Studio route (/work/item/…, /home/<date>/…) or a web address: as it is
   const link = studioLink.file(t, roots);
   return link ? { target: link.target } : { why: `${t} is outside Studio's Files, so it can't be linked` };
@@ -315,10 +320,51 @@ export function fileLinks(draft, roots, opts) {
 export function pageFileLinks(text, roots, opts) {
   const notes = [];
   const check = (t) => { const r = fileTarget(t, roots, opts); if (r?.why) notes.push(`Not linked: ${r.why}. Next time, ${FILE_FIX}`); return r; };
-  const out = String(text)
-    .replace(/<a\b([^>]*?)\bhref="([^"]+)"([^>]*)>([\s\S]*?)<\/a>/g, (all, pre, t, post, inner) => { const r = check(t); return !r ? all : r.why ? inner : `<a${pre}href="${r.target}"${post}>${inner}</a>`; })
-    .replace(/\[([^\]]*)\]\((\/[^)\s]+)\)/g, (all, words, t) => { const r = check(t); return !r ? all : r.why ? words : `[${words}](${r.target})`; });
+  const out = markdownFileLinks(String(text)
+    .replace(/<a(\s[^>]*)?>([\s\S]*?)<\/a>/gi, (all, attrs = "", inner) => {
+      const href = hrefAttribute(attrs); if (!href) return all;
+      const r = check(href.value); if (!r) return all; if (r.why) return inner;
+      return `${all.slice(0, 2)}${attrs.slice(0, href.start)}${href.quote}${r.target}${href.quote}${attrs.slice(href.end)}>${inner}${all.slice(-4)}`;
+    }), (t) => check(t));
   return { text: out, notes };
+}
+
+/** An <a> tag's own href (by its exact name, in any case, quoted either way or bare, spaces around =), never data-href or another
+ *  attribute ending in href. -> { value, start, end, quote } over the attribute string (start..end spans the value with its quotes). */
+function hrefAttribute(attrs) {
+  const re = /([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (let m; (m = re.exec(attrs));) {
+    if (m[1].toLowerCase() !== "href" || m[0].indexOf("=") < 0) continue;
+    const value = m[2] ?? m[3] ?? m[4] ?? "", quote = m[2] !== undefined ? '"' : m[3] !== undefined ? "'" : "";
+    const end = m.index + m[0].length;
+    return { value, quote, start: end - value.length - quote.length * 2, end };
+  }
+  return null;
+}
+
+/** Markdown links [words](/…) with the whole destination read: balanced parentheses and backslash-escaped ones belong to it. The link
+ *  written back escapes its parentheses (%28, %29), so the destination stays one Markdown link. */
+function markdownFileLinks(text, check) {
+  let out = "", at = 0;
+  const open = /\[([^\]]*)\]\(/g;
+  for (let m; (m = open.exec(text));) {
+    const start = m.index + m[0].length;
+    if (text[start] !== "/") continue;
+    let i = start, depth = 0, dest = "";
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (c === "\\" && (text[i + 1] === "(" || text[i + 1] === ")")) { dest += text[++i]; continue; }
+      if (/\s/.test(c)) { i = -1; break; }
+      if (c === "(") depth++;
+      else if (c === ")") { if (depth === 0) break; depth--; }
+      dest += c;
+    }
+    if (i < 0 || i >= text.length) continue;
+    const r = check(dest);
+    if (r) { out += text.slice(at, m.index) + (r.why ? m[1] : `[${m[1]}](${r.target.replace(/\(/g, "%28").replace(/\)/g, "%29")})`); at = i + 1; }
+    open.lastIndex = i + 1;
+  }
+  return out + text.slice(at);
 }
 
 const firstLine = (v, max) => { const t = String(v ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? ""; return t ? (t.length > max ? t.slice(0, max - 1) + "…" : t) : null; };

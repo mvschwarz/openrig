@@ -73,3 +73,44 @@ test("a page's links (a journal, the front page): file links made into Studio's;
   assert.equal(bad.notes.length, 2);
   assert.match(bad.notes[0], /^Not linked: \/files\/work\/projects\/x\.md isn't a file in Files/);
 });
+
+// Review round: a name starting with two dots is a file, not a parent; an inherited name is no root; Studio's Home route stays a
+// route on a computer whose homes are under /home; an href in any valid HTML form is read, and only href; a Markdown destination
+// keeps its balanced parentheses.
+test("a name starting with two dots is a file under the root; a real parent path is outside it", () => {
+  const dotted = "/home/ann/work/..notes/a.md";
+  assert.equal(fileTarget(dotted, ROOTS, { exists: (p) => p === dotted }).target, "/files/work/..notes/a.md");
+  assert.match(fileTarget("/home/ann/elsewhere.md", ROOTS, { exists: () => true }).why, /outside Studio's Files/);
+});
+
+test("an inherited name (constructor, __proto__, toString) is no Files root: the ordinary unresolved note, never a throw", () => {
+  for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.match(fileTarget(`/files/${name}/x.md`, ROOTS, { exists: () => true }).why, new RegExp(`no Files root is called ${name.replace(/_/g, "_")}`), name);
+  }
+  assert.deepEqual(fileTarget("/files/work/project/projects/library/work-notes/handoff.md", ROOTS, { exists }), { target: "/files/work/project/projects/library/work-notes/handoff.md" });
+});
+
+test("Studio's Home routes stay routes where /home is a real folder; a real file under a home still becomes a Files link", () => {
+  const always = () => true;
+  for (const t of ["/home", "/home/", "/home/2026-12-29/front-page", "/home/2026-12-29/journals/payments", "/home/2026-12-29/posts/launch"]) assert.equal(fileTarget(t, ROOTS, { exists: always }), null, t);
+  assert.equal(fileTarget("/home/ann/work/notes/n.md", ROOTS, { exists: always }).target, "/files/work/notes/n.md");
+});
+
+test("a page's href is read in any valid form (quotes, case, spacing), and data-href is never taken for it", () => {
+  const want = "/files/work/project/projects/library/work-notes/handoff.md";
+  for (const [given, made] of [
+    [`<a href='${NOTE}'>n</a>`, `<a href='${want}'>n</a>`],
+    [`<A HREF="${NOTE}">n</A>`, `<A HREF="${want}">n</A>`],
+    [`<a class="x" href = "${NOTE}" title="t">n</a>`, `<a class="x" href = "${want}" title="t">n</a>`],
+  ]) assert.equal(pageFileLinks(given, ROOTS, { exists }).text, made, given);
+  const page = `<a data-href="${NOTE}" href="https://example.com/a">web</a>`;
+  assert.deepEqual(pageFileLinks(page, ROOTS, { exists }), { text: page, notes: [] });
+});
+
+test("a Markdown destination keeps its balanced or escaped parentheses", () => {
+  const paren = "/home/ann/work/a(b).md", esc = "/home/ann/work/c(d.md";
+  const ex = (p) => p === paren || p === esc || p === NOTE;
+  assert.deepEqual(pageFileLinks(`[x](${paren}) after`, ROOTS, { exists: ex }), { text: "[x](/files/work/a(b).md) after".replace("a(b).md", "a%28b%29.md"), notes: [] });
+  assert.equal(pageFileLinks(`[y](/home/ann/work/c\\(d.md) after`, ROOTS, { exists: ex }).text, "[y](/files/work/c%28d.md) after");
+  assert.equal(pageFileLinks(`[z](${NOTE})`, ROOTS, { exists: ex }).text, "[z](/files/work/project/projects/library/work-notes/handoff.md)");
+});
