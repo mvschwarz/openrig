@@ -343,6 +343,23 @@ describe("a pick's moves hold under failure, overlap and a switch", () => {
     } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; w.db.close(); }
   });
 
+  it("a switch whose app record can't be read keeps the seat's app skills as they were; once it reads, a copy it no longer names goes", async () => {
+    const w = world(), studioDir = process.env["OPENRIG_STUDIO_DIR"];
+    process.env["OPENRIG_STUDIO_DIR"] = w.ws;
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      new AppAgentStore(w.db).set("sketch", null, "Rosa");
+      const table = (w.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'studio_app_agents'").get() as { sql: string }).sql;
+      w.db.exec("DROP TABLE studio_app_agents");
+      await switchTo(w, w.claude, "claude-code");
+      expect(existsSync(join(w.claudeSkill, "SKILL.md"))).toBe(true);
+      expect(w.manifest("dev.claude", "claude-code").topologySelections["app:sketch"]).toEqual(["drawing-in-sketch"]);
+      w.db.exec(table);
+      await switchTo(w, w.claude, "claude-code");
+      expect(existsSync(w.claudeSkill)).toBe(false);
+    } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; w.db.close(); }
+  });
+
   it("a launch keeps an app's skill only on the seat its record names", async () => {
     const w = world();
     try {

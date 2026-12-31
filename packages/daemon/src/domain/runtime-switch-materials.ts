@@ -241,7 +241,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       }
       // The apps whose agent this seat is (the app skills contract) give the new runtime their skills too, with or without an agent spec:
       // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
-      // An app it held then that no longer names this seat loses its copy there. A failure is a note; the switch goes on.
+      // An app it held then that the record, once read, no longer names for this seat loses its copy there; a record that can't be read
+      // leaves those copies as they are. A failure is a note; the switch goes on.
       if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
         const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
         const base = skillLoadout ?? (() => {
@@ -250,13 +251,14 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           return r.ok ? r.loadout : null;
         })();
         const studio = process.env.OPENRIG_STUDIO_DIR || nodePath.join(input.openrigHome ?? getOpenRigHome(), "studio");
-        let assigned = new Set<string>();
+        let assigned = new Set<string>(), recordRead = true;
         try { assigned = new Set(new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId).map((a) => a.appId)); }
-        catch { /* no record table on this daemon yet */ }
+        catch { recordRead = false; }
         let held: string[] = [];
         try { held = Object.keys((JSON.parse(readFileSync(location.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}).flatMap((o) => appOfOwner(o) ?? []); }
         catch { /* no record in the target runtime's storage yet */ }
         for (const appId of new Set([...assigned, ...held])) {
+          if (!recordRead) { notes.push(`app_skills_not_projected: ${appId}: the apps' agent record couldn't be read, so its skills here are kept as they were`); continue; }
           if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
           const app = reconcileAppOwner(base, appId, assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [], skillRuntime, cwd, location);
           if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);

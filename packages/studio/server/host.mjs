@@ -3771,7 +3771,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
         // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
-        // The archive stands either way; a clear Core didn't take is said (agentCleared: false), so the page tells the person it's still owed.
+        // The archive stands either way. A clear not confirmed (refused, or no answer, when Core may still have done it) is said as
+        // agentCleared: false, and the page says only that it wasn't confirmed.
         const cleared = r.ok && am[2] === "archive" ? await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null) : null;
         const clearFailed = !!(r.ok && am[2] === "archive") && !(cleared?.status === 200 && cleared.body?.ok === true);
         return r.ok ? json(res, 200, { ok: true, archived: r.archived, ...(clearFailed ? { agentCleared: false } : {}) }) : json(res, 409, { ok: false, why: r.why });

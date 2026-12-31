@@ -120,7 +120,10 @@ test('an archive whose agent clear Core didn\'t take still archives, and says th
   const w2 = await world(t, ok.url);
   assert.deepEqual(await (await w2.post('/api/studio/apps/sketch/archive', {})).json(), { ok: true, archived: true }, 'a clear that went through says nothing more');
   const src = fs.readFileSync(new URL('../web/places/apps/index.mjs', import.meta.url), 'utf8');
-  assert.match(src, /r\.agentCleared === false \? AWORDS\.archivedAgentKept/);
+  assert.match(src, /r\.agentCleared === false \? AWORDS\.archivedAgentUnconfirmed/);
+  // Core may have cleared it before its answer was lost: the line says what Studio knows, never that the skill is still there.
+  const { AWORDS } = await import('../web/places/apps/index.mjs');
+  assert.equal(AWORDS.archivedAgentUnconfirmed, "Moved to Archived. Studio couldn't confirm the agent was cleared. Choose Change to check it.");
 });
 
 test('a pick whose skills folder couldn\'t be changed says so: the disk result comes back beside the move', async (t) => {

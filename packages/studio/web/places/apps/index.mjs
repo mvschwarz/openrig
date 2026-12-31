@@ -21,8 +21,8 @@ export const AWORDS = Object.freeze({
   title: "Apps", lede: "Small apps here, from OpenRig and from your agents",
   count: (/** @type {number} */ n, /** @type {number} */ groups) => `${n} app${n === 1 ? "" : "s"}${groups > 1 ? ` in ${groups} groups` : ""}`,
   find: "Find an app", all: "All apps", noMatch: "No app matches.", archived: "Archived",
-  // An archive whose agent clear Core didn't take: the agent still has the app's skill, and the header still names it.
-  archivedAgentKept: "Moved to Archived. Its agent couldn't be cleared just now, so it still has the app's skill: choose Change, then No agent.",
+  // An archive whose agent clear wasn't confirmed (refused, or no answer: Core may still have done it): said as only that.
+  archivedAgentUnconfirmed: "Moved to Archived. Studio couldn't confirm the agent was cleared. Choose Change to check it.",
   newApp: "New app", ask: (/** @type {string} */ lead) => `ask ${lead}`, askTitle: (/** @type {string} */ lead) => `Ask ${lead} to build one`,
   open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`, talkChoose: "Talk to",
   newTab: "Open in a new tab", archive: "Archive", restore: "Restore", isArchived: "archived",
@@ -709,7 +709,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
       a.archived = r.archived;
-      const said = a.archived ? (r.agentCleared === false ? AWORDS.archivedAgentKept : "Moved to Archived. The app is still open.") : "Restored to your apps.";
+      const said = a.archived ? (r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
       ctx.refreshSidebar();
       // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
       if (a.archived && a.by && r.agentCleared !== false) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
