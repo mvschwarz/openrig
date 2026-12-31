@@ -432,6 +432,25 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
 });
 
+test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {
+  const ctx = { api: async (/** @type {string} */ p) => (/\/current$/.test(p) ? { ok: false, why: "The link to that machine is too slow to read this conversation just now. Trying again…", error: "conversation_too_slow" } : { ok: true, typing: "off" }) };
+  const api = pairedConversationApi(ctx, { machine: "studio-mac", seat: "lead@team", agent: "lead", machineName: "Studio Mac" });
+  const r = await api.read({});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "conversation_too_slow");
+  assert.equal(api.machineName, "Studio Mac");
+});
+
+test("pairedConversationApi older and later keep a page's unconfirmed mark, so it's shown and never counts as read", async () => {
+  const page = { ok: true, unconfirmed: true, messages: [{ from: "agent", text: "Somewhere back" }] };
+  const api = pairedConversationApi(pairedCtx([[/\/current\?/, page]]), pairedWho);
+  const back = await api.older({ before: 5000 }, {}), fwd = await api.later({ forward: 2000, forwardUntil: 9000 }, {});
+  assert.equal(back.unconfirmed, true); assert.equal(fwd.unconfirmed, true);
+  assert.deepEqual(back.messages, page.messages); assert.deepEqual(fwd.messages, page.messages);
+  const plain = pairedConversationApi(pairedCtx([[/\/current\?/, { ok: true, messages: [] }]]), pairedWho);
+  assert.equal((await plain.older({ before: 5000 }, {})).unconfirmed, undefined, "a confirmed page carries no mark");
+});
+
 test("another machine's typing check: only on or off decides; no answer (or unknown) leaves it unknown, so Send stays open", async () => {
   const who = { machine: "m1", seat: "lead@team", agent: "lead" };
   const api = (typing) => pairedConversationApi({ api: async (p) => (p.includes("/talk?only=typing") ? typing : { ok: true, messages: [] }) }, who);

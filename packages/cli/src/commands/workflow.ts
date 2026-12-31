@@ -583,7 +583,7 @@ Examples:
 Examples:
   $ rig workflow list
   $ rig workflow list --status active --json
-  $ rig workflow list --status waiting | jq -r '.instances[].instanceId'
+  $ rig workflow list --status waiting --json | jq -r '.[].instanceId'
 `)
     .action(async (opts: { status?: string; project?: string; mission?: string; slice?: string; rig?: string; name?: string; tag: string[]; limit?: string; json?: boolean }) => {
       const deps = getDeps();
