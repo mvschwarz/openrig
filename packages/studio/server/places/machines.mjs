@@ -333,7 +333,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const gen = listGen;
     const flight = (async () => {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
-      if (gen !== listGen) return { machines: [], why: WORDS.list, [LIST_OLD]: true };
+      // Old: agents() stops on it (LIST_OLD), and for team recovery it's a list read that went wrong (LIST_FAILED), never a sure empty list.
+      if (gen !== listGen) return { machines: [], why: WORDS.list, [LIST_OLD]: true, [LIST_FAILED]: true };
       // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below). LIST_FAILED
       // (never sent to a page): the read went wrong (anything but a Core with no list, 404), so a count built on it isn't a sure one.
       if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };

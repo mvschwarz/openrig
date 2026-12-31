@@ -69,3 +69,21 @@ test("a read cut short of agents or rigs is unread for team recovery (no sure 0)
   const src = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(!got\.machine \|\| got\.machine\.stale \|\| got\.cut\) remoteUnread = true;/, "recovery makes a cut read unread");
 });
+
+test("a host list made old by Forget is a list read that went wrong for team recovery too (listFailed), never a sure empty list", async () => {
+  let release = () => {}, listReads = 0;
+  const held = new Promise((r) => { release = r; });
+  const daemon = async (p) => {
+    if (p === "/api/hosts") { listReads++; if (listReads === 1) await held; return { status: 200, body: { hosts } }; }
+    return { status: 404, body: null };
+  };
+  const m = createMachines({ now: () => 1_000_000 });
+  const reading = m.machinesOf(daemon);   // team recovery's list read, out when Forget comes
+  await new Promise((r) => setTimeout(r, 10));
+  m.drop("laptop");
+  release(); const list = await reading;
+  assert.deepEqual(list.machines, [], "nothing from the old listing");
+  assert.equal(m.listFailed(list), true, "recovery reads it as unread, so it keeps other machines' cards and never says a sure 0");
+  const host = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(host, /const listFailed = !Array\.isArray\(list\?\.machines\) \|\| machinesPlace\.listFailed\?\.\(list\) === true;/, "the recovery check it reaches");
+});
