@@ -201,5 +201,5 @@ export function daemonClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, home
  *  `~/.claude`. */
 export function claudeConfigRootFor(db: Database.Database, nodeId: string | null | undefined,
   env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): string {
-  return seatRuntimeHome(db, nodeId, "claude-code").home ?? readPlatformEnv(env, "CLAUDE_CONFIG_DIR") ?? path.join(homeDir, ".claude");
+  return seatRuntimeHome(db, nodeId, "claude-code").home ?? daemonClaudeConfigDir(env, homeDir);
 }
