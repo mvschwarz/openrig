@@ -217,7 +217,9 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
     read: async (/** @type {any} */ o) => {
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
-      if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
+      // Only a check that answers on or off decides; one with no answer (or "unknown") leaves it unknown, so the box stays open (fail open).
+      if (t && (t.typing === "on" || t.typing === "off")) canSend = t.typing === "on";
+      if (typeof t?.typedAs === "string") typedAs = t.typedAs;
       // box-chat's code passes on (a read too slow for the link has its own words on the page).
       if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine), ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
@@ -226,7 +228,7 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
       // Its read is the current session's newest window: olderFrom says where it goes further back (the page's Show earlier messages).
-      return { canSend: canSend === true, messages, ...windowOf(c) };
+      return { ...(canSend === null ? {} : { canSend }), messages, ...windowOf(c) };
     },
     // A page back through the current session: the window ending at page.before (index.mjs olderPage). A seat that stopped since has no
     // current session to page through: said as the record that changed.

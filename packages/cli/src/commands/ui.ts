@@ -144,7 +144,7 @@ const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
 const ENABLE_REFUSALS = new Set(["app_not_shipped", "invalid_app_id", "app_incomplete", "restart_unsupported"]);
 
 export function uiCommand(depsOverride?: UiDeps): Command {
-  const cmd = new Command("ui").description("UI commands: open the Studio, add an app to it");
+  const cmd = new Command("ui").description("UI commands: open the Studio, list and turn on its apps, add an app to it");
   const getDeps = (): UiDeps => depsOverride ?? {
     lifecycleDeps: realDeps(),
     exec: async (cmd, args) => {
@@ -183,7 +183,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
 
       // Default: derive UI URL from daemon status (daemon serves the UI)
       const status = await getDaemonStatus(deps.lifecycleDeps);
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { retry: "rig ui open" })) return;
 
       const url = getDaemonUrl(status);
       if (await daemonRefusesUi(url, url, deps)) return;
@@ -273,7 +273,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
       }
     });
 
-  // Turn on an app the Studio already ships (Observatory and Herdr ship off): the daemon restarts the Studio with it on (an app that
+  // Turn on an app the Studio already ships (Observatory, for one, ships off): the daemon restarts the Studio with it on (an app that
   // brings a provider only starts with the Studio), and the answer is the Studio's report on it, as install-app's is.
   cmd.command("enable-app <id>")
     .description("Turn on an app this Studio already ships (see rig ui apps); Studio restarts for a moment")

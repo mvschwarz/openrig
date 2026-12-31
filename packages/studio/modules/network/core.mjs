@@ -13,7 +13,7 @@
 // says so before sending; it never invents an author for typed input. The network's PEOPLE aren't on the hub (rig_team lists agent
 // seats), so they're never read from here.
 import crypto from "node:crypto";
-import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
@@ -52,6 +52,8 @@ export const WHY = Object.freeze({
   held: "This agent is held on the network: its name doesn't fit the network's naming rule (pod-seat, one dash, lowercase letters and digits), so it takes no network work until it's renamed in its rig.",
   // A binding that hasn't learned the hub's ids for its agent yet (its connection and network): nothing to rename.
   waiting: "This agent is still waiting for the network's ids for it (its connection and network), so it takes no network work yet. OpenRig keeps checking.",
+  // A pinned network with no binding of its own here, while another binding hasn't learned its network yet: it may or may not be this one.
+  unverified: "This machine is still setting up a network connection, and it isn't confirmed yet whether it's this network. OpenRig keeps checking.",
 });
 
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
@@ -166,8 +168,16 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
     if (!Array.isArray(list)) return { why: WHY.unreachable, unread: true };
     const valid = list.filter((b) => b && typeof b.id === "string");
-    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    // A pinned network: its own bindings, as confirmed. Only when it has none here, an active binding still waiting for its ids (no
+    // network yet) stands in, so it reads as waiting, never as "not on this machine"; it never displaces the pin's own (an ended one
+    // included), and another network's known binding is never shown.
+    const own = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    const usable = pinned && !own.length && !/^netb-/.test(pinned) ? valid.filter((b) => networkOf(b) === null && b.state === "active") : own;
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
+    // Standing in for a pin with none of its own: the waiting state, said as unverified, with none of that binding's own diagnostics (its
+    // held reason or last error, which can name a local file) until it's confirmed as the pinned network's.
+    // Still not on the network yet, as any binding waiting for its ids is (notYet): a send waits for the join, never the no-seat path.
+    if (pinned && !own.length) return { why: WHY.unverified, held: true, unverified: true, waiting: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
     // - waiting: it hasn't learned the hub's ids for its agent yet (its connection and network), whatever its seat looks like (a seat
@@ -203,7 +213,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (held) return { why: heldWords(held), held: true, ...(keptOf(held)?.held === false ? { waiting: true } : {}) };
     if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true, ...(kept.every((b) => keptOf(b)?.held === false) ? { waiting: true } : {}) };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
-    const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
+    // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
+    const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
+    const leads = usable.filter((b) => lead && b.localSession === lead);
+    const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
 
@@ -453,7 +466,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return { requests: rows.map((q) => {
         const full = answerText(q.resolution), answer = shorten(full, Math.min(ANSWER_MAX, budget)); budget -= answer.length;
         const said = requestText(q), message = shorten(said, ANSWER_MAX);
-        return { id: q.qitemId, summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
+        // hubKey: the request's key as the hub's ref ends (from the hub item Core recorded it under), so the agent's history can match it.
+        const hubItem = Array.isArray(q.tags) ? q.tags.find((x) => typeof x === "string" && x.startsWith("network-hub-item:"))?.slice(17) : null;
+        return { id: q.qitemId, ...(hubItem ? { hubKey: hubKeyOf(hubItem) } : {}), summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
           at: iso(q.tsCreated), claimedAt: iso(q.waiting?.networkWait?.claimedAt ?? q.claimedAt), answeredAt: q.state === "done" ? iso(q.tsUpdated) : null,
           closureReason: typeof q.closureReason === "string" && /^[a-z_]{1,40}$/.test(q.closureReason) ? q.closureReason : null,
           ...(said ? { text: message, textLength: said.length, textTruncated: message.length < said.length } : { textNotLoaded: true }),
