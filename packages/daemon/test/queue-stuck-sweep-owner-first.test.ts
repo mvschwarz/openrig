@@ -128,6 +128,103 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "orch@r", handedOffFrom: finding!.qitemId })]);
   });
 
+  describe("#5478: the owner closes the finding and leaves the task as it was", () => {
+    const close = (id: string, actorSession = "worker@r", state: "done" | "canceled" | "denied" = "done") => repo.update({
+      qitemId: id, actorSession, state, transitionNote: "resolved", ...(state === "done" ? { closureReason: "no-follow-on" } : {}) });
+
+    it.each(["done", "canceled", "denied"] as const)("%s: the parent route gets one finding after the bound, and never a second", async (state) => {
+      const row = await stalledClaim();
+      await sweep();
+      const [first] = await findingsFor(row.qitemId);
+      await close(first!.qitemId, "worker@r", state);
+      // Inside the bound the owner still has its time to answer on the task.
+      ageFinding(first!.qitemId, 29);
+      await sweep();
+      expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
+
+      ageFinding(first!.qitemId, 31);
+      const result = await sweep();
+      expect(result.outcome).not.toBe("failed");
+      const [successor] = open(await findingsFor(row.qitemId));
+      expect(successor).toMatchObject({ destinationSession: "orch@r", state: "pending" });
+      expect(result.findings).toContainEqual(expect.objectContaining({ qitemId: row.qitemId, findingQitemId: successor!.qitemId, action: "created" }));
+      expect(successor!.body).toContain(`worker@r closed finding ${first!.qitemId} without a queue change on ${row.qitemId}`);
+      expect(successor!.body).not.toContain("so this comes to you first");
+      expect(repo.getById(first!.qitemId)).toMatchObject({ state });
+
+      // An open one is kept, and one its recipient closes covers the claim.
+      await sweep();
+      expect(open(await findingsFor(row.qitemId))).toHaveLength(1);
+      await close(successor!.qitemId, "orch@r");
+      ageFinding(successor!.qitemId, 120);
+      await sweep();
+      // Even when a late note makes the owner's closed finding the newest again.
+      await repo.update({ qitemId: first!.qitemId, actorSession: "worker@r", transitionNote: "late note" });
+      expect((await sweep()).outcome).not.toBe("failed");
+      expect(await findingsFor(row.qitemId)).toHaveLength(2);
+    });
+
+    it("a note on the task before the close answers it: nothing is filed", async () => {
+      const row = await stalledClaim();
+      await sweep();
+      const [first] = await findingsFor(row.qitemId);
+      ageFinding(first!.qitemId, 90);
+      await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "still on it" });
+      db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'still on it'").run(minutesAgo(60), row.qitemId);
+      await close(first!.qitemId);
+      expect(repo.getById(row.qitemId)!.pickup?.state).toBe("stalled-after-claim");
+      await sweep();
+      expect(await findingsFor(row.qitemId)).toHaveLength(1);
+    });
+
+    it("a finding someone else closed still covers the claim", async () => {
+      const row = await stalledClaim();
+      await sweep();
+      const [first] = await findingsFor(row.qitemId);
+      await close(first!.qitemId, "orch@r");
+      ageFinding(first!.qitemId, 31);
+      await sweep();
+      expect(await findingsFor(row.qitemId)).toHaveLength(1);
+    });
+
+    it("with no parent route, the owner isn't sent the same finding again", async () => {
+      const row = await stalledClaim();
+      await sweep({ resolveOrchestrator: () => null });
+      const [first] = await findingsFor(row.qitemId);
+      await close(first!.qitemId);
+      ageFinding(first!.qitemId, 31);
+      expect((await sweep({ resolveOrchestrator: () => null })).outcome).not.toBe("failed");
+      expect(await findingsFor(row.qitemId)).toHaveLength(1);
+    });
+
+    it("an owner that can't act now doesn't hold it for the bound", async () => {
+      const row = await stalledClaim();
+      await sweep();
+      const [first] = await findingsFor(row.qitemId);
+      await close(first!.qitemId);
+      activity = { activity: "idle", needsInput: { count: 1, reason: "permission_prompt" } };
+      await sweep();
+      expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "orch@r" })]);
+    });
+
+    it("an overdue claim's finding reaches the parent route the same way, and the task closing resolves it", async () => {
+      const row = await stalledClaim();
+      db.prepare("UPDATE queue_items SET closure_required_at = ? WHERE qitem_id = ?").run(minutesAgo(5), row.qitemId);
+      activity = { activity: "working", needsInput: { count: 0, reason: null } };
+      await sweep();
+      const [first] = await findingsFor(row.qitemId);
+      expect(first!.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+      await close(first!.qitemId);
+      ageFinding(first!.qitemId, 31);
+      await sweep();
+      const [successor] = open(await findingsFor(row.qitemId));
+      expect(successor).toMatchObject({ destinationSession: "orch@r" });
+      await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", state: "done", closureReason: "no-follow-on" });
+      await sweep();
+      expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
+    });
+  });
+
   it("with no parent route, the finding stays with the owner past the bound, and says so", async () => {
     const row = await stalledClaim();
     await sweep({ resolveOrchestrator: () => null });

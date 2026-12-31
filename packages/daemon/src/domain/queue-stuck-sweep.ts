@@ -245,7 +245,12 @@ export function findUnroutableNotice(
 // it isn't a person's dismissal and doesn't silence the same work coming back.
 function closedBySweepResolution(db: Database.Database, qitemId: string, state: string): boolean {
   if (state !== "done") return false;
-  const latestClose = db.prepare(
+  const close = latestClose(db, qitemId);
+  return close?.actor_session === STUCK_SWEEP_SESSION && close?.closure_reason === "no-follow-on";
+}
+
+function latestClose(db: Database.Database, qitemId: string, states: readonly string[] = ["done", "canceled"]): { actor_session: string; closure_reason: string | null } | undefined {
+  return db.prepare(
     `SELECT actor_session, closure_reason FROM (
        SELECT transition_id, state, actor_session, closure_reason,
               LAG(state) OVER (ORDER BY transition_id) AS previous_state
@@ -254,11 +259,10 @@ function closedBySweepResolution(db: Database.Database, qitemId: string, state: 
            UNION ALL
            SELECT transition_id, state, actor_session, closure_reason FROM queue_transitions_archive WHERE qitem_id = ?
          )
-     ) WHERE state IN ('done', 'canceled')
+     ) WHERE state IN (${states.map(() => "?").join(", ")})
          AND (state IS NOT previous_state OR closure_reason IS NOT NULL)
        ORDER BY transition_id DESC LIMIT 1`,
-  ).get(qitemId, qitemId) as { actor_session: string; closure_reason: string | null } | undefined;
-  return latestClose?.actor_session === STUCK_SWEEP_SESSION && latestClose?.closure_reason === "no-follow-on";
+  ).get(qitemId, qitemId, ...states) as { actor_session: string; closure_reason: string | null } | undefined;
 }
 
 function unroutableNoticeEvidenceRef(destination: string): string {
@@ -1023,7 +1027,7 @@ function claimGuidance(c: { kind: StuckFindingKind; route: string; row: { qitemI
   if (!ownerFirstKind(c.kind)) return "";
   const row = c.row.qitemId;
   const action = `If you're still working on ${row}, one note on that row answers this alert. ` +
-    `Otherwise park, hand off or close ${row} itself. Claiming this finding alone does not answer the task.\n` +
+    `Otherwise park, hand off or close ${row} itself. Claiming or closing this finding alone does not answer the task.\n` +
     `A note restarts the ${boundMinutes} min answer window; it does not change closure_required_at. ` +
     `This finding closes when the task is no longer stalled or overdue.\n`;
   if (c.route !== c.row.destinationSession) return `${c.row.destinationSession} could not act or left the task unanswered. ` +
@@ -2466,11 +2470,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
      *  ladder's own suppression window, so no new setting). It moves at once when the owner is now positively unable to
      *  act (waiting on a person, missing, stopped, no wake route), as a new finding would. The target is the claim's parent route,
      *  past a missing one as the re-routes go. The successor is addressed to that seat, so it never moves again; with no
-     *  route, the finding stays with the owner. True when it moved. */
-    const moveUnanswered = (c: Candidate, finding: QueueItem): Promise<boolean> | null => {
+     *  route, the finding stays with the owner. This is where it goes and why, or null while it stays. */
+    const unansweredRoute = (c: Candidate, finding: QueueItem, states: readonly string[]): { to: Candidate; reason: string } | null => {
       const owner = c.row.destinationSession;
       if (!ownerFirstKind(c.kind) || !isFindingRow(finding) || !ownerFirstKind((findingKindOf(finding) ?? "") as StuckFindingKind)
-        || finding.destinationSession !== owner || !["pending", "in-progress"].includes(finding.state)) return null;
+        || finding.destinationSession !== owner || !states.includes(finding.state)) return null;
       routeNotes.delete(c.row.qitemId);
       routed.delete(c.row.qitemId);
       const now_ = freshCandidate(c.kind, c.row.qitemId, c.jobId);
@@ -2490,6 +2494,29 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         routeAroundMissing(now_);
       }
       if (now_.route === owner || sessionMissing(now_.route)) return null;
+      return { to: now_, reason };
+    };
+    /** #5478: the owner closed that finding itself and left the task as it was. Closing the alert doesn't answer the task,
+     *  so the move it promised still happens, at the same bound, as a new finding to the same seat. A claim, note or
+     *  heartbeat on the task since the finding opened answered it, and a finding anyone else closed covers the claim. */
+    const ownerClosedRoute = (c: Candidate, finding: QueueItem): Candidate | null => {
+      const closed = ["done", "canceled", "denied", "failed"];
+      if (!ownerFirstKind(c.kind) || !closed.includes(finding.state)) return null;
+      const answeredAt = latestIso(lastMeaningfulTransition(deps.db, c.row.qitemId)?.at, c.row.lastHeartbeat, c.row.claimedAt);
+      if (evidenceIsNewer(answeredAt, finding.tsCreated)
+        || latestClose(deps.db, finding.qitemId, closed)?.actor_session !== c.row.destinationSession) return null;
+      // Once per closed finding, however either one is written to afterwards.
+      if (deps.queueRepo.getById(freshRecoveryId(deps.db, c.row.qitemId, undefined, undefined, finding.qitemId), { waiting: false })) return null;
+      const to = unansweredRoute(c, finding, closed)?.to;
+      if (to) to.why += `; ${c.row.destinationSession} closed finding ${finding.qitemId} without a queue change on ${c.row.qitemId}`;
+      return to ?? null;
+    };
+    /** True when it moved. */
+    const moveUnanswered = (c: Candidate, finding: QueueItem): Promise<boolean> | null => {
+      const move = unansweredRoute(c, finding, ["pending", "in-progress"]);
+      if (!move) return null;
+      const { to: now_, reason } = move;
+      const owner = c.row.destinationSession;
       const tags = finding.tags ?? [];
       // A no-op stays synchronous: yielding without invalidating the pass indexes admits stale reads.
       return (async () => {
@@ -2558,7 +2585,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const renewedLoop = c.kind === "blocker-loop" && !!sharedRow
         && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
         && evidenceIsNewer(c.evidenceAt, lastLoopReport ?? "");
-      const renewed = renewedDeadline || renewedLoop;
+      const ownerClosed = sharedRow && !renewedDeadline ? ownerClosedRoute(c, sharedRow) : null;
+      const renewed = renewedDeadline || renewedLoop || ownerClosed !== null;
       if (shared && !renewed) {
         if (keptOnBoundedRead(c) && ["pending", "in-progress", "blocked"].includes(shared.state)) continue;
         const existingTags = sharedRow?.tags ?? [];
@@ -2622,11 +2650,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // The row was found stuck before the pass's later yields and awaited writes: its rule runs again on the row as
         // it is now, and a row that no longer qualifies gets no new finding (its dedup tag stays live this pass).
         // the escalation note and hop recorded at listing belong to that route; keep only what this run records
-        routeNotes.delete(c.row.qitemId);
-        routed.delete(c.row.qitemId);
-        const now_ = freshCandidate(c.kind, c.row.qitemId, c.jobId);
+        // (ownerClosed was read and routed just above, with nothing awaited since)
+        if (!ownerClosed) {
+          routeNotes.delete(c.row.qitemId);
+          routed.delete(c.row.qitemId);
+        }
+        const now_ = ownerClosed ?? freshCandidate(c.kind, c.row.qitemId, c.jobId);
         if (!now_) continue;
-        routeCandidate(now_); // its destination, reason and targets as they are now
+        if (!ownerClosed) routeCandidate(now_); // its destination, reason and targets as they are now
         if (!shared && !activeBacklogKeyOf(now_) && isUnreachableUnclaimed(now_)) {
           enqueueUnroutable(now_);
           continue;
@@ -2647,7 +2678,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const input = {
           // A finding folded into a parent's notice (#2988) holds its id without owning the row: a new one gets its own.
           qitemId: freshRecoveryId(deps.db, c.row.qitemId, renewedDeadline ? c.row.closureRequiredAt! : undefined,
-            renewedLoop ? c.evidenceAt : undefined),
+            renewedLoop ? c.evidenceAt : undefined, ownerClosed ? sharedRow!.qitemId : undefined),
           // The detector is machinery, not a seat: the obligation's own creator is the
           // finding's source (the workflow-exception precedent), except on a person's notice about their own row.
           sourceSession: personNotice ? STUCK_SWEEP_SESSION : c.row.sourceSession,
@@ -2681,7 +2712,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
         };
         const failure = `${c.kind} finding for ${c.row.qitemId} to ${now_.route} not created`;
-        if (!missingRig(now_.route) && !(hasGap.get(c.row.qitemId, gapNote(now_.row.sourceSession, now_.route))
+        // The parent route's finding has no fallback to the originating agent: a rig it can't reach is a reported failure.
+        if (ownerClosed || !missingRig(now_.route) && !(hasGap.get(c.row.qitemId, gapNote(now_.row.sourceSession, now_.route))
           && !deps.queueRepo.acceptsDestination(now_.route))) {
           try {
             await createFinding(input);
@@ -2689,7 +2721,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             continue;
           } catch (err) {
             othersMayHaveRun();
-            if (!unknownRig(err)) {
+            if (ownerClosed || !unknownRig(err)) {
               recordFailure(failure, err);
               continue;
             }
