@@ -447,14 +447,16 @@ configurations, as below; do not take the pin from a cached page summary.
      publishing, files outside the project or the network") isn't Manual: it's
      an approval rule. Keep the team on its default and carry the rule into
      the goal you give it. If they want the Claude seats themselves to stop at
-     those actions, record an ask list for each with
+     those actions, before saving the rules, say what changes at the next
+     launch: when a seat's mode is the Auto OpenRig chose for a new team,
+     saved rules take its place, so the seat starts in Claude Code's own
+     default mode from its settings, which can be Manual and ask before most
+     steps; a mode chosen for the seat, or a permission policy, keeps
+     deciding. Then record an ask list for each with
      `rig seat set-permissions <seat> --rules <file> --reason "<their words>"`
      (the file replaces the seat's recorded rules; before the first launch,
-     use the materialize-only path, as for Manual below). Before launch, say
-     what that changes: on a new team, a Claude seat's saved rules take the
-     place of the Auto mode OpenRig would otherwise choose, so it starts in
-     Claude Code's own default mode from its settings, which can be Manual
-     and ask before most steps. Don't force Auto or ask them to choose again.
+     use the materialize-only path, as for Manual below). Don't force Auto or
+     ask them to choose again.
    - **"turn prompts on" (for the workshop)** goes back from prompts off:
      for each Claude seat `rig seat set-permissions <seat> --mode auto
      --reason "<their words>"` ("use Manual mode" below instead, if that's
