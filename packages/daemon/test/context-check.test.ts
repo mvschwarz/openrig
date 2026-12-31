@@ -109,6 +109,16 @@ describe("reading references in text", () => {
       .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/`)).map((f) => [f.severity, f.ref]))
       .toEqual([["gap", `${s.home}/missing`]]);
   });
+  it.each(["", '"', "'"])("repairs a search-path entry with quote %j, retaining the relative entry", (quote) => {
+    const s = seat(({ home }) => `export PYTHONPATH=${quote}${home}/lib:vendor${quote}`);
+    const replacement = write(path.join(s.home, "moved/lib"), "Moved reference");
+    const original = fs.readFileSync(s.guidanceFile, "utf8");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .find((f) => f.ref === `${s.home}/lib`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair?.after).toBe(`export PYTHONPATH=${quote}${replacement}:vendor${quote}`);
+    expect(fs.readFileSync(s.guidanceFile, "utf8")).toBe(original);
+  });
   it("preserves namespaced filenames outside known search-path assignments on the same line", () => {
     expect(pathsIn('PYTHONPATH=/home/me/lib:vendor; FILE=/skills/provider:skill Read /skills/provider:skill')).toEqual([
       { path: "/home/me/lib", line: 1 }, { path: "/skills/provider:skill", line: 1 }, { path: "/skills/provider:skill", line: 1 },

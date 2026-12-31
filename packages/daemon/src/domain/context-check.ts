@@ -145,6 +145,12 @@ export function withoutFences(text: string): string {
   }).join("\n");
 }
 
+/** A shared boundary view for reading and repair; blank separators without shifting original offsets. */
+function referenceLine(line: string): string {
+  return line.replace(/(^|[\s`])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s`"';&|]*)/g,
+    (assignment: string, _prefix: string, name: string) => SEARCH_PATH_VARIABLES.has(name) ? assignment.replace(/:/g, " ") : assignment);
+}
+
 /** Absolute and home-relative paths written in prose (not URLs, not placeholders), with their line within the text. */
 export function pathsIn(text: string): Array<{ path: string; line: number }> {
   const out: Array<{ path: string; line: number }> = [];
@@ -172,10 +178,7 @@ export function pathsIn(text: string): Array<{ path: string; line: number }> {
     return `${line.slice(start)} ${nextEnd === -1 ? next : next.slice(0, nextEnd)}`;
   };
   lines.forEach((line, i) => {
-    // Blank only known assignment separators, preserving offsets and the original text for diagnostics.
-    // The ordinary path matcher then sees every absolute entry, including after relative or empty entries.
-    const references = line.replace(/(^|[\s`])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s`"';&|]*)/g,
-      (assignment: string, _prefix: string, name: string) => SEARCH_PATH_VARIABLES.has(name) ? assignment.replace(/:/g, " ") : assignment);
+    const references = referenceLine(line);
     for (const m of references.matchAll(re)) {
       if (CREATES.test(sentenceAround(i, m.index ?? 0, (m.index ?? 0) + m[0].length))) continue;
       let p = m[0].replace(/[.,;:)]+$/, "").replace(/#.*$/, "");
@@ -255,8 +258,10 @@ function oneLineRepair(file: string, fileText: string, line: number, before: str
   // The written token itself, never a longer one that begins or ends with it (`/a/b` in `/a/bc`).
   // Match pathsIn's colon continuation rule too; numeric line/column suffixes remain outside the token.
   const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w|(?<!\\.[\\w@+-]*):(?=[A-Za-z]))`);
-  if (!token.test(current)) return null;
-  const next = current.replace(token, () => after);
+  const match = token.exec(referenceLine(current));
+  if (!match) return null;
+  // The boundary view has the same offsets; splice the original so quotes and separators survive.
+  const next = current.slice(0, match.index) + after + current.slice(match.index + before.length);
   const diff = `--- a/${nodePath.basename(file)}\n+++ b/${nodePath.basename(file)}\n@@ -${line} +${line} @@\n-${current}\n+${next}\n`;
   return { id: shortId(file, String(line), current, next), file, baseSha256: sha(fileText), line, before: current, after: next, diff, summary };
 }
