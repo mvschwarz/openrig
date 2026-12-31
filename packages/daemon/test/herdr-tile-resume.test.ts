@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 // A Herdr server restart restores its layout but not the pane processes, so OpenRig's tiles came back
@@ -7,7 +10,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 // `layout.apply` echoes the applied tree with a `pane_id` on each leaf.
 import { describe, expect, it } from "vitest";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
-import { HerdrAdapter, HERDR_PANES_UNCONFIRMED_NOTE } from "../src/domain/terminal/herdr-adapter.js";
+import { HerdrAdapter, HERDR_PANES_UNCONFIRMED_NOTE, tileScriptFile } from "../src/domain/terminal/herdr-adapter.js";
 import type { HerdrResult, HerdrTransport } from "../src/domain/terminal/herdr-transport.js";
 import type { ComposedView } from "../src/domain/terminal/terminal-provider.js";
 import type { HostEntry } from "../src/domain/hosts/hosts-registry-reader.js";
@@ -32,6 +35,7 @@ function herdr(opts: {
   apply?: (root: unknown) => HerdrResult;
   liveLabels?: (labels: string[]) => string[];
   report?: (paneId: string, attempt: number) => string | null;
+  tileScriptDir?: string | null;
 } = {}) {
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   const attempts = new Map<string, number>();
@@ -67,12 +71,55 @@ function herdr(opts: {
       return { type: "ok" };
     },
   };
-  const adapter = new HerdrAdapter({ transportFactory: () => transport, newLaunchToken: () => "tok", sleep: async (ms) => { sleeps.push(ms); } });
+  const adapter = new HerdrAdapter({ transportFactory: () => transport, newLaunchToken: () => "tok", sleep: async (ms) => { sleeps.push(ms); }, tileScriptDir: opts.tileScriptDir === undefined ? TILE_DIR : opts.tileScriptDir ?? undefined });
   const reports = () => requests.filter((r) => r.method === "pane.report_agent_session").map((r) => r.params);
   return { adapter, requests, reports, attempts, sleeps };
 }
 
+/** Where these tests keep tile scripts (the daemon passes <OPENRIG_HOME>/run/herdr-tiles). */
+const TILE_DIR = fs.mkdtempSync(`${fs.realpathSync(os.tmpdir())}/herdr-tiles-`);
+/** The resume argv a local tile now carries: its attach script kept as a file (Herdr types the command, and a terminal line is short). */
+const resumeOf = (agent: string, tile: string, session: string, readOnly: boolean) => {
+  const [, , script, , ...args] = tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], session, readOnly);
+  return ["env", `HERDR_AGENT=${agent}`, `OPENRIG_TILE=${tile}`, "/bin/sh", tileScriptFile(TILE_DIR, script!)!, ...args];
+};
+
 describe("Herdr tiles carry their reattach command, so a Herdr restart brings them back", () => {
+  it("the command Herdr types on restart is a short line: the tile's script is a kept file, run with the tile's own arguments", async () => {
+    const { adapter, reports } = herdr();
+    await adapter.openView(compose(member("dev-impl@r", "claude-code")));
+    const argv = reports()[0]!["resume_argv"] as string[];
+    // The inline script is KBs (a pinned writable tile's, about 5 KB, was cut at the terminal's line limit when Herdr typed it).
+    const inline = tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev-impl@r", false);
+    expect(inline.join(" ").length).toBeGreaterThan(1000);
+    expect(argv.join(" ").length).toBeLessThan(400);
+    expect(argv.slice(0, 4)).toEqual(["env", "HERDR_AGENT=claude", "OPENRIG_TILE=w1:p1", "/bin/sh"]);
+    expect(path.dirname(argv[4]!)).toBe(TILE_DIR);
+    expect(path.basename(argv[4]!)).toMatch(/^[0-9a-f]{24}\.sh$/);
+    expect(argv.slice(5)).toEqual(inline.slice(4));   // session, tmux, server: the same $1, $2... as under sh -c
+    expect(fs.readFileSync(argv[4]!, "utf8")).toBe(inline[2]);
+    if (process.platform !== "win32") expect(fs.statSync(argv[4]!).mode & 0o777).toBe(0o600);
+    // Kept once: the next tile of the same kind uses the same file.
+    expect(tileScriptFile(TILE_DIR, inline[2]!)).toBe(argv[4]);
+  });
+
+  it("a script file left half written (or changed) is written whole again on the next open, never left wrong", () => {
+    const dir = fs.mkdtempSync(`${fs.realpathSync(os.tmpdir())}/tile-scripts-`);
+    const file = tileScriptFile(dir, "echo one; echo two")!;
+    fs.writeFileSync(file, "echo o");   // an interrupted write
+    expect(tileScriptFile(dir, "echo one; echo two")).toBe(file);
+    expect(fs.readFileSync(file, "utf8")).toBe("echo one; echo two");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("with nowhere to keep tile scripts, a tile gets no restart command and the open says so", async () => {
+    const { adapter, reports } = herdr({ tileScriptDir: null });
+    const res = await adapter.openView(compose(member("dev-impl@r", "claude-code")));
+    expect(res.opened).toEqual(["dev-impl@r"]);
+    expect(reports()).toEqual([]);
+    expect(res.notes).toEqual(["OpenRig couldn't keep the restart script for dev-impl@r, so those tiles have no restart command; after a Herdr restart, reopen this view."]);
+  });
+
   it("a local Claude tile gets one session-only report with its reattach argv, and no state report", async () => {
     const { adapter, requests, reports } = herdr();
     const res = await adapter.openView(compose(member("dev-impl@r", "claude-code")));
@@ -80,7 +127,7 @@ describe("Herdr tiles carry their reattach command, so a Herdr restart brings th
     expect(res.opened).toEqual(["dev-impl@r"]);
     expect(reports()).toEqual([{
       pane_id: "w1:p1", source: "openrig", agent: "claude",
-      resume_argv: ["env", "HERDR_AGENT=claude", "OPENRIG_TILE=w1:p1", ...tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev-impl@r", false)],
+      resume_argv: resumeOf("claude", "w1:p1", "dev-impl@r", false),
     }]);
     // A held state report would replace Herdr's screen detection of the agent in the tile.
     expect(requests.some((r) => r.method === "pane.report_agent")).toBe(false);
@@ -99,9 +146,9 @@ describe("Herdr tiles carry their reattach command, so a Herdr restart brings th
     expect(res.opened).toEqual(["qa@r", "shell@r", "remote@r", "pi@r"]);
     expect(reports()).toEqual([
       { pane_id: "w1:p1", source: "openrig", agent: "codex",
-        resume_argv: ["env", "HERDR_AGENT=codex", "OPENRIG_TILE=w1:p1", ...tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "qa@r", true)] },
+        resume_argv: resumeOf("codex", "w1:p1", "qa@r", true) },
       { pane_id: "w1:p4", source: "openrig", agent: "pi",
-        resume_argv: ["env", "HERDR_AGENT=pi", "OPENRIG_TILE=w1:p4", ...tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "pi@r", false)] },
+        resume_argv: resumeOf("pi", "w1:p4", "pi@r", false) },
     ]);
   });
 
@@ -109,14 +156,14 @@ describe("Herdr tiles carry their reattach command, so a Herdr restart brings th
     const { adapter, reports } = herdr();
     const res = await adapter.openView(compose(member("seat'a@r", "claude-code"), member("b@r", "claude-code")));
     expect(res.opened).toEqual(["seat'a@r", "b@r"]);
-    expect(reports().map((r) => (r["resume_argv"] as string[])[7])).toEqual(["b@r"]);
+    expect(reports().map((r) => (r["resume_argv"] as string[])[5])).toEqual(["b@r"]);
   });
 
   it("a pane that exited right after opening gets no report; its siblings still do", async () => {
     const { adapter, reports } = herdr({ liveLabels: (labels) => labels.filter((l) => l !== "b@r") });
     const res = await adapter.openView(compose(member("a@r", "claude-code"), member("b@r", "claude-code"), member("c@r", "claude-code")));
     expect(res.opened).toEqual(["a@r", "c@r"]);
-    expect(reports().map((r) => [r["pane_id"], (r["resume_argv"] as string[])[7]])).toEqual([["w1:p1", "a@r"], ["w1:p3", "c@r"]]);
+    expect(reports().map((r) => [r["pane_id"], (r["resume_argv"] as string[])[5]])).toEqual([["w1:p1", "a@r"], ["w1:p3", "c@r"]]);
   });
 
   it("does not register restart commands for unconfirmed panes", async () => {

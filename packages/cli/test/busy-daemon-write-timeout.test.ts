@@ -68,6 +68,7 @@ describe("a write that times out against a busy daemon", () => {
     expect(post).toHaveBeenCalledTimes(1);
     expect(stderr.join("\n")).toContain("outcome is UNKNOWN");
     expect(stderr.join("\n")).toContain("before any retry");
+    expect(stderr.join("\n")).toContain("To check: the fork may still finish after this command stops waiting; look for the new seat dev.dev-impl-2 in rig r");
     expect(process.exitCode).toBe(1);
   });
 });

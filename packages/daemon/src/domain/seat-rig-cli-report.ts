@@ -8,11 +8,11 @@
 // itself, else the nearest of the pane's descendants that is its runtime's agent, from the shared process table. Its
 // environment is read in a batched read, transiently, and reduced at once to the `rig` its PATH leads to (seat-rig-cli.ts);
 // nothing else from it is kept, returned or logged. The read counts only while that pid is still the process the table
-// listed, read again after. A seat placed in an environment guest isn't read: its pane here runs only a viewer. Nor is a
-// seat whose placement can't be checked (no environment-guest check, or one that fails): it reads unknown. When the
-// process read is the one the seat's Claude launch record names (pid and start time) and that record names no rig yet,
-// the record gains it, once, so `rig ps --nodes` can report the seat from then on. Report only: nothing is refused and no
-// link is repointed.
+// listed, read again after by a census begun then. A seat placed in an environment guest isn't read: its pane here runs
+// only a viewer. Nor is a seat whose placement can't be checked (no environment-guest check, or one that fails): it reads
+// unknown. When the process read is the one the seat's Claude launch record names (pid and start time) and that record
+// names no rig yet, the record gains it, once, so `rig ps --nodes` can report the seat from then on. Report only: nothing
+// is refused and no link is repointed.
 import type Database from "better-sqlite3";
 import { readNamedSessionPid } from "../adapters/session-pane-lookup.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
@@ -20,7 +20,7 @@ import { readNativeProcessLaunches, type NativeProcessLaunch } from "./native-pr
 import { runsClaude } from "./claude-restart-in-place.js";
 import { commandNamesClaude, processArgv } from "./native-process-lineage.js";
 import { getNodeInventoryForAllRigs } from "./node-inventory.js";
-import { readProcessTable, type ProcessTableRow } from "./process-table.js";
+import { readProcessTable, readProcessTableCensusNow, type ProcessTableRow } from "./process-table.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { isShellForeground } from "./shell-classifier.js";
 import {
@@ -37,10 +37,11 @@ export interface SeatRigCliReport {
 
 export interface SeatRigCliReportDeps {
   db: Database.Database;
-  sessionRegistry: Pick<SessionRegistry, "recordClaudeLaunchRigCli" | "getBindingForNode" | "latestClaudeLaunch">;
+  sessionRegistry: Pick<SessionRegistry, "recordClaudeLaunchRigCli" | "getBindingForNode" | "newestSessionClaudeLaunch">;
   /** Without seatInEnvironmentGuest (daemon startup wires it on the tmux adapter), every seat read live reads unknown. */
   tmux?: Pick<TmuxAdapter, "getPanePid"> & Partial<Pick<TmuxAdapter, "getSessionPanePid" | "seatInEnvironmentGuest">>;
-  /** Default: the shared process table. */
+  /** Default: the shared process table, and for the read that confirms a process after its environment was read, a census
+   *  begun then (readProcessTableCensusNow). An injected reader serves both. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
   /** Default: the batched native launch read. Environments are read transiently. */
   readLaunches?: (pids: number[]) => Promise<Map<number, NativeProcessLaunch>>;
@@ -108,8 +109,9 @@ export async function readSeatRigCliReport(deps: SeatRigCliReportDeps): Promise<
     const rig = entry.seatRig!;
     // A recorded rig that reads known is the answer, unless its launch found it as the first rig on its PATH: that is read
     // again live, so doctor reports the lookup the seat's PATH makes today. Without the daemon's own CLI there's nothing a
-    // live read could be compared with.
-    const recorded = rig.state !== "unknown" && deps.sessionRegistry.latestClaudeLaunch(entry.nodeId)?.rigVia !== "path";
+    // live read could be compared with. How it was found comes from the record the inventory read it from: its newest
+    // session's, read in the same synchronous pass.
+    const recorded = rig.state !== "unknown" && deps.sessionRegistry.newestSessionClaudeLaunch(entry.nodeId)?.rigVia !== "path";
     if (recorded || !daemon.cli || !entry.canonicalSessionName) {
       return { seat: entry.canonicalSessionName ?? `${entry.logicalId}@${entry.rigName}`, runtime: entry.runtime, read: rig.state === "unknown" ? "none" : "launch_record", ...rig };
     }
@@ -175,10 +177,12 @@ export async function readSeatRigCliReport(deps: SeatRigCliReportDeps): Promise<
       const batch = await readLaunches(pids.slice(start, start + LAUNCH_READ_BATCH)).catch(() => new Map<number, NativeProcessLaunch>());
       for (const [pid, launch] of batch) reads.set(pid, seatRigCliFromEnv(launch.env, daemon.openrigHome));
     }
-    // An environment is read by pid: it counts only while that pid is still the process the table listed, read again after.
+    // An environment is read by pid: it counts only while that pid is still the process the table listed, read again after
+    // by a census begun then. A shared read already under way may have listed the processes before a pid was reused.
     let after: Map<number, string> | null = null;
     if (reads.size > 0) {
-      try { after = new Map((await readTable()).map((row) => [row.pid, row.startedAt])); } catch { after = null; }
+      const readTableNow = deps.readProcesses ?? (() => readProcessTableCensusNow().then((census) => census.rows));
+      try { after = new Map((await readTableNow()).map((row) => [row.pid, row.startedAt])); } catch { after = null; }
     }
     for (const [index, order] of candidates) {
       const entry = running[index]!;

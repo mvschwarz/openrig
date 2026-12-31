@@ -2,7 +2,7 @@
 // seat's launch record and file metadata; doctor's report reads a seat without a record from its processes, and adds the
 // rig it read to a Claude record naming that same process. Fixtures are temp folders with real symlinks, never the real
 // home, and no PATH here names a system folder.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,9 +18,23 @@ import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 import type { NativeProcessLaunch } from "../src/domain/native-process-arguments.js";
 
+// The shared process table and a census begun now, as the report reads them when it's given no reader of its own (as the
+// daemon's route calls it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => ProcessTableRow[]), now: null as null | (() => ProcessTableRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+
 let db: Database.Database | undefined;
 const roots: string[] = [];
 afterEach(() => {
+  processTable.shared = null;
+  processTable.now = null;
   setDaemonRigCliForTest();
   db?.close();
   db = undefined;
@@ -102,17 +116,18 @@ const proc = (pid: number, ppid: number, executableName: string, command: string
 
 /** Doctor's report over a fixture: each pane's process by tmux target (a pane id or a session name), the process table
  *  (and, when given, what a later read of it returns), each process's environment, and which seats are placed in an
- *  environment guest (default: none; null: the check isn't there). Returns each seat's line and every pid whose
- *  environment was read. */
+ *  environment guest (default: none; null: the check isn't there). `ownReader: false` gives the report no process reader,
+ *  as the daemon's route doesn't. Returns each seat's line and every pid whose environment was read. */
 async function liveReport(sessions: SessionRegistry, fixture: { panes: Record<string, number>; rows: ProcessTableRow[];
-  rowsAfter?: ProcessTableRow[]; environments: Record<number, Record<string, string>>; guest?: ((nodeId: string) => boolean) | null }) {
+  rowsAfter?: ProcessTableRow[]; environments: Record<number, Record<string, string>>; guest?: ((nodeId: string) => boolean) | null;
+  ownReader?: false }) {
   const read: number[] = [];
   let tableReads = 0;
   const guest = fixture.guest === undefined ? () => false : fixture.guest;
   const report = await readSeatRigCliReport({
     db: db!, sessionRegistry: sessions,
     tmux: { getPanePid: async (target: string) => fixture.panes[target] ?? null, ...(guest ? { seatInEnvironmentGuest: guest } : {}) },
-    readProcesses: async () => (tableReads++ > 0 && fixture.rowsAfter ? fixture.rowsAfter : fixture.rows),
+    ...(fixture.ownReader === false ? {} : { readProcesses: async () => (tableReads++ > 0 && fixture.rowsAfter ? fixture.rowsAfter : fixture.rows) }),
     readLaunches: async (pids) => {
       read.push(...pids);
       const launches = new Map<number, NativeProcessLaunch>();
@@ -210,6 +225,26 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     // rig ps keeps the launch's lookup, and the record keeps what the launch found.
     expect(entryOf(rig.id, "dev.managed").seatRig).toMatchObject({ state: "stale", seatCli: OLD });
     expect(sessions.claudeLaunch(managed.session.id)).toMatchObject({ rigCli: OLD, rigVia: "path", rigPath: oldBinRig });
+  });
+
+  it("reads a seat live when the record rig ps reports it from found its rig on its PATH, though an earlier session's record is timed later", async () => {
+    const { OLD, NEW, link, oldBinRig, newBin } = installs();
+    link(OLD);
+    const { rig, sessions, addSeat } = rigWithSeats({ OLD, oldBinRig });
+    // The seat's earlier session: its launch recorded its seat link at 12:00.
+    const seat = addSeat("dev.clock", "dev-clock@team", "exited", launchRecord(5001, { rigCli: OLD, rigVia: "seat-link", recordedAt: "2100-01-01T12:00:00.000Z" }));
+    // Its newer session, launched after the clock was set back: a managed launch that found the older install first on its PATH.
+    const newer = sessions.registerSession(seat.node.id, "dev-clock@team");
+    sessions.updateStatus(newer.id, "running");
+    sessions.recordClaudeLaunch(newer.id, launchRecord(5002, { rigCli: OLD, rigVia: "path", rigPath: oldBinRig, recordedAt: "2100-01-01T11:59:00.000Z" }));
+    const { bySeat } = await liveReport(sessions, {
+      panes: { "dev-clock@team": 700 },
+      rows: [proc(700, 1, "zsh", "-zsh"), proc(5002, 700, "claude", "claude")],
+      environments: { 5002: { PATH: [newBin, path.dirname(oldBinRig)].join(path.delimiter) } },
+    });
+    // rig ps reports the seat from its newest session's record, a PATH lookup, so doctor reads the seat's PATH again today.
+    expect(entryOf(rig.id, "dev.clock").seatRig).toMatchObject({ state: "stale", seatCli: OLD });
+    expect(bySeat.get("dev-clock@team")).toEqual({ seat: "dev-clock@team", runtime: "claude-code", read: "live", state: "current", cli: NEW, version: "0.8.4" });
   });
 
   it("reads the seat's own bound pane, not the pane its session has active", async () => {
@@ -365,5 +400,25 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     });
     expect(bySeat.get("dev-live@team")).toMatchObject({ read: "none", state: "unknown", cause: "unreadable", why: expect.stringContaining("same process") });
     expect(sessions.claudeLaunch(live.session.id)).not.toHaveProperty("rigCli");
+  });
+
+  // With no reader of its own, the report confirms the agent by a census begun after its environment was read. A shared read
+  // already under way may have listed the processes before the pid was reused: here it still shows pid 4242's first start
+  // time, while the census shows the process that took the pid.
+  it("with no process reader of its own, confirms the agent by a census begun after its environment was read, not a shared read", async () => {
+    const { OLD, link, oldBinRig } = installs();
+    const oldLink = link(OLD);
+    const { sessions, live } = rigWithSeats({ OLD, oldBinRig });
+    const rows = [proc(100, 1, "zsh", "-zsh"), proc(4242, 100, "claude", "claude")];
+    const fixture = { panes: { "dev-live@team": 100 }, rows, environments: { 4242: { PATH: path.dirname(oldLink) } }, ownReader: false as const };
+    processTable.shared = () => rows;
+    processTable.now = () => [rows[0]!, proc(4242, 100, "claude", "claude", "Sat Jan  1 00:00:00 2101")];
+    expect((await liveReport(sessions, fixture)).bySeat.get("dev-live@team"))
+      .toMatchObject({ read: "none", state: "unknown", cause: "unreadable", why: expect.stringContaining("same process") });
+    expect(sessions.claudeLaunch(live.session.id)).not.toHaveProperty("rigCli");
+    // The census shows the same process: the read counts, and the record gains the rig.
+    processTable.now = () => rows;
+    expect((await liveReport(sessions, fixture)).bySeat.get("dev-live@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
+    expect(sessions.claudeLaunch(live.session.id)).toMatchObject({ pid: 4242, rigCli: OLD, rigVia: "seat-link" });
   });
 });

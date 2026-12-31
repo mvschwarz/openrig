@@ -1553,7 +1553,7 @@ rig package validate <path>
 rig package plan <path> [--target <dir>] [--runtime <runtime>] [--role <name>]
 rig package install <path> [--target <dir>] [--runtime <runtime>] [--role <name>] [--allow-merge]
 rig package list
-rig package rollback <installId>
+rig package rollback <installId> [--discard-edits]
 ```
 
 ## Discovery and Topology Mutation
