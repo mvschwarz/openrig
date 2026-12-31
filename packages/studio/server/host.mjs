@@ -1402,15 +1402,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const archive = createArchive(cfg);
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
-  const roots = cfg.roots ?? {};
   const absOfRoot = (root, rel) => {
+    const roots = cfg.roots ?? {};
     const base = typeof root === "string" && Object.hasOwn(roots, root) ? roots[root] : null, r = String(rel ?? "");
     if (!base || !r || r.length > 400 || r.startsWith("/") || /[\0\r\n()]/.test(r)) return null;
     const f = path.resolve(base, "." + path.sep + r);
     return f.startsWith(base + path.sep) && !/[\r\n()]/.test(f) ? f : null;
   };
   const fileOfAbs = (f) => {
-    for (const [root, base] of Object.entries(roots)) if (f.startsWith(base + path.sep)) return { root, path: f.slice(base.length + 1) };
+    for (const [root, base] of Object.entries(localFilesRoots(cfg))) if (f.startsWith(base + path.sep)) return { root, path: f.slice(base.length + 1) };
     return null;
   };
   // The hub seats of this workspace's own agents, refreshed before each network read (refreshOwnSeats below); the module calls ownSeats per
@@ -4440,7 +4440,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // The seat's launch folder (Core's node cwd, from the shared agents read) for its managed restore maps.
         if (what === "knows") return json(res, 200, url.searchParams.get("name") ? seatFile(a, url.searchParams.get("name"))
           // The roster entry here is { seat, key, … } with no id, so the session name is a.seat.
-          : await seatKnowledge(a, { daemon: cfg.daemon, roots: cfg.roots, cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
+          : await seatKnowledge(a, { daemon: cfg.daemon, roots: localFilesRoots(cfg), cwd: await seatCwdOf(daemon, cfg, a.seat ?? a.id).catch(() => null) }));
         // What it was told: Core's read of the agent's context, in the order it reached it, each piece with where it came from (the same
         // answer as `rig context seat`). Check: Core's `rig context check` for this one agent. Propose: one repair from that check put in
         // front of the person viewing, in Needs you; their Accept there applies it (Core does, on the answer).

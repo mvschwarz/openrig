@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
-import { resolveFileReference } from "../file-reference.mjs";
+import { resolveFileReference, localFilesRoots } from "../file-reference.mjs";
 import nodePath from "node:path";
 import { windowOf } from "./lib/window.mjs";
 import machinesPlace, { UNNAMED_MACHINE } from "./machines.mjs";
@@ -765,12 +765,13 @@ export async function handle(req, res, args) {
   // folder; otherwise not ok, and the card keeps today's root-relative link (a root-relative 'team-rig/missions/m/PROOF.md' still opens).
   if (req.method === "GET" && sub === "project-base") {
     const q = new URL(req.url, "http://x").searchParams, id = q.get("project") ?? "", rel = q.get("path");
-    const key = `${id}\n${rel ?? ""}`, hit = projectBases.get(key);
+    const filesRoots = localFilesRoots(cfg);
+    const key = JSON.stringify([id, rel ?? "", cfg?.roots ?? {}, filesRoots]), hit = projectBases.get(key);
     if (hit && Date.now() - hit.at < 60_000) return json(res, 200, hit.answer);
     const dir = await projectDirOf(cfg?.roots, id).catch(() => null);
-    const file = dir ? resolveFileReference(cfg?.roots, nodePath.join(dir, "project.yaml")) : null;
-    const target = file && typeof rel === "string" && rel && !rel.startsWith("/") ? resolveFileReference(cfg?.roots, nodePath.join(dir, rel)) : null;
-    const inProject = target && cfg?.roots?.[target.root] && !nodePath.relative(dir, nodePath.join(cfg.roots[target.root], target.path)).startsWith("..");
+    const file = dir ? resolveFileReference(filesRoots, nodePath.join(dir, "project.yaml")) : null;
+    const target = file && typeof rel === "string" && rel && !rel.startsWith("/") ? resolveFileReference(filesRoots, nodePath.join(dir, rel)) : null;
+    const inProject = target && filesRoots[target.root] && !nodePath.relative(dir, nodePath.join(filesRoots[target.root], target.path)).startsWith("..");
     const answer = !file ? { ok: false, why: "That project's folder isn't in this Studio's Files." }
       : rel != null && !inProject ? { ok: false, why: "That file isn't in this project's folder." } : { ok: true, file };
     if (projectBases.size > 200) projectBases.clear();

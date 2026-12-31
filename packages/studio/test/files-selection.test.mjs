@@ -90,3 +90,74 @@ test("Home reads its edition but marks unselected file mentions unavailable", as
   assert.equal(status, 200);
   assert.deepEqual(body.older.edition.sections[0].mentions.map(m => m.resolved), [{ unavailable: true }, { file: { root: "selected", path: "note.txt" } }]);
 });
+
+// Selected R2 follow-up: these are Files links, while their surrounding places still use discovery roots.
+async function selectedHost(t, cfg, messages = []) {
+  const http = await import("node:http");
+  const { createHost } = await import("../server/host.mjs");
+  const agent = { key: "fixture-agent", seat: "builder-impl@fixture", logicalId: "builder.impl", runtime: "codex", available: true, conversation: "fixture-conversation", state: "running" };
+  const chat = { handle: async (_req, verb, body) => verb === "roster" ? [200, { groups: [{ agents: [agent] }] }]
+    : body ? (messages.push({ from: "user", text: body.text, at: "t2" }), [200, { result: "accepted", delivery: "delivered" }]) : [200, { messages }] };
+  Object.assign(cfg, { port: 0, daemon: "http://127.0.0.1:1", workspace: "Fixture", owner: { name: "Fixture" }, appsRoot: null, writes: true, origins: [], paneGeometry: async () => null });
+  const handler = await createHost(cfg, { boxChat: chat, fetchImpl: async () => new Response("[]") });
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  return async (route, init = {}) => (await fetch(`http://127.0.0.1:${cfg.port}${route}`, { ...init,
+    headers: { ...(init.method === "POST" ? { "content-type": "application/json", origin: `http://127.0.0.1:${cfg.port}` } : {}), ...init.headers },
+  })).json();
+}
+
+test("the host's Knows route returns knowledge but no Files link outside the selected folders", async t => {
+  const { seatKnowledge, _resetSeatKnow } = await import("../server/places/lib/seatknow.mjs");
+  _resetSeatKnow(); t.after(() => _resetSeatKnow());
+  const team = tmp(), selected = tmp(), dir = path.join(team, "seats/builder-impl");
+  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "LEARNED.md"), "# A useful lesson");
+  // Prime the existing adapter with an invented trace; the known on-disk directory prevents any CLI trace call from the host.
+  await seatKnowledge({ seat: "builder-impl@fixture", logicalId: "builder.impl" }, { daemon: "http://127.0.0.1:1", roots: { team },
+    trace: async () => ({ levels: [{ altitude: "seat", path: path.join(dir, "LEARNED.md"), source: "fixture" }] }) });
+  const cfg = { roots: { team, selected }, filesRoots: { selected } }, get = await selectedHost(t, cfg);
+  const hidden = await get("/api/studio/agents/builder-impl%40fixture/knows");
+  assert.equal(hidden.ok, true); assert.equal(hidden.files[0].text, "# A useful lesson");
+  assert.equal(hidden.filesRef, null);
+  cfg.filesRoots = { team };
+  assert.deepEqual((await get("/api/studio/agents/builder-impl%40fixture/knows")).filesRef, { root: "team", path: "seats/builder-impl" });
+});
+
+test("Needs you discovers a project but its Files base follows the live selection, including its cache", async () => {
+  const { handle: needs } = await import("../server/places/needs.mjs");
+  const team = tmp(), project = path.join(team, "projects/bakery");
+  fs.mkdirSync(project, { recursive: true }); fs.writeFileSync(path.join(project, "project.yaml"), "schema: openrig.project/v0alpha1\nmetadata:\n  id: bakery\n");
+  fs.writeFileSync(path.join(project, "PROOF.md"), "# Proof");
+  const cfg = { roots: { team }, filesRoots: { team }, dataDir: tmp(), daemonId: "fixture-needs-selection", daemon: "http://fixture.invalid" };
+  const get = async () => {
+    let answer;
+    await needs({ method: "GET", url: "http://fixture/api/places/needs/project-base?project=bakery&path=PROOF.md" }, {}, {
+      path: "project-base", cfg, viewer: { owner: true, entityId: "fixture" }, daemon: async () => ({ status: 404, body: null }),
+      json: (_r, _s, body) => { answer = body; return true; },
+    });
+    return answer;
+  };
+  assert.deepEqual(await get(), { ok: true, file: { root: "team", path: "projects/bakery/project.yaml" } });
+  cfg.filesRoots = {};
+  assert.deepEqual(await get(), { ok: false, why: "That project's folder isn't in this Studio's Files." });
+  cfg.filesRoots = { project };
+  assert.deepEqual(await get(), { ok: true, file: { root: "project", path: "project.yaml" } });
+});
+
+test("a proposed slice conversation uses live selected folders for its Files link", async t => {
+  const team = tmp(), selected = tmp(), folder = path.join(team, "missions/draft");
+  const cfg = { roots: { team, selected }, filesRoots: { selected } };
+  const get = await selectedHost(t, cfg, [{ from: "user", text: `About proposed slice (${folder}): Draft\n\nQuestion`, at: "t1" }]);
+  const shown = async () => (await get("/api/studio/agents/builder-impl%40fixture/conversation")).messages[0];
+  assert.equal((await shown()).about.file, null);
+  cfg.filesRoots = { team };
+  assert.deepEqual((await shown()).about.file, { root: "team", path: "missions/draft" });
+  cfg.filesRoots = {};
+  assert.equal((await shown()).about.file, null);
+  // Work's Ask about still follows live discovery, even though its Files link is unavailable.
+  cfg.roots = { renamed: team };
+  await get("/api/studio/agents/builder-impl%40fixture/send", { method: "POST", body: JSON.stringify({ text: "Question", about: { kind: "slice", folder: { root: "renamed", path: "missions/draft" }, title: "Draft" } }) });
+  const messages = (await get("/api/studio/agents/builder-impl%40fixture/conversation")).messages;
+  assert.deepEqual(messages.at(-1).about, { kind: "slice", file: null, title: "Draft" });
+});
