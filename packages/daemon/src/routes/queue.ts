@@ -1947,6 +1947,7 @@ export function queueRoutes(opts: {
     // only for a row this create would make: a same-id retry gets the stored row back, as with a local blocker.
     const remoteBlocker = await remoteBlockerParkCheck(c, body.blockedOn);
     sourceSession = sourceAtEffect();
+    c.set("refusalSource" as never, sourceSession as never);
     recorded = resolveQueueWriterIdentity(c, { ...identity, session: sourceSession });
     if (route?.basis === "caller") route = { ...route, address: sourceSession };
     try {
@@ -2811,8 +2812,6 @@ export function queueRoutes(opts: {
     { const held = switchCustody(c, actorSession); if (held) return held; }
 
     try {
-      const fence = classificationRefusal(c, actorSession, body.classificationBinding);
-      if (fence) return fence;
       const sender = updateSender ? updateSender : c.req.query("senderUnknown") === "1" ? null : undefined;
       // A park on another host's item reads it here, before the write target below (nothing is awaited after that). A park
       // that names no blocker keeps the row's own (a claimed row's previous one included): that one is read when it is
@@ -2831,6 +2830,8 @@ export function queueRoutes(opts: {
       }
       const remoteBlocker = body.state === "blocked" ? await remoteBlockerParkCheck(c, parkBlockedOn) : null;
       actorSession = actorAtEffect();
+      const fence = classificationRefusal(c, actorSession, body.classificationBinding);
+      if (fence) return fence;
       if (remoteBlocker && "refusal" in remoteBlocker) return remoteBlocker.refusal;
       // #3269: where a write from another host that names its sender (or says it has none) goes. Resolved right before the
       // write, with nothing awaited between, so no create can add an item under the id in between.

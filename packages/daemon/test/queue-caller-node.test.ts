@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { ClassifierLeaseManager } from "../src/domain/classifier-lease-manager.js";
+import type { PersistedEvent } from "../src/domain/types.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -20,6 +22,7 @@ describe("a queue caller keeps its node across an awaited effect", () => {
   let db: ReturnType<typeof cloneAllMigrationsTestDb>;
   let queue: QueueRepository;
   let bus: EventBus;
+  let leases: ClassifierLeaseManager;
   let rigs: RigRepository;
   let sessions: SessionRegistry;
   let identity: SeatAddressIdentity;
@@ -54,6 +57,7 @@ describe("a queue caller keeps its node across an awaited effect", () => {
     rigs = new RigRepository(db); sessions = new SessionRegistry(db);
     nodeId = seat("dev.maker", OLD);
     bus = new EventBus(db);
+    leases = new ClassifierLeaseManager(db, bus);
     queue = new QueueRepository(db, bus, { validateRig: () => true, resolveSessionAddresses: s => sessions.sessionAddresses(s) });
     identity = new SeatAddressIdentity(db, queue, new WatchdogJobsRepository(db));
     duringRead = () => {};
@@ -63,10 +67,11 @@ describe("a queue caller keeps its node across an awaited effect", () => {
       return new Response(JSON.stringify({ qitemId: "qitem-blocker", state: "in-progress", destinationSession: "peer@far" }), { headers: { "content-type": "application/json" } });
     };
     type Env = { Variables: { db: typeof db; queueRepo: QueueRepository; eventBus: EventBus;
-      hostRegistryLoader: typeof registry; remoteFetchImpl: typeof fetch } };
+      hostRegistryLoader: typeof registry; remoteFetchImpl: typeof fetch; classifierLeaseManager: ClassifierLeaseManager } };
     const hono = new Hono<Env>();
     hono.use("*", async (c, next) => {
       c.set("db", db); c.set("queueRepo", queue); c.set("eventBus", bus);
+      c.set("classifierLeaseManager", leases);
       c.set("hostRegistryLoader", registry); c.set("remoteFetchImpl", fetchImpl);
       await next();
     });
@@ -81,6 +86,36 @@ describe("a queue caller keeps its node across an awaited effect", () => {
     }) });
     expect(res.status).toBe(201);
     expect(rowSchema.parse(await res.json())).toMatchObject({ sourceSession: expected(mode), returnRoute: expected(mode) });
+  });
+
+  it("create refusal records the refreshed caller in the event log", async () => {
+    const events: PersistedEvent[] = [];
+    bus.subscribe(event => events.push(event));
+    duringRead = () => change("reuse");
+    const res = await app.request("/api/queue/create", { method: "POST", headers: headers("rename"), body: JSON.stringify({
+      destinationSession: "review@demo", body: "work", nudge: false, blockedOn: "host:far/qitem-blocker", classificationBinding: {},
+    }) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "invalid_classification_binding" });
+    expect(res.headers.get("x-openrig-caller-session")).toBe(NEW);
+    expect(events.filter(event => event.type === "queue.create_refused")).toEqual([
+      expect.objectContaining({ sourceSession: NEW, reason: "invalid_classification_binding", status: 400 }),
+    ]);
+  });
+
+  it.each(["before", "during"] as const)("update classification uses the current caller when renamed %s the blocker read", async timing => {
+    const row = await create();
+    const generation = sessions.currentOccupantTenure(nodeId)?.generationUuid;
+    expect(generation).toBeDefined();
+    const lease = leases.acquire(NEW);
+    if (timing === "before") change("reuse");
+    else duringRead = () => change("reuse");
+    const res = await app.request(`/api/queue/${row.qitemId}/update`, { method: "POST", headers: headers("rename"), body: JSON.stringify({
+      state: "blocked", blockedOn: "host:far/qitem-blocker", classificationBinding: { leaseId: lease.leaseId, expectedOccupant: generation },
+    }) });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-openrig-caller-session")).toBe(NEW);
+    expect(queue.listTransitions(row.qitemId).at(-1)?.actorSession).toBe(NEW);
   });
 
   it.each(MODES)("update: %s during the blocker read", async mode => {
