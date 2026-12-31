@@ -94,3 +94,11 @@ test("a paired machine's file peek keeps its root whole: m:<machine>:<folder>, t
   // This machine's own roots are unchanged, a ':' in the path included.
   assert.deepEqual(R.parse("/files/work?peek=file:work:a:b.md").peek, { file: { root: "work", path: "a:b.md" } });
 });
+
+test("People links round-trip, What I bring you with them", () => {
+  assert.equal(R.href({ people: {} }), "/people");
+  assert.equal(R.href({ people: { who: "you", notes: true } }), "/people/you/notes");
+  assert.equal(R.href({ people: { who: "maya", notes: true } }), "/people/maya/notes");
+  const r = rt({ people: { who: "maya", notes: true } });
+  assert.equal(r.place.id, "people"); assert.equal(r.route.who, "maya"); assert.equal(r.route.notes, true);
+});

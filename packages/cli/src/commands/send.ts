@@ -462,7 +462,10 @@ Exit status:
      conversation that reads the queue, or a status that couldn't be read).
      Or the seat's own typing setting held it ("Retained, not delivered"):
      it's saved with its reason and outbox ids, and rig seat held-messages
-     lists it. Or, with --verify or a native receipt, its effect isn't
+     lists it. A message kept while the seat wakes, or after its wake
+     fails, also exits 1. It is saved for later delivery, but this attempt
+     has not delivered it. A failed wake may need recovery.
+     Or, with --verify or a native receipt, its effect isn't
      confirmed. Or a daemon couldn't be reached, or its answer was lost: a
      lost answer may still have delivered the message, so check with rig
      capture before resending. With --to, --pod or --rig, one held or failed
@@ -477,6 +480,10 @@ the JSON outcome.
 A nonzero exit is not blanket permission to resend: a lost response may have
 delivered, and a retained draft-only attempt may still have recovery pending.
 Inspect the recorded outcome before deciding what to do.
+Do not resend just because of the exit status: read the returned reason and
+inspect the original held message (rig seat held-messages <seat>). In --json,
+ok: true means the request was accepted; outcome: retained and sent: false
+mean it has not been delivered.
 
 --host sends on a remote host declared in ~/.openrig/hosts.yaml. The host
 entry's transport decides the path: ssh hosts run the same command via

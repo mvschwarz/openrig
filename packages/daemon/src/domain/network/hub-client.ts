@@ -27,6 +27,12 @@ export interface HubItem {
   closureReason?: string | null;
   /** Only exposed by the hub when this participant can read the referenced item. */
   blockedOn?: string | null;
+  /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
+   *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
+  through?: { session: string; name: string | null; forName?: string | null } | null;
+  /** A request from another network (its source an outside:lnk… address): our own label for that contact, as the hub keeps it (null
+   *  when we've given none). Never the other side's own name: that never goes inside a sentence this side's agent reads. */
+  outsideLabel?: string | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
@@ -104,6 +110,11 @@ export class HubError extends Error {
 /** The hub's 503 body for a grant authority that can't answer (`packages/cli/src/mcp-http.ts`), as the SDK quotes it. */
 const GRANT_UNAVAILABLE_BODY = /"error"\s*:\s*"grant_authority_unavailable"/;
 
+/** The two holds a hub knows besides a question: a wait on the holder's own person, and one held on the connected OpenRig. */
+export type HubHoldKind = "person" | "held";
+/** blockedOn for a hub item held on the connected OpenRig (a local dependency, a timer: anything but its own question or person). */
+export const HUB_HELD: HubHoldKind = "held";
+
 export interface HubSession {
   listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
   claim(qitemId: string): Promise<void>;
@@ -133,6 +144,11 @@ export interface HubSession {
       | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
+  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads, so the asker reads
+   *  "Claimed · waiting on <person>", never a bare "Claimed"; or on the connected OpenRig for a reason that stays here ("held", no
+   *  note). A hub that doesn't know "held" refuses it (out_of_scope, reading it as an item id, or bad_request). resume takes it back up. */
+  hold?(qitemId: string, note: string, blockedOn?: HubHoldKind): Promise<void>;
+  resume?(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
@@ -373,6 +389,22 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** The agent that carried a person's request, as the hub names it: an address with no spaces, and a short plain name (or null). */
+const throughOf = (value: unknown): { session: string; name: string | null; forName?: string | null } | null => {
+  const t = (value ?? null) as { session?: unknown; name?: unknown; forName?: unknown } | null;
+  if (!t || typeof t.session !== "string" || !t.session || t.session.length > 300 || /\s/.test(t.session)) return null;
+  const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "");
+  const name = clean(t.name), forName = clean(t.forName);
+  // forName: the person it was carried for, by name, as the hub has it; without it the person's address stands.
+  return { session: t.session, name: name || null, ...(forName ? { forName } : {}) };
+};
+/** Our label for an outside contact (the hub's outside.label), cleaned and short; nothing else of its outside record (its name, its
+ *  agent's own name) is read. */
+const outsideLabelOf = (value: unknown): string | null => {
+  const l = (value as { label?: unknown } | null)?.label;
+  const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
+  return clean || null;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -389,6 +421,8 @@ const item = (value: unknown): HubItem => {
     resolution: typeof row.resolution === "string" ? row.resolution : null,
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
+    ...(throughOf(row.through) ? { through: throughOf(row.through) } : {}),
+    ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
   };
@@ -461,6 +495,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
+    resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
         ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
