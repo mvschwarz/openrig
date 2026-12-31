@@ -11,7 +11,7 @@ import { assessSnapshotCurrentOccupants, followCurrentSeatSession, sameSessionMo
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
-import { createHash } from "node:crypto";
+import { checkpointFileName } from "./seat-checkpoint-path.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
@@ -79,6 +79,8 @@ import { SEAT_STARTUP_BLOCKERS, resumingConversationSeats, validatePreRestore } 
 import { describePartners, holdsRecordedConversation, pairableConversation } from "./shared-conversation.js";
 import { getNodeInventoryForRigs } from "./node-inventory.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
+import { hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
 
 // Codex 0.173.0 reports this bounded workspace-discovery failure out of account/read during TUI bootstrap.
 const CODEX_WORKSPACE_ROUTING_TIMEOUT = /^Error: account\/read failed(?: during TUI bootstrap)?: (?:account\/read failed: )?workspace routing discovery timed out \(code -32603\)[ \t\r]*$/m;
@@ -379,15 +381,6 @@ export interface RestoreOrchestratorDeps {
     launchedSessionId?: string }) => Promise<unknown>;
 }
 
-/** A restored seat's checkpoint file in its working directory, named for the seat, so seats restored into one folder (a
- *  run's `--cwd`, or a saved folder they share) each keep their own: the session name made safe for a file name, then the
- *  first 8 hex of the SHA-256 of the exact name. Names that become the same safe text (`alpha beta`, `alpha-beta`) or
- *  differ only in case (on a case-insensitive filesystem) still get different files; no name is refused. */
-function checkpointFileName(sessionName: string): string {
-  const digest = createHash("sha256").update(sessionName).digest("hex").slice(0, 8);
-  return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
-}
-
 /** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added
  *  to `warnings`, go. When it didn't run, they stand. */
 function dropEarlyCatalogRejections(warnings: string[] | undefined, early: string[] | undefined, scanned: boolean | undefined): void {
@@ -539,6 +532,7 @@ export class RestoreOrchestrator {
       return { ok: false, code: "snapshot_not_found", message: `Snapshot ${snapshotId} not found` };
     }
 
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const rigId = snapshot.rigId;
     let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -906,6 +900,7 @@ export class RestoreOrchestrator {
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts?.snapshotId);
     if (!selected.ok) return selected;
+    selected.snapshot.data = snapshotWithCurrentSeatNames(this.db, selected.snapshot.data);
     const intendedNodes = resolveSnapshotRestoreTopology(selected.snapshot.data).intendedNodes;
     const targetNodes = intendedNodes.filter((node) => logicalIds.includes(node.logicalId) || logicalIds.includes(node.id));
     const targetIds = new Set(targetNodes.map((node) => node.logicalId));
@@ -1113,6 +1108,7 @@ export class RestoreOrchestrator {
     }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
     // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
@@ -2053,6 +2049,11 @@ export class RestoreOrchestrator {
       }
     }
 
+    // Recovery owns the old paths until its recorded moves finish. Complete it under the held lease before any effect.
+    try { if (hasPendingSeatRenamePaths(this.db, seatNodeId)) this.nodeLauncher.finishPendingSeatRename(seatNodeId); }
+    catch (error) { return { nodeId, logicalId: node.logicalId, status: "failed", notStarted: true,
+      error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
+
     // All ordinary per-seat preflight decisions precede the destructive effect.
     const replacement = opts?.automaticReplacements?.find(target => target.nodeId === nodeId);
     if (replacement) {
@@ -2210,8 +2211,13 @@ export class RestoreOrchestrator {
     let seatRehydration: SeatSkillRehydration | undefined;
     let restoredSkillCatalog: string | undefined;
     if (node.runtime === "claude-code" || node.runtime === "codex") {
-      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, runtime: node.runtime });
-      if (hasSeatSkillRecords(seatSkills)) {
+      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime });
+      const launchSkills = liveNode ? seatSkillPaths({ rigId, logicalId: liveNode.logicalId,
+        storageKey: liveNode.seatStorageKey, runtime: liveNode.runtime ?? node.runtime }) : seatSkills;
+      const savedSkills = hasSeatSkillRecords(seatSkills);
+      const sameStorage = seatSkills.root === launchSkills.root;
+      if (savedSkills && !sameStorage) warnings?.push(`Restore: saved skills for ${node.logicalId} were left out: the snapshot and current seat use different storage roots; no saved skill files were restored.`);
+      if (savedSkills && sameStorage) {
         let followsSources = hasFollowingSeatSkills(seatSkills);
         if (node.runtime === "claude-code") warnings?.push(...ensureSeatSkillPlugin(seatSkills).map((w) => `Restore: ${w}`));
         // Skills whose resource says `on_restore: follow_source` take today's bytes and today's selection, before the

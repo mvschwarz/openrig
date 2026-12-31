@@ -316,7 +316,7 @@ describe("v2 bundle apply: launch root lifetime and --target", () => {
       vi.spyOn(serviceOrchestrator, "boot").mockImplementation(async id => { currentId = id; return boot(id); });
       const remove = repo.deleteRig.bind(repo);
       vi.spyOn(repo, "deleteRig").mockImplementation(id => { order.push("delete"); return remove(id); });
-      const nodeLauncher = { db, launchNode: vi.fn(async () => {
+      const nodeLauncher = { db, finishPendingSeatRename: vi.fn(), launchNode: vi.fn(async () => {
         order.push("seat"); return { ok: false, code: "launch_failed", message: "test terminal launch failure" };
       }) };
       const actualInstantiator = new PodRigInstantiator({

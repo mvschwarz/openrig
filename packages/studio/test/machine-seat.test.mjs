@@ -105,6 +105,7 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
     assert.deepEqual([t.words, t.keepText, t.holdButton], ["We couldn't confirm it was sent. Check lead's work before asking again.", true, true], JSON.stringify(r));
   }
   assert.equal(talkWords({ ok: false, outcome: "unknown", sentLine: "Sent: x" }, w).poll, true, "a maybe still reads the reply, which may show it arrived");
+  assert.deepEqual(talkWords({ ok: false, outcome: "queued" }, w), { words: "lead is waiting for an answer on Build box, so nothing was typed. Your message is kept in its queue instead, so sending it again would add it twice.", keepText: false, poll: false });
   assert.equal(talkWords({ ok: false, outcome: "auth" }, w).words, "Talk can't reach lead from this Studio. Open Build box's own Studio to talk to it.");
   assert.equal(talkWords({ ok: false, outcome: "ssh" }, w).words, TWORDS.noReach("lead", "Build box"));
   assert.equal(talkWords({ ok: false, outcome: "older" }, w).words, "Talk needs a newer OpenRig on this machine. Open Build box's own Studio to talk to lead.", "never ask the seat Talk can't reach");
