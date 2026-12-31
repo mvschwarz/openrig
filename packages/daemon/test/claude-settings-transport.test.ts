@@ -329,6 +329,19 @@ describe("own seat folder launch settings", () => {
     expect(fs.existsSync(captured)).toBe(true);
   });
 
+  it("warns and retains the staged settings when its original-source sidecar is missing", () => {
+    const context = seat();
+    const first = withClaudeSeatFolder(["--settings", JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } })],
+      folder, context, context.openrigHome, []);
+    const staged = lastClaudeSettingsEntry(first)!.value;
+    fs.unlinkSync(`${staged}.source`);
+    const warnings: string[] = [], added = vi.fn();
+    expect(withClaudeSeatFolder(first, "/moved-own", context, context.openrigHome, warnings, { onSeatFolderAdded: added })).toEqual(first);
+    expect(settingsOf(first).permissions.additionalDirectories).toEqual([folder]);
+    expect(warnings).toEqual([expect.stringContaining("could not read a settings object")]);
+    expect(added).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
   it("keeps a person's matching directory when a later launch prepares another folder", () => {
     const context = seat();
     const original = { permissions: { blockWritesOutsideWorkingDirectories: true, additionalDirectories: [folder] } };

@@ -199,7 +199,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
       binding, adapter: f.adapter,
       plan: { runtime: "claude-code", cwd: f.cwd, entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] },
       resolvedStartupFiles: [], startupActions: [], isRestore: false });
-    expect(result).toMatchObject({ ok: true });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
     expect(statuses).toEqual(["pending", "ready"]);
     expect(f.launches[0].statePath).toBe(f.statePath);
     expect(f.launches[0].state).toMatchObject({ ...sentinel, hasCompletedOnboarding: true,

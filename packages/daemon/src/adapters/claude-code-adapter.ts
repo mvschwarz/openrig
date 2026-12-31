@@ -557,6 +557,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (binding.permissionMode !== undefined) {
       try {
         if (!this.claudeManagedLaunch) await unresolvedClaudePermissionModes();
+        // Settings composition shares bootstrap/prepare's stored-node cwd when the binding omits it.
+        if (binding.cwd === undefined) binding.cwd = this.claudeManagedLaunch!.boundCwd(binding.nodeId);
         managed = await this.claudeManagedLaunch!.prepare({ nodeId: binding.nodeId, cwd: binding.cwd,
           ...(binding.claudeExecutable ? { executable: binding.claudeExecutable } : {}),
           ...(binding.claudeScript ? { script: binding.claudeScript } : {}),

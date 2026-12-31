@@ -81,6 +81,8 @@ current folder. OpenRig rebuilds its addition from the saved original settings
 source, so a moved topology or an unsafe, symlinked folder drops the old automatic
 entry. Directories you authored stay. An unreadable source or a private staging
 failure leaves the original settings in place and reports the failure.
+If a private staged settings file loses its `.source` sidecar, OpenRig retains
+the staged file with a warning; its old automatic folder may still be granted.
 
 The launch notice names an actually added folder. `rig seat status <seat>` shows
 `Notes folder added at launch: ...`; `--json` records it under
