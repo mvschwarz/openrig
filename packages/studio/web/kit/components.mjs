@@ -1138,7 +1138,7 @@ openrig-shell[narrow] .or-card-thumb { height: 56px; }
 .or-person-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: baseline; gap: var(--or-space-2) var(--or-space-3); }
 .or-person-lab { color: var(--or-muted); font: 400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono); letter-spacing: .12em; text-transform: uppercase; }
 .or-person-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.or-person-ic { display: inline-flex; width: 13px; height: 13px; color: var(--or-muted); }
+.or-person-ic { display: inline-flex; flex: none; width: 13px; height: 13px; color: var(--or-muted); }   /* never shrinks beside a long name */
 .or-person-ic > svg { width: 100%; height: 100%; }
 .or-person-more { color: var(--or-muted); font-size: var(--or-meta-size); }
 openrig-shell[narrow] .or-person-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
