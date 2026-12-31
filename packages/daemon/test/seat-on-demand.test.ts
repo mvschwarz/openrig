@@ -22,7 +22,9 @@ function onDemandFixture(opts: { onDemand?: boolean; optedIn?: boolean; inputRea
   let at = 0;
   // The seat's input box, as the delivery guard reads it: empty unless a test says otherwise. Without a reader, unknown.
   const input = { empty: true };
-  const guard = opts.inputReader === false ? f.deps.guard : { ...f.deps.guard, inputPositivelyEmpty: async () => input.empty };
+  // (The shared fixture's guard now reads an empty box by default, so "without a reader" takes that read away.)
+  const guard = opts.inputReader === false ? { ...f.deps.guard, inputPositivelyEmpty: undefined }
+    : { ...f.deps.guard, inputPositivelyEmpty: async () => input.empty };
   const service = new SeatReaperService({ ...f.deps, guard, now: () => at, onDemand: () => opts.onDemand ?? true });
   const tick = async (seconds = 60) => { at += seconds * 1000; await service.tick(); };
   return { ...f, service, tick, input };
