@@ -187,6 +187,37 @@ describe("gateway human lifecycle (S12, amended A1: single-human surface): list 
     expect(showHuman("mike", home)).toMatchObject({ ok: true, record: { slackSubscription: { value: "every-ask", source: "default" } } });
   });
 
+  it("set permission-alert-delay (#5234): whole minutes, 1 or more, are authored on the person, unset returns to posting at once, anything else is refused", () => {
+    seedAna(home);
+    const delayOf = (entityId: string) => {
+      const shown = showHuman(entityId, home);
+      return shown.ok ? shown.record.prefs.permissionAlertDelayMinutes : shown.error;
+    };
+    expect(delayOf("ana")).toEqual({ value: null, source: "default" });
+    expect(setHumanField("ana", "permission-alert-delay", "10", home).ok).toBe(true);
+    expect(delayOf("ana")).toEqual({ value: 10, source: "authored" });
+    const loaded = loadHumanRegistry(home);
+    expect(loaded.ok && loaded.entities.find((e) => e.entityId === "ana")!.prefs).toEqual({ deliveryClass: "A", away: true, permissionAlertDelayMinutes: 10 });
+    for (const value of ["0", "1.5", "ten", "-3", ""]) {
+      const bad = setHumanField("ana", "permission-alert-delay", value, home);
+      expect(bad.ok, value).toBe(false);
+      if (!bad.ok) expect(bad.error, value).toContain("1 or more");
+    }
+    // A refused value leaves the authored one in place.
+    expect(delayOf("ana")).toEqual({ value: 10, source: "authored" });
+    // No upper limit: a longer wait is the person's own choice.
+    expect(setHumanField("ana", "permission-alert-delay", "90", home).ok).toBe(true);
+    expect(delayOf("ana")).toEqual({ value: 90, source: "authored" });
+    expect(setHumanField("ana", "permission-alert-delay", "unset", home).ok).toBe(true);
+    expect(delayOf("ana")).toEqual({ value: null, source: "default" });
+    const after = loadHumanRegistry(home);
+    expect(after.ok && after.entities.find((e) => e.entityId === "ana")!.prefs).toEqual({ deliveryClass: "A", away: true });
+    // The other person's preferences never changed.
+    const other = after.ok ? after.entities.find((e) => e.entityId !== "ana")! : null;
+    expect(other?.prefs).toEqual({ deliveryClass: "B" });
+    expect(delayOf(other!.entityId)).toEqual({ value: null, source: "default" });
+  });
+
   it("a hand-written preset that isn't a plain string is refused, never projected as a quiet subscription", () => {
     // Hand-edit the fragment, then any set re-validates and re-projects it.
     const fragment = join(humansDir(home), "mike.yaml");

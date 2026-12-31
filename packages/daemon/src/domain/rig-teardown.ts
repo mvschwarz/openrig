@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -143,11 +144,17 @@ export class RigTeardownOrchestrator {
       deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
       ...(opts?.stopScopes ? { scopeStops: [] } : {}),
     };
+    try { if (opts?.delete) this.deps.rigRepo.prepareNodeRemoval(ids); }
+    catch (error) {
+      result.deleteBlocked = opts?.delete === true;
+      result.errors.push(error instanceof Error ? error.message : String(error));
+      return result;
+    }
     const archived = this.db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null };
     // OPR.0.7.0.13: read the seats' storage keys now; a delete removes the node rows. Only a seat whose consumer is
     // confirmed gone has its skills cleaned (settledSkillSeats); the rest keep theirs.
     const skillSeats = rig.nodes.filter((node) => node.runtime === "claude-code" || node.runtime === "codex")
-      .map((node) => ({ id: node.id, logicalId: node.logicalId, runtime: node.runtime as string }));
+      .map((node) => ({ id: node.id, logicalId: node.logicalId, storageKey: seatStorageKey(this.db, node.id), runtime: node.runtime as string }));
     // A live seat can create its guidance while teardown awaits tmux. Resolve
     // file identities only after those waits, immediately before each cleanup.
     const currentLiveGuidanceTargets = () => this.liveGuidanceTargets(rigId);
@@ -475,13 +482,13 @@ export class RigTeardownOrchestrator {
 
   /** OPR.0.7.0.13: once a seat's consumer is confirmed gone, remove the unchanged skill files OpenRig wrote into its
    *  own storage and report what was kept. The records go only with the rig itself, so a restore can rebuild them. */
-  private cleanupSeatSkills(rigId: string, seats: ReadonlyArray<{ id: string; logicalId: string; runtime: string }>, { settled, heldByReleased }: { settled: ReadonlySet<string>; heldByReleased: ReadonlyMap<string, string[]> }, result: TeardownResult, external: ReadonlySet<string> = new Set()): void {
+  private cleanupSeatSkills(rigId: string, seats: ReadonlyArray<{ id: string; logicalId: string; storageKey?: string; runtime: string }>, { settled, heldByReleased }: { settled: ReadonlySet<string>; heldByReleased: ReadonlyMap<string, string[]> }, result: TeardownResult, external: ReadonlySet<string> = new Set()): void {
     const kept: string[] = [];
     for (const seat of seats) {
       // An external seat left running keeps its skills; leftRunning already says so.
       if (external.has(seat.id)) continue;
       if (!settled.has(seat.id)) {
-        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime });
+        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seat.storageKey, runtime: seat.runtime });
         if (!fs.existsSync(paths.root)) continue;
         const held = heldByReleased.get(seat.id);
         if (!held) {
@@ -494,7 +501,7 @@ export class RigTeardownOrchestrator {
         continue;
       }
       try {
-        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime }), { dropRecords: result.deleted });
+        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seat.storageKey, runtime: seat.runtime }), { dropRecords: result.deleted });
         kept.push(...cleaned.kept, ...cleaned.refused);
       } catch (err) {
         result.errors.push(`Seat skill cleanup for ${seat.logicalId}: ${(err as Error).message}`);

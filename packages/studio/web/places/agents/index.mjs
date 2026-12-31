@@ -101,6 +101,23 @@ export function startupRun(messages) {
 }
 /** A startup file as Core types it in: a Markdown document that opens with a heading ("# Your first move (Chief of staff)"). */
 export const STARTUP_FILE = /^\s*#{1,3} \S/;
+/** An earlier session as the person reads it: its own startup and OpenRig's notices folded (startupRun, foldEntries), as the current thread
+ *  does. And a session from before the agent could answer at all (every agent turn the not-signed-in banner: the seat's identity context,
+ *  OpenRig's hand-offs, then "Claude wasn't signed in here yet"), folded whole behind one line. @param {any[]} messages @param {string} app
+ *  @returns {{ preSignin: boolean, entries: any[] }} */
+export function earlierView(messages, app) {
+  const list = Array.isArray(messages) ? messages : [], keys = list.map((m, i) => (typeof m?.id === "string" && m.id ? m.id : `e${i}`));
+  const own = list.filter((m) => m?.from === "agent");
+  const preSignin = own.length > 0 && own.every((m) => bannerWords(app, m));
+  const lead = startupRun(list);
+  const entries = lead ? [{ key: `started:${keys[0]}`, started: list.slice(0, lead) }, ...foldEntries(list.slice(lead), keys.slice(lead))] : foldEntries(list, keys);
+  return { preSignin, entries };
+}
+/** Whether an earlier session folds whole as from before the agent was signed in: only when every agent turn read is the banner AND the
+ *  whole session has been read (no older page left, olderFrom undefined). A banner-only latest page may sit on older real answers.
+ *  @param {{ preSignin: boolean }} v earlierView's @param {number | undefined} olderFrom */
+export const beforeSigninWhole = (v, olderFrom) => v.preSignin && olderFrom === undefined;
+export const EARLIER_WORDS = Object.freeze({ beforeSignin: (/** @type {string} */ app) => `Before ${app === "codex" ? "ChatGPT" : "Claude"} was signed in` });
 export const STARTED_WORDS = Object.freeze({ started: (/** @type {string} */ t) => (t ? `Started ${t}` : "Started") });
 
 // An item named on screen: its title on one line, never its queue id.
@@ -1191,12 +1208,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const time = (m) => (m.at ? (opts.relTimes ? ago2(m.at) : when(m.at)) : "");
   // Where the look has no name, a screen reader still gets one, by the wall's rule: "You" only for a marked own send.
   const unseenLabel = (m, t) => html`<span class="vh">${chatLabel(m, a.name, `To ${a.name}`) + (m.at ? `, ${t}` : "")}</span>`;
-  const label = (m, t) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + t : ""}</span>`
+  const label = (m, t) => !v2 ? html`<span class="lab${opts.relTimes ? " lab2" : ""}" title=${m.from === "other" && typeof m.address === "string" && m.address ? m.address : nothing}>${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + t : ""}</span>`
     : m.from === "me" ? (m.byName ? html`<span class="v2a-lab">${m.byName}${m.at ? ` · ${t}` : ""}</span>` : unseenLabel(m, t))
     // The agent's own messages carry its mark beside its name (they had no face); a run of them within ten minutes
     // reads under one name (cont), each still with its time on hover.
     : cont.has(m) ? unseenLabel(m, t)
-    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${t}` : ""}</span>`;
+    : html`<span class="v2a-lab">${v2 && m.from === "agent" ? html`<span class="v2a-av" aria-hidden="true">${pi(a.app)}</span>` : nothing}<b title=${m.from === "other" && typeof m.address === "string" && m.address ? m.address : nothing}>${m.from === "other" ? chatLabel(m, a.name) : a.name}</b>${m.at ? ` · ${t}` : ""}</span>`;
   /** Messages that continue the one before: the same agent, within ten minutes, no day line or card between. */
   let cont = new WeakSet();
   // t: its time, formatted once here (slow) for both its name and its hover.
@@ -1639,6 +1656,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       else [err, retry] = earlierSaid(r, a.name);
       paint();
     };
+    // The earlier session folds as the thread does: its start and OpenRig's notices behind one quiet line each, opened row by row; a session
+    // from before the agent was signed in, whole behind one line.
+    const quiet = (/** @type {string} */ words, /** @type {any[]} */ ms, /** @type {string} */ mark) => html`<div class="msg other event" data-earlier-fold=${mark}><details class="orig"><summary class="sub">${words}</summary>${ms.map((m) => row(m))}</details></div>`;
+    const earlierTpl = (/** @type {any[]} */ list) => {
+      const v = earlierView(list, a.app);
+      const one = (/** @type {any} */ e) => (e.m ? row(e.m) : e.started ? quiet(STARTED_WORDS.started(e.started[0]?.at ? when(e.started[0].at) : ""), e.started, "started")
+        : e.stuck ? quiet(stuckWorkWords(e.stuck.length), e.stuck, "stuck") : e.guidance ? quiet(guidanceWords(e.by, a.name), e.order ?? [...e.guidance, ...(e.replies ?? [])], "guidance")
+        : e.run ? quiet(`${e.run.length} ${e.run.length === 1 ? "notice" : "notices"} from OpenRig`, [...e.run, ...(e.replies ?? [])], "notices") : nothing);
+      return beforeSigninWhole(v, olderFrom) ? quiet(EARLIER_WORDS.beforeSignin(a.app), list, "before-signin") : html`${v.entries.map(one)}`;
+    };
     // Show earlier messages: the window ending where this one began goes above, and the reader stays where they were.
     const more = async () => {
       if (olderBusy || olderFrom === undefined) return;
@@ -1665,7 +1692,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const paint = () => render(html`<div class="v2a-earlier-h" data-earlier><span class="sub">${SESSION_WORDS.earlier(until)}</span> <button class="or-link" type="button" data-earlier-toggle aria-expanded=${open ? "true" : "false"} aria-label=${open ? SESSION_WORDS.hideEarlier : SESSION_WORDS.showEarlier} @click=${toggle}>${open ? SESSION_WORDS.hide : SESSION_WORDS.show}</button></div>${
       note && !open ? html`<p class="sub" role="status" data-earlier-said>${note}</p>` : nothing}${
       !open ? nothing : err ? html`<p class="sub" role="status" data-earlier-cant>${err}${retry ? html` <button class="or-link" type="button" @click=${load}>${SESSION_WORDS.again}</button>` : nothing}</p>`
-        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${unsureGot ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>${unsureGot.map(row)}` : nothing}${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
+        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${unsureGot ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>${unsureGot.map(row)}` : nothing}${earlierTpl(got)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
       line ? html`<p class="v2a-day v2a-boundary" role="separator" data-session-boundary>${line}</p>` : nothing}${
       again && !shown.some((m) => m?.from === "me") ? html`<p class="sub" role="status" data-ask-again>${ASK_AGAIN.why(a.name)} <button class="or-link" type="button" @click=${askAgain}>${ASK_AGAIN.go(a.name)}</button></p>` : nothing}`, earlierEl);
     paint(); findAgain();

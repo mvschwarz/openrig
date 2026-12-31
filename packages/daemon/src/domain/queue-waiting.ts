@@ -31,7 +31,7 @@ export { reusedStatement };
  * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
 function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
-  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
     ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
       AND t.transition_note GLOB 'Stream observation added: *'
       AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag
@@ -185,12 +185,15 @@ function sweepSeconds(): number {
   } catch { return 300; }
 }
 
-/** A hub's observed wait, already projected for this network participant. Receipts contain no question text. */
+/** A hub's observed wait, already projected for this network participant. Receipts contain no question text.
+ *  `outside-unavailable`: the hub couldn't reach the request's outside contact just now, so nothing was sent, and the request
+ *  waits under its id; `message` says so, with the hub's words. It holds only until the hub has the request. */
 export interface NetworkWait {
-  kind: "requester-question" | "another-request";
+  kind: "requester-question" | "another-request" | "outside-unavailable";
   hubQitemId: string | null;
   localQitemId: string | null;
   blockerState: string | null;
+  message?: string;
   observedAt: string;
 }
 

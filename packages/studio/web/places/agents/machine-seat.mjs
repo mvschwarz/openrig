@@ -113,6 +113,7 @@ export const TWORDS = Object.freeze({
   // refused credential lasts.
   currentCant: (agent, machine) => `${agent}'s conversation couldn't be read from ${machine}.`,
   busy: (agent, machine) => `${agent} is waiting for an answer on ${machine}, so nothing was sent. Answer it there first, then send again.`,
+  queued: (agent, machine) => `${agent} is waiting for an answer on ${machine}, so nothing was typed. Your message is kept in its queue instead, so sending it again would add it twice.`,
   gone: (agent, machine) => `${agent} isn't running on ${machine} right now, so nothing was sent.`,
   // An agent this Studio doesn't type into (its machine's list; never called "protected" on the page): Talk would type into its terminal,
   // so it isn't offered; Ask stays (a work item the agent picks up).
@@ -275,6 +276,7 @@ export function talkWords(r, { agent, machine }) {
   if (o === "older") return { words: TWORDS.older(agent, machine), keepText: true, poll: false };
   if (o === "unavailable") return { words: TWORDS.unavailable(machine), keepText: true, poll: false };
   if (o === "busy") return { words: TWORDS.busy(agent, machine), keepText: true, poll: false };
+  if (o === "queued") return { words: TWORDS.queued(agent, machine), keepText: false, poll: false };
   if (o === "gone") return { words: TWORDS.gone(agent, machine), keepText: true, poll: false };
   if (o === "machine") return { words: "That machine isn't connected to your Studio.", keepText: true, poll: false };
   if (o === "typing-off") return { words: TWORDS.typingOff(agent, machine), keepText: true, poll: false };

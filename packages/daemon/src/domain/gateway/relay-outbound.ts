@@ -84,6 +84,8 @@ export interface RelayPayloadCarry extends OutboundPostPayload {
   }>;
   quietRelease?: boolean;
   deliveryDeferralFire?: boolean;
+  /** With deliveryDeferralFire: the fire is a person's permission-alert delay (#5234), not the away deferral. */
+  permissionAlertDelay?: boolean;
   /** A decision for the person's urgent text route (text-routes.ts), delivered to that relay binding beside their
    *  primary channel. Its own `notificationKey` is the base key plus `#text:<connectorRef>`, so its seen mark, receipt
    *  and release never stand in for the primary channel's; the question is looked up by `baseNotificationKey`. It is
@@ -476,13 +478,15 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
     return decision;
   }
 
+  // The away deferral's fire is the interrupt it promised. A person's permission-alert delay (#5234) posts at the loudness
+  // their settings give now, as its Slack post does, so off stays a notify.
   const outcome: RelayDeliveryOutcome = text
     ? "interrupt"
     : p.deliveryDigestPost
     ? "digest"
     : p.quietRelease
       ? "notify"
-      : p.deliveryDeferralFire
+      : p.deliveryDeferralFire && p.permissionAlertDelay !== true
         ? "interrupt"
         : opts.resolveOutcome?.(p) ?? "notify";
 

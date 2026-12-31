@@ -413,6 +413,45 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envMissing.replyRef, "unavailable/noncurrent question state must never mint a replyRef").toBeNull();
   });
 
+  it("a person's permission-alert delay posts by relay at the loudness their settings give now; the away deferral's fire keeps its interrupt", () => {
+    const reg = {
+      ok: true as const,
+      entities: [{
+        entityId: "sam", class: "human" as const, displayName: "Sam", address: "sam@external",
+        connectorBindings: [{ kind: "relay", connectorRef: "wa-primary", secretsRef: "file:/tmp/wa.env", role: "primary" as const, handle: "sam_wa" }],
+        prefs: { deliveryClass: "B" as const, availability: "off" as const },
+      }],
+    };
+    // The deferral's fire as the daemon builds it (buildDeferralFirePayload), for the seat's permission-prompt alert.
+    const fire = (extra: Record<string, unknown>): OutboundDecision => ({
+      kind: "outbound_decision",
+      decisionId: "deferral:q-alert-1:operator-rung",
+      op: OUTBOUND_OP,
+      entityBindingRef: "sam@external",
+      payload: {
+        qitemId: "q-alert-1", notificationKey: "q-alert-1:operator-rung", ownerNotificationKind: "human-required",
+        ownerNotificationLevel: "ALERT", summary: "Waiting on dev@demo-rig: a permission prompt", body: "The seat is waiting.",
+        destinationSession: "sam@external", sourceSession: "daemon@kernel", deliveryDeferralFire: true, ...extra,
+      },
+    });
+    const outcomeOf = (prepared: OutboundDecision) => (prepared.payload as { relayEnvelope?: RelayOutboundEnvelope }).relayEnvelope?.outcome;
+    const asked: string[] = [];
+    const prepareOpts = {
+      loadHumanRegistry: () => reg,
+      lookupQuestionState: () => null,
+      resolveOutcome: (p: OutboundPostPayload) => { asked.push(String(p.qitemId)); return "notify" as const; },
+    };
+
+    // The person is off, so their settings give a notify: the delayed post is that notify, as its Slack post is.
+    expect(outcomeOf(prepareRelayDecision(fire({ permissionAlertDelay: true }), prepareOpts))).toBe("notify");
+    expect(asked).toEqual(["q-alert-1"]);
+    expect(outcomeOf(prepareRelayDecision(fire({ permissionAlertDelay: true }), { ...prepareOpts, resolveOutcome: () => "interrupt" }))).toBe("interrupt");
+    // The away deferral's fire is the interrupt it promised, whatever the person's settings give now.
+    asked.length = 0;
+    expect(outcomeOf(prepareRelayDecision(fire({}), prepareOpts))).toBe("interrupt");
+    expect(asked).toEqual([]);
+  });
+
   it("recovers exact offered replyRef from pending DispatchBuffer before acceptance receipt lands", async () => {
     let releaseDeliver: () => void = () => {};
     const gate = new Promise<{ ok: true }>((r) => {

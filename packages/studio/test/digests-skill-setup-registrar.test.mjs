@@ -96,6 +96,21 @@ test("setup --workstream registers this Studio's journal beside another Studio's
   assert.equal(f.jobs().length, 3);
 });
 
+// The Studio setup acts for is the effective one, from --config or, without it, the one the environment names: another Studio's
+// journal reminder on this machine isn't this one's, however the Studio was chosen.
+test("setup --workstream without --config registers the effective Studio's journal beside another Studio's", t => {
+  const journal = (jobId, specYaml) => ({ jobId, policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: "openrig-studio", specYaml });
+  const f = fixture(t, [journal("other-studio", 'message: "node /s/digests.mjs draft journal payments --config /other/studio-ui.json"')]);
+  const dir = path.dirname(f.config);
+  execFileSync(process.execPath, [script, "setup", "--studio", dir, "--spec-dir", path.join(dir, "specs"), "--folder", path.join(dir, "editions"),
+    "--register", "--workstream", "payments", "--lead", lead], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    // The fixture's Studio in both settings, so a developer's own OPENRIG_STUDIO_UI_DIR can't name another one.
+    env: { ...process.env, OPENRIG_STUDIO_UI_CONFIG: f.config, OPENRIG_STUDIO_UI_DIR: dir, OPENRIG_SESSION_NAME: lead, OPENRIG_NODE_ID: "lead-node", RIGGED_NODE_ID: "lead-node",
+      OPENRIG_OCCUPANT_GENERATION: "lead-generation", RIG_BIN: path.join(dir, "rig.mjs"), TEST_JOBS: path.join(dir, "jobs.json") } });
+  const mine = f.jobs().filter(j => j.jobId !== "other-studio" && /draft journal payments/.test(j.specYaml));
+  assert.equal(mine.length, 1, "the effective Studio gets its own reminder");
+});
+
 test("setup --workstream keeps the journal reminder it registered when the --config path needs quoting", t => {
   const f = fixture(t, [], `Sam's "Studio".json`);
   f.setup("--workstream", "payments", "--lead", lead);
