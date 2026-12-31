@@ -452,7 +452,7 @@ export class SliceDetailProjector {
       const sliceDir = slice.slicePath;
       const docEntries = fs.readdirSync(sliceDir, { withFileTypes: true });
       for (const entry of docEntries) {
-        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
         const st = fs.statSync(path.join(sliceDir, entry.name));
         events.push({
           ts: st.mtime.toISOString(),
