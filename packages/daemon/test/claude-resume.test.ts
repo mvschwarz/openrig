@@ -877,6 +877,17 @@ describe("ClaudeResumeAdapter", () => {
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT });
     });
 
+    it("additional-directory trust returns attention without selecting or dismissing it", async () => {
+      const dialog = readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+        .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+      const tmux = mockTmux({ capturePaneContent: vi.fn(async () => dialog) });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const result = await adapter.resume("r99-worker", "claude_name", "my-session", "/repo");
+      expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringContaining("working directory") });
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
+    });
+
     // OPR.0.3.4.5 — regression guard behavior 05: CONSUMER human gate.
     // On a Claude resume-selection menu, the REAL consumer sends ZERO
     // selection keystrokes and returns attention_required. This is
