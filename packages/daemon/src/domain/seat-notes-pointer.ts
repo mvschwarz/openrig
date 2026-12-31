@@ -1,3 +1,4 @@
+import { shellWord } from "../adapters/shell-quote.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 
@@ -18,5 +19,6 @@ export function withSeatNotesPointer(identity: string, input: { runtime: string;
   if (!lacksStartupGuidance(input.runtime)) return base;
   // The seat folder is the session name before `@`, not the logical id.
   const seat = input.sessionName.split("@")[0];
-  return `${base}\nYour rig's and seat's LEARNED.md notes, with their paths:\n  rig context trace --rig ${input.rigName} --seat ${seat} --name LEARNED.md`;
+  // A retained session name may hold spaces or other shell characters, so each value goes in as one word.
+  return `${base}\nYour rig's and seat's LEARNED.md notes, with their paths:\n  rig context trace --rig ${shellWord(input.rigName)} --seat ${shellWord(seat!)} --name LEARNED.md`;
 }

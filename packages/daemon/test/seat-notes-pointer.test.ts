@@ -3,6 +3,13 @@ import nodePath from "node:path";
 import { describe, expect, it } from "vitest";
 import { withSeatNotesPointer } from "../src/domain/seat-notes-pointer.js";
 
+describe("the seat notes pointer command", () => {
+  it("passes a seat name with a space as one argument", () => {
+    const pointed = withSeatNotesPointer("OpenRig session identity:", { runtime: "agy", rigName: "test-rig", sessionName: "dev impl@test-rig" });
+    expect(pointed).toContain("rig context trace --rig test-rig --seat 'dev impl' --name LEARNED.md");
+  });
+});
+
 describe("the seat notes pointer on harnesses that take startup files", () => {
   it.each(["openshell-claude", "rpc-fork"])("leaves the %s identity message as it was", (runtime) => {
     const presets = nodePath.join(process.env["OPENRIG_HOME"]!, "community-harnesses");
