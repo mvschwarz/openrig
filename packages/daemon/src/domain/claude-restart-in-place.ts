@@ -122,6 +122,8 @@ export interface ClaudeRestartTarget {
    *  applied here, and only when the running launch has no --model. A restart reads them under the seat's lifecycle
    *  lease, which setModel waits for, so the saved model can't change before the restart's command is sent. */
   saved: { model: string | null; effort: string | null; posture: string | null };
+  /** Unread saved choices are reported, without changing the restart's arguments or comparison. */
+  couldNotSee?: string[];
   binding: NodeBinding;
 }
 
@@ -687,7 +689,7 @@ export class ClaudeInPlaceRestart {
       detail: { panePid, processChain: chain.map((r) => ({ pid: r.pid, ppid: r.ppid, name: r.executableName ?? null })) } };
 
     // The running launch: its options and config selector, and the installation's launcher and target now.
-    const couldNotSee: string[] = [];
+    const couldNotSee: string[] = [...target.couldNotSee ?? []];
     const warnings: string[] = [];
     const executablePath = process.executablePath ?? (await readNativeExecutablePaths([process.pid]).catch(() => new Map<number, string>())).get(process.pid) ?? null;
     // The installation's launcher: the one this Claude's launch recorded, when the record is this process's; otherwise it
