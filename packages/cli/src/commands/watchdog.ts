@@ -425,6 +425,32 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
     });
 
   cmd
+    .command("fulfill <jobId>")
+    .description("Record that one occurrence of a scheduled reminder was fulfilled elsewhere (another agent covered the duty), with its evidence. That occurrence's retries stop and its phase is counted once; the job keeps its owner, target, interval and next due time. It records work done, never a delivered reminder: the occurrence's earlier tries stay as they were, and one that was delivered, or whose delivery is unknown, still says so")
+    .requiredOption("--occurrence <id>", "The occurrence: its id, or its watchdog-occurrence-… id (rig watchdog status shows the recent ones)")
+    .requiredOption("--evidence <text>", "What shows the duty was done (a path, a row, a link)")
+    .requiredOption("--reason <text>", "Why it was fulfilled elsewhere")
+    .option("--completed-at <time>", "When the duty was done (default: now)")
+    .option("--actor <seat>", "Who records it, when not run from a seat (a seat's own identity is used when there is one)")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", "\nExample:\n  rig watchdog fulfill <job-id> --occurrence watchdog-occurrence-<id> \\\n    --evidence \"journal written and read back at /home/<date>/journals/<workstream>\" --reason \"the seat was at a prompt; the lead covered it\"\n\nA stopped or paused job stays so. An occurrence being sent right now is refused until that send settles.")
+    .action(async (jobId: string, opts: { occurrence: string; evidence: string; reason: string; completedAt?: string; actor?: string; json?: boolean }) => {
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        const res = await client.post<{ said?: string; message?: string }>(`/api/watchdog/${encodeURIComponent(jobId)}/fulfill`, {
+          occurrence: opts.occurrence, evidence: opts.evidence, reason: opts.reason,
+          ...(opts.completedAt !== undefined ? { completedAt: opts.completedAt } : {}), ...(opts.actor !== undefined ? { actor: opts.actor } : {}),
+        });
+        if (opts.json) printResult(true, res.data, res.status);
+        else {
+          if (res.status < 400 && res.data?.said) console.log(res.data.said);
+          else printResult(false, res.data, res.status);
+          if (res.status >= 400) process.exitCode = res.status >= 500 ? 2 : 1;
+        }
+      });
+    });
+
+  cmd
     .command("stop <jobId>")
     .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). To stop it only for a while, use rig watchdog pause, which rig watchdog resume undoes. For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
     .option("--reason <text>", "Stop reason (free-form; recorded in terminal_reason)")

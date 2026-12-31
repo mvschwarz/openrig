@@ -17,6 +17,10 @@ import { updateWatchdogJob } from "../domain/watchdog-job-update.js";
 import { pauseBySelector, pauseWatchdogJob, resumeBySelector, resumeWatchdogJob } from "../domain/watchdog-pause.js";
 import { projectedNextFire } from "../domain/watchdog-due.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
+import { createHash } from "node:crypto";
+import { recordOccurrenceFulfillment } from "../domain/watchdog-delivery-receipts.js";
+import { WATCHDOG_OCCURRENCE_PREFIX } from "../domain/outbox-handler.js";
+import { OCCURRENCE_FULFILLED_ELSEWHERE } from "../domain/watchdog-policy-engine.js";
 
 /** The highest explicit limit for GET /list. */
 const WATCHDOG_LIST_PAGE_MAX = 1000;
@@ -349,6 +353,65 @@ export function watchdogRoutes(): Hono {
         reason: body.reason ?? "operator_stopped",
       });
       return c.json(job);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  // An operator records that one occurrence of a scheduled reminder was fulfilled elsewhere (another agent covered the duty), with
+  // its evidence: that occurrence's retries stop and its phase is accounted once by the engine, the job keeps its identity, owner,
+  // target, interval and next phase, and nothing claims a reminder was delivered. The job itself isn't changed.
+  app.post("/:job_id/fulfill", async (c) => {
+    const jobId = c.req.param("job_id");
+    const body = await c.req.json<{ occurrence?: string; evidence?: string; reason?: string; completedAt?: string; actor?: string }>()
+      .catch(() => ({} as { occurrence?: string; evidence?: string; reason?: string; completedAt?: string; actor?: string }));
+    const occurrence = typeof body.occurrence === "string" ? body.occurrence.trim() : "";
+    const evidence = typeof body.evidence === "string" ? body.evidence.trim() : "";
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!occurrence) return c.json({ error: "occurrence_required", message: "Name the occurrence (its id, or its watchdog-occurrence-… outbox id)." }, 400);
+    if (!evidence) return c.json({ error: "evidence_required", message: "Give the cover's evidence (what shows the duty was done)." }, 400);
+    if (!reason) return c.json({ error: "reason_required", message: "Give the reason this occurrence was fulfilled elsewhere." }, 400);
+    const completedAt = body.completedAt === undefined ? new Date().toISOString()
+      : Number.isFinite(Date.parse(body.completedAt)) ? new Date(body.completedAt).toISOString() : null;
+    if (completedAt === null) return c.json({ error: "invalid_completed_at", message: "completedAt must be a date and time." }, 400);
+    const sender = requireSenderIdentity(c, { verb: "watchdog fulfill", bodyClaim: body.actor ?? null });
+    if (!sender.ok) return sender.response;
+    const db = getDb(c);
+    if (!db) return c.json({ error: "occurrence_store_unavailable", message: "This daemon has no occurrence store." }, 503);
+    try {
+      const job = getJobsRepo(c).getById(jobId);
+      if (!job) return c.json({ error: "job_not_found", message: `No watchdog job ${jobId}.` }, 404);
+      // A periodic reminder's occurrence is its job and its last fire time; other policies keep their own receipts.
+      if (job.policy !== "periodic-reminder") {
+        return c.json({ error: "occurrence_fulfillment_unsupported", message: `Job ${jobId} is a ${job.policy} job; only a periodic reminder's occurrence can be recorded as fulfilled elsewhere.` }, 409);
+      }
+      const result = recordOccurrenceFulfillment(db, { jobId, occurrenceId: occurrence,
+        fulfillment: { actor: sender.session, evidence, reason, completedAt } });
+      if (!result.ok) return c.json({ error: result.code, message: result.message }, result.code === "occurrence_in_flight" ? 409 : 404);
+      const outboxId = WATCHDOG_OCCURRENCE_PREFIX + occurrence.replace(WATCHDOG_OCCURRENCE_PREFIX, "");
+      const currentId = WATCHDOG_OCCURRENCE_PREFIX + createHash("sha256").update(JSON.stringify([jobId, null, job.lastFireAt])).digest("hex");
+      const current = outboxId === currentId;
+      const changedSince = [...(result.everySeconds && result.everySeconds !== job.intervalSeconds ? ["interval"] : []),
+        ...(result.destinationSession !== job.targetSession ? ["target"] : [])];
+      const said = result.already ? `Already recorded by ${result.recorded.actor} at ${result.recorded.recordedAt}; nothing changed.`
+        : [result.deliveryState === "delivered" ? "Recorded beside its delivery: its reminder was delivered as well."
+          : result.deliveryState === "indeterminate" ? "Recorded; its retries stop, and whether its reminder reached the seat is still unknown."
+          : result.deliveryState === "retained" || result.deliveryState === "retired" ? "Recorded; its reminder was held, not delivered."
+          : current ? "Recorded: its retries stop, and the job keeps its schedule; no reminder is recorded as delivered."
+          : "Recorded for that earlier occurrence; no reminder is recorded as delivered.",
+          ...(!current ? ["It changes nothing for the job's newer occurrences: one that's due is still owed."] : []),
+          ...(job.state !== "active" ? [`The job is ${job.state}: nothing is rescheduled or restarted.`] : []),
+          ...(changedSince.length ? [`The job's ${changedSince.join(" and ")} changed since this occurrence.`] : [])].join(" ");
+      if (!result.already) {
+        getHistoryLog(c).record({ jobId, evaluatedAt: result.recorded.recordedAt, outcome: "skipped", skipReason: OCCURRENCE_FULFILLED_ELSEWHERE,
+          deliveryTargetSession: result.destinationSession, deliveryStatus: OCCURRENCE_FULFILLED_ELSEWHERE, deliveryMessage: null,
+          evaluationNotes: { outboxIds: [outboxId], fulfilledBy: result.recorded.actor, actorProvenance: sender.provenance, evidence, reason, completedAt,
+            deliveryState: result.deliveryState, attempts: result.attempts, currentOccurrence: current, jobState: job.state,
+            ...(changedSince.length ? { changedSince } : {}) } });
+      }
+      return c.json({ ok: true, jobId, occurrence: outboxId, recorded: result.recorded, already: result.already, deliveryState: result.deliveryState,
+        delivered: result.deliveryState === "delivered", deliveryUncertain: result.deliveryState === "indeterminate", attempts: result.attempts,
+        currentOccurrence: current, jobState: job.state, ...(changedSince.length ? { changedSince } : {}), said });
     } catch (err) {
       return errorResponse(c, err);
     }

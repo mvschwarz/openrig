@@ -18,6 +18,8 @@ import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import type { SendResult } from "../src/domain/session-transport.js";
 import { MISSED_DUTY_TAG, missedDutyNoticeId, missedDutyNoticeRetry, recordMissedDuty } from "../src/domain/watchdog-missed-duty.js";
+import { Hono } from "hono";
+import { watchdogRoutes } from "../src/routes/watchdog.js";
 
 const SEAT = "dev-build@team";
 const OPERATOR = "operator@team";
@@ -608,5 +610,151 @@ describe("a scheduled duty its seat can't take", () => {
     const [notice] = notices();
     expect(notice).toMatchObject({ destination_session: LEAD, summary: `A scheduled reminder for ${SEAT} may not have reached it (due ${dueAt})` });
     expect(notice!.body).toContain("its last try may have reached it, but that couldn't be confirmed");
+  });
+
+  // An operator records that one occurrence's duty was done elsewhere (another agent covered it): that occurrence's retries stop,
+  // its phase is accounted once, the job keeps its schedule, and nothing claims the reminder was delivered.
+  describe("one occurrence fulfilled elsewhere", () => {
+    const api = () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("watchdogJobsRepo" as never, jobs); c.set("watchdogHistoryLog" as never, new WatchdogHistoryLog(db));
+        c.set("eventBus" as never, new EventBus(db)); c.set("db" as never, db); await next(); });
+      app.route("/api/watchdog", watchdogRoutes());
+      return async (jobId: string, body: Record<string, unknown>, session: string | null = OPERATOR) => {
+        const res = await app.request(`/api/watchdog/${jobId}/fulfill`, { method: "POST", body: JSON.stringify(body),
+          headers: { "Content-Type": "application/json", ...(session ? { "X-OpenRig-Session": session } : {}) } });
+        return { status: res.status, body: await res.json() as Record<string, any> };
+      };
+    };
+    const occurrenceOf = (jobId: string, lastFireAt: string | null) => createHash("sha256").update(JSON.stringify([jobId, null, lastFireAt])).digest("hex");
+    const row = (occurrence: string) => db.prepare("SELECT delivery_state, guard_delivery FROM outbox_entries WHERE outbox_id = ?")
+      .get(`watchdog-occurrence-${occurrence}`) as { delivery_state: string; guard_delivery: string };
+    const fulfilledRows = (jobId: string) => db.prepare("SELECT outcome, delivery_status, evaluation_notes FROM watchdog_history WHERE job_id = ? AND skip_reason = 'occurrence_fulfilled_elsewhere' ORDER BY rowid")
+      .all(jobId) as Array<{ outcome: string; delivery_status: string; evaluation_notes: string }>;
+    const cover = { evidence: "journal written and read back at /home/2026-01-02/journals/payments", reason: "the usual seat was at a prompt; the lead wrote it" };
+
+    it("an exact cover stops that occurrence's retries, keeps its tries and its phase, and the next occurrence comes on schedule", async () => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = new Date(Date.parse(job.registeredAt) + DAY * 1000).toISOString();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      expect(row(occ).delivery_state).toBe("failed");
+      const r = await fulfill(job.jobId, { occurrence: occ, ...cover, completedAt: new Date().toISOString() });
+      expect(r.status).toBe(200);
+      expect(r.body).toMatchObject({ ok: true, already: false, delivered: false, currentOccurrence: true, jobState: "active", attempts: 1,
+        recorded: { actor: OPERATOR, ...cover } });
+      expect(r.body.said).toMatch(/its retries stop, and the job keeps its schedule; no reminder is recorded as delivered/);
+      for (let i = 0; i < 6; i++) { later(300); await tick(); }
+      expect(sent).toEqual([]);
+      // The refused try and the row stay as they were; nothing says delivered.
+      expect(row(occ).delivery_state).toBe("failed");
+      expect(JSON.parse(row(occ).guard_delivery).watchdog).toMatchObject({ attempts: 1, ended: true, fulfilled: { actor: OPERATOR } });
+      expect(fulfilledRows(job.jobId).map((h) => [h.outcome, h.delivery_status])).toEqual([["skipped", "occurrence_fulfilled_elsewhere"], ["skipped", "occurrence_fulfilled_elsewhere"]]);
+      expect(notices()).toEqual([]);
+      // Its phase is accounted once and kept: the job counts from the due time, so the next occurrence is due a day after it.
+      expect(jobs.getById(job.jobId)).toMatchObject({ state: "active", lastEvaluationAt: dueAt, intervalSeconds: DAY, targetSession: SEAT });
+      mode = "ok";
+      vi.setSystemTime(Date.parse(dueAt) + DAY * 1000 + 1000); await tick();
+      expect(sent.map((s) => s.session)).toEqual([SEAT]);
+      expect(errors).toEqual([]);
+    });
+
+    it("a repeat records nothing new, and a restart accounts the phase once", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).body.already).toBe(false);
+      const again = await fulfill(job.jobId, { occurrence: `watchdog-occurrence-${occ}`, evidence: "another", reason: "again" });
+      expect(again.body).toMatchObject({ ok: true, already: true, recorded: { evidence: cover.evidence } });
+      await tick();
+      const accounted = jobs.getById(job.jobId)!.lastEvaluationAt;
+      // A restarted daemon: a new engine and scheduler on the same database find the occurrence complete and account nothing more.
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: new EventBus(db),
+        deliver: makeWatchdogDeliver({ sessionTransport: { send: async () => { throw new Error("no send after a cover"); } }, outbox: new OutboxHandler(db),
+          now: () => new Date(), retryIntervalSeconds: 300, retryCap: 3 }) });
+      const restarted = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine, onTickError: (e) => errors.push(e) });
+      for (let i = 0; i < 3; i++) { later(300); await restarted.runTickNow(); }
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(accounted);
+      expect(fulfilledRows(job.jobId)).toHaveLength(2);
+      expect(errors).toEqual([]);
+    });
+
+    it("a late cover for an earlier occurrence leaves the newer one owed", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      await regularTries();
+      // Its day ends: the occurrence is missed, and the next regular one is owed now.
+      later(DAY); await tick();
+      const first = occurrenceOf(job.jobId, null);
+      const before = attempts(job.jobId);
+      const r = await fulfill(job.jobId, { occurrence: first, ...cover });
+      expect(r.body).toMatchObject({ ok: true, currentOccurrence: false });
+      expect(r.body.said).toMatch(/one that's due is still owed/);
+      later(300); await tick();
+      expect(attempts(job.jobId)).toBeGreaterThan(before + 1);
+    });
+
+    it("delivery facts stay honest: a delivered occurrence stays delivered, an uncertain one stays uncertain, a send in flight waits", async () => {
+      const fulfill = api();
+      const job = register();
+      later(DAY); await tick();
+      const delivered = occurrenceOf(job.jobId, null);
+      expect(row(delivered).delivery_state).toBe("delivered");
+      const d = await fulfill(job.jobId, { occurrence: delivered, ...cover });
+      expect(d.body).toMatchObject({ ok: true, delivered: true });
+      expect(d.body.said).toMatch(/Recorded beside its delivery/);
+      expect(row(delivered).delivery_state).toBe("delivered");
+      const uncertainJob = register(DAY, LEAD);
+      mode = "uncertain";
+      later(DAY); await tick();
+      const uncertain = occurrenceOf(uncertainJob.jobId, null);
+      expect(row(uncertain).delivery_state).toBe("indeterminate");
+      const u = await fulfill(uncertainJob.jobId, { occurrence: uncertain, ...cover });
+      expect(u.body).toMatchObject({ ok: true, deliveryUncertain: true });
+      expect(u.body.said).toMatch(/whether its reminder reached the seat is still unknown/);
+      expect(row(uncertain).delivery_state).toBe("indeterminate");
+      db.prepare("UPDATE outbox_entries SET delivery_state = 'sending' WHERE outbox_id = ?").run(`watchdog-occurrence-${delivered}`);
+      db.prepare("UPDATE outbox_entries SET guard_delivery = json_remove(guard_delivery, '$.watchdog.fulfilled') WHERE outbox_id = ?").run(`watchdog-occurrence-${delivered}`);
+      expect(await fulfill(job.jobId, { occurrence: delivered, ...cover })).toMatchObject({ status: 409, body: { error: "occurrence_in_flight" } });
+    });
+
+    it("a stopped job stays stopped, and a job changed since its occurrence says so", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      const cur = jobs.getById(job.jobId)!;
+      jobs.updateInPlace(job.jobId, cur.specYaml, DAY * 2, cur.lastEvaluationAt);
+      const changed = await fulfill(job.jobId, { occurrence: occ, ...cover });
+      expect(changed.body.changedSince).toEqual(["interval"]);
+      expect(changed.body.said).toMatch(/The job's interval changed since this occurrence/);
+      const other = register(DAY, LEAD);
+      later(DAY); await tick();
+      jobs.stop(other.jobId, "operator_stopped");
+      const stopped = await fulfill(other.jobId, { occurrence: occurrenceOf(other.jobId, null), ...cover });
+      expect(stopped.body).toMatchObject({ ok: true, jobState: "stopped" });
+      expect(stopped.body.said).toMatch(/The job is stopped: nothing is rescheduled or restarted/);
+      later(300); await tick();
+      expect(jobs.getById(other.jobId)!.state).toBe("stopped");
+    });
+
+    it("names what's missing: an actor, the evidence, the reason, an occurrence of this job", async () => {
+      const fulfill = api();
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover }, null)).body.error).toBe("actor_required");
+      expect((await fulfill(job.jobId, { occurrence: occ, reason: "r" })).body.error).toBe("evidence_required");
+      expect((await fulfill(job.jobId, { occurrence: occ, evidence: "e" })).body.error).toBe("reason_required");
+      expect((await fulfill(job.jobId, { occurrence: "0".repeat(64), ...cover })).status).toBe(404);
+      expect((await fulfill("no-such-job", { occurrence: occ, ...cover })).status).toBe(404);
+    });
   });
 });

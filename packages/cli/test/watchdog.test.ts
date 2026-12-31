@@ -91,6 +91,7 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(subs).toContain("show");
     expect(subs).toContain("status");
     expect(subs).toContain("stop");
+    expect(subs).toContain("fulfill");
     expect(subs).toContain("pause");
     expect(subs).toContain("resume");
   });
@@ -716,6 +717,24 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     program.exitOverride();
     await program.parseAsync(["node", "rig", "watchdog", "status", "job-1", "--json"]);
     expect(calls.find((c) => c.path === "/api/watchdog/job-1/status")).toBeDefined();
+  });
+
+  it("fulfill POSTs the occurrence, its evidence and reason, and prints the daemon's words; its help says it's never a delivery", async () => {
+    const { deps, calls } = makeDeps({
+      routes: { "POST /api/watchdog/job-1/fulfill": { status: 200, data: { ok: true, said: "Recorded: its retries stop, and the job keeps its schedule; no reminder is recorded as delivered." } } },
+    });
+    const logs: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { logs.push(a.map(String).join(" ")); });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "fulfill", "job-1", "--occurrence", "watchdog-occurrence-abc",
+      "--evidence", "journal read back", "--reason", "covered by the lead", "--completed-at", "2026-12-31T14:11:34Z"]);
+    log.mockRestore();
+    const call = calls.find((c) => c.path === "/api/watchdog/job-1/fulfill");
+    expect(call?.body).toEqual({ occurrence: "watchdog-occurrence-abc", evidence: "journal read back", reason: "covered by the lead", completedAt: "2026-12-31T14:11:34Z" });
+    expect(logs).toEqual(["Recorded: its retries stop, and the job keeps its schedule; no reminder is recorded as delivered."]);
+    const fulfill = createProgram({ watchdogDeps: deps }).commands.find((c) => c.name() === "watchdog")!.commands.find((c) => c.name() === "fulfill")!;
+    expect(fulfill.description()).toMatch(/never a delivered reminder/);
   });
 
   it("stop POSTs /api/watchdog/:jobId/stop with reason", async () => {
