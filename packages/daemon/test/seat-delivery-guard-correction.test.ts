@@ -108,6 +108,56 @@ describe("a send that waits while the daemon puts its seat to sleep", () => {
     } finally { f.db.close(); }
   });
 
+  const putToSleep = (f: ReturnType<typeof fixture>) => {
+    f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+    f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+      operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+  };
+
+  it("a seat that falls asleep during the wait for idle answers asleep (so the send can be kept), not as an unknown wait", async () => {
+    // The wait reads the pane over and over without yielding to timers, so the seat is put to sleep from one of those reads.
+    let reads = 0;
+    const f: ReturnType<typeof fixture> = fixture({ exec: async command => {
+      if (command.includes("capture-pane") && ++reads === 20) putToSleep(f);
+      return command.includes("list-panes") ? "%1|0|/inert|80|24|1\n"
+        : command.startsWith("tmux show-environment") ? "OPENRIG_NODE_ID=a\n"
+        : command.startsWith("tmux display-message") && command.includes("#{pid}") ? "$1|4242|1700000000"
+        : command.includes("#{session_id}") ? "$1" : "";
+    } });
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 600 });
+      expect(sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("control: a seat still awake when the wait for idle fails keeps the wait's own answer", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 300 });
+      expect(sent.reason).not.toBe("seat_asleep");
+      expect(sent).toMatchObject({ ok: false, sent: false });
+    } finally { f.db.close(); }
+  });
+
+  it("a send whose caller cancels while the stop holds the lease is answered as cancelled, never as asleep", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      const stop = f.guard.lifecycle(["a"], async () => { await gate.ready; putToSleep(f); });
+      const cancel = new AbortController();
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true, signal: cancel.signal });
+      cancel.abort();
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, reason: "caller_cancelled" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
   it("guard: a send to the same seat awake is typed as before", async () => {
     const f = fixture();
     try {

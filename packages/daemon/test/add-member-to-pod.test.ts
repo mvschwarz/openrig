@@ -111,6 +111,20 @@ describe("PodRigInstantiator.addMemberToPod", () => {
     expect(readSeatOnDemand(db, result.result.node.nodeId, "infra.server2")).toBe(expected);
   });
 
+  it.each([[undefined, true], [false, false], [true, true]] as const)("a terminal-only rig from its spec: a member added later to its on_demand pod (own flag %s) is on_demand: %s", async (own, expected) => {
+    // The rig is brought up from its spec (bootstrap), with only a terminal in its on_demand pod.
+    const spec = { version: "0.2", name: "terminal-rig", pods: [{ id: "infra", label: "Infrastructure", on_demand: true,
+      members: [{ id: "server", runtime: "terminal", agent_ref: "builtin:terminal", profile: "none", cwd: "/tmp" }], edges: [] }], edges: [] };
+    const outcome = await setup.podInstantiator.instantiate(JSON.stringify(spec), ".");
+    expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+    const rig = setup.rigRepo.listRigs().find((r) => r.name === "terminal-rig")!;
+    const result = await setup.podInstantiator.addMemberToPod(rig.id, "infra",
+      { ...terminalMember("server2"), ...(own === undefined ? {} : { on_demand: own }) }, ".");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(readSeatOnDemand(db, result.result.node.nodeId, "infra.server2")).toBe(expected);
+  });
+
   it("creates the member under the EXISTING pod — no new pod is created", async () => {
     const rig = await seedRigWithPod();
     const podsBefore = podRowsForRig(rig.id);

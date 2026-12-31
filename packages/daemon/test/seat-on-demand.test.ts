@@ -278,6 +278,43 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.events().some(e => e.phase === "terminal")).toBe(false);
   });
 
+  it("a plain message its hook bridge still owes the seat keeps it awake; a queued queue wake doesn't", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    const bridged = (id: string, extra: Record<string, unknown> = {}) => f.db.prepare(`INSERT INTO outbox_entries
+      (outbox_id, sender_session, destination_session, body, delivery_state, ts_dispatched, guard_binding, guard_delivery)
+      VALUES (?, 'lead@test', 'worker@test', 'hello', 'sending', '2026-01-01T00:00:00.000Z', ?, ?)`)
+      .run(id, JSON.stringify({ nodeId: "a", session: "worker@test", occupant: "g1", pane: "%1" }),
+        JSON.stringify({ channel: "hook-bridge", state: "queued", queuedAt: "2026-01-01T00:00:00.000Z", ...extra }));
+    bridged("plain-1");
+    for (let i = 0; i < 6; i++) await f.tick();
+    expect(f.stops).toEqual([]);
+    // Once it's delivered (no longer owed), the seat sleeps as usual; a queue wake alone doesn't keep it up.
+    f.db.prepare("UPDATE outbox_entries SET delivery_state = 'delivered' WHERE outbox_id = 'plain-1'").run();
+    bridged("wake-intent-q1", { queueWake: true, automatic: true });
+    for (let i = 0; i < 6; i++) await f.tick();
+    // (The stand-in stop leaves the seat running, so it may sleep again within these passes.)
+    expect(f.stops.length).toBeGreaterThan(0);
+    expect(f.stops.every(stop => (stop as { reason: string }).reason === "work_done")).toBe(true);
+  });
+
+  it("entering and leaving idle reaping's cap doesn't restart an on_demand seat's quiet clock", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    f.settings.onDemandQuietSeconds = 120;
+    await f.tick(30);   // its clock starts
+    // The cap is reached (one idle reap, cap one), then left (that reap ages out of the day), 60 s into the window.
+    f.settings.maxReapsPer24h = 1;
+    f.db.transaction(() => f.bus.persistWithinTransaction({ type: "seat.reaped", phase: "effect", reason: "idle_reap", budgetConsumed: true,
+      timestampMs: 0, operator: "daemon:seat-reaper", passId: "earlier" } as never))();
+    await f.tick(30);
+    f.settings.maxReapsPer24h = 12;
+    await f.tick(30);
+    // 60 s of quiet so far (its clock started at 30 s); the 120 s window ends at 150 s, unchanged by the cap's comings and
+    // goings (a restart at either would push it to 180 s or 210 s).
+    expect(f.stops).toEqual([]);
+    await f.tick(60);
+    expect(f.stops).toEqual([expect.objectContaining({ reason: "work_done" })]);
+  });
+
   it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {
     const f = onDemandFixture(); f.result(stopped);
     f.input.empty = false;

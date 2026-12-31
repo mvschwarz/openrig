@@ -117,6 +117,16 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(kept().map(r => r.delivery_state)).toEqual(["delivered", "delivered"]);
   });
 
+  it("a request its caller already cancelled keeps nothing and starts no wake, though the seat is asleep", async () => {
+    const cancel = new AbortController(); cancel.abort();
+    const response = await app().request(new Request("http://localhost/api/transport/send", { method: "POST", signal: cancel.signal,
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": SENDER }, body: JSON.stringify({ session: SEAT, text: "never mind" }) }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, reason: "caller_cancelled" });
+    expect(kept()).toHaveLength(0);
+    expect(wake).not.toHaveBeenCalled();
+  });
+
   it("edge 1: past the seat's held-message quota the send is refused, says so, and nothing is kept or typed", async () => {
     for (let i = 0; i < HELD_QUOTA_COUNT; i++) {
       outbox.retain({ outboxId: `held-${i}`, senderSession: `other-${i}@team`, destinationSession: SEAT, body: "x" },
