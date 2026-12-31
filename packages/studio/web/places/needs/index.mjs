@@ -245,6 +245,9 @@ let focusChoiceFor = "";
 /** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
 const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
+/** The mounted page's redraw for each perspective: a press answered after its page was left (and the page entered again) draws the page
+ *  that's open now, never the one that was left. */
+const liveDraws = new Map();
 const viewState = (key) => {
   key = typeof key === "string" ? key : "";
   if (!views.has(key)) views.set(key, { chosen: new Map(), notes: new Map(), restored: new Set() });
@@ -452,6 +455,34 @@ const nameIn = (w, named, plain) => { const a = partyAddress(w), n = a && named 
 const withdrawWords = (/** @type {any} */ from, /** @type {any} */ named = pageNamed, gone = false) => {
   const who = nameIn(from, named, from?.kind === "agent" ? from.name ?? whoWords(from) : whoWords(from));
   return gone ? html`${WITHDRAW.gone(who)} <span data-wd-gone>${WITHDRAW.note}</span>` : WITHDRAW.tell(who);
+};
+/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; Settings › What I
+ *  bring you). */
+export const TEACH_WORDS = {
+  fewer: "Fewer like this", more: "More like this",
+  noted: (/** @type {string} */ signal) => signal === "more" ? "Noted. OpenRig will bring you more like this." : "Noted. OpenRig will bring you fewer like this.",
+  title: "Teaches what OpenRig brings you (see What I bring you)",
+};
+/** On an update saying an agent changed the person's notes: Undo it, and where to see them. */
+export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you", undone: "Undone. Your notes are back as they were." };
+/** The update's Undo and its link, or what came of the Undo: done, or why not, with Undo still there to try again.
+ *  @param {any} i @param {Map<string, any>} notes @param {any} ctx */
+export const notesChangeRow = (i, notes, ctx) => {
+  const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
+  return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said?.why ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision} ?disabled=${!!said?.busy}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
+};
+/** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, never on
+ *  a context repair OpenRig's context check asks about (its asks don't come from the notes, so "fewer like this" would change nothing),
+ *  and never on a card asked in a conversation (its row is the conversation's, not the person's, so the feedback route refuses it). */
+export const canTeach = (/** @type {any} */ i, /** @type {any} */ data, /** @type {boolean} */ canAct) =>
+  !!canAct && data?.canWrite !== false && !linkRequestOf(i) && !i?.machine && i?.assignee?.kind === "you" && !i?.notesChange && !i?.contextRepair
+  && i?.askedIn !== "conversation";
+/** The pair, or what came of a press: the noted line (a press that went through stays: it can't be taken back here), or why it wasn't
+ *  recorded, with the pair still there to try again. @param {any} i @param {Map<string, any>} notes */
+export const teachRow = (i, notes) => {
+  const k = keyOf(i), said = notes.get(`teach:${k}`);
+  return html`<p class="muted nd-teach" data-teach=${k} title=${TEACH_WORDS.title}>${said?.ok ? TEACH_WORDS.noted(said.signal)
+    : html`${said?.why ? html`${said.why} ` : nothing}<button class="or-link" type="button" data-signal="fewer" data-id=${k} ?disabled=${!!said?.busy}>${TEACH_WORDS.fewer}</button> · <button class="or-link" type="button" data-signal="more" data-id=${k} ?disabled=${!!said?.busy}>${TEACH_WORDS.more}</button>`}</p>`;
 };
 const updateButtons = (i, size) => html`<button class="btn ghost ${size}" type="button" data-layer="later" data-id=${keyOf(i)}>Acknowledge</button><button class="btn ghost ${size}" type="button" data-layer="withdrawn" data-id=${keyOf(i)}>Hide</button>`;
 
@@ -1135,6 +1166,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !onePress ? declineBtn : html`<button class="or-link nd-ownwords" type="button" data-more-fold=${keyOf(i)} aria-expanded=${String(shownFold)}>${MORE_WORDS.fold}</button>`}</div>${
     onePress && !shownFold && !held && carriesLine(foldCarries(i, notes, false)) ? html`<p class="sub nd-holds" data-fold-holds=${keyOf(i)}>${carriesLine(foldCarries(i, notes, false))}</p>` : nothing}${
     !onePress ? withdrawBox : nothing}${
+    canTeach(i, data, data.canWrite !== false) ? teachRow(i, notes) : nothing}${
+    i.notesChange && i.assignee?.kind === "you" && data.canWrite !== false ? notesChangeRow(i, notes, ctx) : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     !onePress ? termLink : nothing}${
     // One press: everything else, under the row, behind "More ways to answer".
@@ -1673,6 +1706,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       return;
     }
     const { chosen, notes } = viewState(d.viewKey);
+    const view = typeof d.viewKey === "string" ? d.viewKey : "";
+    liveDraws.set(view, draw); signal.addEventListener("abort", () => { if (liveDraws.get(view) === draw) liveDraws.delete(view); }, { once: true });
+    /** After a press is answered: this page, or, if it was left, the same perspective's page open now (none: nothing to draw). */
+    const drawLive = () => { if (!signal.aborted) draw(); else liveDraws.get(view)?.(); };
     if (!pruned) { pruned = true; pruneDrafts(); }
     if (r.layer === "current") sessionStart(ctx);
     for (const i of d.items) seen.add(keyOf(i));   // this entry shows what it first read; newer cards wait behind "N new · Show"
@@ -2218,6 +2255,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
+      // Undo an agent's change to the person's notes, from its update: What I bring you's own undo, by the revision the update names.
+      // One Undo at a time, kept in the view's state (as the Fewer/More pair is), not on the button: a page entered again while it's out
+      // draws it waiting, and a second press waits for the first.
+      if (ds.notesUndo) { if (notes.get(`notes-undo:${ds.notesUndo}`)?.busy) return; notes.set(`notes-undo:${ds.notesUndo}`, { busy: true }); drawLive(); const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); drawLive(); return; }
+      // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
+      // One press at a time for the pair: both wait (busy) until it's answered, then the row says what came of it, or offers both again.
+      // Answered after the person left the page, it's kept and drawn only on Needs you's page open now for the same view (drawLive): the
+      // page that was left is never drawn (its sidebar dimming would land on the next page).
+      if (ds.signal) { if (notes.get(`teach:${ds.id}`)?.busy) return; const it = find(ds.id); notes.set(`teach:${ds.id}`, { busy: true }); draw(); const res = await writeApi("/api/places/needs/feedback", { method: "POST", body: { id: it?.id ?? ds.id, signal: ds.signal, viewKey: viewOf(it) } }); notes.set(`teach:${ds.id}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't recorded." } : { ok: true, signal: ds.signal }); drawLive(); return; }
       if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;

@@ -12,6 +12,7 @@ import { observeStartReservation, type DaemonStartLock, type ReservationMark } f
 import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
+import { wantsJsonOutput } from "./cli-error.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
 import type {
@@ -369,7 +370,9 @@ export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean; 
   // than the general one (a person who just set up by hand has nothing for rig up to start yet).
   const err = opts?.retry && (status.state === "stopped" || status.state === "stale")
     ? { ...base, action: `Start it with 'rig daemon start', then run '${opts.retry}' again.` } : base;
-  if (opts?.json) {
+  // A caller that says nothing follows the command line: many reach this through a shared getClient() that never sees
+  // the command's --json, and printed plain text where a script expected JSON.
+  if (opts?.json ?? wantsJsonOutput(process.argv.slice(2))) {
     // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
     console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));
   } else {

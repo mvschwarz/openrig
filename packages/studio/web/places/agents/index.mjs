@@ -35,6 +35,7 @@ import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } f
 import { FIT_WORDS, fitLease, fitSize, typingTakes, deviceLabel, fitFont } from "./term-fit-phone.mjs";
 import { SCROLL_WORDS, scrollBack, scrollGestures } from "./term-scroll.mjs";
 import { COMPOSER_WORDS, composerSender, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
+import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -42,6 +43,9 @@ import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { phoneNav } from "./phone-nav.mjs";   // a phone's way back to Agents and to another agent, at the top of the header
+export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+/** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { threadRequest, workLine, workOf, workAnsweredNone, UNREAD_WORK, READING_WORK } from "./network-requests.mjs";   // its requests with other agents and people
@@ -84,6 +88,15 @@ export const when = (iso, now = new Date()) => {
  *    or a line they typed straight into the seat's terminal before it spoke, shows as theirs.
  *  - And it ends at anyone else's message (from another sender than OpenRig): only OpenRig's own notices are part of a start.
  *  @param {any[]} messages */
+/** The thread's entries: a seat's startup run first (startupRun), then OpenRig's notices folded (foldEntries). gap: where an unread stretch
+ *  sits (pages let go below the loaded run, before the newest window), as an index into messages, or 0: nothing folds across it, while
+ *  adjacent loaded pages still fold together. @param {any[]} messages @param {string[]} keys @param {number} gap */
+export function foldThread(messages, keys, gap = 0) {
+  const lead = gap > 0 ? Math.min(startupRun(messages), gap) : startupRun(messages);
+  const part = (/** @type {number} */ i, /** @type {number} */ j) => (i < j ? foldEntries(messages.slice(i, j), keys.slice(i, j)) : []);
+  const rest = gap > lead ? [...part(lead, gap), ...part(gap, messages.length)] : part(lead, messages.length);
+  return lead ? [{ key: `started:${keys[0]}`, started: messages.slice(0, lead) }, ...rest] : rest;
+}
 export function startupRun(messages) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   if (!(messages[0]?.from === "other" && messages[0]?.sender === "OpenRig")) return 0;
@@ -604,6 +617,20 @@ export const _forgetConversations = () => conversations.clear();
 // once as their own dimmed bubble, 'Sending…' then 'Sent', until a read of the record has them; past ECHO_LATE_MS it adds a line. Client
 // side only: no extra daemon reads.
 export const ECHO_LATE_MS = 60_000;
+/** Where a search's lowercased needle falls in the original text, as [start, end) offsets into it: lowercasing can change a string's length
+ *  ("İ" lowercases to two code units), so the match is found in a folded copy and mapped back, never applied to the original as is.
+ *  @param {string} t @param {string} needle @returns {[number, number][]} */
+export function foldedHits(t, needle) {
+  if (!needle) return [];
+  let folded = ""; const at = /** @type {number[]} */ ([]);   // for each folded code unit, where its character starts in t
+  for (let i = 0; i < t.length;) { const ch = String.fromCodePoint(/** @type {number} */ (t.codePointAt(i))), lo = ch.toLowerCase(); for (let j = 0; j < lo.length; j++) at.push(i); folded += lo; i += ch.length; }
+  const out = /** @type {[number, number][]} */ ([]);
+  for (let k = folded.indexOf(needle); k >= 0; k = folded.indexOf(needle, k + needle.length)) {
+    const last = at[k + needle.length - 1] ?? t.length, end = last + String.fromCodePoint(/** @type {number} */ (t.codePointAt(last) ?? 0)).length;
+    out.push([at[k] ?? t.length, Math.min(end, t.length)]);
+  }
+  return out;
+}
 /** At most this many unconfirmed messages are kept per conversation (the newest). */
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
@@ -681,8 +708,12 @@ export function threadFlow(entries, asks = [], now = new Date()) {
   const atOf = (/** @type {any} */ e) => e.m?.at ?? e.started?.at(-1)?.at ?? e.run?.at(-1)?.at ?? e.stuck?.at(-1)?.at ?? e.replies?.at(-1)?.at ?? e.guidance?.at(-1)?.at ?? null;
   const pending = asks.map((x) => ({ x, t: ms(x.at) })).sort((p, q) => (p.t ?? Infinity) - (q.t ?? Infinity));
   /** @type {any[]} */ const out = []; const used = new Set(); let day = "";
+  // One day's words are worked out once per day seen (dayWords formats a date; a long thread has thousands of entries and few days).
+  const days = new Map();
+  const dayOf = (/** @type {any} */ iso) => { const t = new Date(iso ?? ""); if (Number.isNaN(t.getTime())) return "";
+    const k = t.toDateString(); let d = days.get(k); if (d === undefined) { d = dayWords(iso, now); days.set(k, d); } return d; };
   const put = (/** @type {any} */ e, /** @type {any} */ iso) => {
-    const d = dayWords(iso, now);
+    const d = dayOf(iso);
     if (d && d !== day) { day = d; let k = `day:${d}`; while (used.has(k)) k += "+"; used.add(k); out.push({ key: k, day: d }); }
     out.push(e);
   };
@@ -700,6 +731,17 @@ export function threadFlow(entries, asks = [], now = new Date()) {
 export const CONV_FULL_MS = 30_000, CONV_PLAIN_MS = 2_000;   // the plain read keeps the old 2 s clock: the same cost as before the full read
 /** A conversation read that hasn't answered in this long is said as not read just now; the next poll reads again. */
 export const CONV_READ_MS = 15_000, CONV_SLOW = "This machine took too long to answer.";
+/** A first read cut by a slow link to the agent's machine (box-chat's conversation_too_slow): the link, the machine, and that it's trying
+ *  again; after CONV_LINK_SLOW_LONG_MS of it, that it can take a while. */
+export const CONV_LINK_SLOW = (/** @type {string} */ machine) => `The link to ${machine} is too slow to read this conversation just now. Trying again…`,
+  CONV_LINK_SLOW_MORE = "This can take a while over a slow link. Studio keeps trying.", CONV_LINK_SLOW_LONG_MS = 60_000;
+/** The line for a conversation read that failed: a slow link's own words (naming the machine), else "couldn't be read" with the reason.
+ *  @param {any} r @param {string | undefined} machine @param {number | null} since when the slow answers began @param {number} now */
+export function readFailWords(r, machine, since, now) {
+  if (r?.error !== "conversation_too_slow") return `The conversation couldn't be read: ${r?.why ?? ""}`;
+  const first = CONV_LINK_SLOW(machine || "that machine");
+  return since !== null && now - since >= CONV_LINK_SLOW_LONG_MS ? `${first} ${CONV_LINK_SLOW_MORE}` : first;
+}
 /** The Conversation tab with no conversation: one honest line and, where the agent has a Terminal, the way there. @param {any} a @param {any} ctx */
 export function convWhyTpl(a, ctx) {
   const say = (CONV_WHY[/** @type {keyof typeof CONV_WHY} */ (a?.conversationWhy)] ?? CONV_WHY.unknown)(a);
@@ -707,8 +749,37 @@ export function convWhyTpl(a, ctx) {
     a.capabilities?.terminal ? html`<p><a class="or-link" href=${ctx.href({ agent: a.id, tab: "term" })}>Open its terminal →</a></p>` : nothing}</div>`;
 }
 /** Where Core reports this agent started a new session (conversation continuity). */
-/** Core's earlier-session refusals that a retry can't change (its routes/sessions.ts). record_unreadable isn't one. */
-export const EARLIER_FOR_GOOD = new Set(["session_not_for_node", "record_identity_mismatch", "record_truncated", "unsupported_runtime", "invalid_session_ref", "invalid_since_bytes"]);
+/** Core's earlier-session refusals that a retry can't change (its routes/sessions.ts). record_unreadable isn't one. Two are the conversation
+ *  provider's own, for a page back: record_changed (the record was replaced since the first page) and invalid_before (a place in it that can't be read). */
+export const EARLIER_FOR_GOOD = new Set(["session_not_for_node", "record_identity_mismatch", "record_truncated", "unsupported_runtime", "invalid_session_ref", "invalid_since_bytes",
+  "record_changed", "invalid_before"]);
+/** Search in one conversation: its words. */
+export const SEARCH_WORDS = Object.freeze({
+  open: "Search", label: "Search this conversation", go: "Search", searching: "Searching…", close: "Close search",
+  tools: "Include tool output", none: "No matches.", noneSoFar: "No matches so far.",
+  count: (/** @type {number} */ n, /** @type {boolean} */ done) => `${n} ${n === 1 ? "match" : "matches"}${done ? "" : " so far"}`,
+  more: "More results, keep going?", moreBusy: "Searching further back…",
+  cant: "Couldn't search this conversation just now.", openCant: "Couldn't open that place in the conversation just now.",
+  tooLong: "A message too long to show here matches.", tool: "Tool output",
+  back: "Back to where you were",
+  // While nothing has matched yet, the search goes on by itself (up to SEARCH_ON_MS): how far back it has looked, and Stop.
+  further: (/** @type {string} */ day, /** @type {string} */ done, /** @type {string} */ of) => `Searching further back${day ? ` to ${day}` : ""}${done ? ` · ${done}${of ? ` of ${of}` : ""}` : ""}…`,
+  stop: "Stop",
+  // After a hit opens, the search folds to one line so the thread has the room; this opens the list again.
+  show: "Show results",
+  // A hit clicked before the thread's first read has come back: it opens as soon as it does.
+  waiting: "Opening it once the conversation has loaded…",
+  // The agent started a new conversation: hits found in the old one no longer lead anywhere.
+  ended: "This conversation started again since that search. Search again to look through it.",
+  // A hit in tool output, which the thread doesn't show: the message nearest before it is outlined instead.
+  toolNear: "Tool output isn't shown in the thread; this is the message just before it.",
+  toolAfter: "Tool output isn't shown in the thread; this is the message just after it.",
+  toolOnly: "Tool output isn't shown in the thread.",
+});
+/** How long a search goes on by itself while nothing has matched yet; then it waits for "keep going". */
+export const SEARCH_ON_MS = 30_000;
+/** A size as a person reads it: 1.2 GB, 340 MB. @param {number} n */
+export const sizeWords = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
 export const SESSION_WORDS = Object.freeze({
   boundary: (/** @type {string} */ n, /** @type {string} */ t) => `${n} started a new session at ${t}.`,
   noMemory: "It doesn't remember anything above this line.",
@@ -720,13 +791,92 @@ export const SESSION_WORDS = Object.freeze({
   gone: (/** @type {string} */ n) => `${n}'s earlier session is no longer available.`,
   // Core said no for good (not this agent's, a different record, cut short, a kind it can't read): no Try again.
   cantOpen: (/** @type {string} */ n) => `${n}'s earlier session can't be opened here.`,
+  // Core kept no native record of that session (unsupported_runtime: no runtime or native id was recorded for it).
+  noRecord: (/** @type {string} */ n) => `${n}'s earlier session can't be opened here: no record of it was kept.`,
   // "until" only from Core's own end time; one Core derived (a file's last write, an adoption) can be long after the last turn, so that
   // reads "Earlier session" alone ("until 12:12 PM" today over a session whose newest turn was 13 Nov).
   earlier: (/** @type {string} */ t) => (t ? `Earlier session · until ${t}` : "Earlier session"), show: "Show", hide: "Hide",
   // The toggle's own name says what it shows (its visible word alone, "Show", named nothing).
   showEarlier: "Show the earlier session", hideEarlier: "Hide the earlier session",
   cant: (/** @type {string} */ n) => `Couldn't read ${n}'s earlier session just now.`, again: "Try again",
+  // Paging back through a long record (an earlier session, or another machine's agent's conversation): a window at a time, above.
+  older: "Show earlier messages", olderReading: "Reading earlier messages…",
+  olderCant: "Couldn't read the earlier messages just now.",
+  olderTooSlow: "Couldn't read further back on this machine: its OpenRig sends up to 8 MB a read, more than this link carries in time. Updating OpenRig on that machine lets it page back.",
+  olderSlowLink: "Couldn't read further back on this machine: the link was too slow for that read.", olderCantOpen: "These earlier messages can't be opened here.",
+  // Below pages read back, when the ones between them and the newest messages were let go to keep the page light: read again on request.
+  later: "Show later messages", laterReading: "Reading later messages…", laterCant: "Couldn't read the later messages just now.",
+  // A page this machine's conversation reader sent without saying where it belongs (an older reader): shown, never counted as read.
+  unsure: "These messages may be out of order, and some earlier ones may be missing: this computer couldn't tell where they belong.",
+  unsureGap: "Some messages may be missing here: this computer couldn't tell where its newest messages begin.",
 });
+/** Only name a terminal the person can actually open from this agent's page. */
+export const skippedMessageWords = (terminal) => "One message here is too long to show in Studio." + (terminal ? " Open this agent's terminal to read it." : "");
+/** An earlier session that didn't open, as the person reads it: [words, whether Try again can help]. Core's code decides.
+ *  @param {{ error?: string, gone?: boolean, supported?: boolean } | null} r @param {string} n @returns {[string, boolean]} */
+export function earlierSaid(r, n) {
+  // Core kept no record of that session at all: said as that, for good.
+  if (r?.error === "unsupported_runtime") return [SESSION_WORDS.noRecord(n), false];
+  // "just now" with no way to read again stranded the person when the record came back (a file moved aside and
+  // put back: Core said gone/unreadable, then readable again). the line always has [Try again]; a read that fails again says so.
+  // A refusal a retry can't change (not this agent's session, a different record, ...) has no Try again.
+  // Gone, record_unreadable, a relay that didn't answer, or no code keep it (a record moved aside and put back reads again).
+  if (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)) return [SESSION_WORDS.cantOpen(n), false];
+  // Gone (Core's record_gone, or gone on an older relay): its own words, never "just now"; Try again stays for a record put back.
+  if (r?.gone === true || r?.error === "record_gone") return [SESSION_WORDS.gone(n), true];
+  return [SESSION_WORDS.cant(n), r?.supported !== false];
+}
+/** A page back's failure, as the person reads it: [words, whether Try again can help].
+ *  @param {{ error?: string, gone?: boolean } | null} r @returns {[string, boolean]} */
+// Gone (record_gone, or gone on an older relay) keeps Try again, as earlierSaid does: Core's generation is the file's device, inode and birth
+// time, so a record moved aside and put back reads again under the same generation. A copy is a new record: record_changed.
+export const olderWords = (r) => (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)
+  ? [SESSION_WORDS.olderCantOpen, false] : [r?.error === "older_core_too_slow" ? SESSION_WORDS.olderTooSlow : r?.error === "read_too_slow" ? SESSION_WORDS.olderSlowLink : SESSION_WORDS.olderCant, true]);
+/** Windows a press of Show earlier messages reads past ones with no messages in them (one long tool output), before it stops. */
+export const OLDER_READS = 8;
+/** One page back: the window ending at page.before (and any empty ones before it, up to OLDER_READS). read(page) answers as the earlier
+ *  routes do. -> { ok: true, messages, olderFrom? } or { ok: false, error?, gone? }. @param {(page: any) => Promise<any>} read @param {any} page
+ *  @returns {Promise<{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }>} */
+export async function olderPage(read, page) {   // -> also unconfirmed: true (see below)
+  let got = /** @type {any[]} */ ([]), r = null, before = page.before;
+  for (let n = 0; n < OLDER_READS; n++) {
+    r = await Promise.resolve(read({ ...page, before })).catch(() => null);
+    if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // Not said where it belongs (an older reader): shown as it came, with no place further back, so the stretch asked for stays unread.
+    if (r.unconfirmed === true) return { ok: true, unconfirmed: true, messages: r.messages };
+    got = [...r.messages, ...got];
+    if (got.length || !Number.isSafeInteger(r.olderFrom)) break;
+    before = r.olderFrom;
+  }
+  return { ok: true, messages: got, ...(Number.isSafeInteger(r?.olderFrom) ? { olderFrom: r.olderFrom } : {}) };
+}
+
+/** At most this many pages fill one gap under the newest window; a longer gap starts the paging again instead. */
+export const GAP_PAGES = 64;
+/** Read the whole gap between before and after (a line the caller already has), page by page: { ok, messages, pages }. ok only when
+ *  the pages reached after. A failed read, a page that doesn't move toward after, or a gap longer than GAP_PAGES is not ok, and its
+ *  partial messages are never used: a hole is never shown as if nothing were missing. pages: each read's window, oldest first, so it can
+ *  be read again exactly: from is its olderFrom (after, or 0, for the last one read), to the before it was read with. A failed read's
+ *  code (error, gone) comes back with it.
+ *  @param {(page: any) => Promise<any>} read @param {{ before: number, after?: number, generation?: string }} page
+ *  @returns {Promise<{ ok: boolean, messages: any[], pages?: { from: number, to: number, messages: any[] }[], error?: string, gone?: boolean, unconfirmed?: boolean, shown?: any[] }>} */
+export async function gapPages(read, page) {
+  let got = /** @type {any[]} */ ([]), before = page.before;
+  const pages = /** @type {{ from: number, to: number, messages: any[] }[]} */ ([]);
+  for (let n = 0; n < GAP_PAGES; n++) {
+    const r = await Promise.resolve(read({ ...page, before })).catch(() => null);
+    if (r?.ok !== true || !Array.isArray(r.messages)) return { ok: false, messages: [], ...(typeof r?.error === "string" ? { error: r.error } : {}), ...(r?.gone === true ? { gone: true } : {}) };
+    // A page not said where it belongs (an older reader): the gap isn't read (never filled), and what came back is offered to be shown.
+    if (r.unconfirmed === true) return { ok: false, messages: [], unconfirmed: true, shown: r.messages };
+    got = [...r.messages, ...got];
+    if (!Number.isSafeInteger(r.olderFrom)) { pages.unshift({ from: page.after ?? 0, to: before, messages: r.messages }); return { ok: true, messages: got, pages }; }
+    if (r.olderFrom >= before || (page.after !== undefined && r.olderFrom <= page.after)) return { ok: false, messages: [] };
+    pages.unshift({ from: r.olderFrom, to: before, messages: r.messages });
+    before = r.olderFrom;
+  }
+  return { ok: false, messages: [] };
+}
+
 /** The boundary line, saying only what Core reports: none when it resumed; the summary line only when Core saw the summary consumed (an
  *  accepted or unconfirmed send never reads as "it has a summary"); seen in the new session's own record says it was added at its
  *  start, never that it was read; "doesn't remember" only on a fresh start with no recap;
@@ -953,16 +1103,32 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // means no cheap change check there, so the page re-reads on its plain clock.
   const encA = encodeURIComponent, base = `/api/studio/agents/${encA(a.id)}`;
   const api = { read: (/** @type {any} */ o) => ctx.api(`${base}/conversation`, o), send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body }),
-    sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o), earlier: (/** @type {string} */ id, /** @type {any} */ o) => ctx.api(`${base}/earlier?session=${encA(id)}`, o),
+    sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
+    earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${encA(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
+    // A page back through the current conversation: its read is the newest window of the agent's native record, and olderFrom says where
+    // it goes further back (another machine's agent's comes from machine-seat.mjs). With a provider that sends no olderFrom, nothing pages.
+    older: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${pageQuery(page)}`, o)),
+    // Search in the current conversation, and a page forward from a place (a hit opened in place, then Show later messages below it).
+    search: /** @type {null | ((ask: any, o: any) => Promise<any>)} */ ((ask, o) => ctx.api(`${base}/conversation?${searchQuery(ask)}`, o)),
+    later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
+    machineName: /** @type {string | undefined} */ (undefined),   // the agent's machine, for a slow link's words (another machine's agent)
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
-  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
+  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
     v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
   if (v2 && globalThis.document) { const off = installCopy(root); signal.addEventListener("abort", off, { once: true }); }   // the ask cards' ref chips
   const cv = root.querySelector("#cv"), cmp = root.querySelector("#cmp");
+  // A full agent page scrolls in the shell's viewport; a wall tile scrolls in its thread. Find the actual scrolling box after layout,
+  // rather than treating a thread that grows with its messages as permanently at the end.
+  const scrollViewport = () => {
+    for (let box = cv; box; box = box.parentElement) {
+      if (box.scrollHeight > box.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) return box;
+    }
+    return cv;
+  };
   const form = cmp.querySelector("#send"), out = cmp.querySelector("#sent"), readStatus = cmp.querySelector("#read-status");
   const drafts = kept(ctx);
   form.text.value = drafts.get(draftKey, "");
@@ -1059,7 +1225,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const signinHint = (m) => !claudeNow && m === lastBanner && a.app === "claude-code" && m.from === "agent" && isNotSignedInBanner(m.text)
     ? html`<p class="sub" data-signin-hint style="margin:4px 0 0"><a class="lnk" href="/accounts">${SIGNIN_HINT.link}</a></p>` : nothing;
   // Each message's Markdown is rendered once per conversation view and kept, so a 2-second read that adds one row renders one.
-  const md = new Map(), links = new Map();
+  const md = new Map(), links = new Map(), mdKeep = new Set();
   const aboutLink = (m) => m.about?.kind === "slice" || m.about?.kind === "release"
     ? (m.about.file ? html`<a class="about" href=${ctx.href({ file: m.about.file })}>About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</a>` : html`<span class="about">About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</span>`)
     : m.about ? html`<a class="about" href=${ctx.href({ item: m.about.item })}>About ${m.about.ref ? m.about.ref : html`<span class="gi" aria-hidden="true">▭</span> ${oneLine(m.about.title) || "an item"}`}</a>` : nothing;
@@ -1111,12 +1277,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   /** Messages that continue the one before: the same agent, within ten minutes, no day line or card between. */
   let cont = new WeakSet();
   // t: its time, formatted once here (slow) for both its name and its hover.
-  const said = (m, t) => html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? t : nothing}>${label(m, t)}${aboutLink(m)}${
+  const said = (m, t) => html`<div class="msg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""} ${v2 && m.from === "agent" ? "v2a-said-by" : ""}${cont.has(m) ? " v2a-cont" : ""}" data-mid=${typeof m.id === "string" ? m.id : nothing} title=${(v2 && m.from === "me" || cont.has(m)) && m.at ? t : nothing}>${label(m, t)}${aboutLink(m)}${
     lines(m) > LONG_LINES ? html`<div class="bub" data-long style="max-height:22em;overflow:hidden">${body(m)}</div><button class="or-link" type="button" data-show-all @click=${showAll}>${SHOW_ALL(lines(m))}</button>` : html`<div class="bub">${body(m)}</div>`}${signinHint(m)}</div>`;
   // An OpenRig event (a Core nudge about the agent's own work): one muted line that names OpenRig itself, no sender label. What Core
   // actually sent stays one click away behind it, so a line can never hide words.
   const eventLine = (m) => html`${m.text}${m.at ? ` · ${time(m)}` : ""}`;
-  const row = (m) => m.event ? html`<div class="msg other event" data-event>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
+  const row = (m) => m.skipped === "too_long" ? html`<p class="msg sub" role="status" data-skipped-message data-mid=${typeof m.id === "string" ? m.id : nothing}>${skippedMessageWords(a.capabilities?.terminal === true)}</p>`
+    : m.event ? html`<div class="msg other event" data-event data-mid=${typeof m.id === "string" ? m.id : nothing}>${m.original ? html`<details class="orig"><summary class="sub">${eventLine(m)}</summary><pre>${m.original}</pre></details>` : html`<span class="sub">${eventLine(m)}</span>`}</div>`
     : said(m, time(m));
   // The asks this agent has open with you sit in the thread where they came up (an ask with no time: at the end). A day line ("Today",
   // "Yesterday", "3 Dec") starts each day.
@@ -1131,6 +1298,363 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
+  // Paging back through the current conversation (api.older; its read is the newest window of the native record), in pages
+  // (history-pages.mjs). pages: the loaded run above the newest window, oldest first, each an exact window of the record with its
+  // messages; above / below: the windows of pages let go above and below the loaded run (windows only: each is read again exactly on
+  // request); from: where a new page back ends (undefined at the record's start); frontier: the line where the newest window starts; gen:
+  // the record's generation. Loaded history stays near HISTORY_CAP messages: past it, the pages farthest from the reader are let go. The
+  // newest window moves forward as the conversation grows: what it leaves behind (frontier up to its new start) is read again, stopped at
+  // frontier, and joins the end of the loaded run (or, with windows let go below it, becomes more of them), so nothing goes missing between
+  // them. A widening window removes only its overlap; a new record starts the paging again. epoch changes whenever a press in flight no
+  // longer fits. Only the full Conversation pages back; a wall's tile keeps to the newest window.
+  const paging = v2 && typeof api.older === "function";
+  let pageIds = 0;
+  const mint = (/** @type {number} */ from, /** @type {number} */ to, /** @type {any[]} */ messages) => ({ id: ++pageIds, from, to, messages, v: 0 });
+  // A page an older reader sent without saying where it belongs: shown at an edge of the loaded run (one at each at most), as wide as
+  // nothing (from = to = the place asked), so the stretch it was asked for stays to be read; replaced by the next page read at that edge.
+  const mintUnsure = (/** @type {number} */ at, /** @type {any[]} */ messages) => ({ ...mint(at, at, messages), unconfirmed: true });
+  /** The loaded run without its unconfirmed page at that edge (forgotten), before a page joins there. @param {"top" | "bottom"} edge */
+  const dropUnsure = (edge) => {
+    const p = edge === "top" ? older.pages[0] : older.pages.at(-1);
+    if (!p?.unconfirmed) return older.pages;
+    const rest = edge === "top" ? older.pages.slice(1) : older.pages.slice(0, -1); older.pages = rest; forget([p]); return rest;
+  };
+  const older = { pages: /** @type {HistoryPage[]} */ ([]), above: /** @type {HistoryWindow[]} */ ([]), below: /** @type {HistoryWindow[]} */ ([]),
+    from: /** @type {number | undefined} */ (undefined), frontier: /** @type {number | undefined} */ (undefined), gen: "",
+    busy: /** @type {"" | "earlier" | "later"} */ (""), reading: /** @type {HistoryWindow | null} */ (null),
+    err: "", retry: false, laterErr: "", filling: false, next: /** @type {any} */ (null), epoch: 0, v: 0, loaded: false,
+    // unsure: the reader couldn't say where its newest window begins (no token), so what lies between the loaded run and it may be missing.
+    unsure: false };
+  // Markdown kept for messages no longer loaded goes with them (an earlier session's own, mdKeep, stays).
+  const forget = (/** @type {HistoryPage[]} */ gone, /** @type {any[]} */ newest = shown) => {
+    if (!gone.length) return;
+    const keep = new Set(mdKeep);
+    for (const m of newest) keep.add(`${m.from}|${m.text}`);
+    for (const p of older.pages) for (const m of p.messages) keep.add(`${m.from}|${m.text}`);
+    for (const p of gone) for (const m of p.messages) { const k = `${m.from}|${m.text}`; if (!keep.has(k)) md.delete(k); }
+  };
+  const olderReset = (/** @type {number | undefined} */ from, /** @type {string} */ gen, /** @type {any[]} */ newest = shown) => {
+    const gone = older.pages;
+    // A new record (the agent started a new conversation): a search made in the old one, its hits and the place Back returns to, end here.
+    if (gen !== older.gen && older.gen) searchEnded();
+    Object.assign(older, { pages: [], above: [], below: [], from, frontier: from, gen, err: "", retry: false, laterErr: "", reading: null, next: null, epoch: older.epoch + 1, v: older.v + 1, unsure: false });
+    forget(gone, newest);
+  };
+  /** Pages past the cap, let go: only their windows stay, above or below the loaded run. @param {ReturnType<typeof capPages>} c */
+  const keepCapped = (c) => {
+    // An unconfirmed page let go is only dropped: it was never a window of the record, and the place it was asked for is still to read.
+    const real = (/** @type {any} */ p) => !p.unconfirmed;
+    older.pages = c.pages; older.above = [...older.above, ...c.top.filter(real).map(windowOf)]; older.below = [...c.bottom.filter(real).map(windowOf), ...older.below];
+    forget([...c.top, ...c.bottom]);
+  };
+  /** After each read of the current conversation: its olderFrom and generation against what the page holds above it. @param {any} r */
+  // A search hit clicked before the first read set where the newest window starts: opened once it has (jumpTo).
+  let waitingHit = /** @type {any} */ (null);
+
+  // After each read: where the history stands (olderSyncStep), then the conversation counts as loaded, and a hit that waited for it opens,
+  // whether or not this read said where it goes further back (a short conversation's newest window is all of it: no olderFrom).
+  const olderSync = (/** @type {any} */ r) => {
+    olderSyncStep(r);
+    older.loaded = true;
+    if (waitingHit && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+  };
+  const olderSyncStep = (/** @type {any} */ r) => {
+    const from = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined, gen = typeof r.generation === "string" ? r.generation : "";
+    // A read with no token while pages are held (an older reader now answers): it can't say whether this is the same record or where its
+    // window begins, so nothing is dropped and nothing counts as read; the page says the history there may be incomplete. A read with a
+    // token again picks up from where the paging stood (a different token is a new record: reset below).
+    if (!gen && older.gen && (older.pages.length || older.above.length || older.below.length)) { if (!older.unsure) { older.unsure = true; older.v++; } return; }
+    const step = syncStep(older, { from, gen, firstId: r.messages?.[0]?.id });
+    if (step.kind === "none" && older.unsure) { older.unsure = false; older.v++; }
+    if (step.kind === "reset") { olderReset(from, gen, r.messages ?? []); return; }
+    if (step.kind === "trim") { older.pages = step.pages; older.below = step.below; older.frontier = from; older.epoch++; older.v++; return; }
+    if (step.kind === "none") return;
+    // A newest window that moves on again while a gap is being read is kept, and synced once that gap lands, so the stretch between them
+    // is read too and never shown as a silent hole.
+    if (older.filling) { older.next = r; return; }
+    // The newest window moved on: read what it left behind, from its new start back to frontier, and put it under the loaded run.
+    older.filling = true;
+    const target = step.before, stop = step.after, epoch = older.epoch;
+    (async () => {
+      const gap = await gapPages((page) => api.older?.(page, { signal }), { before: target, after: stop, ...(gen ? { generation: gen } : {}) });
+      if (signal.aborted) return;
+      older.filling = false;
+      // Its result is thrown away (the epoch moved), but the page still redraws: a Back drawn disabled while it read comes back, and a hit
+      // that waited for it opens (review on #5312's fold 7).
+      if (epoch !== older.epoch) { older.next = null; if (!signal.aborted) void draw({ local: true }); return; }
+      // A newest window that moved on again while this gap was read (queued in older.next): taken now, before a reset below could clear it,
+      // and synced after, so the stretch between the two windows is read too, whether this gap was read or not.
+      const again = older.next; older.next = null;
+      // A gap an older reader answered without saying where (unconfirmed): kept unread, and said as possibly incomplete; the pages stay.
+      if (gap.unconfirmed && older.frontier === stop) { older.unsure = true; older.v++; }
+      // A gap that can't be read is never left as a silent hole: the paging starts again from the newest window.
+      else if (!gap.ok || older.frontier !== stop) olderReset(target, gen);
+      else {
+        Object.assign(older, addGap(older, gap.pages ?? [], mint, older.reading)); older.frontier = target; older.unsure = false; older.v++;
+        // Past the cap, the pages farthest from the reader go; a press in flight does that itself when it lands.
+        if (!older.busy) keepCapped(capPages(older.pages, { reader: readerAt() }));
+      }
+      if (again) olderSync(again);
+      // While the queued window's own gap is being read, the history isn't drawn against it (it would sit beside the newer window across
+      // messages not read yet); that fill draws when it lands.
+      if (!signal.aborted && !older.filling) draw({ local: true });
+    })();
+  };
+  const readOlder = (/** @type {any} */ page) => api.older?.(page, { signal });
+  // Show earlier messages above the thread: the last page let go above the loaded run, read again exactly, or else the page ending where
+  // the earliest one began. Past the cap, pages at the bottom of the loaded run go. The reader stays where they were (draw's anchor).
+  const olderMore = async () => {
+    const next = paging && !older.busy ? earlierRead(older) : null; if (!next) return;
+    const epoch = older.epoch, w = next.window, before = older.from;
+    older.busy = "earlier"; older.reading = w; older.err = ""; older.v++; draw({ local: true });
+    const p = /** @type {{ ok: boolean, messages?: any[], olderFrom?: number, error?: string, gone?: boolean, unconfirmed?: boolean }} */ (w ? await gapPages(readOlder, next.page) : await olderPage(readOlder, next.page));
+    if (signal.aborted) return;
+    older.busy = ""; older.reading = null; older.v++;
+    if (epoch !== older.epoch || (w ? older.above.at(-1) !== w : older.from !== before)) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the top, from and the windows above unchanged (the next press asks the same place again).
+    if (p.unconfirmed) { const rest = dropUnsure("top"); older.pages = [mintUnsure(w ? w.to : /** @type {number} */ (before), (/** @type {any} */ (p).shown ?? p.messages) ?? []), ...rest]; older.v++; await draw({ local: true }); return; }
+    if (!p.ok) { [older.err, older.retry] = olderWords(p); draw({ local: true }); return; }
+    const page = w ? mint(w.from, w.to, p.messages ?? []) : mint(p.olderFrom ?? 0, /** @type {number} */ (before), p.messages ?? []);
+    if (w) older.above = older.above.slice(0, -1); else older.from = p.olderFrom;
+    keepCapped(capPages([page, ...dropUnsure("top")], { end: "bottom", reader: 0 }));
+    await draw({ local: true });
+  };
+  // Show later messages: the page let go nearest below the loaded run, read again exactly (its own window), joins its end. Past the cap,
+  // pages at the top go, and Show earlier messages reads those again before reading further back.
+  const laterMore = async () => {
+    const next = paging && !older.busy ? laterRead(older) : null; if (!next) return;
+    const epoch = older.epoch, w = next.window;
+    older.busy = "later"; older.reading = w; older.laterErr = ""; older.v++; draw({ local: true });
+    // An open window (never read: below a search hit opened in place) is read forward, a page at a time; the rest of it stays open.
+    const p = next.forward ? await Promise.resolve(api.later?.(next.page, { signal })).catch(() => ({ ok: false })) ?? { ok: false }
+      : await gapPages(readOlder, /** @type {{ before: number, after?: number, generation?: string }} */ (next.page));
+    if (signal.aborted) return;
+    older.busy = ""; older.reading = null; older.v++;
+    if (epoch !== older.epoch || older.below[0] !== w) { draw({ local: true }); return; }
+    // Not said where it belongs: shown at the bottom, the windows below unchanged (the next press reads the same window again).
+    if (p.unconfirmed) { const rest = dropUnsure("bottom"); older.pages = [...rest, mintUnsure(w.from, (p.shown ?? p.messages) ?? [])]; older.v++; await draw({ local: true }); return; }
+    if (!p.ok) { older.laterErr = SESSION_WORDS.laterCant; draw({ local: true }); return; }
+    const to = next.forward && Number.isSafeInteger(p.laterFrom) && p.laterFrom > w.from && p.laterFrom < w.to ? p.laterFrom : w.to;
+    older.below = to < w.to ? [{ ...w, from: to }, ...older.below.slice(1)] : older.below.slice(1);
+    const kept = dropUnsure("bottom");
+    keepCapped(capPages([...kept, mint(w.from, to, p.messages ?? [])], { end: "top", reader: kept.length }));
+    await draw({ local: true });
+  };
+  // Search in this conversation: nothing runs until the person searches. Each search is one bounded scan of the record (newest first);
+  // "keep going" scans on from where it stopped. A hit opens in place (jumpTo): the page forward from it, the newest window kept, and
+  // the stretch between them read forward on Show later messages; Show earlier messages pages back from the hit. Back returns to the
+  // loaded history and the place the person left.
+  const searching = paging && typeof api.search === "function" && typeof api.later === "function";
+  const search = { open: false, q: "", tools: false, asked: "", hits: /** @type {any[]} */ ([]), gen: "", until: /** @type {number | undefined} */ (undefined),
+    done: false, busy: false, err: "", hitId: "", saved: /** @type {any} */ (null),
+    // Going on by itself while nothing has matched (until SEARCH_ON_MS from the first scan); where it has got to, and the record's size.
+    on: false, onUntil: 0, at: "", total: /** @type {number | undefined} */ (undefined), folded: false, note: "",
+    // How many times a search has ended (its record replaced): a scan that was under way then answers about the old record, and is dropped.
+    ended: 0 };
+  const searchEl = /** @type {HTMLElement | null} */ (root.querySelector("#csearch"));
+  function searchEnded() {
+    if (!search.asked && !search.saved) return;
+    Object.assign(search, { hits: [], gen: "", until: undefined, done: true, on: false, saved: null, hitId: "", folded: false, err: search.asked ? SEARCH_WORDS.ended : "", ended: search.ended + 1 });
+    waitingHit = null; marked = null;
+    renderSearch();
+  }
+  const searchRun = async (/** @type {boolean} */ more, /** @type {boolean} */ itself = false) => {
+    if (!searching || search.busy) return;
+    if (!more) { const q = search.q.trim(); if (!q) return; Object.assign(search, { asked: q, hits: [], gen: "", until: undefined, done: false, on: true, onUntil: Date.now() + SEARCH_ON_MS, at: "", total: undefined, folded: false }); }
+    else if (!itself) search.on = false;   // the person's own "keep going": one scan, then it waits again
+    const asked = search.asked, ended = search.ended;
+    search.busy = true; search.err = ""; renderSearch();
+    const ask = { find: search.asked, ...(more && search.until !== undefined ? { findUntil: search.until } : {}), ...(more && search.gen ? { generation: search.gen } : {}), ...(search.tools ? { tools: true } : {}) };
+    const r = await Promise.resolve(api.search?.(ask, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    search.busy = false;
+    if (ended !== search.ended) { renderSearch(); return; }   // the record was replaced while it scanned: its answer is about the old one (the box redrawn, no longer busy)
+    if (!r?.ok) { search.err = r?.why ?? SEARCH_WORDS.cant; renderSearch(); return; }
+    if (more && search.gen && r.generation !== search.gen) { Object.assign(search, { hits: [], until: undefined, done: false }); search.err = SEARCH_WORDS.cant; renderSearch(); return; }
+    if (asked !== search.asked) return;   // the words changed while it scanned
+    search.gen = typeof r.generation === "string" ? r.generation : "";
+    search.hits = [...search.hits, ...(Array.isArray(r.hits) ? r.hits : [])];
+    search.until = Number.isSafeInteger(r.scannedFrom) && r.scannedFrom > 0 ? r.scannedFrom : undefined;
+    search.done = r.done === true || search.until === undefined;
+    search.at = typeof r.scannedAt === "string" ? r.scannedAt : search.at;
+    search.total = Number.isSafeInteger(r.total) ? r.total : search.total;
+    // Nothing yet: go on by itself, one bounded scan at a time, until a hit, the record's start, SEARCH_ON_MS, Stop, a closed search, new
+    // words or the page left.
+    search.on = search.on && !search.hits.length && !search.done && search.open && Date.now() < search.onUntil;
+    renderSearch();
+    if (search.on) queueMicrotask(() => { if (!signal.aborted && search.on && search.asked === asked) searchRun(true, true); });
+  };
+  /** The hit's row, marked: scrolled to the middle, its matches highlighted. A hit with no row of its own (too long, tool output) shows
+   *  the top of the page that opens at it. @param {any} hit */
+  let marked = /** @type {any} */ (null);
+  const markHit = (/** @type {any} */ hit, scroll = true) => {
+    marked = hit;
+    for (const el of cv.querySelectorAll(".v2a-hit")) el.classList.remove("v2a-hit");
+    for (const el of cv.querySelectorAll("mark[data-hit]")) el.replaceWith(...el.childNodes);
+    const page = older.pages.find((p) => hit.offset >= p.from && hit.offset < p.to);
+    // A message shown in parts carries its id with a part suffix (id:0, id:1, ...): the first such row.
+    // A hit with no row of its own (tool output): a page opened at the hit starts just after it; otherwise the last shown message written at
+    // or before it, by time, within what holds it (its page, or the newest window).
+    const opened = !!page && page.from === hit.offset, newest = !page && (older.frontier === undefined || hit.offset >= older.frontier);
+    // A row that shows: a message's own row (or its first part), not one inside a closed fold.
+    const rowOf = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      return r && !r.closest("details:not([open])") ? r : null;
+    };
+    // The hit's own row, opening any closed fold around it (a message folded under OpenRig's notices is still the one found).
+    const ownRow = (/** @type {string} */ mid) => {
+      const r = /** @type {HTMLElement | null} */ (cv.querySelector(`[data-mid="${CSS.escape(mid)}"], [data-mid^="${CSS.escape(mid)}:"]`));
+      for (let d = r?.closest("details:not([open])"); d; d = d.parentElement?.closest("details:not([open])")) /** @type {HTMLDetailsElement} */ (d).open = true;
+      return r;
+    };
+    const tool = hit.from === "tool";
+    let near = /** @type {HTMLElement | null} */ (null);
+    if (tool && !hit.id && !opened && typeof hit.at === "string") {
+      // The last message written at or before the hit, within what holds it, that has a row of its own: walk back past events and folds.
+      const t = Date.parse(hit.at), list = page ? page.messages : newest ? shown : [];
+      for (const m of list.filter((x) => typeof x?.id === "string" && Date.parse(x.at ?? "") <= t).reverse()) if ((near = rowOf(m.id))) break;
+    }
+    // The first message row of what holds the hit (never a day line): only where the hit is known to sit before it.
+    const firstOf = (/** @type {HTMLElement | null | undefined} */ box) => /** @type {HTMLElement | null} */ (box?.querySelector(".msg[data-mid]") ?? null);
+    const after = tool && !hit.id && !near && (opened ? firstOf(blocks.get(page.id)?.el) : newest && typeof hit.at === "string" && shown.length && Date.parse(shown[0]?.at ?? "") > Date.parse(hit.at) ? firstOf(frame?.newest) : null);
+    // Not tool output: the hit's own row; with no id (a message too long to show), the opened page's first row, which is its notice.
+    const el = !tool ? (hit.id ? ownRow(hit.id) : null) ?? (page ? /** @type {HTMLElement | null} */ (blocks.get(page.id)?.el.querySelector(".msg") ?? null) : null) : near ?? after;
+    search.note = !tool ? "" : near ? SEARCH_WORDS.toolNear : after ? SEARCH_WORDS.toolAfter : SEARCH_WORDS.toolOnly;
+    renderSearch();
+    if (!el) return;
+    el.classList.add("v2a-hit");
+    const needle = search.asked.toLowerCase(), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), found = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) if (needle && n.textContent?.toLowerCase().includes(needle)) found.push(n);
+    for (const n of found) {
+      const t = n.textContent ?? "", frag = document.createDocumentFragment();
+      let at = 0;
+      for (const [k, z] of foldedHits(t, needle)) {
+        frag.append(t.slice(at, k)); const m = document.createElement("mark"); m.dataset.hit = ""; m.textContent = t.slice(k, z); frag.append(m); at = z;
+      }
+      frag.append(t.slice(at)); n.parentNode?.replaceChild(frag, n);
+    }
+    if (scroll) el.scrollIntoView({ block: "center" });
+  };
+  // A redraw (the row's Markdown arriving, a poll) replaces its text: the mark is put back, where the row still is, without moving the reader.
+  const remark = () => { if (marked && search.hitId === (marked.id ?? "") && cv.querySelector(".v2a-hit mark[data-hit]") === null) markHit(marked, false); };
+  const jumpTo = async (/** @type {any} */ hit) => {
+    if (!searching) return;
+    // Before the first read, or while one is in flight (the first page's fill, a press, a gap fill): opened once it lands. Opened mid-fill,
+    // it would move the epoch and throw the fill's stretch away (review on #5312's fold 7).
+    if (!older.loaded || older.busy || older.filling) { waitingHit = hit; search.err = ""; renderSearch(); return; }
+    if (search.gen && older.gen && search.gen !== older.gen) { searchEnded(); return; }   // found in a record that's since been replaced
+    waitingHit = null;
+    // Loaded with no place further back: the whole conversation is on the page, so the hit is already there.
+    // Where the reader was, kept once per run of jumps before the hit moves them, so Back returns there (an already-loaded hit too).
+    const savePlace = () => { if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier: older.frontier, top: scrollViewport().scrollTop }; };
+    if (older.frontier === undefined) { search.err = ""; search.hitId = hit.id ?? ""; search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
+    search.err = ""; search.hitId = hit.id ?? "";
+    // Already on the page: the newest window, or a loaded page that holds it.
+    if (hit.offset >= older.frontier || older.pages.some((p) => hit.offset >= p.from && hit.offset < p.to)) { search.folded = true; savePlace(); renderSearch(); markHit(hit); return; }
+    const epoch = older.epoch, frontier = older.frontier;
+    older.busy = "later"; older.v++; renderSearch(); draw({ local: true });
+    const gen = search.gen || older.gen;   // the record the hit was found in; a replaced one is refused (record_changed)
+    const p = await Promise.resolve(api.later?.({ forward: hit.offset, forwardUntil: frontier, ...(gen ? { generation: gen } : {}) }, { signal })).catch(() => null);
+    if (signal.aborted) return;
+    older.busy = ""; older.v++;
+    if (epoch !== older.epoch || frontier !== older.frontier || !p?.ok) { if (!p?.ok) search.err = SEARCH_WORDS.openCant; renderSearch(); draw({ local: true }); return; }
+    // The history the person had, kept once per run of jumps, so Back returns to it.
+    if (!search.saved) search.saved = { pages: older.pages, above: older.above, below: older.below, from: older.from, frontier, top: scrollViewport().scrollTop };
+    const to = Number.isSafeInteger(p.laterFrom) && p.laterFrom > hit.offset && p.laterFrom < frontier ? p.laterFrom : frontier;
+    const gone = older.pages.filter((x) => !search.saved.pages.includes(x));
+    // Not said where it belongs (a page sent without its token): shown marked at the hit, and the whole stretch to the newest window stays
+    // to be read, as laterMore keeps it; never an ordinary page that counts it as read.
+    const page = p.unconfirmed ? mintUnsure(hit.offset, (p.shown ?? p.messages) ?? []) : mint(hit.offset, to, p.messages ?? []);
+    Object.assign(older, jumpHistory(frontier, page), { err: "", retry: false, laterErr: "", reading: null, epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone);
+    search.folded = true;
+    renderSearch();
+    await draw({ local: true });
+    markHit(hit);
+  };
+  const backFromJump = async () => {
+    // Not while a gap fill is pending either: Back would restore the saved pages without the stretch it's reading and move the epoch, so the
+    // fill's result (and the newer window queued behind it) would be thrown away, leaving an unmarked gap (CodeRabbit on #5312). It waits.
+    const was = search.saved; if (!was || older.busy || older.filling) return;
+    search.saved = null; search.hitId = ""; marked = null; search.folded = false;
+    const gone = older.pages;
+    // What the newest window moved on over while the person was away stays to be read (Show later messages), never a silent hole.
+    let pages = was.pages, below = was.below;
+    if (older.frontier !== undefined && was.frontier < older.frontier) below = joinWindows(was.below, [{ from: was.frontier, to: older.frontier, n: 0, open: true }]);
+    else if (older.frontier !== undefined && older.frontier < was.frontier) {
+      // The newest window widened back over what the person had (a burst of new messages): trim the kept history to where it now starts,
+      // or, where that can't be placed, start again from the newest window. Never the same messages twice.
+      const t = trimToWindow({ pages: was.pages, below: was.below }, older.frontier, shown[0]?.id);
+      if (!t) { olderReset(older.frontier, older.gen); forget(gone); renderSearch(); await draw({ local: true }); return; }
+      ({ pages, below } = t);
+    }
+    Object.assign(older, { pages, above: was.above, below, from: was.from, err: "", laterErr: "", epoch: older.epoch + 1, v: older.v + 1 });
+    forget(gone.filter((x) => !pages.includes(x)));
+    renderSearch();
+    await draw({ local: true });
+    scrollViewport().scrollTop = was.top;
+  };
+  const who = (/** @type {any} */ h) => (h.from === "user" ? "You" : h.from === "tool" ? SEARCH_WORDS.tool : a.name);
+  let searchBusy = false;
+  function renderSearch() {
+    searchBusy = !!older.busy || !!older.filling;   // what its Back shows (disabled while a read is in flight); draw redraws it once that's stale
+    if (!searchEl || !searching) return;
+    if (!search.open) { render(html`<p class="sub v2a-search-open"><button class="or-link" type="button" data-search-open @click=${() => { search.open = true; renderSearch(); /** @type {HTMLInputElement | null} */ (searchEl.querySelector("[data-search-q]"))?.focus(); }}>${SEARCH_WORDS.open}</button></p>`, searchEl); return; }
+    if (search.folded) {
+      // Folded after a hit opened: one line, so the thread around the hit has the room.
+      render(html`${search.note ? html`<p class="sub" role="status" data-search-note>${search.note}</p>` : nothing}<p class="sub v2a-search-bar" data-search-folded>${SEARCH_WORDS.count(search.hits.length, search.done)} · <button class="or-link" type="button" data-search-show @click=${() => { search.folded = false; renderSearch(); }}>${SEARCH_WORDS.show}</button>${search.saved ? html` · <button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button>` : nothing} · <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; search.folded = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></p>`, searchEl);
+      return;
+    }
+    const list = search.hits.map((h) => html`<li><button class="or-link v2a-search-hit" type="button" data-search-hit=${h.offset} @click=${() => jumpTo(h)}><span class="sub">${who(h)}${h.at ? ` · ${when(h.at)}` : ""}</span> ${h.skipped === "too_long" ? SEARCH_WORDS.tooLong : h.snippet}</button></li>`);
+    render(html`<form class="v2a-search-form" role="search" @submit=${(/** @type {Event} */ e) => { e.preventDefault(); searchRun(false); }}>
+      <input type="search" data-search-q maxlength="100" aria-label=${SEARCH_WORDS.label} placeholder=${SEARCH_WORDS.label} .value=${search.q} @input=${(/** @type {any} */ e) => { search.q = e.target.value; if (search.q.trim() !== search.asked) search.on = false; }}>
+      <button class="or-btn small" type="submit" ?disabled=${search.busy}>${search.busy && !search.hits.length ? SEARCH_WORDS.searching : SEARCH_WORDS.go}</button>
+      <label class="sub"><input type="checkbox" data-search-tools .checked=${search.tools} @change=${(/** @type {any} */ e) => { search.tools = e.target.checked; }}> ${SEARCH_WORDS.tools}</label>
+      <button class="or-link" type="button" data-search-close @click=${() => { search.open = false; search.on = false; renderSearch(); }}>${SEARCH_WORDS.close}</button></form>
+      ${search.saved ? html`<p class="sub"><button class="or-link" type="button" data-search-back ?disabled=${!!older.busy || !!older.filling} @click=${backFromJump}>${SEARCH_WORDS.back}</button></p>` : nothing}
+      ${search.err ? html`<p class="sub" role="status" data-search-cant>${search.err}</p>` : nothing}
+      ${waitingHit ? html`<p class="sub" role="status" data-search-waiting>${SEARCH_WORDS.waiting}</p>` : nothing}
+      ${search.asked && !search.err && !search.on && !(search.busy && !search.hits.length) ? html`<p class="sub" role="status" data-search-count>${search.hits.length ? SEARCH_WORDS.count(search.hits.length, search.done) : search.done ? SEARCH_WORDS.none : search.busy ? SEARCH_WORDS.searching : SEARCH_WORDS.noneSoFar}</p>` : nothing}
+      ${search.hits.length ? html`<ul class="v2a-search-hits" data-search-hits>${list}</ul>` : nothing}
+      ${search.on && !search.err ? html`<p class="sub" role="status" data-search-further>${SEARCH_WORDS.further(search.at ? when(search.at) : "", search.total !== undefined && search.until !== undefined ? sizeWords(search.total - search.until) : "", search.total !== undefined ? sizeWords(search.total) : "")} <button class="or-link" type="button" data-search-stop @click=${() => { search.on = false; renderSearch(); }}>${SEARCH_WORDS.stop}</button></p>`
+        : search.asked && !search.done && search.gen ? html`<p class="sub"><button class="or-link" type="button" data-search-more ?disabled=${search.busy} @click=${() => searchRun(true)}>${search.busy ? SEARCH_WORDS.moreBusy : SEARCH_WORDS.more}</button></p>` : nothing}`, searchEl);
+  }
+  renderSearch();
+  const olderBar = () => (!paging ? nothing : older.err
+    ? html`<p class="sub" role="status" data-older-cant>${older.err}${older.retry ? html` <button class="or-link" type="button" @click=${olderMore}>${SESSION_WORDS.again}</button>` : nothing}</p>`
+    : older.from !== undefined || older.above.length ? html`<p class="sub" data-older><button class="or-link" type="button" data-older-show ?disabled=${!!older.busy} @click=${olderMore}>${older.busy === "earlier" ? SESSION_WORDS.olderReading : SESSION_WORDS.older}</button></p>` : nothing);
+  // Between the loaded pages and the newest window, while pages below the loaded run were let go.
+  const laterBar = () => (!paging || !older.below.length ? nothing : older.laterErr
+    ? html`<p class="sub" role="status" data-later-cant>${older.laterErr} <button class="or-link" type="button" @click=${laterMore}>${SESSION_WORDS.again}</button></p>`
+    : html`<p class="sub" data-later><button class="or-link" type="button" data-later-show ?disabled=${!!older.busy} @click=${laterMore}>${older.busy === "later" ? SESSION_WORDS.laterReading : SESSION_WORDS.later}</button></p>`);
+  // The thread draws in blocks, each its own element (display: contents, so the thread's layout is the same): the bars, one block per
+  // loaded page, the newest window's block, then the bubbles still on their way. A draw renders only the blocks whose entries changed.
+  /** @type {null | { earlier: HTMLElement, hello: HTMLElement, pages: HTMLElement, later: HTMLElement, newest: HTMLElement, tail: HTMLElement }} */
+  let frame = null;
+  const blocks = /** @type {Map<number, { el: HTMLElement, sig: string }>} */ (new Map());
+  let newestSig = "";
+  const framed = () => {
+    if (frame) return frame;
+    render(html`<div style="display:contents" data-older-bar></div><div style="display:contents" data-hello-box></div><div style="display:contents" data-pages></div><div style="display:contents" data-later-bar></div><div style="display:contents" data-newest></div><div style="display:contents" data-tail></div>`, cv);
+    const q = (/** @type {string} */ sel) => /** @type {HTMLElement} */ (cv.querySelector(sel));
+    return (frame = { earlier: q("[data-older-bar]"), hello: q("[data-hello-box]"), pages: q("[data-pages]"), later: q("[data-later-bar]"), newest: q("[data-newest]"), tail: q("[data-tail]") });
+  };
+  /** The reader's place: the first row (in a page's block or the newest window's) showing at the top of the thread, and how far below the
+   *  top it is. A draw that changes what's above it puts it back there. */
+  const visibleAnchor = () => {
+    if (!frame) return null;
+    const top = scrollViewport().getBoundingClientRect().top;
+    for (const box of [...frame.pages.children, frame.newest]) {
+      const kids = box.children, last = kids[kids.length - 1];
+      if (!last || last.getBoundingClientRect().bottom <= top) continue;
+      let lo = 0, hi = kids.length - 1;   // the first row whose bottom is below the top
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].getBoundingClientRect().bottom > top) hi = mid; else lo = mid + 1; }
+      return { el: kids[lo], at: kids[lo].getBoundingClientRect().top - top, box };
+    }
+    return null;
+  };
+  /** Where the reader is, as a page index: older.pages.length when it's the newest window (or nothing is in view). */
+  const readerAt = () => { const box = visibleAnchor()?.box; const i = box ? older.pages.findIndex((p) => blocks.get(p.id)?.el === box) : -1; return i < 0 ? older.pages.length : i; };
   const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
   // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
   const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
@@ -1149,6 +1673,18 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (s.supported !== true || !Array.isArray(s.earlier) || !s.earlier.length) return;
     const prev = s.earlier[0], line = boundaryWords(a.name, s.current, whenWords(s.current?.startedAt)), until = prev.endedAtDerived === true ? "" : whenWords(prev.endedAt ?? s.current?.startedAt);
     /** @type {any[] | null} */ let got = null; let open = false, err = "", retry = false;
+    // A long session comes a window at a time: olderFrom is where it goes further back (with the generation the first window named).
+    /** @type {number | undefined} */ let olderFrom; let gen = "", olderBusy = false, olderErr = "", olderRetry = false; let unsureGot = /** @type {any[] | null} */ (null);
+    // The bubble's body is the markdown cache (body()), which draw() fills only for the current thread: these are filled before they paint.
+    const renderAll = async (/** @type {any[]} */ list) => {
+      for (const m of list) {
+        if (m.from === "other") continue;
+        mdKeep.add(`${m.from}|${m.text}`);   // kept when loaded pages let go of theirs
+        if (md.has(`${m.from}|${m.text}`)) continue;
+        md.set(`${m.from}|${m.text}`, await markdown(m.text, { ctx, signal, cache: links, breaks: true, toFile, seat: a.seat ?? a.id, pathLinks: api.pathLinks, localFiles: api.localFiles, appLinks: api.appLinks }));
+        if (signal.aborted) return;
+      }
+    };
     // A fresh start (no resume) that left the person's last message unanswered says so, and "Ask <agent>
     // again" puts those words in the composer. Nothing is sent until they press Send, so nothing is sent twice. Gone once anything is sent.
     let again = "";
@@ -1167,29 +1703,38 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       form.text.value = next; drafts.set(draftKey, next); opts.onDraft?.(next); again = ""; paint(); form.text.focus?.();
     };
     const load = async () => {
-      err = ""; got = null; paint();
+      err = ""; got = null; olderErr = ""; paint();
       const r = await Promise.resolve(api.earlier(prev.id, { signal })).catch(() => null);
       if (signal.aborted) return;
       // The bubble's body is the markdown cache (body()), which draw() fills only for the current thread, so the
       // earlier session's agent replies drew empty. Fill it for these too before they paint (same rendering as the thread).
       if (r?.ok === true && Array.isArray(r.messages)) {
-        for (const m of r.messages) {
-          if (m.from === "other" || md.has(`${m.from}|${m.text}`)) continue;
-          md.set(`${m.from}|${m.text}`, await markdown(m.text, { ctx, signal, cache: links, breaks: true, toFile, seat: a.seat ?? a.id, pathLinks: api.pathLinks, localFiles: api.localFiles, appLinks: api.appLinks }));
-          if (signal.aborted) return;
-        }
-        got = r.messages;
+        await renderAll(r.messages); if (signal.aborted) return;
+        got = r.messages; olderFrom = Number.isSafeInteger(r.olderFrom) ? r.olderFrom : undefined; gen = typeof r.generation === "string" ? r.generation : "";
       }
-      // "just now" with no way to read again stranded the person when the record came back (a file moved aside and
-      // put back: Core said gone/unreadable, then readable again). the line always has [Try again]; a read that fails again says so.
-      // Core's code decides: a refusal a retry can't change (not this agent's session, a different record, ...) has no Try again.
-      // Gone, record_unreadable, a relay that didn't answer, or no code keep it (a record moved aside and put back reads again).
-      else if (typeof r?.error === "string" && EARLIER_FOR_GOOD.has(r.error)) { err = SESSION_WORDS.cantOpen(a.name); retry = false; }
-      // Gone (Core's record_gone, or gone on an older relay): its own words, never "just now"; Try again stays for a record put back.
-      else if (r?.gone === true || r?.error === "record_gone") { err = SESSION_WORDS.gone(a.name); retry = true; }
-      else { err = SESSION_WORDS.cant(a.name); retry = r?.supported !== false; }
+      // Core's code decides the words and whether Try again can help (earlierSaid).
+      else [err, retry] = earlierSaid(r, a.name);
       paint();
     };
+    // Show earlier messages: the window ending where this one began goes above, and the reader stays where they were.
+    const more = async () => {
+      if (olderBusy || olderFrom === undefined) return;
+      olderBusy = true; olderErr = ""; paint();
+      const p = await olderPage((page) => api.earlier(prev.id, { signal }, page), { before: olderFrom, ...(gen ? { generation: gen } : {}) });
+      if (signal.aborted) return;
+      if (p.ok) await renderAll(p.messages ?? []);
+      if (signal.aborted) return;
+      olderBusy = false;
+      if (!p.ok) { [olderErr, olderRetry] = olderWords(p); paint(); return; }
+      // Not said where it belongs: shown above, said so, and olderFrom unchanged (the next press asks the same place; it replaces these).
+      if (p.unconfirmed) { unsureGot = p.messages ?? []; paint(); return; }
+      unsureGot = null;
+      const box = earlierEl.querySelector("[data-earlier-msgs]"), fromEnd = box ? box.scrollHeight - box.scrollTop : 0;
+      got = [...(p.messages ?? []), ...(got ?? [])]; olderFrom = p.olderFrom; paint();
+      if (box) box.scrollTop = box.scrollHeight - fromEnd;
+    };
+    const olderBar = () => (olderErr ? html`<p class="sub" role="status" data-older-cant>${olderErr}${olderRetry ? html` <button class="or-link" type="button" @click=${more}>${SESSION_WORDS.again}</button>` : nothing}</p>`
+      : olderFrom !== undefined ? html`<p class="sub" data-older><button class="or-link" type="button" data-older-show ?disabled=${olderBusy} @click=${more}>${olderBusy ? SESSION_WORDS.olderReading : SESSION_WORDS.older}</button></p>` : nothing);
     const toggle = () => { open = !open; if (open && !got && !err) load(); else paint(); };
     // What Core said about the earlier record when the list was read: gone (readable false) is said under the fold as a note; can't tell
     // (null) says nothing. Show still asks Core each time (a record moved aside and put back reads again).
@@ -1197,17 +1742,20 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const paint = () => render(html`<div class="v2a-earlier-h" data-earlier><span class="sub">${SESSION_WORDS.earlier(until)}</span> <button class="or-link" type="button" data-earlier-toggle aria-expanded=${open ? "true" : "false"} aria-label=${open ? SESSION_WORDS.hideEarlier : SESSION_WORDS.showEarlier} @click=${toggle}>${open ? SESSION_WORDS.hide : SESSION_WORDS.show}</button></div>${
       note && !open ? html`<p class="sub" role="status" data-earlier-said>${note}</p>` : nothing}${
       !open ? nothing : err ? html`<p class="sub" role="status" data-earlier-cant>${err}${retry ? html` <button class="or-link" type="button" @click=${load}>${SESSION_WORDS.again}</button>` : nothing}</p>`
-        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
+        : got ? html`<div class="v2a-earlier-msgs" data-earlier-msgs>${olderBar()}${unsureGot ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>${unsureGot.map(row)}` : nothing}${got.map(row)}</div>` : trusted(waiting(`Reading ${a.name}'s earlier conversation…`))}${
       line ? html`<p class="v2a-day v2a-boundary" role="separator" data-session-boundary>${line}</p>` : nothing}${
       again && !shown.some((m) => m?.from === "me") ? html`<p class="sub" role="status" data-ask-again>${ASK_AGAIN.why(a.name)} <button class="or-link" type="button" @click=${askAgain}>${ASK_AGAIN.go(a.name)}</button></p>` : nothing}`, earlierEl);
     paint(); findAgain();
   })();
+  let slowSince = /** @type {number | null} */ (null);
   const draw = async ({ local = false } = {}) => {
     // A local repaint stays outside the read generation: counting it dropped a read already on its way, the first one included, with its
     // word on whether the agent takes messages (CodeRabbit J228S on #5767). Only a newer read makes an older one stale.
     const thisDraw = local ? drawId : ++drawId;
     if (local && previous === null) { if (unread) unreadView(); else loadingView(); return; }   // nothing read yet: the first read paints the thread
     const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || (!local && thisDraw !== drawId)) return;
+    // When a slow link's answers began (readFailWords adds that it can take a while once they've gone on a minute); any other answer ends it.
+    if (!local) slowSince = r?.ok === false && r.error === "conversation_too_slow" ? (slowSince ?? Date.now()) : null;
     // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
     if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
     if (!local) readSettled = true;
@@ -1216,12 +1764,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : (r.ok === false ? `The conversation couldn't be read: ${r.why}` : r.why || ""), readStatus);
+      : (r.ok === false ? readFailWords(r, api.machineName, slowSince, Date.now()) : r.why || ""), readStatus);
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }
     unread = false;
     const messages = r.messages ?? [];
+    if (!local && paging) olderSync(r);
+    // What the thread shows: the pages read above the newest window, then the window. Send matching keeps to the window (messages).
+    const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
+    const view = loaded.length ? [...loaded, ...messages] : messages;
     // Only a read that's at least as long as the last one can have slid (a full window keeps its length); a short or
     // empty answer isn't a slide, or its old copy coming back would read as the bubble's arrival.
     const mayHaveSlid = messages.length > 0 && messages.length >= shown.length;
@@ -1232,43 +1784,96 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
-    const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
-    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
+    const ready = view.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
+    const today = new Date().toDateString();   // day lines and times say "Today": a new day draws again
+    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
-    fillMarkdown(messages);
+    fillMarkdown(view);
     // Follow the newest message only when the reader was already at the end (or just sent); otherwise the rows change in place and
     // their scroll position simply holds.
-    const follow = followEnd(cv, previous === null || state.followSent === true);
-    lastBanner = messages.findLast((m) => bannerWords(a.app, m)) ?? null;
-    const keys = messageKeys(messages);
+    const follow = followEnd(cv, previous === null || state.followSent === true), atEnd = !!follow;
+    lastBanner = view.findLast((m) => bannerWords(a.app, m)) ?? null;
+    const keys = messageKeys(view);
     // A lead's conversation used to open on a stack of OpenRig maintenance notices. They fold (foldEntries);
     // opened, each reads as before.
-    const lead = startupRun(messages);
-    const entries = lead ? [{ key: `started:${keys[0]}`, started: messages.slice(0, lead) }, ...foldEntries(messages.slice(lead), keys.slice(lead))] : foldEntries(messages, keys);
+    // Pages let go below the loaded run leave an unread stretch before the newest window: nothing folds or continues across it.
+    const gap = older.below.length && loaded.length ? loaded.length : 0, gapAt = gap ? view[gap] : null;
+    const entries = foldThread(view, keys, gap);
     const flow = v2 ? threadFlow(entries, asks?.items ?? []) : entries;
     cont = new WeakSet();
     if (v2) for (let i = 1; i < flow.length; i++) { const p = flow[i - 1]?.m, m = flow[i]?.m;
-      if (p && m && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
+      if (p && m && m !== gapAt && p.from === "agent" && m.from === "agent" && !p.event && !m.event && Date.parse(m.at ?? "") - Date.parse(p.at ?? "") <= 10 * 60_000 && Date.parse(m.at ?? "") >= Date.parse(p.at ?? "")) cont.add(m); }
     const stuckFold = (run) => { const last = run.at(-1);
-      return html`<div class="msg other" data-stuck-checks=${run.length}><details class="orig"><summary>${stuckWorkWords(run.length)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub">${body(n)}</div>`)}</details></div>`; };
+      return html`<div class="msg other" data-stuck-checks=${run.length}><details class="orig"><summary>${stuckWorkWords(run.length)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>`)}</details></div>`; };
     // A guidance fold: the notices, then the lead's own reply to them (as its usual row), all behind one quiet line, muted like an
     // OpenRig event (the team's housekeeping, not the person's conversation). It still opens: the lead's replies stay readable.
     const guidanceEntry = (e) => { const last = e.replies?.at(-1) ?? e.guidance.at(-1);
-      return html`<div class="msg other event" data-guidance=${e.guidance.length} data-guidance-replies=${e.replies?.length ?? nothing}><details class="orig"><summary class="sub">${e.instructions ? instructionsWords(a.name) : guidanceWords(e.by, a.name)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub">${body(n)}</div>` : row(n)))}</details></div>`; };
+      return html`<div class="msg other event" data-guidance=${e.guidance.length} data-guidance-replies=${e.replies?.length ?? nothing}><details class="orig"><summary class="sub">${e.instructions ? instructionsWords(a.name) : guidanceWords(e.by, a.name)}${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>` : row(n)))}</details></div>`; };
     // A seat's start: one muted line, its time the first message's; opened, each message reads as its usual row.
     const startedEntry = (e) => html`<div class="msg other event" data-started=${e.started.length}><details class="orig"><summary class="sub">${STARTED_WORDS.started(e.started[0]?.at ? when(e.started[0].at) : "")}</summary>${e.started.map((m) => row(m))}</details></div>`;
     const fold = (run, replies = []) => { const last = replies.at(-1) ?? run.at(-1);
-      return html`<div class="msg other" data-sys-notes=${run.length}><details class="orig"><summary>${run.length} ${run.length === 1 ? "notice" : "notices"} from OpenRig${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub">${body(n)}</div>`)}${replies.map(row)}</details></div>`; };
+      return html`<div class="msg other" data-sys-notes=${run.length}><details class="orig"><summary>${run.length} ${run.length === 1 ? "notice" : "notices"} from OpenRig${last.at ? " · " + (opts.relTimes ? ago2(last.at) : when(last.at)) : ""}</summary>${run.map((n) => html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>`)}${replies.map(row)}</details></div>`; };
     const echo = echoTpl(isLate);
     const working = workingSign({ messages, echoes: state.echoes, a }) ? html`<div class="msg other" data-working aria-live="polite"><div class="bub muted">${ECHO_WORDS.working(a.name)}</div></div>` : nothing;
     const entry = (e) => (e.day ? html`<p class="v2a-day" role="separator">${e.day}</p>` : e.ask ? asks?.card(e.ask) : e.stuck ? stuckFold(e.stuck) : e.started ? startedEntry(e) : e.guidance ? guidanceEntry(e) : e.run ? fold(e.run, e.replies) : row(e.m));
     const hello = helloShows({ a, lead: ctx.lead, canSend, messages, echoes: state.echoes })
       ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
-    render(messages.length || state.echoes.length || flow.some((e) => e.ask) ? html`${hello}${repeat(flow, (e) => e.key, entry)}${echo}${working}` : html`${hello}${hello === nothing ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing}`, cv);
+    // Each item to its block: an entry to the block of its first message (the pages in order, then the newest window); a day line or an
+    // ask to the block of the entry after it (at the end: the newest window's). The passes above run over the whole loaded thread (pure,
+    // and bounded by HISTORY_CAP), so a fold, a day line, a continued run or the newest banner reads the same across a block's edge; only
+    // the rendering is per block.
+    const ofEntry = (/** @type {any} */ e) => (e.m ? [e.m] : e.started ?? e.stuck ?? e.order ?? e.guidance ?? (e.run ? [...e.run, ...(e.replies ?? [])] : []));
+    const ends = /** @type {number[]} */ ([]); { let n = 0; for (const p of older.pages) ends.push(n += p.messages.length); }
+    const parts = /** @type {any[][]} */ (Array.from({ length: ends.length + 1 }, () => []));
+    { let b = 0, seen = 0, held = /** @type {any[]} */ ([]);
+      for (const e of flow) {
+        const n = ofEntry(e).length;
+        if (!n) { held.push(e); continue; }
+        while (b < ends.length && seen >= ends[b]) b++;
+        parts[b].push(...held, e); held = []; seen += n;
+      }
+      parts[ends.length].push(...held); }
+    // What a block draws from: each item's key, whether it continues the one before, its messages, how many have their Markdown, the
+    // newest banner (its hint) and the asks' version. A block whose signature is unchanged isn't rendered again.
+    const sigOf = (/** @type {any[]} */ items) => items.map((e) => {
+      if (e.day) return e.key;
+      if (e.ask) return `${e.key}@${asks?.version ?? 0}`;
+      const ms = ofEntry(e); let done = 0, banner = "";
+      for (const m of ms) { if (m.from !== "other" && md.has(`${m.from}|${m.text}`)) done++; if (m === lastBanner && !claudeNow) banner = "!"; }
+      return `${e.key}${e.m && cont.has(e.m) ? "+" : ""}:${ms.length}:${done}${banner}`;
+    }).join("|");
+    const f = framed();
+    const anchor = atEnd ? null : visibleAnchor();
+    const drawBlock = (/** @type {HTMLElement} */ el, /** @type {any[]} */ items, unsure = false) => render(html`${unsure ? html`<p class="sub" role="note" data-page-unsure>${SESSION_WORDS.unsure}</p>` : nothing}${repeat(items, (e) => e.key, entry)}`, el);
+    const live = new Set(older.pages.map((p) => p.id));
+    for (const [id, k] of blocks) if (!live.has(id)) { k.el.remove(); blocks.delete(id); }
+    older.pages.forEach((p, i) => {
+      let k = blocks.get(p.id);
+      if (!k) { const el = document.createElement("div"); el.style.display = "contents"; el.setAttribute("data-page", ""); k = { el, sig: "" }; blocks.set(p.id, k); }
+      if (f.pages.children[i] !== k.el) f.pages.insertBefore(k.el, f.pages.children[i] ?? null);
+      const sig = `${today}|${p.v}|${sigOf(parts[i])}`;
+      if (sig !== k.sig) { drawBlock(k.el, parts[i], !!p.unconfirmed); k.sig = sig; }
+    });
+    const nsig = `${today}|${JSON.stringify(messages)}|${sigOf(parts[ends.length])}`;
+    if (nsig !== newestSig) { drawBlock(f.newest, parts[ends.length]); newestSig = nsig; }
+    render(olderBar(), f.earlier); render(hello, f.hello);
+    render(html`${laterBar()}${paging && older.unsure ? html`<p class="sub" role="note" data-history-unsure>${SESSION_WORDS.unsureGap}</p>` : nothing}`, f.later);
+    // The search bar's Back is drawn disabled while a read is in flight, and a press's end redraws only the thread: drawn during that read,
+    // Back stayed disabled after it, so Back did nothing (seen under load in the paging harness). Redrawn once stale.
+    if (searchBusy !== (!!older.busy || !!older.filling)) renderSearch();
+    remark();
+    // A hit that waited for a read in flight opens now that the paging is idle again.
+    if (waitingHit && older.loaded && !older.busy && !older.filling) { const h = waitingHit; waitingHit = null; setTimeout(() => { if (!signal.aborted) jumpTo(h); }, 0); }
+    render(view.length || state.echoes.length || flow.some((e) => e.ask) ? html`${echo}${working}`
+      : hello === nothing && !(paging && (older.from !== undefined || older.above.length)) ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing, f.tail);
     previous = next;
-    follow?.();
+    // At the end: follow the newest message. Otherwise content above the reader changed (a page read above, pages let go, the newest
+    // window's start moving under the pages): the row that was at the top goes back where it was.
+    const scroll = scrollViewport();
+    if (follow) follow();
+    else if (anchor?.el.isConnected) scroll.scrollTop += anchor.el.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.at;
     state.followSent = false;
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
@@ -1768,6 +2373,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       for (let i = term.rows - 1; i > y + 2; i--) if (b.getLine(b.baseY + i)?.translateToString(true).trim()) { lastText = i; break; }
       tv.scrollTop = scrollToKeep({ cursor: y, lastText, rowH: h, boxH: tv.clientHeight, maxScroll: tv.scrollHeight - tv.clientHeight });
     };
+    let fitBox = { w: 0, h: 0, at: 0 };
     const refit = () => {
       const f = fitOf(term.cols, term.rows), font = sizeHeld ? f.font : stepFont(f.font, step);
       if (font !== term.options.fontSize) term.options.fontSize = font;
@@ -1777,6 +2383,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // While this page holds the size (or is taking it), the grid is this screen's own: never "scroll sideways". Shown then, it came back
       // for a moment while the old, wider grid was still drawn, and the box it took away read as a smaller screen (a second fit).
       if (tw2) tw2.hidden = sizeHeld || !wide();
+      fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
@@ -1791,9 +2398,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     wireLinks(term, null);
     loadLinks().then((Links) => { if (Links && !signal.aborted) wireLinks(term, Links); });
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
-    // While this page holds the size (it's the one typing), a box that changes (a phone turned, a window resized, an iPad split) sends its
-    // new size too, so the agent reflows to it straight away (resizeHeld, below).
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { refit(); resizeHeld(); }) : null;
+    // While this page holds the size, a real box change refits and resizes it. Ignore scrollbar changes caused by the fit itself,
+    // which otherwise flip the font back and forth (the same text at two sizes, alternating).
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      if (refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) { refit(); resizeHeld(); }
+    }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
     // Once Core's socket has told this terminal its size (a geometry frame), the socket is the size's one source: a poll read before a
@@ -2626,3 +3235,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) { void dms.tick(); void work.tick(); } if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }
+
+/** Whether the terminal box's new size calls for a refit of its font: not when it's within a scrollbar's width of the size the last refit
+ *  saw, less than REFIT_OWN_MS after it (that change is the refit's own: a scrollbar shown or hidden by the new font).
+ *  @param {{ w: number, h: number, at: number }} last @param {{ w: number, h: number }} box @param {number} now */
+export const REFIT_OWN_MS = 1000, REFIT_OWN_PX = 24;
+export const refitWanted = (last, box, now) =>
+  !(now - last.at < REFIT_OWN_MS && Math.abs(box.w - last.w) <= REFIT_OWN_PX && Math.abs(box.h - last.h) <= REFIT_OWN_PX);
