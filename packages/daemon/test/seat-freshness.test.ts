@@ -432,6 +432,16 @@ describe("tellRestoredSeat: two exact resumes after one upgrade tell what change
     } finally { setDaemonRigCliForTest(); }
   });
 
+  it("Claude: a renamed seat's notice is recorded in its own storage (its storage key), never a folder for its new name", async () => {
+    const root = fs.realpathSync(tmp()), rigId = `rig-${path.basename(root)}`;
+    const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+    const seat = { rigId, nodeId: "n1", logicalId: "dev.impl", storageKey: "dev.maker", runtime: "claude-code", sessionName: "dev-impl@team",
+      startupCtx: null, cwd: "/w", guidance: { file: "/w/CLAUDE.md", updated: ["SOP.md"], kept: [] } };
+    expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+    expect(fs.existsSync(seatFreshnessRecordPath(seatSkillPaths({ rigId, logicalId: "dev.impl", storageKey: "dev.maker", runtime: "claude-code" })))).toBe(true);
+    expect(fs.existsSync(seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }).root)).toBe(false);
+  });
+
   const kept = (file: string) => [`guidance_block_edited: ${file}: RULES.md was edited by hand since OpenRig wrote it, so it wasn't refreshed from /spec/RULES.md`];
 
   it("Claude: the first resume tells the updated block and the edited one behind it; the second sends nothing", async () => {
@@ -519,6 +529,20 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       expect(fs.readFileSync(file, "utf8")).toContain("my own wording");
       // No node id, or a seat that isn't Claude: nothing.
       expect(seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team" })).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it("a renamed seat keeps its storage: the notice is recorded under its storage key, never in a folder for its new name", () => {
+    const db = createFullTestDb();
+    try {
+      const { node, deps } = upgradedSeatWithAnEdit(db);
+      // A rename changes the seat's logical id and keeps its storage where it was (nodes.seat_storage_key).
+      db.prepare("UPDATE nodes SET seat_storage_key = ? WHERE id = ?").run("maker", node.id);
+      const { rig_id: rigId, logical_id: logicalId } = db.prepare("SELECT rig_id, logical_id FROM nodes WHERE id = ?").get(node.id) as { rig_id: string; logical_id: string };
+      const text = seatFreshnessBeforeCompaction(deps, { sessionName: "impl@team", nodeId: node.id });
+      expect(text).toContain("OpenRig updated its blocks SOP.md");
+      expect(fs.existsSync(seatFreshnessRecordPath(seatSkillPaths({ rigId, logicalId, storageKey: "maker", runtime: "claude-code" })))).toBe(true);
+      expect(fs.existsSync(seatSkillPaths({ rigId, logicalId, runtime: "claude-code" }).root)).toBe(false);
     } finally { db.close(); }
   });
 

@@ -371,7 +371,7 @@ export interface RestoreOrchestratorDeps {
   /** Tells a seat restored with its own conversation what OpenRig changed for it since it began (seat-freshness): the blocks
    *  the repair before its launch refreshed or kept, and for a Codex seat the file of OpenRig's current blocks. Called once
    *  the result is known; never awaited by the restore. */
-  seatFreshness?: (input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string;
+  seatFreshness?: (input: { rigId: string; nodeId: string; logicalId: string; storageKey?: string; runtime: string | null; sessionName: string;
     startupCtx: NodeStartupSnapshot | null; cwd: string | null | undefined;
     guidance?: { file: string; updated: string[]; kept: string[] };
     /** Whether the person answered yes to the seat-skills line, as the restore's own guidance repair reads it. */
@@ -2606,7 +2606,8 @@ export class RestoreOrchestrator {
     if (!this.seatFreshness || result.status !== "resumed") return;
     const live = this.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === result.nodeId);
     try {
-      void this.seatFreshness({ rigId, nodeId: result.nodeId, logicalId: node.logicalId, runtime: live?.runtime ?? node.runtime ?? null, sessionName,
+      void this.seatFreshness({ rigId, nodeId: result.nodeId, logicalId: node.logicalId, ...(live?.seatStorageKey ? { storageKey: live.seatStorageKey } : {}),
+        runtime: live?.runtime ?? node.runtime ?? null, sessionName,
         startupCtx: data.nodeStartupContext?.[node.id] ?? null, cwd: node.cwd ?? live?.cwd, ...(guidance ? { guidance } : {}),
         ...(launchedSessionId ? { launchedSessionId } : {}), seatSkillsLineYes: this.routerLineAnsweredYes() })
         .catch(() => { /* a notice never fails a restore */ });

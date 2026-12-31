@@ -26,6 +26,7 @@ import { daemonRigCli, seatRigCliState } from "./seat-rig-cli.js";
 import { managedBlockBodyHash, managedBlockRecords, type ManagedBlockRecords } from "./managed-block-records.js";
 import { findManagedBlocks, managedBlockStanding, managedBlockText } from "./managed-blocks.js";
 import { seatSkillPaths, seatSkillsBehindSource, seatSkillsHeldDigest, type SeatSkillPaths } from "./seat-skill-storage.js";
+import { seatStorageKey } from "./seat-storage-key.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 
 /** The first words of a seat freshness notice. */
@@ -298,12 +299,14 @@ export async function tellRestoredSeat(deps: {
   /** OpenRig's record of the guidance blocks it wrote, so a Codex seat's blocks file keeps a block someone edited. */
   records?: ManagedBlockRecords;
 }, input: { rigId: string; nodeId: string; logicalId: string; runtime: string | null; sessionName: string; startupCtx: NodeStartupSnapshot | null;
+  /** The seat's storage key when it isn't its logical id (a renamed seat keeps its storage there). */
+  storageKey?: string;
   cwd: string | null | undefined; guidance?: SeatFreshnessChange["guidance"]; launchedSessionId?: string;
   /** Whether the person answered yes to the seat-skills line (the Codex blocks file holds its block only then). */
   seatSkillsLineYes?: boolean }): Promise<SeatFreshnessNotice | "skipped"> {
   try {
     if (input.runtime !== "claude-code" && input.runtime !== "codex") return "skipped";
-    const paths = seatSkillPaths({ rigId: input.rigId, logicalId: input.logicalId, runtime: input.runtime });
+    const paths = seatSkillPaths({ rigId: input.rigId, logicalId: input.logicalId, storageKey: input.storageKey, runtime: input.runtime });
     const codex = input.runtime === "codex"
       ? writeCodexSeatBlocks({ startupCtx: input.startupCtx, cwd: input.cwd, paths, seatSkillsLineYes: input.seatSkillsLineYes,
         ...(deps.records ? { records: deps.records } : {}) }) : null;
@@ -326,7 +329,7 @@ function claudeSeatPaths(db: Database.Database, nodeId: string): { paths: SeatSk
   const node = db.prepare("SELECT rig_id, logical_id, runtime, cwd FROM nodes WHERE id = ?").get(nodeId) as
     { rig_id: string; logical_id: string; runtime: string | null; cwd: string | null } | undefined;
   if (!node || node.runtime !== "claude-code") return undefined;
-  return { paths: seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime }), rigId: node.rig_id, cwd: node.cwd };
+  return { paths: seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, storageKey: seatStorageKey(db, nodeId), runtime: node.runtime }), rigId: node.rig_id, cwd: node.cwd };
 }
 
 /**

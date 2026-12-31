@@ -102,7 +102,7 @@ export type SeatRunning = "running" | "stopped" | "unknown";
  * for the seat, `running` while it reads running or idle, and `unknown` for any other status (detached is written for a seat whose process OpenRig doesn't own too) or a
  * status that can't be read. Its occupant's generation says nothing here: a tenure outlives its session.
  */
-export function seatRunning(db: Db, nodeId: string): SeatRunning {
+export function seatRunning(db: Database.Database, nodeId: string): SeatRunning {
   try {
     const row = db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(nodeId) as { status: string | null } | undefined;
     if (!row) return "stopped"; // no session was ever recorded for it
