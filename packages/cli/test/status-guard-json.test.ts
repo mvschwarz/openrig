@@ -1,3 +1,4 @@
+import { CLI_VERSION } from "../src/version.js";
 // A command's daemon precheck honours --json even when the command's own helper doesn't pass it on: many commands
 // reach the shared guard through a getClient() that never sees their options, and printed plain text under --json.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -32,7 +33,7 @@ describe("daemonStatusGuard under --json", () => {
     expect(daemonStatusGuard({ state: "stopped" } as DaemonStatus)).toBe(false);
     expect(logSpy).not.toHaveBeenCalled();
     expect(errSpy.mock.calls.map((c) => String(c[0]))).toEqual([
-      "Error: Daemon not running.", "  This command needs a running daemon.", "  Run 'rig up' (it auto-starts the daemon), or 'rig daemon start'.",
+      "Error: Daemon not running.", "  This command needs a running daemon.", `  Run 'rig up' (it auto-starts the daemon), or 'rig daemon start': either starts this install's daemon, ${CLI_VERSION}. If OpenRig is being upgraded right now, let the upgrade start its daemon instead.`,
     ]);
   });
 

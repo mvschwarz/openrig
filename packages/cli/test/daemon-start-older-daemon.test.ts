@@ -67,6 +67,23 @@ describe("rig daemon start finds this home's daemon already running", () => {
     expect(message).toContain("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this shell can't see the daemon's process, so it stops it only through a service manager that runs it. If it refuses (nothing is stopped), run it from a shell that can see that process.");
   });
 
+  // The start error describes the recorded daemon that blocked it, at its own address, never another daemon an OPENRIG_URL
+  // in this shell names: here this home's daemon runs this install's version and the one at OPENRIG_URL is older.
+  it("the recorded daemon, not the one OPENRIG_URL names: no upgrade advice when the recorded one is current", async () => {
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:9999");
+    try {
+      const d = deps(stamped(CLI_SEMVER));
+      d.fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => ({ status: "ok", pid: STATE.pid,
+        ...(String(url).includes(":9999") ? stamped("0.0.1") : stamped(CLI_SEMVER)) }) })) as LifecycleDeps["fetch"];
+      const message = await startError(d);
+      expect(message).toMatch(/Daemon already running \(pid 4242 on port 7433\)/);
+      expect(message).not.toContain("Version:");
+      expect(message).not.toContain("0.0.1");
+      const asked = (d.fetch as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+      expect(asked.some((u) => u.includes(":7433/healthz"))).toBe(true);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each([
     ["the same version", stamped(CLI_SEMVER)],
     ["a newer version", stamped("999.0.0")],

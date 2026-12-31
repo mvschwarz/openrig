@@ -2599,6 +2599,17 @@ async function readHealthEvidence(
   return { healthy: true };
 }
 
+/** The build one recorded daemon reports, read from its own /healthz (its record's host and port), never the daemon an
+ *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read;
+ *  undefined when it doesn't answer or reports no build. */
+export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<DaemonBuild | undefined> {
+  try {
+    const res = await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`, STATUS_PROBE_DEADLINE_MS);
+    if (!res.ok || !res.json) return undefined;
+    return readDaemonBuild(await res.json());
+  } catch { return undefined; }
+}
+
 /** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */
 function readDaemonBuild(body: unknown): DaemonBuild | undefined {
   const { semver, commit, dirty } = (body ?? {}) as { semver?: unknown; commit?: unknown; dirty?: unknown };

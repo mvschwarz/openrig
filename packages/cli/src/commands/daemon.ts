@@ -40,6 +40,8 @@ import {
   buildDaemonEnv,
   getDaemonPath,
   addressesAnotherDaemon,
+  readRecordedDaemonBuild,
+  type DaemonState,
 } from "../daemon-lifecycle.js";
 import type { StartupInstall, StartupRegistration } from "../daemon-startup.js";
 import { compareSemver, installedVersionLine, runningVersionLines } from "../daemon-running-version.js";
@@ -328,16 +330,19 @@ async function waitForKernel(host: string | undefined, port: number, timeoutMs: 
 /** When a start finds this home's daemon already running and it runs an older version than this install (an upgrade not yet
  *  finished), the lines `rig daemon status` prints for it: which version runs, and how to finish the upgrade. Nothing when
  *  it runs this version or a newer one, or its version can't be read. */
-async function olderDaemonLines(deps: LifecycleDeps): Promise<string[]> {
+async function olderDaemonLines(deps: LifecycleDeps, running: DaemonState): Promise<string[]> {
   try {
-    const status = await getDaemonStatus(deps);
-    if (status.state !== "running" || !status.version) return [];
-    const order = compareSemver(CLI_SEMVER, status.version.semver);
+    // The recorded daemon that blocked this start, read at its own address: never the one an OPENRIG_URL names.
+    const version = await readRecordedDaemonBuild(deps, running);
+    if (!version) return [];
+    const order = compareSemver(CLI_SEMVER, version.semver);
     if (order === null || order <= 0) return [];
     let registration: StartupRegistration | undefined;
     if (deps.startupRegistration) { try { registration = await deps.startupRegistration(); } catch { registration = undefined; } }
-    const local = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()) !== undefined && !addressesAnotherDaemon(deps);
-    return runningVersionLines(status.version, { local, registration, restartMayRefuse: status.restartMayRefuse });
+    const local = interfacesWhenLocal(running.host ?? "127.0.0.1", networkInterfaces()) !== undefined;
+    // As rig daemon status says it: a restart may refuse when this shell can't see the recorded daemon's process.
+    const unseen = deps.processLiveness?.(running.pid) === "unknown";
+    return runningVersionLines(version, { local, registration, ...(unseen ? { restartMayRefuse: "pid-unseen" as const } : {}) });
   } catch { return []; }
 }
 
@@ -531,7 +536,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           if (!(error instanceof DaemonAlreadyRunningError)) throw error;
           // An upgrade's own start meets the daemon it hasn't restarted yet: "already running" says which version runs, and
           // how to finish the upgrade, never only that it runs.
-          const older = await olderDaemonLines(getDeps());
+          const older = await olderDaemonLines(getDeps(), error.running);
           if (older.length) error.message = [error.message, ...older].join("\n");
           if (skipKernel || byHandFlags.length) throw error;
           const { running } = error;
