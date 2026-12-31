@@ -1528,6 +1528,31 @@ describe("#5234 — when a delay counts its prompt answered (the ladder's record
     expect(state(repo.getById(other.qitemId)!, 60_000, ["occupant-1", "occupant-2"])).toBe("answered");
   });
 
+  it("owed: a prompt that started after the clear joined an owner-held alert without a new-prompt note, and the owner then closed it", async () => {
+    /** An alert keyed by its occupant alone (its prompt's start couldn't be read yet), held by its owner when the ladder
+     *  reads the prompt clear. The same occupant then stops at a prompt that started at `start`, which the ladder records
+     *  on the held alert as its first readable start, with no new-prompt note, and the owner closes the alert. */
+    async function heldThenClosed(start: (clearedAt: number) => string): Promise<QueueItem> {
+      const tags = [PROMPT_ALERT_TAG, `prompt-destination:${DELAY_SEAT}`, `prompt-episode:${DELAY_SEAT}|permission-hook:occupant-1|after:start`];
+      const alert = await repo.create({ sourceSession: "daemon@kernel", destinationSession: "human@kernel", body: "waiting on the person", nudge: false,
+        summary: "Waiting on the person: a permission prompt", evidenceRef: "permission hook", tags });
+      repo.update({ qitemId: alert.qitemId, actorSession: "daemon@kernel",
+        transitionNote: `delivery-deferral-armed job_id=job-1 fire_at=2026-01-01T00:10:00.000Z notification_key=${alert.qitemId}:operator-rung who=alex kind=permission-alert-delay` });
+      repo.update({ qitemId: alert.qitemId, actorSession: "human@kernel", state: "blocked", blockedOn: "external:person-answer", transitionNote: "holding it" });
+      ladder(alert.qitemId, CLEARED_NOTE);
+      const clearedAt = Date.parse(repo.listTransitions(alert.qitemId).at(-1)!.ts);
+      db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify([...tags,
+        `prompt-episode:${DELAY_SEAT}|permission-hook:occupant-1|prompt:${start(clearedAt)}|after:${alert.qitemId}`]), alert.qitemId);
+      repo.update({ qitemId: alert.qitemId, actorSession: "human@kernel", state: "done", closureReason: "no-follow-on" });
+      return repo.getById(alert.qitemId)!;
+    }
+    live = read("blocked");
+    // The later prompt is still waiting: the clear stands for the earlier one only, so the post is owed.
+    expect(state(await heldThenClosed((clearedAt) => new Date(clearedAt + 60_000).toISOString()))).toBe("owed");
+    // Control: a start from before the clear is the prompt the ladder read clear, so the alert is answered, as before.
+    expect(state(await heldThenClosed(() => "2026-01-01T00:00:00.000Z"))).toBe("answered");
+  });
+
   it("confirming: only past the end, inside the window, on an open alert no owner holds, while the same occupant reads clear", async () => {
     const row = await alertWithDelay();
     live = read("clear");
@@ -1768,6 +1793,21 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     await evaluate(d, jobId, due + 1_000);
     await postedOnce(alertId);
     expect(JSON.stringify(slackPosts()[0])).not.toContain("<@UALEX>");
+  });
+
+  it.each([["off", "notify"], ["available", "interrupt"]] as const)("%s, reached by a relay: the delayed post goes as a %s, the loudness the person's settings give, as on Slack", async (availability, outcome) => {
+    const d = delivery({ deliveryClass: "B", availability, permissionAlertDelayMinutes: DELAY_MINUTES });
+    // The person's primary connector is a relay whose profile isn't ready, so the gateway keeps the post, with the envelope
+    // it froze for the relay, instead of sending it.
+    (d.registry.entities[0] as { connectorBindings: unknown[] }).connectorBindings = [{ kind: "relay", connectorRef: "relay-alex",
+      secretsRef: `file:${join(home, "relay-not-set-up.env")}`, role: "primary", handle: "alex_relay" }];
+    const { jobId, due, key } = await raise(d);
+    await evaluate(d, jobId, due + 1_000);
+    await settle();
+    const kept = new DispatchBuffer(home).pending().find((decision) => decision.decisionId === `deferral:${key}`);
+    expect(kept, wireLog.join("\n")).toBeDefined();
+    expect((kept!.payload as { relayEnvelope?: { outcome?: string } }).relayEnvelope?.outcome).toBe(outcome);
+    expect(slackPosts()).toHaveLength(0);
   });
 
   it("claiming the alert, a note on it, a wake record, another ladder pass and a repeat of the same decision don't move the end", async () => {

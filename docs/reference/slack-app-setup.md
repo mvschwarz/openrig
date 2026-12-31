@@ -240,8 +240,10 @@ that person. The alert still reaches the team's agents at once, and nothing is a
   each one after, never more than an hour between tries. A try OpenRig's gateway refused sent nothing, so the next try
   sends it again, and if the prompt is answered before then, nothing posts. A try the gateway accepted but couldn't
   deliver stays queued there and goes out when the daemon restarts, as other OpenRig posts do, even if the alert has
-  closed by then. A later try doesn't send it a second time: each repeat reuses the same delivery ID, and a recorded
-  successful post prevents another post for that alert.
+  closed by then. A later try reuses the same delivery ID: while the gateway still holds the post it isn't queued
+  again, and a post OpenRig has recorded, or one a resend finds in the channel, isn't posted again. Delivery isn't
+  exactly once: if Slack took a post but its reply was lost, and the resend can't read the channel's history in full,
+  it posts again.
 
 `rig gateway human show <id>` prints the setting as `permission-alert-delay`. An older daemon doesn't know this setting
 and refuses a person's file that has it, so unset it before going back to an older version.
