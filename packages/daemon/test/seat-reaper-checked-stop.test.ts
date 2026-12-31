@@ -237,3 +237,20 @@ it("D3: when the pane changes after the hold, the outcome says no signal was sen
   expect(decision?.message).toContain("sent no signal");
   expect(decision?.message).not.toContain("still running");
 });
+
+it("D4: an option someone else changed after this stop set it is theirs too: it's kept, not put back", async () => {
+  // The stop sets remain-on-exit on; the operator then sets it off, and the daemon begins shutting down, so the stop's next
+  // check refuses before any signal.
+  let held = false, edited = false;
+  const s = standbyStop({ on: command => {
+    // The next tmux read after the hold: by then the option is on, and the operator's edit and the shutdown land.
+    if (held && !edited) { edited = true; s.setRemain("off"); s.service.stop(); }
+    if (!held && command.includes("set-option") && command.includes("remain-on-exit on")) held = true;
+    return undefined;
+  } });
+  await s.run(); await s.service.drain();
+  expect(edited).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.remain()).toBe("off");
+  expect(s.f.events()).not.toContainEqual(expect.objectContaining({ decision: "pane-option-unrestored" }));
+});
