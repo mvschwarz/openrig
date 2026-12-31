@@ -450,6 +450,25 @@ describe("idle-gate-qitem policy (OPR.0.4.3.16)", () => {
     expect(out.reason).toBe("seat_needs_input");
   });
 
+  // A dialog known only from the seat's own report (Claude's status, which may stay "waiting" after the dialog closes,
+  // with no hook) isn't skipped here: the send reads the input box fresh, holds while the dialog is up and delivers once
+  // the box is back.
+  it("a dialog known only from the seat's own report goes on to the send, which reads the input box fresh", async () => {
+    seedGateQitem("q-gate-self-dialog");
+    setOracleState("idle-at-prompt", { count: 1, reason: "dialog owns input" });
+    oracleState = { ...oracleState!, needsInputEvidence: { rung: "self-report", observedAt: NOW.toISOString() } };
+    const out = await makeIdleGateQitemPolicy({ db, seatActivity }).evaluate(makeJob());
+    expect(out.action).toBe("send");
+  });
+
+  it("a prompt read on screen or reported by a hook still skips", async () => {
+    seedGateQitem("q-gate-chrome-prompt");
+    setOracleState("idle-at-prompt", { count: 1, reason: "dialog owns input" });
+    oracleState = { ...oracleState!, needsInputEvidence: { rung: "needs-input-chrome", observedAt: NOW.toISOString() } };
+    const out = await makeIdleGateQitemPolicy({ db, seatActivity }).evaluate(makeJob());
+    expect(out).toMatchObject({ action: "skip", reason: "seat_needs_input" });
+  });
+
   it("unknown activity with positive needsInput preserves the needs-input meaning", async () => {
     seedGateQitem("q-gate-unknown-needs-input");
     setOracleState("unknown", { count: 1, reason: "permission prompt" });

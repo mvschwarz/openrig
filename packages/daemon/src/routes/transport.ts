@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { StandbySends } from "../domain/standby-send.js";
 import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
@@ -301,6 +303,26 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
     });
 
+    // Wake on a send: a seat the idle reaper stopped (asleep, `standbyStopped`) can't take input yet. The message is kept for
+    // it, its wake starts, and the answer comes now: kept, and waking (or why it can't be woken). Keys for a prompt, a bare
+    // Enter, a conversation-conditioned send and a fan-out keep today's handling.
+    const standbySends = c.get("standbySends" as never) as StandbySends | undefined;
+    // A seat that's awake again but still has messages kept from its sleep takes a new message behind them, so they
+    // arrive in the order they were sent.
+    const keepable = target && standbySends && !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract
+      && !body.typeWithoutChecking;
+    const asleep = keepable ? standbySends.standbyFor(target) : null;
+    const behindKept = keepable && !asleep ? standbySends.keptFor(target) : null;
+    if ((asleep || behindKept) && standbySends && target) {
+      const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,
+        // Anyone may mark a send urgent; who marked it is the transport-derived sender, as for any send.
+        ...(body.urgent === true ? { urgent: true } : {}),
+        ...(sendIdentity.identityProvenance ? { identityProvenance: sendIdentity.identityProvenance } : {}),
+        ...("identityPrincipal" in sendIdentity && sendIdentity.identityPrincipal ? { identityPrincipal: sendIdentity.identityPrincipal } : {}) },
+        asleep ?? { nodeId: behindKept!.nodeId });
+      return c.json(kept, kept.ok ? 200 : 409);
+    }
+
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
@@ -320,6 +342,12 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // transport by the expected-staged-text precheck.
       submitOnly: body.submitOnly,
       expectedStagedText: body.expectedStagedText,
+      // A message is a sender's own new intent, recorded as explicit; raw keystrokes (interact, submit-only, unchecked
+      // typing) are input to a terminal, not a wake, and aren't recorded.
+      ...(body.dangerouslyInteract || body.submitOnly || body.typeWithoutChecking ? {} : {
+        wake: { decider: "rig-send", kind: "message" as const, explicit: true, subject: derivedActor ?? "unknown",
+          evidenceKey: body.deliveryId ?? createHash("sha256").update(text).digest("hex").slice(0, 32) },
+      }),
       expectedStagedLineCount: body.expectedStagedLineCount,
       exactText,
       // The caller's request: if it goes away while the send still waits, nothing is typed later.
@@ -604,6 +632,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       ...(body.urgent === true ? { urgent: { by: derivedActor ?? "unknown" } } : {}),
       envelopeSender, // the From: is the DERIVED identity (never the body value) — orch ruling (a)
       ...(derivedActor ? { identityProvenance: "transport:v1" } : {}),
+      // Each recipient's message is recorded as a single send's is (explicit, the sender's own intent); raw keystrokes
+      // (interact, unchecked typing) aren't a wake and aren't recorded. The seat is in each attempt's key, so one
+      // evidence key names the message for every recipient.
+      ...(body.dangerouslyInteract || body.typeWithoutChecking ? {} : {
+        wake: { decider: "rig-send", kind: "message" as const, explicit: true, subject: derivedActor ?? "unknown",
+          evidenceKey: createHash("sha256").update(body.text).digest("hex").slice(0, 32) },
+      }),
       // With waitForIdleMs (a direct API caller; the CLI refuses --wait-for-idle on a fan-out), recipients not
       // yet started when the caller goes away are not written, as for a single send (#1513): a canceled wait
       // must not type later. Without it (every `rig broadcast` and `rig send --to/--pod/--rig`), the fan-out runs

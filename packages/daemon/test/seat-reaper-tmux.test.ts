@@ -36,7 +36,8 @@ it.each([false, true])("exercises real isolated tmux without an agent provider (
         if (!file) throw Error("missing executable");
         return (await exec(file, args, { timeout: 10_000 })).stdout;
       }, ["-L", socket]);
-    const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard;
+    const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard; // the adapter attaches its own input reader; the test reads an empty composer instead
+    guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
     const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db), sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux });
     let at = 0;
     const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });

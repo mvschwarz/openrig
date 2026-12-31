@@ -81,8 +81,9 @@ export function settingsAnswer(r) {
 
 /** @param {{ machines?: any }} [o] */
 export function createSettings({ machines = machinesDefault } = {}) {
-  return async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody }) {
+  return async function handle(/** @type {any} */ req, /** @type {any} */ _res, /** @type {any} */ { path: p, daemon, json, cfg, readBody, viewer }) {
     const at = String(p ?? "/");
+
     if ((at === "/set" || at === "/reset") && req.method === "POST") return json(...(await change(at === "/set", daemon, cfg, readBody))), true;
     const here = at === "/" || at === "";
     const pm = /^\/m\/([^/]{1,64})\/?$/.exec(at);

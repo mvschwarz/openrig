@@ -1,4 +1,6 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
+import { appAssignedTo } from "./studio-app-skills.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
@@ -350,6 +352,7 @@ import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type Resolu
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
@@ -431,6 +434,8 @@ interface PodInstantiatorDeps {
   systemWorldResolver?: () => SystemWorldResolution;
   /** S04 — exact-byte catalog projection before a harness starts. Optional
    *  for old tests/embedders; production wires the shared reconciler. */
+  /** An installed Studio app's skills now (studio-app-skills.ts appSkillsOf), for its owner on a launching seat. */
+  appSkills?: import("./seat-skill-apply.js").AppSkillsResolver;
   skillReconciler?: (input: {
     loadout: SkillLoadout;
     runtime: SkillRuntime;
@@ -3001,6 +3006,13 @@ export class PodRigInstantiator {
         ...(seatSkills ? { location: seatSkillLocation(seatSkills, seatRuntime) } : {}),
       });
       const loadout = configResult.config.skillLoadout;
+      // An app's skills on this seat (the app skills contract) come from the app as it is now, before the seat's own reconcile carries
+      // them forward as recorded: an app updated or removed while nothing refreshed it (the daemon was down) starts the seat with the
+      // current skill, or none.
+      if (seatSkills && this.deps.appSkills) {
+        keptSkillWarnings.push(...reconcileAppOwnersAtLaunch(loadout, seatSkills.manifestPath, configResult.config.runtime as SkillRuntime, configResult.config.cwd,
+          seatSkillLocation(seatSkills, seatRuntime), this.deps.appSkills, appAssignedTo(this.db, input.rigId, input.qualifiedId)));
+      }
       let projection = reconcile(loadout);
       // Plugin skills never stop a seat that launched before them: if they cannot be
       // projected, the seat starts with the rest of its loadout and says why.
@@ -3798,7 +3810,7 @@ export class PodRigInstantiator {
 
     return {
       type: "send_text",
-      value: lines.join("\n"),
+      value: withSeatNotesPointer(lines.join("\n"), input),
       phase: "after_ready",
       appliesOn: ["fresh_start", "restore"],
       idempotent: true,
