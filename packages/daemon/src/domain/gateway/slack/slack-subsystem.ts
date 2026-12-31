@@ -21,7 +21,8 @@ import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from ".
 import { DispatchBuffer } from "../dispatch-buffer.js";
 import { downloadPrivateFile, isSlackHost, lookupBotApp, postChatMessage } from "./slack-api.js";
 import { botInboxProblems } from "./bot-inbox.js";
-import { effectiveInboundDestination, inboundDestinationNote, readConfig } from "./config.js";
+import { configPathFor, effectiveInboundDestination, inboundDestinationNote, readConfig } from "./config.js";
+import { previewSlackSeatRename, applySlackSeatRename, type GatewaySeatRenameMove } from "../../seat-rename-config.js";
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
@@ -33,6 +34,7 @@ import { abortableSleep, POSSIBLY_POSTED_CLASS, subsystemSlackDeliver } from "./
 import { InboundRouter, SLACK_THREAD_ROOT_TAG, handleEnvelope, type SocketEnvelope, type SlackEvent, type SlackBlockActions, type InboundFilePort, type InboundFileResult, type StoredInboundFile, type FailedInboundFile } from "./inbound.js";
 import { makeInboundSenderResolver, type RegistrySurface } from "./inbound-admission.js";
 import { ThreadSeatMap, formatPostedStamp } from "./thread-seat-map.js";
+import { pinSlackConversationOwner, slackSeatAddress } from "./seat-identity.js";
 import { makeThreadReader, makeThreadRouteResolver } from "./thread-routing.js";
 import { resolveInboundChannelDestination, resolveOutboundChannel, unsupportedChannelMapFields } from "./channel-map.js";
 import { resolveRigRepresentative } from "../../queue-owner.js";
@@ -393,8 +395,20 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // reply in a thread OpenRig's machinery posted there (thread-routing.ts).
   const resolveChannelReader = (channel: string | undefined) =>
     resolveInboundChannelDestination(cfg, channel, (rig) => resolveRigRepresentative(opts.queueRepo.db, rig));
-  const threadReader = makeThreadReader({ unroutedDestination: inbound.destination, resolveChannelDestination: resolveChannelReader });
+  const threadReader = makeThreadReader({ get unroutedDestination() { return inbound.destination; }, resolveChannelDestination: resolveChannelReader });
   const inboundRouting = { fallback: "local", destination: inbound.destination, destinationFrom: inbound.from, ...(inboundNote ? { destinationNote: inboundNote } : {}) };
+  const seatRenameMoves = (from: string, to: string): GatewaySeatRenameMove[] => [
+    ...previewSlackSeatRename(cfg, from, to), ...(inbound.destination === from ? [{ kind: "gateway" as const, key: "inbound", from, to }] : [])];
+  const applySeatRenameMove = (move: GatewaySeatRenameMove) => {
+    // A rebuilt wire reads the carried files; an old wire's now-absent cache entry must not be recreated.
+    if (move.key !== "inbound") {
+      applySlackSeatRename(cfg, move);
+      return;
+    }
+    if (inbound.destination !== move.from) return;
+    inbound.destination = move.to; inboundRouting.destination = move.to;
+    inboundRouting.destinationNote = inbound.from === "config" ? undefined : `Unrouted messages follow the renamed receiving seat ${move.to}.`;
+  };
   const dead = new DeadLetterStore<SlackEvent>(path.join(stateDir(opts.home), "slack-inbound-deadletter.jsonl"));
   const deadActions = new DeadLetterStore<SlackBlockActions>(path.join(stateDir(opts.home), "slack-inbound-action-deadletter.jsonl"));
   // Retained relays belong to their original host, even after forwarding configuration changes.
@@ -437,7 +451,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       deliver: async () => ({ ok: false, class: "slack-not-configured", detail: missing }),
       log,
     });
-    return { ...inert, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), ...(configProblem ? { configProblem } : {}), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
+    return { ...inert, seatRenameMoves, applySeatRenameMove, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), ...(configProblem ? { configProblem } : {}), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
   }
 
   const ports = makeQueuePorts(opts.queueRepo, {
@@ -509,7 +523,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // returns the same row instead of a second one.
   // A retry that can't post the rest of an ask some of which may already be in Slack says so.
   const notifySourceUndeliverable = (p: OutboundPostPayload, detail: string, partlyPosted = false, invalidBlocks = false): void => {
-    const seat = p.sourceSession;
+    const seat = p.qitemId && p.sourceSession
+      ? slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession) : null;
     if (!p.qitemId || !seat) return;
     const human = p.destinationSession ?? "the person";
     // A prior episode's notice must not hide this explicit Slack rejection.
@@ -1137,6 +1152,15 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const engineDeliver: SubsystemDeliverFn = async (decision) => {
     let p = ((decision as { payload?: unknown }).payload ?? {}) as OutboundPostPayload & { deliveryDeferralFire?: boolean };
     const relay = isRelayDecision(decision, p);
+    // Admit the source before any Slack await. A close, rename and reused spelling while the post is in flight cannot
+    // change who owns its returned thread; a replay uses that same durable pin without editing the row's audit text.
+    if (!relay && p.qitemId && p.sourceSession) {
+      pinSlackConversationOwner(opts.queueRepo.db, p.qitemId, p.sourceSession);
+      const source = slackSeatAddress(opts.queueRepo.db, "source", p.qitemId, p.sourceSession);
+      if (source === null) return { ok: false, class: "source-seat-unavailable", detail: "The admitted source seat is unavailable; this post remains retained." };
+      p = { ...p, sourceSession: source };
+      decision = { ...decision, payload: p };
+    }
     const targetDeliver = targetDeliverFor(decision, p);
     if (relay) {
       let alreadyAttempted = false;
@@ -1486,14 +1510,14 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       queue: ports,
       seen: inboundSeen,
       deadLetter: dead,
-      destination: inbound.destination,
+      get destination() { return inbound.destination; },
       reactions: cfg.reactions === "off" ? "off" : "route",
       resolveSender: makeInboundSenderResolver(registry, opts.home),
       // S10 — deterministic thread routing: mapped thread → exactly the mapped seat; unmapped
       // or human-initiated → the configured orchestrator slot as an unrouted-signal row.
       resolveRoute: makeThreadRouteResolver({
         map: threadMap,
-        unroutedDestination: inbound.destination,
+        get unroutedDestination() { return inbound.destination; },
         // A person's top-level message in a channel the map routes: its `inbound` seat or its rig's representative.
         resolveChannelDestination: resolveChannelReader,
         log,
@@ -1553,7 +1577,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       ...(cfg.botInbox && bot && botInboxProblems(cfg).length === 0 ? {
         botInbox: {
           channel: cfg.botInbox.channel,
-          destination: cfg.botInbox.destination,
+          get destination() { return cfg.botInbox?.destination ?? inbound.destination; },
           bots: cfg.botInbox.bots,
           lookupBot: (botId: string) => lookupBotApp(bot, botId, opts.fetchImpl),
         },
@@ -1620,6 +1644,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   let servicesLive = false;
   return {
     dispatcher: wire.dispatcher,
+    seatRenameMoves, applySeatRenameMove,
     ...(acceptForwarded ? { acceptForwarded } : {}),
     releaseOutboundKey: (key: string) => releaseRef(key),
     startServices: () => {

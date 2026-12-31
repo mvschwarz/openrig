@@ -758,6 +758,7 @@ export function queueRoutes(opts: {
         // the source meanwhile; surfaced, never overwritten.
         : err.code === "cross_host_close_conflict" ? 409
         : err.code === "unknown_destination_rig" ? 400
+        : ["return_route_seat_unavailable", "return_route_identity_unknown", "destination_seat_unavailable", "destination_identity_unknown"].includes(err.code) ? 409
         : err.code === "human_registry_unavailable" ? 400
         : err.code === "human_route_fields_required" ? 400
         : err.code === "invalid_human_notification" ? 400
@@ -1574,10 +1575,10 @@ export function queueRoutes(opts: {
   }
   function createSuccessorInProcess(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response }) {
     return async (forwardBody: Record<string, unknown>): Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> => {
-      // wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
+      // creatorQitemId, wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
       // This path only finishes a self-forward already begun on this host, so its successor wakes at once, as before
       // (#4490). A handoff forwarded to another host reaches that host's create route, which marks it there.
-      const { wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
+      const { creatorQitemId: _creator, wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
       const refusal = createInputRefusal(c, input.sourceSession, input);
       if (refusal) return { ok: false, response: refusal };
       try {

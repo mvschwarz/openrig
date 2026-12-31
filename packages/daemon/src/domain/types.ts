@@ -29,6 +29,8 @@ export interface ContinuityState {
 }
 
 export interface Node {
+  /** Immutable seat-owned file placement when its current logical name differs from the storage key. */
+  seatStorageKey?: string;
   inputRoute?: "typed" | "native";
   id: string;
   rigId: string;
