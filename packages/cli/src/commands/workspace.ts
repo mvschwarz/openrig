@@ -9,7 +9,7 @@
 //     resolved workspace (or a --workspace override). Reports state + fix-hints.
 
 import { Command } from "commander";
-import { DaemonClient } from "../client.js";
+import { DaemonClient, operatorAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard } from "../daemon-lifecycle.js";
 import * as path from "node:path";
 import { realDeps } from "./daemon.js";
@@ -223,7 +223,7 @@ export function workspaceCommand(depsOverride?: WorkspaceDeps): Command {
       await withClient(deps, opts.json, async (client) => {
         const res = await client.post<RegisterResult>("/api/workspace/register", {
           dir, rigName: opts.rig, plan: opts.plan ?? false,
-        });
+        }, { headers: operatorAuthHeaders() });
         if (res.status >= 400) {
           if (opts.json) {
             console.log(JSON.stringify(res.data));

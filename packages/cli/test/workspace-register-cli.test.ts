@@ -57,7 +57,7 @@ describe("rig workspace register — request shape", () => {
       dir: expect.stringMatching(/\/my-app$/) as unknown as string,
       rigName: "my-rig",
       plan: false,
-    });
+    }, expect.anything());
     expect(process.exitCode).toBe(0);
   });
 
@@ -72,7 +72,43 @@ describe("rig workspace register — request shape", () => {
     } finally {
       out.restore();
     }
-    expect(post).toHaveBeenCalledWith("/api/workspace/register", { dir: "/abs/my-app", rigName: undefined, plan: true });
+    expect(post).toHaveBeenCalledWith("/api/workspace/register", { dir: "/abs/my-app", rigName: undefined, plan: true }, expect.anything());
+  });
+
+  it("sends the operator bearer when one is configured, same as plan mode", async () => {
+    const original = process.env.OPENRIG_AUTH_BEARER_TOKEN;
+    process.env.OPENRIG_AUTH_BEARER_TOKEN = "secret-op-token";
+    try {
+      const { deps, post } = makeDeps({
+        status: 200,
+        data: { status: "registered", projectId: "my-app", projectRoot: "/abs/my-app", catalogPath: "/ws/workspace.yaml" },
+      });
+      const out = captureStdout();
+      try {
+        await workspaceCommand(deps).parseAsync(["node", "rig", "register", "/abs/my-app"]);
+      } finally {
+        out.restore();
+      }
+      expect(post).toHaveBeenCalledWith(
+        "/api/workspace/register",
+        expect.anything(),
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer secret-op-token" }) }),
+      );
+      const out2 = captureStdout();
+      try {
+        await workspaceCommand(deps).parseAsync(["node", "rig", "register", "/abs/my-app", "--plan"]);
+      } finally {
+        out2.restore();
+      }
+      expect(post).toHaveBeenLastCalledWith(
+        "/api/workspace/register",
+        expect.anything(),
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer secret-op-token" }) }),
+      );
+    } finally {
+      if (original === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN;
+      else process.env.OPENRIG_AUTH_BEARER_TOKEN = original;
+    }
   });
 });
 
