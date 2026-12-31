@@ -62,8 +62,9 @@ export function sendFrames(words, { pictureWaiting = false } = {}) {
  *  whose prompt has more). `held(why, o)` is Core saying a Send didn't go: words that never left come back to an empty box; words
  *  already at the prompt (staged) don't come back, and the page says where they are.
  *  @param {{ box: { value: string }, open: () => boolean, fresh: () => Promise<any>, send: (frame: any) => void, live: () => void,
- *    say: (words: string) => void, name: string }} io */
+ *    say: (words: string) => void, name: string, typed?: () => void, signal?: AbortSignal }} io */
 export function composerSender(io) {
+  if (io.typed) /** @type {any} */ (io.box).addEventListener?.("input", io.typed, { signal: io.signal });
   let pictures = 0;   // pictures delivered to the prompt that no Send has covered yet: an empty Send sends them on their own
   let lastSent = { id: "", words: "", pictures: 0 };   // the last Send, so a held-back one puts back only its own words
   let submitting = false, sends = 0;

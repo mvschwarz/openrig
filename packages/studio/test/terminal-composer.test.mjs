@@ -3,6 +3,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { sendFrames, needsRedraw, base64Of, COMPOSER_WORDS, waitingOnChoice, freshAgent, composerSender } from "../web/places/agents/term-composer.mjs";
+import { typingTakes } from "../web/places/agents/term-fit-phone.mjs";
+
+test("composer typing uses the same guarded size take before Send, and detaches with the view", () => {
+  const box = Object.assign(new EventTarget(), { value: "" }), ac = new AbortController();
+  const sent = [], fits = [];
+  const state = { typing: true, paired: false, holding: false, refused: "", lastTake: 0, now: 10000 };
+  composerSender({ box, open: () => true, fresh: async () => null, send: (frame) => sent.push(frame), live() {}, say() {}, name: "Agent",
+    typed: () => { if (typingTakes(state)) fits.push(1); }, signal: ac.signal });
+  box.value = "draft"; box.dispatchEvent(new Event("input"));
+  assert.equal(fits.length, 1); assert.deepEqual(sent, [], "typing takes the size without submitting the draft");
+  for (const guard of [{ typing: false }, { paired: true }, { holding: true }, { refused: "fit_unavailable" }]) {
+    const before = fits.length, saved = { ...state }; Object.assign(state, guard); box.dispatchEvent(new Event("input"));
+    assert.equal(fits.length, before); Object.assign(state, saved);
+  }
+  ac.abort(); box.dispatchEvent(new Event("input")); assert.equal(fits.length, 1);
+});
 
 test("words become one text frame with submit (Enter tied to them); nothing for empty words; line endings normalised", () => {
   assert.deepEqual(sendFrames("yes, go ahead"), [{ type: "text", text: "yes, go ahead", submit: true }]);

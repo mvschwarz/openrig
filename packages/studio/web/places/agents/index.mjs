@@ -887,6 +887,7 @@ export const UNSTICK_WORDS = Object.freeze({
   interruptTitle: "Sends Ctrl-C once, to stop what it's doing now. On an agent that's doing nothing, a second Ctrl-C can quit it, so this waits a few seconds before it can be pressed again.",
   sent: (/** @type {string} */ k, /** @type {string} */ n) => `Sent ${k} to ${n}'s terminal.`,
   failed: (/** @type {string} */ n) => `Couldn't reach ${n}'s terminal. Open it and try there.`,
+  uncertain: (/** @type {string} */ n) => `Couldn't confirm the key reached ${n}'s terminal. Check it before trying again.`,
   notWaiting: (/** @type {string} */ n) => `${n} isn't waiting on a choice any more, so nothing was sent.`,
 });
 /** After a press, the row stays away this long: the next read of the agent decides whether a choice is still waiting. */
@@ -894,7 +895,7 @@ const UNSTICK_QUIET_MS = 8000;
 /** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
  *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
  *  new one nobody saw, or interrupt work. After Esc or a digit the row goes away (onDone); it comes back when a later read shows a choice. */
-function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ ({})) {
+export function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ ({}), onSettled = () => {}) {
   const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
   const send = async (name, words) => {
     const r = await pressUnstick({
@@ -905,8 +906,8 @@ function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ (
         return info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys }) : false;
       },
     });
-    if (name === "interrupt" && r.outcome === "sent") state.interruptAt = Date.now();   // the rest outlives this row: kept in the conversation's state
-    say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
+    if (name === "interrupt" && (r.outcome === "sent" || r.outcome === "uncertain")) state.interruptAt = Date.now();   // an uncertain write may have pressed it too
+    say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "uncertain" ? UNSTICK_WORDS.uncertain(a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
     if (!r.keepRow) onDone();
     return r.outcome === "sent";
   };
@@ -917,16 +918,18 @@ function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ (
     if (title) b.title = title;
     // Interrupt is drawn off while it rests (state.interruptAt), whichever row is showing, and comes back on when the rest ends.
     const rest = () => {
+      if (state.unstickPending) { b.disabled = true; return; }
       if (name !== "interrupt" || !interruptResting(state.interruptAt)) return;
       b.disabled = true;
-      setTimeout(() => { if (!interruptResting(state.interruptAt)) b.disabled = false; }, INTERRUPT_REST_MS - (Date.now() - state.interruptAt) + 50);
+      setTimeout(() => { if (!state.unstickPending && !interruptResting(state.interruptAt)) b.disabled = false; }, INTERRUPT_REST_MS - (Date.now() - state.interruptAt) + 50);
     };
     rest(); rests.push(rest);
     b.onclick = () => {
-      if (name === "interrupt" && interruptResting(state.interruptAt)) return;   // a drawn button that missed its rest: still never twice
+      if (state.unstickPending || (name === "interrupt" && interruptResting(state.interruptAt))) return;
+      state.unstickPending = true;
       const all = (/** @type {boolean} */ off) => { for (const x of row.querySelectorAll("button")) /** @type {HTMLButtonElement} */ (x).disabled = off; };
       all(true);   // one key at a time
-      send(name, words).then(() => { all(false); restAll(); });
+      return send(name, words).finally(() => { state.unstickPending = false; all(false); restAll(); onSettled(); });
     };
     row.append(b);
   }
@@ -1038,7 +1041,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Not again right after a press (state.unstickAt): the read that follows decides whether a choice is still waiting.
     const justPressed = state.unstickAt && Date.now() - state.unstickAt < UNSTICK_QUIET_MS;
     if ((state.statusLink || waitingOnChoice(a)) && !justPressed && a.capabilities?.terminal && !opts.noUnstick) {
-      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); }, state);
+      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); }, state, () => { if (!signal.aborted) controls(); });
       out.append(row);
     }
   };
@@ -2080,7 +2083,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const fresh = () => freshAgent(ctx, a);
       let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
       // Send's own state and steps (term-composer.mjs composerSender): what it sends is what the box held when Send was pressed.
-      const sender = composerSender({ box, open: () => conn.state === "open", fresh, send: (f) => conn.send(f), live: () => back.live(), say: sayC, name: a.name });
+      const sender = composerSender({ box, open: () => conn.state === "open", fresh, send: (f) => conn.send(f), live: () => back.live(), say: sayC, name: a.name, typed: takeSize, signal });
       // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
       // back, and they come back to the box (unless the person has started writing something else).
       composerHeld = (why, o) => sender.held(why, o);

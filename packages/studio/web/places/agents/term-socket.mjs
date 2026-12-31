@@ -125,8 +125,10 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       const kept = earlyOver ? [] : early, dropped = earlyOver ? earlyChars + 1 : 0;
       flushed = earlyOver ? 0 : earlyChars;
       early = []; earlyChars = 0; earlyOver = false;
-      for (const f of kept) { try { ws.send(JSON.stringify(f)); } catch { break; } }
+      let flushedAll = true;
+      for (const f of kept) { try { ws.send(JSON.stringify(f)); } catch { flushedAll = false; break; } }
       set("open", dropped ? { dropped } : undefined);
+      if (my === gen && state === "open" && flushedAll && kept.length) onInput?.();
     };
     ws.onmessage = (m) => {
       if (my !== gen) return;
@@ -242,9 +244,9 @@ export function inputFrame(data) {
  * again now (readAgent), positively isn't waiting (offline, working or idle): a key aimed at a menu that was answered elsewhere could
  * answer a new one nobody saw, or interrupt work. A read that fails, or one Core couldn't make (activity "unknown"), sends, since the tap
  * is the person's own act. Interrupt isn't checked: it's for an agent that's
- * working. -> outcome ("sent" | "failed" | "not-waiting") and keepRow: Esc or a digit that went answers the choice, so its row goes;
+ * working. -> outcome ("sent" | "failed" | "uncertain" | "not-waiting") and keepRow: Esc or a digit that went answers the choice, so its row goes;
  * Interrupt doesn't (a dialog can ignore Ctrl-C), so its row stays; a key that didn't go keeps the row too.
- * @param {{ name: string, readAgent: () => Promise<any>, sendKeys: (keys: string[]) => Promise<boolean> }} o
+ * @param {{ name: string, readAgent: () => Promise<any>, sendKeys: (keys: string[]) => Promise<boolean | "uncertain"> }} o
  */
 export async function pressUnstick({ name, readAgent, sendKeys }) {
   if (name !== "interrupt") {
@@ -252,7 +254,7 @@ export async function pressUnstick({ name, readAgent, sendKeys }) {
     if (now && notWaitingNow(now)) return { outcome: "not-waiting", keepRow: false };
   }
   const ok = await sendKeys(UNSTICK_KEYS[name]).catch(() => false);
-  return { outcome: ok ? "sent" : "failed", keepRow: !ok || name === "interrupt" };
+  return { outcome: ok === true ? "sent" : ok === "uncertain" ? "uncertain" : "failed", keepRow: ok !== true || name === "interrupt" };
 }
 
 /** How long Interrupt rests after a press: two Ctrl-Cs on an idle Claude Code quit it. */
@@ -269,26 +271,44 @@ export const UNSTICK_KEYS = Object.freeze({ escape: rowKeys("esc"), "1": rowKeys
 /**
  * Send keys through the terminal's own input path, Type mode's socket (Core's humanInput typing guard applies, as it does to a person
  * typing), then let the socket go. The keys go once the terminal has attached, which its first screen frame shows: Core drops input still
- * queued for an attach when the socket closes first. The socket stays open a moment after, so the key is written before the close.
- * Resolves true once sent; false when it never attached in time. Nothing is buffered or sent late.
- * @param {{ connect: () => any, keys: string[], timeoutMs?: number, lingerMs?: number }} o
+ * queued for an attach when the socket closes first. After attachment it waits for Core's input outcome under this key's own id.
+ * True means Core confirmed the write; false means it never sent or Core refused it; "uncertain" means it went out but its write
+ * couldn't be confirmed. Attachment and delivery have separate deadlines; no key is replayed.
+ * @param {{ connect: () => any, keys: string[], timeoutMs?: number, deliveryTimeoutMs?: number }} o
  */
-export function sendKeysOnce({ connect, keys, timeoutMs = 5000, lingerMs = 400 }) {
+export function sendKeysOnce({ connect, keys, timeoutMs = 5000, deliveryTimeoutMs = 5000 }) {
   return new Promise((resolve) => {
     let done = false, sent = false, ws = null;
-    const finish = (ok) => { if (done) return; done = true; clearTimeout(t); try { ws?.close(); } catch { /* closed */ } resolve(ok); };
-    const t = setTimeout(() => finish(false), timeoutMs);
+    let attachTimer = null, deliveryTimer = null;
+    const id = `k${Date.now().toString(36)}${++keySends}`;
+    const finish = (ok) => { if (done) return; done = true; clearTimeout(attachTimer); clearTimeout(deliveryTimer); try { ws?.close(); } catch { /* closed */ } resolve(ok); };
+    attachTimer = setTimeout(() => finish(false), timeoutMs);
     try { ws = connect(); } catch { finish(false); return; }
+    try { ws.binaryType = "arraybuffer"; } catch { /* stub socket */ }
     ws.onmessage = (m) => {
-      if (sent || typeof m?.data !== "string") return;   // a text frame is the screen: attached
-      sent = true;
-      try { ws.send(JSON.stringify({ type: "keys", keys })); } catch { finish(false); return; }
-      setTimeout(() => finish(true), lingerMs);
+      if (done) return;
+      if (!sent && typeof m?.data === "string") {
+        sent = true;   // a text frame is the screen: attached
+        clearTimeout(attachTimer);
+        try { ws.send(JSON.stringify({ type: "keys", keys, id })); } catch { finish(false); return; }
+        if (!done) deliveryTimer = setTimeout(() => finish("uncertain"), deliveryTimeoutMs);
+        return;
+      }
+      if (!sent || typeof m?.data === "string") return;
+      try {
+        const bytes = m.data instanceof ArrayBuffer ? new Uint8Array(m.data) : ArrayBuffer.isView(m.data) ? new Uint8Array(m.data.buffer, m.data.byteOffset, m.data.byteLength) : null;
+        if (!bytes || bytes.byteLength > 256) return;
+        const result = JSON.parse(new TextDecoder().decode(bytes));
+        if (result?.type !== "input" || result.id !== id) return;
+        if (result.sent === true) finish(true);
+        else if (result.sent === false) finish(result.uncertain === true ? "uncertain" : false);
+      } catch { /* another frame, or unreadable */ }
     };
-    ws.onerror = () => finish(sent);
-    ws.onclose = () => finish(sent);
+    ws.onerror = () => finish(sent ? "uncertain" : false);
+    ws.onclose = () => finish(sent ? "uncertain" : false);
   });
 }
+let keySends = 0;
 
 const TALK_WHY = new Set(["bang", "leave", "quit", "plain", "unread", "unchecked"]);
 /** Core's Talk frames (routes/terminal-ws.ts, ?talk=1), from a binary frame's UTF-8 JSON:

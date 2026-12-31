@@ -109,7 +109,7 @@ export function takesSize(c: { name: string; focused: boolean; activity: number;
 }
 /** Whether a failed send-keys was refused before it typed anything: tmux's read-only-client refusal, or an input guard's own refusal code.
  *  Not a timeout, a session that's gone, or an error tmux didn't explain ("unknown"), which may have typed the keys. */
-function refusedBeforeTyping(error: unknown): boolean {
+export function refusedBeforeTyping(error: unknown): boolean {
   const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
   if (/client is read-only/i.test(String(message ?? ""))) return true;
   return typeof code === "string" && code !== "unknown" && code !== "session_not_found" && !/time(?:d)?_?out/i.test(code)
@@ -185,6 +185,8 @@ export interface BrokerOptions {
   onEmpty?: (sessionName: string) => void;
   /** Report an owned resource cleanup failure (or its later verified success) to the daemon registry. */
   onCleanup?: (resource: string, error: Error | null) => void;
+  /** The registry's session input sequence, shared with HTTP image writes even when no viewer is attached. */
+  sequenceInput?: (op: () => Promise<void>) => Promise<void>;
 }
 
 /** The smallest and largest pane a fit asks for (a phone is about 40-60 columns; a tablet more). */
@@ -358,6 +360,7 @@ export class TerminalSessionBroker {
   private lastSize = 0;
   private outputDecoder = new StringDecoder("utf8");
   private inputQueue: Promise<void> = Promise.resolve();
+  private readonly sequenceInput?: (op: () => Promise<void>) => Promise<void>;
   // Native Windows: counts failed texts. Input that took an earlier count is cancelled (see input).
   private failedTexts = 0;
   // Singleflight the pipe-open as a shared promise so EVERY concurrent attach
@@ -405,6 +408,7 @@ export class TerminalSessionBroker {
     this.fitIdleMs = opts.fitIdleMs ?? DEFAULT_FIT_IDLE_MS;
     this.onEmpty = opts.onEmpty;
     this.onCleanup = opts.onCleanup;
+    this.sequenceInput = opts.sequenceInput;
   }
 
   get subscriberCount(): number {
@@ -526,16 +530,17 @@ export class TerminalSessionBroker {
     if (from && this.fit?.sub === from) this.fit.lastInputAt = Date.now();
     if (this.torndown) return;
     // A typed character waiting behind a write still in progress joins the characters typed after it: when its turn comes they go as one
-    // send-keys (one input check, one tmux call), so a fast burst doesn't pay each key's cost in turn. Only lone typed characters join; a
+    // send-keys (one input check, one tmux call), so a fast burst doesn't pay each key's cost in turn. Only printable typed characters join; a
     // named key (Backspace, an arrow, Enter, Ctrl-C) or text closes the open batch, so nothing ever moves ahead of it.
-    // Not on native Windows, where a failed text cancels what's queued behind it: each key keeps its own check there (below).
-    if (!this.tmux.isNativeWindows && msg.type === "keys" && msg.keys.length === 1 && TYPED_CHAR.test(msg.keys[0]!)) {
-      if (this.keyBatch) { this.keyBatch.keys.push(msg.keys[0]!); return this.keyBatch.done; }
-      const batch: { keys: string[]; done: Promise<void> } = { keys: [msg.keys[0]!], done: Promise.resolve() };
-      this.keyBatch = batch;
+    // On native Windows, frames never join a pending batch: each keeps the generation check that cancels input behind a failed text.
+    if (msg.type === "keys" && msg.keys.length > 0 && msg.keys.every((key) => TYPED_CHAR.test(key))) {
+      if (!this.tmux.isNativeWindows && this.keyBatch) { this.keyBatch.keys.push(...msg.keys); return this.keyBatch.done; }
+      const batch: { keys: string[]; done: Promise<void> } = { keys: [...msg.keys], done: Promise.resolve() };
+      this.keyBatch = this.tmux.isNativeWindows ? null : batch;
       batch.done = this.enqueueInput(async () => {
         if (this.keyBatch === batch) this.keyBatch = null;
         if (this.torndown) return;
+        if (generation !== this.failedTexts) throw Object.assign(new Error("Earlier terminal text failed."), { code: "terminal_input_cancelled" });
         await this.leaveCopyMode();
         const send = async (keys: string[]) => {
           const write = async () => {
@@ -735,10 +740,18 @@ export class TerminalSessionBroker {
     const bottom = lines.length - clamped; // exclusive end: the window sits `offset` up
     const firstRow = Math.max(0, bottom - this.rows);
     const window = lines.slice(firstRow, firstRow + this.rows);
+    const landed = Math.max(0, lines.length - firstRow - window.length);
+    if (landed === 0) {
+      // No older screen exists: repaint before rejoining live, exactly as an explicit scroll to zero does.
+      if (await this.repaintScreen(sub, current) && current()) {
+        this.scrollOffsets.delete(sub);
+        try { sub.scrolled?.(0, true); } catch { /* closed */ }
+      }
+      return;
+    }
     try {
       sub.send(screenSnapshotEscape(window.join("\n"), null, lines.slice(0, firstRow).join("\n")));
       // Where it landed: the offset asked for, or less at the top of the history (the window then starts at its first line).
-      const landed = Math.max(0, lines.length - firstRow - window.length);
       sub.scrolled?.(landed, firstRow === 0);
     } catch { /* dead subscriber */ }
   }
@@ -1221,6 +1234,7 @@ export class TerminalSessionBroker {
   private async fitToAs(gen: number, sub: TerminalSubscriber, cols: number, rows: number, label: string): Promise<boolean> {
     const shown = String(label).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40) || "a phone";
     const window = (await this.tmux.readWindow?.(this.sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id ?? null;
+    if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;
     if (!window) throw Object.assign(new Error("The window can't be read, so it can't be fitted."), { code: "fit_unavailable" });
     // The session's current window changed since this broker's fit began: give that window back first, so its pin and
     // phone size never stay behind when the fit moves to another window.
@@ -1540,7 +1554,14 @@ export class TerminalSessionBroker {
     this.historyBytes = 0;
   }
 
+  /** An HTTP write is a boundary between key batches, and occupies the same input sequence as a complete submit. */
+  externalInput(op: () => Promise<void>): Promise<void> {
+    this.keyBatch = null;
+    return this.enqueueInput(op);
+  }
+
   private enqueueInput(op: () => Promise<void>): Promise<void> {
+    if (this.sequenceInput) return this.sequenceInput(op);
     const run = this.inputQueue.then(op, op);
     this.inputQueue = run.catch(() => {});
     return run;
@@ -1556,6 +1577,7 @@ export class TerminalBrokerRegistry {
   private readonly brokers = new Map<string, TerminalSessionBroker>();
   private readonly pendingTeardown = new Map<string, Promise<void>>();
   private readonly cleanupErrors = new Map<string, Error>();
+  private readonly inputQueues = new Map<string, Promise<void>>();
 
   constructor(private readonly tmux: BrokerTmux, private readonly opts: BrokerOptions = {}) {}
 
@@ -1570,6 +1592,21 @@ export class TerminalBrokerRegistry {
 
   private closing: Promise<void> | null = null;
 
+  /** Image typing shares a session's submit sequence without starting a terminal pipe or requiring a viewer. */
+  externalInput(sessionName: string, op: () => Promise<void>): Promise<void> {
+    if (this.closing) return Promise.reject(new Error("the terminal broker registry is shutting down"));
+    const broker = this.get(sessionName);
+    return broker ? broker.externalInput(op) : this.sequenceInput(sessionName, op);
+  }
+
+  private sequenceInput(sessionName: string, op: () => Promise<void>): Promise<void> {
+    const run = (this.inputQueues.get(sessionName) ?? Promise.resolve()).then(op, op);
+    const tail = run.catch(() => {});
+    this.inputQueues.set(sessionName, tail);
+    void tail.then(() => { if (this.inputQueues.get(sessionName) === tail) this.inputQueues.delete(sessionName); });
+    return run;
+  }
+
   /** Shutdown: tear down every broker this registry holds, including one still opening its pipe, one already tearing
    *  down after its last viewer left, and any teardown a replaced broker left pending. No attach starts afterwards; one
    *  already waiting finds its broker torn down and closes its viewer. Rejects if any cleanup failed. */
@@ -1577,6 +1614,7 @@ export class TerminalBrokerRegistry {
     this.closing ??= Promise.allSettled([
       ...[...this.brokers.values()].map((broker) => broker.dispose()),
       ...this.pendingTeardown.values(),
+      ...this.inputQueues.values(),
     ]).then((results) => {
       for (const result of results) {
         if (result.status === "rejected") throw result.reason;
@@ -1594,6 +1632,7 @@ export class TerminalBrokerRegistry {
       const priorTeardown = broker?.teardownComplete;
       broker = new TerminalSessionBroker(sessionName, this.tmux, {
         ...this.opts,
+        sequenceInput: (op) => this.sequenceInput(sessionName, op),
         onCleanup: (resource, error) => {
           if (error) this.cleanupErrors.set(resource, error);
           else this.cleanupErrors.delete(resource);

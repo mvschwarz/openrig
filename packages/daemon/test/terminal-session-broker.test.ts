@@ -129,6 +129,98 @@ describe("cursor-safe seed helpers", () => {
 // ---- broker behavior --------------------------------------------------------
 
 describe("TerminalSessionBroker", () => {
+  it.each([false, true])("printable character arrays use the same safe fallback without replaying uncertain writes (native Windows=%s)", async (isNativeWindows) => {
+    let uncertain = false;
+    const landed: string[] = [], calls: string[][] = [];
+    const tmux = makeTmux({ isNativeWindows, sendKeys: async (_name, keys) => {
+      if (keys.every((key) => key === "")) return { ok: true };
+      calls.push([...keys]);
+      if (keys.length > 1) {
+        if (uncertain) { landed.push(...keys); return { ok: false, code: "unknown", message: "timed out" }; }
+        return { ok: false, code: "input_guard_refused", message: "client is read-only" };
+      }
+      landed.push(...keys); return { ok: true };
+    } });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+    await broker.attach(makeSub());
+    await broker.input({ type: "keys", keys: ["a", "b"] });
+    await broker.input({ type: "keys", keys: ["Enter"] });
+    expect(landed).toEqual(["a", "b", "Enter"]);
+    expect(calls).toEqual([["a", "b"], ["a"], ["b"], ["Enter"]]);
+    uncertain = true; calls.length = 0; landed.length = 0;
+    await expect(broker.input({ type: "keys", keys: ["c", "d"] })).rejects.toMatchObject({ code: "unknown" });
+    expect(calls).toEqual([["c", "d"]]);
+    expect(landed).toEqual(["c", "d"]);
+  });
+
+  it("a scroll that lands at zero repaints and rejoins live output without another scroll command", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "one\ntwo\nthree\n",
+      capturePaneScreen: async () => "one\ntwo\nthree",
+    }), { rows: 3, pollMs: 10 }));
+    const where: number[] = [], sub = { ...makeSub(), scrolled: (offset: number) => { where.push(offset); } };
+    await broker.attach(sub);
+    await broker.scroll(sub, 5);
+    expect(where.at(-1)).toBe(0);
+    sub.received.length = 0;
+    fs.appendFileSync(broker.pipeOutputPath!, "fresh-live-output");
+    await vi.waitFor(() => expect(sub.received.join("")).toContain("fresh-live-output"), { timeout: 1000 });
+  });
+
+  it("an older fit's delayed window read cannot release a newer fit on another window", async () => {
+    const windows = new Map<string, Map<string, string>>([["@1", new Map()], ["@2", new Map()]]);
+    let current = "@1", delay = false;
+    let release!: () => void, read!: () => void;
+    const pending = new Promise<void>((resolve) => { read = resolve; });
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const options = (target: string) => windows.get(target === "dev@rig" ? current : target)!;
+    const tmux = makeTmux({
+      readWindow: async (target, option) => {
+        const id = target === "dev@rig" ? current : target;
+        if (delay && target === "dev@rig") { delay = false; read(); await wait; }
+        return { id, userOption: windows.get(id)?.get(option) ?? "" };
+      },
+      getWindowLocalOption: async (target, option) => options(target).get(option) ?? null,
+      setWindowOption: async (target, option, value) => { options(target).set(option, value); return { ok: true }; },
+      restoreWindowOption: async (target, option, value) => { if (value === null) options(target).delete(option); else options(target).set(option, value); return { ok: true }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 150, height: 45 }),
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, livenessMs: 60_000 }));
+    const a = { ...makeSub(), geometry() {}, fit() {} }, b = { ...makeSub(), geometry() {}, fit() {} };
+    await broker.attach(a); await broker.attach(b);
+    delay = true;
+    const older = broker.fitTo(a, 40, 25, "older");
+    await pending;
+    current = "@2";
+    expect(await broker.fitTo(b, 60, 30, "newer")).toBe(true);
+    const pin = windows.get("@2")!.get("@openrig-window-size-prior");
+    release();
+    expect(await older).toBe(false);
+    expect(broker.fitHolder()).toBe("newer");
+    expect(windows.get("@2")!.get("@openrig-window-size-prior")).toBe(pin);
+    expect(windows.get("@2")!.get("window-size")).toBe("manual");
+  });
+
+  it("a zero-landed scroll whose repaint fails stays out of live fanout until a repaint succeeds", async () => {
+    let readable = true;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "one\ntwo\nthree\n",
+      capturePaneScreen: async () => readable ? "one\ntwo\nthree" : null,
+    }), { rows: 3, pollMs: 10 }));
+    const where: number[] = [], sub = { ...makeSub(), scrolled: (offset: number) => { where.push(offset); } };
+    await broker.attach(sub);
+    readable = false; await broker.scroll(sub, 5);
+    expect(where).toEqual([]);
+    sub.received.length = 0;
+    fs.appendFileSync(broker.pipeOutputPath!, "held-live-output");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sub.received.join("")).not.toContain("held-live-output");
+    readable = true; await broker.scroll(sub, 0);
+    expect(where).toEqual([0]);
+    fs.appendFileSync(broker.pipeOutputPath!, "next-live-output");
+    await vi.waitFor(() => expect(sub.received.join("")).toContain("next-live-output"), { timeout: 1000 });
+  });
+
   it("test 1: fans output bytes out to ALL subscribers", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
     const a = makeSub();

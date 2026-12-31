@@ -42,9 +42,10 @@ test("the socket says when typing went out (onInput), never for a control frame,
   onData("a"); conn.input("b");
   assert.equal(inputs.length, 0, "nothing goes, and nothing is said, before it opens");
   ws.readyState = 1; ws.onopen();
+  assert.equal(inputs.length, 1, "the buffered typing notifies once after opening");
   onData("a"); conn.input("\r");
   conn.send({ type: "fit-renew" });
-  assert.equal(inputs.length, 2, "a typed key and the key row's Enter; a control frame isn't typing");
+  assert.equal(inputs.length, 3, "the buffered typing, a typed key and the key row's Enter; a control frame isn't typing");
   conn.pasted(); onData("pasted words");
-  assert.equal(inputs.length, 3, "a paste is the person's input too");
+  assert.equal(inputs.length, 4, "a paste is the person's input too");
 });

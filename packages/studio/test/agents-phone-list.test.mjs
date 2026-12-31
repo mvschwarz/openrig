@@ -33,7 +33,7 @@ test("the search field is the kit's, on a phone only, said for a screen reader, 
   assert.match(h, new RegExp(`<input type="search" data-main-find placeholder="${VWORDS.find}" aria-label="${VWORDS.find}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">`));
 });
 
-async function drawMain(q, filter = "all", roster = ROSTER) {
+async function drawMain(q, filter = "all", roster = ROSTER, { shell = null, during = null } = {}) {
   forgetMachines(); _setMainQuery(q);
   const store = new Map([["filter", filter]]);
   const ctx = { lead: "ferry.lead@voyage", workspace: "harbor-box", has: () => false, cloud: {}, live() {},
@@ -41,11 +41,36 @@ async function drawMain(q, filter = "all", roster = ROSTER) {
     api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(roster) } : p === "/api/places/machines/" ? { machines: [] }
       : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} };
   const el = fakeEl({}), ac = new AbortController();
+  if (shell) el.closest = () => shell;
   const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
-  await new Promise((r) => setTimeout(r, 20)); ac.abort(); await p.catch(() => {});
+  try { await new Promise((r) => setTimeout(r, 20)); await during?.(el, ac); }
+  finally { ac.abort(); await p.catch(() => {}); }
   _setMainQuery("");
   return el.innerHTML;
 }
+
+test("changing the shell width immediately redraws a phone search and disconnects its observer on abort", async () => {
+  const prior = globalThis.MutationObserver;
+  let narrow = true, observer;
+  globalThis.MutationObserver = class {
+    constructor(fn) { observer = this; this.notify = fn; this.disconnected = false; }
+    observe(target, options) { this.target = target; this.options = options; }
+    disconnect() { this.disconnected = true; }
+  };
+  const shell = { hasAttribute: () => narrow };
+  try {
+    await drawMain("fer", "all", ROSTER, { shell, during(el, ac) {
+      assert.doesNotMatch(el.innerHTML, /web-builder/);
+      assert.ok(observer, "the live view observes its existing shell");
+      assert.equal(observer.target, shell); assert.deepEqual(observer.options.attributeFilter, ["narrow"]);
+      narrow = false; observer.notify([{ attributeName: "narrow" }]);
+      assert.match(el.innerHTML, /web-builder/); assert.match(el.innerHTML, /scout/);
+      narrow = true; observer.notify([{ attributeName: "narrow" }]);
+      assert.doesNotMatch(el.innerHTML, /web-builder/);
+      ac.abort(); assert.equal(observer.disconnected, true);
+    } });
+  } finally { if (prior === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = prior; }
+});
 
 test("All agents on a phone: the locations fold into one row, so the agents show first; a pinned agent keeps its row", async () => {
   const h = await drawMain("");

@@ -929,6 +929,16 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     const gc = /** @type {any} */ (el.querySelector?.(".gc-canvas") ?? null);
     if (gc && !gc.__gc) { const undo = installCanvas(gc); signal.addEventListener("abort", undo, { once: true }); }
   };
+  const shell = el.closest?.("openrig-shell");
+  if (!signal.aborted && shell && typeof MutationObserver === "function") {
+    let wasNarrow = narrow();
+    const observer = new MutationObserver(() => {
+      const nowNarrow = narrow();
+      if (nowNarrow !== wasNarrow) { wasNarrow = nowNarrow; draw(); }
+    });
+    observer.observe(shell, { attributes: true, attributeFilter: ["narrow"] });
+    signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+  }
   listeners.add(draw); signal.addEventListener("abort", () => listeners.delete(draw), { once: true });
   draw();
   await d.rosterP; if (signal.aborted) return;

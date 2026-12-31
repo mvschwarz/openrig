@@ -10,6 +10,7 @@ import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import { seatNamesFor, TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
+  refusedBeforeTyping,
   type BrokerTmux,
   type TerminalSessionBroker,
   type TerminalSubscriber,
@@ -220,7 +221,9 @@ export function registerTerminalWs(
         if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
       };
       try {
-        if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+        await getRegistry(tmux as unknown as BrokerTmux).externalInput(sessionName, async () => {
+          if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+        });
       } catch (error) {
         const code = (error as { code?: unknown })?.code;
         return c.json({ error: "image_not_delivered", reason: typeof code === "string" ? code : "terminal_input_failed", path: file }, 409);
@@ -280,6 +283,7 @@ export function registerTerminalWs(
       // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
       const outClock = new OutputClock();
       let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
+      let sendInput: ((frame: Record<string, unknown>) => void) | null = null;
       let frontTimer: ReturnType<typeof setTimeout> | null = null;
       const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
       const rigRepo = c.get("rigRepo") as { listUnarchivedRigNames?: () => string[] } | undefined;
@@ -299,9 +303,11 @@ export function registerTerminalWs(
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
         // A composer submit: its outcome goes back to the composer that sent it, under the id it chose (never the words themselves).
         const submit = msg.type === "text" && msg.submit === true;
-        const sendId = submit && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id) ? msg.id : undefined;
+        const oneShot = msg.type === "keys" && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id);
+        const sendId = (submit || oneShot) && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id) ? msg.id : undefined;
         try {
           // Talk: refused input gets one line to this viewer and never reaches the pane. A composer submit is judged with the Enter it
           // ends with (the broker presses it after the words), so what it would submit is checked, and Talk's line stays in step.
@@ -313,6 +319,7 @@ export function registerTerminalWs(
             if (!d.ok) {
               // The composer hears it too, so its words come back to its box (nothing of them reached the pane).
               if (submit && subscriber?.refused) subscriber.refused(`talk_${d.why}`, { staged: false, ...(sendId ? { id: sendId } : {}) });
+              if (oneShot) sendInput?.({ type: "input", sent: false, why: `talk_${d.why}`, id: sendId, uncertain: false });
               if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
               else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
               return;
@@ -324,6 +331,9 @@ export function registerTerminalWs(
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined, generation);
+            if (oneShot) sendInput?.(target.isTorndown
+              ? { type: "input", sent: false, why: "terminal_closed", id: sendId, uncertain: true }
+              : { type: "input", sent: true, id: sendId });
           } else if (msg.type === "text" && typeof msg.text === "string") {
             // submit: the composer's words then Enter, as one guarded write (Enter only once the words landed).
             const pictures = submit && Number.isInteger(msg.pictures) && (msg.pictures as number) >= 0 && (msg.pictures as number) <= 50 ? msg.pictures as number : undefined;
@@ -363,6 +373,10 @@ export function registerTerminalWs(
           const failure = error as { code?: unknown; cancelQueued?: boolean; inputIssued?: boolean } | undefined;
           const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
+          if (oneShot) {
+            sendInput?.({ type: "input", sent: false, why: code, id: sendId, uncertain: failure?.inputIssued === true || !refusedBeforeTyping(error) });
+            return;
+          }
           // A composer submit that didn't go hears why on the control channel, whatever stopped it, and whether its words are already at
           // the prompt (staged: an Enter that wasn't pressed after them), so the page puts back only words that never left it.
           if (submit && subscriber?.refused) {
@@ -383,6 +397,7 @@ export function registerTerminalWs(
           if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
+          sendInput = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
           const sub: TerminalSubscriber = {
