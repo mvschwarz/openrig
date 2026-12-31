@@ -75,7 +75,7 @@ const RIG_KEYS = new Set([
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
   "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
@@ -595,6 +595,10 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_permissions: only valid when runtime is "claude-code"`);
     try { validateClaudePermissionRules(member["claude_permissions"], `${prefix}.claude_permissions`); }
     catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["claude_deny_instead_of_prompting"] !== undefined) {
+    if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_deny_instead_of_prompting: only valid when runtime is "claude-code"`);
+    if (typeof member["claude_deny_instead_of_prompting"] !== "boolean") errors.push(`${prefix}.claude_deny_instead_of_prompting: expected a Boolean`);
   }
   if (member["claude_auto_mode"] !== undefined) {
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_auto_mode: only valid when runtime is "claude-code"`);
@@ -1421,6 +1425,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     permissionPolicy: m["permission_policy"] as string | undefined,
     ...(m["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(m["claude_permissions"]) }),
     ...(m["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(m["claude_auto_mode"]) }),
+    ...(m["claude_deny_instead_of_prompting"] === undefined ? {} : { claudeDenyInsteadOfPrompting: m["claude_deny_instead_of_prompting"] as boolean }),
     ...(m["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(m["claude_token"], "claude_token") }),
     ...(m["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(m["claude_mcp"]) }),
     ...(m["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(m["codex_permissions"]) }),
@@ -1559,6 +1564,10 @@ export class LegacyRigSpecSchema {
           try { validateClaudePermissionRules(node["claude_permissions"], `nodes.${nodeWhere}.claude_permissions`); }
           catch (error) { errors.push((error as Error).message); }
         }
+        if (node["claude_deny_instead_of_prompting"] !== undefined) {
+          if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_deny_instead_of_prompting: only valid when runtime is "claude-code"`);
+          if (typeof node["claude_deny_instead_of_prompting"] !== "boolean") errors.push(`nodes.${nodeWhere}.claude_deny_instead_of_prompting: expected a Boolean`);
+        }
         if (node["claude_auto_mode"] !== undefined) {
           if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_auto_mode: only valid when runtime is "claude-code"`);
           try { advisories.push(...claudeAutoModeAdvisories(validateClaudeAutoMode(node["claude_auto_mode"], `nodes.${nodeWhere}.claude_auto_mode`), `nodes.${nodeWhere}.claude_auto_mode`)); }
@@ -1660,6 +1669,7 @@ export class LegacyRigSpecSchema {
       advisor: typeof n["advisor"] === "string" && n["advisor"].trim() ? n["advisor"].trim() : undefined,
       ...(n["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(n["claude_permissions"]) }),
       ...(n["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(n["claude_auto_mode"]) }),
+      ...(n["claude_deny_instead_of_prompting"] === undefined ? {} : { claudeDenyInsteadOfPrompting: n["claude_deny_instead_of_prompting"] as boolean }),
       ...(n["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(n["claude_token"], "claude_token") }),
       ...(n["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(n["claude_mcp"]) }),
       ...(n["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(n["codex_permissions"]) }),

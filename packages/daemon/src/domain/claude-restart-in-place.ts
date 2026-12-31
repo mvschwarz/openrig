@@ -59,7 +59,7 @@ export interface InPlaceClaudeLauncher {
   restartRoleMcp(binding: NodeBinding): RoleMcpLaunch;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; claudeDenyInsteadOfPrompting?: import("./claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -500,8 +500,12 @@ export class ClaudeInPlaceRestart {
     }
 
     // Only a dispatched replacement owns these arguments; planning and a refused stop keep the prior observation.
-    if (generation && built.appliedLaunch && (launched.ok || launched.recovery === "attention_required")) {
-      new AppliedLaunchObservationStore(this.deps.db).updateCurrentPermissionObservation(target.seat.nodeId, generation, built.appliedLaunch);
+    if (generation && (built.appliedLaunch || built.claudeDenyInsteadOfPrompting !== undefined) && (launched.ok || launched.recovery === "attention_required")) {
+      const observations = new AppliedLaunchObservationStore(this.deps.db);
+      const prior = observations.readCurrent(target.seat.nodeId);
+      const applied = built.appliedLaunch ?? (prior?.generationUuid === generation ? prior : undefined);
+      if (applied) observations.updateCurrentPermissionObservation(target.seat.nodeId, generation, { ...applied,
+        ...(built.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: built.claudeDenyInsteadOfPrompting }) });
     }
     if (!launched.ok) {
       if (launched.recovery === "attention_required" && generation && built.statusLineDecision !== undefined) {

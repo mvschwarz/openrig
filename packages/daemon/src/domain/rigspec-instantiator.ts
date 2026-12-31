@@ -147,6 +147,7 @@ export class RigInstantiator {
             advisor: specNode.advisor,
             claudePermissions: specNode.claudePermissions,
             claudeAutoMode: specNode.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: specNode.claudeDenyInsteadOfPrompting,
             claudeTokenRef: specNode.claudeTokenRef,
             claudeMcp: specNode.claudeMcp,
             codexPermissions: specNode.codexPermissions,
@@ -1531,7 +1532,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1937,6 +1938,7 @@ export class PodRigInstantiator {
             permissionPolicy: member.permissionPolicy,
             claudePermissions: member.claudePermissions,
             claudeAutoMode: member.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: member.claudeDenyInsteadOfPrompting,
             claudeTokenRef: member.claudeTokenRef,
             claudeMcp: member.claudeMcp,
             codexPermissions: member.codexPermissions,
@@ -2386,6 +2388,7 @@ export class PodRigInstantiator {
       permissionPolicy: input.member.permissionPolicy,
       claudePermissions: input.member.claudePermissions,
       claudeAutoMode: input.member.claudeAutoMode,
+      claudeDenyInsteadOfPrompting: input.member.claudeDenyInsteadOfPrompting,
       claudeTokenRef: input.member.claudeTokenRef,
       claudeMcp: input.member.claudeMcp,
       codexPermissions: input.member.codexPermissions,

@@ -1,3 +1,4 @@
+import { readClaudeDenyInsteadOfPrompting } from "./domain/claude-permission-rules.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
 import { HookBridge } from "./domain/hook-bridge.js";
@@ -1065,7 +1066,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
-    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) return input.args;
+    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPrompting(db, input.nodeId);
+    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
+      return input.args;
+    }
     const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
     const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
       ?? claudeManagedLaunch.configPaths(input.cwd, input.nodeId).configDir;
@@ -1112,7 +1117,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
-      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
       onStatusLineDecision: input.onStatusLineDecision,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,

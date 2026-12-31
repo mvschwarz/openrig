@@ -42,3 +42,35 @@ export function readClaudePermissionRules(db: Database.Database, nodeId: string)
     throw new Error(`Seat ${seat}: cannot read claude_permissions (${(error as Error).message}). Repair the rules with rig seat set-permissions <seat> --rules <file> --reason <reason> before launching.`);
   }
 }
+
+/** A separate seat choice: selecting it cannot create or replace a tool-rule policy. */
+export function readClaudeDenyInsteadOfPrompting(db: Database.Database, nodeId: string): boolean | undefined {
+  const row = db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as { claude_deny_instead_of_prompting?: unknown } | undefined;
+  const value = row?.claude_deny_instead_of_prompting;
+  if (value === null || value === undefined) return undefined;
+  if (value === 0 || value === 1) return value === 1;
+  throw new Error("Saved denyInsteadOfPrompting must be true, false or inherit; set it again before launching.");
+}
+
+/** null: no argument; absent: no observation; a private/foreign unreadable value stays unknown. */
+export type AppliedClaudeDenyInsteadOfPrompting = boolean | null | { unknown: "settings_file" };
+export interface ClaudeDenyInsteadOfPromptingStatus {
+  saved: { state: "recorded"; value: boolean } | { state: "none" } | { state: "unavailable"; error: string };
+  lastLaunch: { state: "sent"; value: boolean } | { state: "none" } | { state: "unknown"; reason?: "settings_file" };
+  matchesLastLaunch: boolean | null;
+  notes: string[];
+}
+export function claudeDenyInsteadOfPromptingStatus(db: Database.Database, nodeId: string, applied: AppliedClaudeDenyInsteadOfPrompting | undefined): ClaudeDenyInsteadOfPromptingStatus | undefined {
+  let saved: ClaudeDenyInsteadOfPromptingStatus["saved"];
+  try {
+    const value = readClaudeDenyInsteadOfPrompting(db, nodeId);
+    saved = value === undefined ? { state: "none" } : { state: "recorded", value };
+  } catch (error) { saved = { state: "unavailable", error: (error as Error).message }; }
+  const lastLaunch: ClaudeDenyInsteadOfPromptingStatus["lastLaunch"] = typeof applied === "boolean" ? { state: "sent", value: applied }
+    : applied === null ? { state: "none" } : { state: "unknown", ...(applied ? { reason: "settings_file" as const } : {}) };
+  if (saved.state === "none" && lastLaunch.state !== "sent" && !(lastLaunch.state === "unknown" && lastLaunch.reason)) return undefined;
+  return { saved, lastLaunch, matchesLastLaunch: saved.state === "unavailable" || lastLaunch.state === "unknown" ? null
+    : (saved.state === "recorded" ? saved.value : null) === (lastLaunch.state === "sent" ? lastLaunch.value : null),
+    notes: ["Saved choice applies at the next managed launch; saving does not restart the seat.",
+      "Last launch records what OpenRig passed, not native enforcement. Claude 2.1.319+ honors true from user, managed or --settings sources; false or inherit cannot cancel another true."] };
+}

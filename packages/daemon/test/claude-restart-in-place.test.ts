@@ -69,6 +69,7 @@ interface WorldOptions {
   roleMcp?: RoleMcpReader;
   openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
+  claudeDenyInsteadOfPrompting?: boolean | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
   /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
@@ -430,6 +431,7 @@ function world(options: WorldOptions = {}) {
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
         ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
+        ...(options.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: options.claudeDenyInsteadOfPrompting }),
         ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
@@ -536,6 +538,18 @@ async function planThenRun(w: ReturnType<typeof world>, extra: { restartAnyway?:
 const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections" && !call.startsWith("retireArm "));
 
 describe("rig seat restart --keep-conversation, Claude: the plan", () => {
+  it.each([true, false, null])("records only the dispatched restart's prompt choice (%s), preserving the current mode", async value => {
+    const w = world({ claudeDenyInsteadOfPrompting: value });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeDenyInsteadOfPrompting: false };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.claudeDenyInsteadOfPrompting).toBe(false);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toMatchObject({ value: "auto", claudeDenyInsteadOfPrompting: value });
+  });
+
   it.each([false, true])("replaces the status line decision only when the restart launches (custom=%s)", async custom => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: custom ? decision : null });

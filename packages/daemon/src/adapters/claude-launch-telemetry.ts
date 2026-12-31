@@ -106,6 +106,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   /** Undefined when the selected fallback or its manifest could not be staged. Keep the previous hooks in that case. */
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
+  denyInsteadOfPrompting?: boolean;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
   onStatusLineDecision?: (decision: StatusLineDecision) => void;
 };
@@ -130,6 +131,16 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
+    if (material.denyInsteadOfPrompting !== undefined) {
+      const permissions = asObject(settings.permissions);
+      if (settings.permissions !== undefined && !permissions) {
+        warnings.push("OpenRig kept the invalid permissions value in --settings; the saved denyInsteadOfPrompting choice was not applied.");
+      } else {
+        result.permissions = { ...permissions, denyInsteadOfPrompting: permissions?.denyInsteadOfPrompting === true || material.denyInsteadOfPrompting };
+        // Re-read the authored source on every launch so a captured OpenRig overlay never becomes a user choice.
+        requirePrivateFile();
+      }
+    }
     if (material.events) {
       if (layersReadable) cleanup = material.prepareLocalCleanup?.();
       const cleanupFile = cleanup && settingsPath(cleanup.file);

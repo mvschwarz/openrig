@@ -198,3 +198,17 @@ export function transportClaudeSettings(args: string[], seat: ClaudeSettingsSeat
   }
   return result;
 }
+
+/** Read only the final inline value or this seat's verified private stage; never read a foreign authored file here. */
+export function sentClaudeDenyInsteadOfPrompting(args: readonly string[], seat: ClaudeSettingsSeat): import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting {
+  const selected = lastClaudeSettingsEntry(args);
+  if (!selected) return null;
+  try {
+    const raw = selected.value.trimStart().startsWith("{") ? selected.value : readStagedSettings(selected.value, seat, true)?.value;
+    if (raw === undefined) return { unknown: "settings_file" };
+    const permissions = settingsObject(raw).permissions as Record<string, unknown> | undefined;
+    if (permissions !== undefined && (!permissions || typeof permissions !== "object" || Array.isArray(permissions))) return { unknown: "settings_file" };
+    const value = permissions?.denyInsteadOfPrompting;
+    return value === undefined ? null : typeof value === "boolean" ? value : { unknown: "settings_file" };
+  } catch { return { unknown: "settings_file" }; }
+}

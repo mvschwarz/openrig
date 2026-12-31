@@ -254,7 +254,7 @@ claude_permissions:
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+This field accepts `allow`, `ask` and `deny` lists of native Claude rule strings. It is
 also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
 Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
 when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
@@ -323,6 +323,12 @@ intended rules and establish equivalent native restrictions before using an olde
 managed-launch path. Other version pairs and native enforcement need their own checks.
 The launch still uses inline JSON, subject to the operating system's argument-size
 limits.
+
+### Refuse unanswered Claude permission prompts
+
+On [Claude Code 2.1.319+](https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting), `rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason "<why>"` saves the choice for its next launch without restarting it: `true` refuses calls that would prompt, and `inherit` clears only this seat's choice.
+`false` and `inherit` cannot cancel `true` in user, managed or authored `--settings`; the rig-file key is `claude_deny_instead_of_prompting`.
+`rig seat status` shows saved versus last-passed values, not proof of native enforcement; unreadable launch settings stay unchanged with a warning, and OpenRig adds no hook or refusal journal.
 
 ### Per-member Claude auto mode settings
 

@@ -702,6 +702,19 @@ describe("rig seat status", () => {
     }
   });
 
+  it.each([false, true])("shows saved versus last-passed prompt handling with a permission account=%s", async withAccount => {
+    const claudeDenyInsteadOfPrompting = { saved: { state: "recorded", value: true }, lastLaunch: { state: "sent", value: false }, matchesLastLaunch: false,
+      notes: ["Last launch records what OpenRig passed, not native enforcement."] };
+    const account = { summary: "Next launch: no permission flag.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, permissions: { selectionState: "inherit", desired: null, lastLaunchArguments: null, nativeEffect: "unverified",
+      ...(withAccount ? { account } : {}), claudeDenyInsteadOfPrompting } } }, []);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    expect(logs.join("\n")).toContain("Claude deny instead of prompting: saved=true; last launch=false");
+    expect(logs.join("\n")).toContain(claudeDenyInsteadOfPrompting.notes[0]);
+  });
+
   it("prints the saved auto mode block against the last launch's, with its notes and warnings", async () => {
     const account = { summary: "Next launch: --permission-mode auto.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
     const claudeAutoMode = {

@@ -1,3 +1,4 @@
+import { sentClaudeDenyInsteadOfPrompting } from "./claude-settings-transport.js";
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
@@ -651,8 +652,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
-    const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(statusLineDecision ? { statusLineDecision } : {}) });
+    const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode, args: string[]) =>
+      ({ ...observeClaudePermission(posture), claudeAutoMode, claudeDenyInsteadOfPrompting: sentClaudeDenyInsteadOfPrompting(args, settingsSeat), ...(statusLineDecision ? { statusLineDecision } : {}) });
     // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
     // rather than its Node.
     const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
@@ -750,7 +751,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
-      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch: appliedWith(autoMode.block ?? null), ...launchedExecutable, ...lookupResult, ...launchNotes() };
+      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch: appliedWith(autoMode.block ?? null, launchArgs), ...launchedExecutable, ...lookupResult, ...launchNotes() };
     }
 
     const generatedSessionId = opts.resumeToken ? null : this.sessionIdFactory();
@@ -795,7 +796,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = sentNative ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode);
+    const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode, sentNative ? nativeArgs : launchArgs);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
     const inPlace = opts.inPlace === true && !opts.resumeToken;
@@ -868,7 +869,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; claudeDenyInsteadOfPrompting?: import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
@@ -877,7 +878,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const settingsSeat = { openrigHome: this.stateDir, session: session };
     let fellBack = false;
     let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
-    const launchResult = () => ({ ...decisionResult(), ...(appliedLaunch ? { appliedLaunch } : {}) });
+    let claudeDenyInsteadOfPrompting: import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting | undefined;
+    const launchResult = () => ({ ...decisionResult(), ...(claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting }), ...(appliedLaunch ? { appliedLaunch } : {}) });
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (binding.permissionMode !== undefined) {
       try {
@@ -917,10 +919,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
     }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
+    claudeDenyInsteadOfPrompting = sentClaudeDenyInsteadOfPrompting(nativeArgs, settingsSeat);
     if (fellBack) {
       const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
       appliedLaunch = { ...observeClaudePermission(claudePostureFlag(process.env, binding.launchPosture)),
-        claudeAutoMode: autoMode === undefined ? { unknown: "settings_file" } : autoMode };
+        claudeAutoMode: autoMode === undefined ? { unknown: "settings_file" } : autoMode, claudeDenyInsteadOfPrompting };
     }
     if (managed) {
       warnings.push(...managed.warnings);
