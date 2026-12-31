@@ -111,24 +111,27 @@ export async function markRetired(daemon, id, name, actor) {
 const SENTENCE_MAX = 400;
 export function clip(s) {
   if (s.length <= SENTENCE_MAX) return s;
-  const cut = s.slice(0, SENTENCE_MAX - 1), at = cut.lastIndexOf(" ");
+  // The cut never splits a surrogate pair: half an emoji before the "…" shows as a replacement mark. Still at most 400 UTF-16 units.
+  const end = SENTENCE_MAX - 1, split = /[\uD800-\uDBFF]/.test(s[end - 1] ?? "") && /[\uDC00-\uDFFF]/.test(s[end] ?? "");
+  const cut = s.slice(0, split ? end - 1 : end), at = cut.lastIndexOf(" ");
   return `${(at > SENTENCE_MAX / 2 ? cut.slice(0, at) : cut).replace(/[\s,;:—–-]+$/, "")}…`;
 }
 
-/** The citing sentence for one citation: the row's text that names the decision (its title or id), one sentence, else null. */
+/** The citing sentence for one citation: words the citing agent itself wrote on the row that name the decision (its title or id), one
+ *  sentence, else null (the page then says it was cited on this work). Only words whose author is known to be that agent: its own notes
+ *  (`rig queue update --note`), newest first, then the row's resolution when that agent closed it. Never the row's body, summary or
+ *  answers: a lead's body can name the decision, and it would read as the agent's words under the agent's name. */
 export async function sentenceFor(daemon, cite, d) {
   const r = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}`);
   if (r.status !== 200) return null;
-  const texts = [r.body?.resolution, r.body?.body, r.body?.summary, ...(Array.isArray(r.body?.answers) ? r.body.answers.map((a) => a?.text) : [])].filter((t) => typeof t === "string");
-  const find = (list) => { for (const t of list) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim()); return null; };
-  const hit = find(texts);
-  if (hit) return hit;
-  // An agent's own words on a row are usually its notes (`rig queue update --note`, what it says when it closes or parks), not the row's
-  // body or resolution: on a real Studio every agent citation read "(no sentence names it)". Read them only when the
-  // row's own text names nothing: the citing agent's notes, newest first. One more read, on the detail only.
   const tr = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}/transitions`);
-  const notes = (Array.isArray(tr.body) ? tr.body : []).filter((x) => x?.actorSession === cite.agent && typeof x.transitionNote === "string").map((x) => x.transitionNote).reverse();
-  return find(notes);
+  const list = Array.isArray(tr.body) ? tr.body : [];
+  const notes = list.filter((x) => x?.actorSession === cite.agent && typeof x.transitionNote === "string").map((x) => x.transitionNote).reverse();
+  // The resolution is the closer's: the newest transition into the row's present state, when that state is a closed one.
+  const closer = ["done", "failed", "canceled", "refused"].includes(r.body?.state) ? [...list].reverse().find((x) => x?.state === r.body.state)?.actorSession : undefined;
+  const texts = [...notes, ...(closer === cite.agent && typeof r.body?.resolution === "string" ? [r.body.resolution] : [])];
+  for (const t of texts) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim());
+  return null;
 }
 
 /** What was weighed: the source row's ask, each question with its options and which the person chose, and
