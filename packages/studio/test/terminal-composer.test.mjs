@@ -123,7 +123,20 @@ test("any failure of a Send comes back: words that never left return to an empty
   sending = c.sender.submit(); c.answer(); await sending;
   c.sender.held("unknown", { staged: true, id: c.sent[1].id });
   assert.equal(c.box.value, "", "the words are at the prompt already: they don't come back to the box too");
-  assert.equal(c.said.at(-1), COMPOSER_WORDS.stagedWords("dev-coder"));
+  // Enter was tried and its result is unknown: the words may have gone, so nothing says they didn't or asks for a second Send.
+  assert.equal(c.said.at(-1), COMPOSER_WORDS.unconfirmed("dev-coder"));
+  assert.doesNotMatch(c.said.at(-1), /wasn't pressed|weren't sent|Send again/);
+});
+
+test("Enter that was never pressed (a menu came up, or the terminal closed) is said plainly; only those say so", async () => {
+  for (const why of ["choice_waiting", "terminal_closed"]) {
+    const c = composer();
+    c.box.value = "at the prompt";
+    const sending = c.sender.submit(); c.answer(); await sending;
+    c.sender.held(why, { staged: true, id: c.sent[0].id });
+    assert.equal(c.box.value, "");
+    assert.equal(c.said.at(-1), COMPOSER_WORDS.stagedWords("dev-coder"), why);
+  }
 });
 
 test("a refusal of an earlier Send changes nothing once a newer one went: the newer words or draft stay as they are", async () => {
