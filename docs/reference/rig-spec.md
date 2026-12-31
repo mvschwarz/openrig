@@ -329,6 +329,7 @@ limits.
 On [Claude Code 2.1.319+](https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting), `rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason "<why>"` saves the choice for its next launch without restarting it: `true` refuses calls that would prompt, and `inherit` clears only this seat's choice.
 `false` and `inherit` cannot cancel `true` in user, managed or authored `--settings`; the rig-file key is `claude_deny_instead_of_prompting`.
 `rig seat status` shows saved versus last-passed values, not proof of native enforcement; unreadable launch settings stay unchanged with a warning, and OpenRig adds no hook or refusal journal.
+An in-place restart plan shows this choice and includes it in its fingerprint, but does not compare the composed settings to decide a restart is needed. To apply it now while keeping the conversation, use `rig seat restart <seat> --keep-conversation --restart-anyway --reason "<why>"`; Claude's native true precedence still applies. An unobserved last-passed value is listed under unknown.
 
 ### Per-member Claude auto mode settings
 

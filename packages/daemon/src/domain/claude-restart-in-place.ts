@@ -1,4 +1,5 @@
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import { claudeDenyInsteadOfPromptingStatus } from "./claude-permission-rules.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
@@ -802,6 +803,11 @@ export class ClaudeInPlaceRestart {
     const runningBefore = recorded?.version ?? null;
     const unknown: string[] = [];
     const reasons: string[] = [];
+    const promptChoice = claudeDenyInsteadOfPromptingStatus(this.deps.db, seat.nodeId,
+      new AppliedLaunchObservationStore(this.deps.db).readCurrent(seat.nodeId)?.claudeDenyInsteadOfPrompting);
+    if (promptChoice?.saved.state === "recorded" && promptChoice.lastLaunch.state === "unknown") {
+      unknown.push("the last launch's denyInsteadOfPrompting value (not observed; the saved choice will be recomposed at launch)");
+    }
     // A pane shell alias or function was this seat's `claude`: only that shell runs it, and a restart in place relaunches the
     // file instead. Said, never refused (`--restart-anyway` is the person's confirmation).
     const shellOnly = (recorded ?? seatRecord)?.paneShell;
@@ -841,6 +847,8 @@ export class ClaudeInPlaceRestart {
     const runningModeName = bypass ? "bypassPermissions" : runningMode ?? "default";
     const modelNote = continuationModelNote(modelChoice);
     const savedNotApplied = [
+      // A read-only plan does not stage settings or predict native true precedence; name the explicit apply path.
+      ...(promptChoice ? [`Saved denyInsteadOfPrompting: ${promptChoice.saved.state === "recorded" ? promptChoice.saved.value : promptChoice.saved.state === "none" ? "inherit" : "unavailable (launch uses inherit with a warning)"}; last launch: ${promptChoice.lastLaunch.state === "sent" ? promptChoice.lastLaunch.value : promptChoice.lastLaunch.state}. This saved choice alone is not a compared change reason. To recompose it now: rig seat restart <seat> --keep-conversation --restart-anyway --reason "<why>". A true in user, managed or authored --settings still wins.`] : []),
       // Only a saved model the running --model is kept over isn't applied; one carried because the launch had none is.
       ...(modelChoice.source === "captured" && modelChoice.saved && modelChoice.saved !== modelChoice.running ? [modelNote] : []),
       ...(target.saved.effort && target.saved.effort !== runningEffort ? [`The saved effort ${target.saved.effort} isn't applied; the running ${runningEffort ?? "(no --effort flag)"} is kept.`] : []),
@@ -853,6 +861,7 @@ export class ClaudeInPlaceRestart {
       pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
       launcher: launcher.launcher, target: launcher.target, targetStamp, args: relaunchArgs, mcpEnv,
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
+      promptChoice: promptChoice?.saved ?? null,
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
       auth: auth ? [auth.label, auth.kind, auth.tokenFile] : null, permission: [binding.permissionMode ?? null, binding.launchPosture ?? null], launchShell: launchShell ?? null,
