@@ -40,8 +40,9 @@ export interface ResumeRefreshSession {
   communityHarness?: string | null;
 }
 
-/** The process a later proof of a conversation was read from: its start time, and its pid when the reader has it. */
-export type ProvenProcess = { pid?: number; startedAt: string; shellStartedAt?: string };
+/** The process a later proof of a conversation was read from: its start time, its pid when the reader has it, and the
+ *  conversation read from it (`token`), which the settle compares with the launch's requested one. */
+export type ProvenProcess = { pid?: number; startedAt: string; shellStartedAt?: string; token?: string };
 type CodexProofSeen = { panePid?: number; pid?: number; startedAt?: string; shellStartedAt?: string };
 type ResumeProcess = { pid: number; ppid: number; command: string; startedAt?: string; platform?: "win32" };
 
@@ -111,10 +112,10 @@ export class ResumeMetadataRefresher {
 
   /** A proof whose process start time wasn't read settles nothing (unknown never clears). A failure to settle is never
    *  the refresher's; the stamp stands. */
-  private resumeProven(sessionId: string, process: Partial<ProvenProcess> | undefined): void {
+  private resumeProven(sessionId: string, process: Partial<ProvenProcess> | undefined, token: string): void {
     if (!process?.startedAt) return;
     try { this.onResumeProven?.(sessionId, { ...(process.pid !== undefined ? { pid: process.pid } : {}), startedAt: process.startedAt,
-      ...(process.shellStartedAt ? { shellStartedAt: process.shellStartedAt } : {}) }); }
+      ...(process.shellStartedAt ? { shellStartedAt: process.shellStartedAt } : {}), token }); }
     catch { /* settled later, or by hand */ }
   }
 
@@ -244,7 +245,7 @@ export class ResumeMetadataRefresher {
               this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
               // Settled only for the process the thread was read from, if it's still the pane's after the read.
               if (this.wantsProof(session.sessionId) && await this.sameCodexProcess(session.sessionName, seen)) {
-                this.resumeProven(session.sessionId, { pid: seen.pid, startedAt: seen.startedAt, shellStartedAt: seen.shellStartedAt });
+                this.resumeProven(session.sessionId, { pid: seen.pid, startedAt: seen.startedAt, shellStartedAt: seen.shellStartedAt }, derived);
               }
             }
             // DIFFERENT / ABSENT (rolled or underivable) → no-op: no re-stamp, no clobber.
@@ -269,7 +270,7 @@ export class ResumeMetadataRefresher {
           if (current && this.sessionRegistry.resumeTokenMatches(session.sessionId, "claude_id", current)) {
             this.sessionRegistry.markResumeProbeResult(session.sessionId, "resumable");
             // The process the session id was read from, with its pid.
-            if (this.wantsProof(session.sessionId)) this.resumeProven(session.sessionId, seen);
+            if (this.wantsProof(session.sessionId)) this.resumeProven(session.sessionId, seen, current);
             continue;
           }
           if (current && this.sessionRegistry.updateResumeToken(session.sessionId, "claude_id", current, "scrape")) {
@@ -319,7 +320,8 @@ export class ResumeMetadataRefresher {
               // and its session id (with its pid) afresh, and only when that reads the stored token.
               if (this.wantsProof(session.sessionId)) {
                 const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
-                if (await this.captureClaudeSessionId(session.sessionName, { ...session, seen }) === session.resumeToken) this.resumeProven(session.sessionId, seen);
+                const proven = await this.captureClaudeSessionId(session.sessionName, { ...session, seen });
+                if (proven && proven === session.resumeToken) this.resumeProven(session.sessionId, seen, proven);
               }
             }
           }

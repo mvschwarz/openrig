@@ -255,7 +255,7 @@ describe("a ready Codex runtime beside an unproven conversation (#4443)", () => 
 // runtime, and a later proof of that conversation settles the restore outcome, not only the overlay.
 describe("an explicitly unproven resume, and its later proof", () => {
   /** The launch's own process: started after the session was registered (00:00:00) and before its failure (00:00:20). */
-  const LAUNCHED = { pid: 101, startedAt: "2026-07-01T00:00:10Z" };
+  const LAUNCHED = { pid: 101, startedAt: "2026-07-01T00:00:10Z", token: TOKEN };
   /** A restore receipt whose node result carries the start's mark, as restore records it. */
   function markedReceipt(bus: EventBus, resumeUnproven: boolean): number {
     const start = bus.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1", intendedRoster: [{ nodeId: "n1", logicalId: "dev.impl" }] } as never) as { seq: number };
@@ -303,6 +303,23 @@ describe("an explicitly unproven resume, and its later proof", () => {
     expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(false);
     const cleared = db.prepare("SELECT payload FROM events WHERE type = 'seat.attention_cleared'").all();
     expect(cleared).toHaveLength(1);
+  }));
+
+  // The proof names the conversation read from the process. Only the launch's requested one settles it: the stored token
+  // can change while the read is in flight, so a process showing another conversation leaves the label, whatever the
+  // store says now, and a proof that names none settles nothing.
+  it("a later proof settles only when the conversation read from the process is the launch's requested one", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    const orchestrator = await settler(db);
+    expect(orchestrator.settleUnprovenResume("sess1", { ...LAUNCHED, token: `${TOKEN}-other` })).toBe(false);
+    const { token: _token, ...unnamed } = LAUNCHED;
+    expect(orchestrator.settleUnprovenResume("sess1", unnamed as never)).toBe(false);
+    expect(read(db).conversationUnverified).toBeDefined();
+    expect(read(db).startupStatus).toBe("attention_required");
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    expect(read(db).conversationUnverified).toBeUndefined();
   }));
 
   // A single-seat or keep-alive launch records its attempt as the subset completion itself: a later proof of that attempt

@@ -1663,7 +1663,7 @@ describe("StartupOrchestrator", () => {
     const restore = Object.create(RestoreOrchestrator.prototype) as InstanceType<typeof RestoreOrchestrator>;
     Object.assign(restore, { db, sessionRegistry, eventBus });
     const late = new Date(Date.now() + 60_000).toISOString();
-    const settled = restore.settleUnprovenResume(seed.sessionId, { pid: 12, startedAt: late, ...(withShell ? { shellStartedAt: paneStart } : {}) });
+    const settled = restore.settleUnprovenResume(seed.sessionId, { pid: 12, startedAt: late, token: "saved-conversation", ...(withShell ? { shellStartedAt: paneStart } : {}) });
     expect(settled).toBe(withShell);
     const reconciled = db.prepare("SELECT payload FROM events WHERE type = 'restore.outcome_reconciled'").all() as { payload: string }[];
     expect(reconciled.map((r) => JSON.parse(r.payload).to)).toEqual(withShell ? ["resumed"] : []);

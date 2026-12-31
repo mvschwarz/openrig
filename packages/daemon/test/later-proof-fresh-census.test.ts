@@ -38,6 +38,8 @@ describe("a later proof's recheck reads a census that begins now", () => {
     });
     await refresher.refresh([{ sessionId: "s1", sessionName: "dev@rig", nodeId: "n1", runtime: "codex", resumeToken: "tok" }] as never, { fillNullOnly: true });
     expect(proven).toHaveBeenCalledTimes(settles);
+    // The proof carries the conversation it read from the process, for the settle to compare with the launch's.
+    if (settles) expect(proven).toHaveBeenCalledWith("s1", expect.objectContaining({ pid: 101, token: "tok" }));
   });
 });
 

@@ -108,7 +108,7 @@ describe("ResumeMetadataRefresher", () => {
     expect(stamp).toHaveBeenCalledTimes(2);
     expect(capture).toHaveBeenCalledTimes(1);
     expect(proven).toHaveBeenCalledTimes(1);
-    expect(proven).toHaveBeenCalledWith("10", { pid: 11, startedAt: start });
+    expect(proven).toHaveBeenCalledWith("10", { pid: 11, startedAt: start, token: "token" });
   });
 
   it("PERF FIX 2 — the periodic snapshot refresh is SINGLE-ATTEMPT per codex seat: no x8 retry burst under failing discovery", async () => {

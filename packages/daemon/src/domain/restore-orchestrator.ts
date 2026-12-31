@@ -4300,11 +4300,14 @@ export class RestoreOrchestrator {
    *    running at that record (isLaunchProcess), so a process that took the pane over later isn't it.
    *  It records `restore.outcome_reconciled` to `resumed` (source `later_proof`; not an operator recovery) and, when the
    *  session's startup still reads attention, clears it with `seat.attention_cleared`. Returns whether it settled. */
-  settleUnprovenResume(sessionId: string, process: { pid?: number; startedAt: string; shellStartedAt?: string }): boolean {
+  settleUnprovenResume(sessionId: string, process: { pid?: number; startedAt: string; shellStartedAt?: string; token?: string }): boolean {
     try {
       const pending = this.unprovenLaunch(sessionId);
       if (!pending) return false;
       const { session, failedAt, token, attemptId } = pending;
+      // The conversation read from the process must be the launch's requested one. The stored token can change while the
+      // proof's read is in flight, so it alone never stands in for what the process showed; a proof that names none settles nothing.
+      if (process.token?.trim() !== token) return false;
       if (!this.isLaunchProcess(process, session, failedAt, token)) return false;
       this.eventBus.emit({ type: "restore.outcome_reconciled", rigId: session.rig_id, nodeId: session.node_id, attemptId,
         from: "attention_required", to: "resumed", evidence: { source: "later_proof", kind: "resumable_stamp" } });
