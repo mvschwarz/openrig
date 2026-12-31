@@ -36,6 +36,7 @@ import type { HubSession } from "../src/domain/network/hub-client.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, relayTaskId } from "../src/domain/return-route.js";
 import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
+import { recoveryTag } from "../src/domain/queue-recovery.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
 
@@ -1466,6 +1467,37 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       await runSweep(notRunning);
       expect(reads.mock.calls.filter(([id]) => id === old.qitemId).length).toBeGreaterThan(0);
     } finally { reads.mockRestore(); }
+  });
+
+  it("#4489 a coverage read that fails leaves its row a candidate, says so, and the pass goes on", async () => {
+    const unclaimed = await heldRow(54 * 24 * 60); // its first coverage read is in the unclaimed loop
+    const failedWake = await mkRow("gone@r"); // a new failed wake: its first coverage read is just before the cap
+    failNudge(failedWake.qitemId);
+    const readable = await heldRow(120);
+    // Each of the two rows' recovery lookups fails once; every other read, theirs included afterwards, works.
+    const unreadable = new Set([recoveryTag(unclaimed.qitemId), recoveryTag(failedWake.qitemId)]);
+    const prepare = db.prepare;
+    db.prepare = ((sql: string) => {
+      const statement = prepare.call(db, sql);
+      if (!sql.includes("FROM queue_item_tags WHERE tag = ?")) return statement;
+      return new Proxy(statement, { get: (target, key) => key === "get"
+        ? (...args: unknown[]) => {
+          if (unreadable.delete(args[0] as string)) throw new Error("SQLITE_BUSY: database is locked");
+          return target.get(...args);
+        }
+        : typeof Reflect.get(target, key) === "function" ? Reflect.get(target, key).bind(target) : Reflect.get(target, key) });
+    }) as typeof db.prepare;
+    const log = vi.fn();
+    let result: Awaited<ReturnType<typeof runSweep>>["result"] | undefined;
+    try { ({ result } = await runSweep({ ...notRunning, log })); } finally { db.prepare = prepare; }
+    expect(result!.outcome).toBe("findings");
+    for (const row of [unclaimed, failedWake, readable]) {
+      expect(result!.findings).toContainEqual(expect.objectContaining({ qitemId: row.qitemId, action: "created" }));
+    }
+    expect(unreadable.size).toBe(0);
+    for (const row of [unclaimed, failedWake]) {
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(`recovery unreadable for ${JSON.stringify(row.qitemId)}; keeping it a candidate`));
+    }
   });
 
   it("EXACTLY-ONCE UNDER CONCURRENCY: two overlapping sweeps mint one finding row", async () => {

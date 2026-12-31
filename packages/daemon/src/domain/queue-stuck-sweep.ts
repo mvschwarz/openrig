@@ -2031,10 +2031,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // it) gets nothing from this pass's per-task work: below, it would only be routed and its recovery read again. So it
     // isn't judged again, takes no place under the row cap and isn't deferred. A row with an open recovery stays a
     // candidate, as do the two shapes that can renew a closed one below: an in-progress row (a later deadline) and a
-    // blocker loop (one that formed again). The unclaimed rows next are neither.
+    // blocker loop (one that formed again). The unclaimed rows next are neither. A lookup that can't be read covers nothing:
+    // the row stays a candidate, as it was before this check, and the log says so, as for a finding's unreadable title history.
     const settledCovers = (id: string): boolean => {
-      const shared = recoveries.find(id);
-      return !!shared && !["pending", "in-progress", "blocked"].includes(shared.state);
+      try {
+        const shared = recoveries.find(id);
+        return !!shared && !["pending", "in-progress", "blocked"].includes(shared.state);
+      } catch (error) {
+        log(`[stuck-sweep] recovery unreadable for ${JSON.stringify(id)}; keeping it a candidate: ${String(error)}`);
+        return false;
+      }
     };
     for (const { qitem_id } of deps.db
       .prepare(
