@@ -10,7 +10,7 @@ Studio configuration, registered extensions and data live under `OPENRIG_HOME/st
 
 ## No sign-in door
 
-Studio has no sign-in in this release. If `studio.environment_file` is set, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
+By default Studio has no sign-in: it answers only this computer. To put your own admission in front of it, such as a sign-in, set `studio.environment_file` to a JSON file that names a door, a server hooks module that Studio's UI and its SDK both load (the Studio package's `server/door.md` describes the file and the module). Core reads and checks the file at every Studio start. If it can't be read or fails a check, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Fix the file, or clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
 
 ## Turning off the Press
 
@@ -34,7 +34,7 @@ want the reminders stopped.
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.
 
-Studio comes with three apps: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. Apps can also show a local preview of your own project, under Your product.
+Studio starts with three apps on: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. It ships other apps turned off: `rig ui apps` lists every app it ships and whether each is on, and `rig ui enable-app <id>` turns one on (Studio restarts for a moment). Apps can also show a local preview of your own project, under Your product.
 
 ### The Terminal app's Shell tab needs ttyd
 
@@ -55,7 +55,7 @@ When you open Studio from another computer, through Tailscale Serve for example,
 
 This needs two programs on the PATH the daemon starts with, ttyd (installed as above) and `herdr`, and a Herdr session that is already running: the one `HERDR_SESSION` names, or Herdr's default session. If `HERDR_SOCKET_PATH` points anywhere other than Herdr's own location for that session, the buttons aren't offered, and the daemon's log says why. Studio picks up a Herdr session started later within about 15 seconds. It doesn't create a session or start an agent. Without ttyd or `herdr`, the buttons aren't offered, and the daemon's log says which one is missing, for example "Herdr in the browser: ttyd isn't installed on this computer." After installing either, start Studio again by restarting the daemon: `rig daemon stop && rig daemon start`. Until then, `/team/` opened directly answers 503 and names `STUDIO_TEAM_SOCKET`; OpenRig sets that for you, so there's nothing to set by hand.
 
-To install Herdr, run `curl -fsSL https://herdr.dev/install.sh | sh`, which `rig setup` also offers. Herdr in the browser works on Linux and macOS, not Windows.
+To install Herdr, run `curl -fsSL https://herdr.dev/install.sh | sh`, which `rig setup` also runs by default unless you pass `--no-herdr`. Herdr in the browser works on Linux and macOS, not Windows.
 
 ### Sign-ins
 

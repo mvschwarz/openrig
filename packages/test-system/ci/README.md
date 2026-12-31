@@ -155,17 +155,21 @@ Managed-compaction coverage uses `managed-compaction-effect.test.ts` in ordinary
 
 The `daemon-restart` case exercises team-only recovery without the inherited
 `TMUX`/`TMUX_TMPDIR` or the scaffold's forced-socket wrapper. It requires recorded
-process evidence before the first blind restart; then it waits for the actual
-normal poll to persist fresh `tmux_unavailable` verdicts with null current PID
+process evidence first. The first restart keeps the home's tmux server record, so the
+daemon keeps the server its seats run on: the case waits for the actual normal poll
+to persist fresh `verified` verdicts for the recorded processes. It then moves the
+record aside, as for a home without one, so the next restart is blind: it waits for
+the normal poll to persist fresh `tmux_unavailable` verdicts with null current PID
 fields, and performs a second blind restart. Original sessions, running status,
-bindings and private panes/PIDs must survive both restarts without default-socket
+bindings and private panes/PIDs must survive all three restarts without default-socket
 duplicates or supersession. It then restarts with the correct environment and
 sends a unique marker, captured in the addressed seat's pane (rendered delivery,
 not agent consumption).
 
 Immediately before the existing `down` action, a gone-process control rechecks
 one private pane's identity, closes only that fixture pane, independently proves
-its shell, children and recorded seat PIDs gone, and blindly restarts again.
+its shell, children and recorded seat PIDs gone, moves the record aside again (the
+recovery start rewrote it), and blindly restarts again.
 The dead seat must detach or restore
 with a different live process, while the untouched peer remains unchanged. A
 correct-environment restart then permits the ordinary cleanup. Each partial DB,
@@ -189,8 +193,9 @@ The selector-only pane must report needs-input consistently in the node API,
 rig attention count, human table and compact JSON. A subsequent working frame
 must clear attention. The Claude fixture then draws quoted selector/permission
 history above its current empty composer and running timer: unique sends and
-actual parked-row timer wakes must reach its pane. A real waiting dialog must
-refuse a send and an attempted wake without either marker being typed.
+actual parked-row timer wakes must reach its pane. At a real waiting dialog a
+plain send is kept as a queue row (`outcome: "queued"` with a `qitemId`) and an
+attempted wake is refused, without either marker being typed.
 
 The report retains each served value, delivered nonce, wake transition, matching
 watchdog refusal attempt and current pane, including the stage if incomplete. Product state is never set through a DB

@@ -1157,6 +1157,12 @@ to set or clear) and what is `unknown`.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
 
+**The model.** The restart keeps the running launch's own `--model`, and a model saved since with `rig seat set-model`
+is listed as not applied. A running launch with no `--model` gets the seat's saved model, so a shared default can't
+pick another one; with no saved model either, it sends none and Claude's own resume choice applies. The plan's
+`launch.modelSource` (`captured`, `saved` or `none`) and `launch.modelNote` say which. Carrying the saved model isn't a
+reason to restart on its own.
+
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
 applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
 arguments, even with `--restart-anyway`: permission flags apply again; with none, Claude’s own resume decides the mode. For a stopped seat, `rig launch <rig> <node> --plan` previews
@@ -1395,6 +1401,13 @@ the last saved setting and the launch reports a warning. A Claude seat launched
 before the setting changed keeps its file when its conversation is continued or
 resumed, including a restore from a snapshot taken after the change. A restore
 from a snapshot taken before the change uses the rig's current file.
+
+This setting decides only which file a fresh Claude Code launch writes OpenRig's
+blocks to. What those blocks hold is decided apart, from their current sources:
+wherever OpenRig writes its blocks, it refreshes the ones nobody edited and keeps
+a block someone edited. A resume, a restore that keeps the conversation and a
+managed compaction refresh the blocks in the file the seat already uses; only a
+fresh launch picks the file again.
 
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
@@ -1731,7 +1744,8 @@ members:
 - **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
   doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
   `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
-  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
+  launches without `process_limits` or `seat_slice` stays with the terminal server (except a newly created built-in
+  kernel's seats on Linux, which are grouped; see [Seat grouping by rig](#seat-grouping-by-rig-seat_slice-linuxsystemd)): in `openrig-tmux-<id>.scope` when
   the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
   `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
@@ -1964,6 +1978,19 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   each carries the rig, the seat's node and logical id, the incident id and the attempts spent.
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
+
+**Upgrade note for built-in kernels:** newly created kernels conditionally group seats in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. At each launch, grouping is tried only on Linux where the daemon
+runs as a systemd user service or the user's linger setting is on. Otherwise, including macOS, Windows and hosts without
+systemd, these seats launch ungrouped and silently. A failed grouping attempt also falls back silently. A person's explicit
+`seat_slice: rig` keeps the behavior and warnings below. Existing kernels keep their stored setting, and running seats are
+not moved; turning linger off affects future launches of a new built-in kernel. Grouped kernel seats leave the terminal
+server's scope, so limits on that scope no longer cover them; apply desired resource policy to `openrigseats-kernel.slice`
+or the individual seat scopes instead. Migrating an existing kernel is a separate step.
+
+Turning linger off does not remove already grouped seats from the user manager. If that manager then stops at logout,
+those seats stop with it; the conditional default governs each new launch, not a running seat's lifetime.
 
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:
@@ -2322,30 +2349,33 @@ and returns `edge_not_found` (HTTP 404, exit 1), so a repeated removal reports n
 Rig names resolve only among unarchived rigs, and an ambiguous name requires an
 explicit ID. These commands target the local daemon, as `rig add` does.
 
-Managed Claude compaction also uses the delegation parent for two diagnostic notices: repeated
+Managed Claude compaction also uses the delegation topology for two diagnostic notices: repeated
 automatic preparation attempts that end without `/compact` (three for one occupant, whether the
 request was never delivered or was delivered and no complete restore map followed) and repeated
-restore-delivery failures. If the seat has no recorded
-parent session (including when it is outside the recorded topology), these notices go to the
-configured registered human operator, or the default registered person when no operator is set.
-If no registered person can be selected, they go to the receiving agent (`agents.operator_session`,
-else the kernel operator seat when this host has one), and the notice says it is a receiver fallback,
-not the person's selection. With neither, OpenRig creates no notice rather than inventing a
-destination: `rig compact <seat> --state` reports a restore-delivery notice failure, and for a
-preparation notice its `preparationNotice` reads `not_addressed` with the reason; later polls try
-again. A parent is the source of a `delegates_to` edge
-to the seat; declare one when an agent should receive these notices. With multiple parents, the
-parent session with the latest creation time is selected; `escalates_to` is not used for these
-notices. The restore-delivery notice to a person omits local paths and
+restore-delivery failures. The recipient order is: a delegating parent that can act; otherwise the
+seat's `escalates_to` destination, when it has a running or idle recorded session and passes the
+same checks as a parent (it is not the seat itself, a registered person, or a bound terminal seat;
+its rig accepts the notice; and it is not recorded as unable to act); otherwise the configured registered human
+operator, or the default registered person when no operator is set; and then the receiving agent
+(`agents.operator_session`, else the kernel operator seat when this host has one), which is the
+receiver fallback rather than the person's selection. If no registered person can be selected and no
+receiving agent is available, OpenRig creates no notice rather than inventing a destination:
+`rig compact <seat> --state` reports a restore-delivery notice failure, and for a preparation
+notice its `preparationNotice` reads `not_addressed` with the reason; later polls try again. A
+parent is the source of a `delegates_to` edge to the seat; declare one when an agent should receive
+these notices. With multiple parents, the parent session with the latest creation time is selected.
+On upgrade, a seat that already declares `escalates_to` and has no delegating parent that can act
+sends these notices to that agent when it can take them, so the registered person no longer receives
+the first notice. The restore-delivery notice to a person omits local paths and
 points to `rig compact <seat> --state` on the host; the preparation notice includes its state-file
 evidence reference and attempt details, the latest context sample, the seat's newest complete restore
 map and the existing recovery choices (to a person, without local paths). Treat these notices and any
 chat relay accordingly.
 
-A recipient must be able to act. A parent or receiving agent whose own managed compaction OpenRig has
-recorded as failing (its own preparation notice's run: three automatic attempts ended without
-`/compact` for its current occupant, its usage still above the threshold) is passed over, with that
-named, for the next route. A notice already with an agent that becomes unable this way moves, as the
+A recipient must be able to act. A parent, an `escalates_to` destination, or a receiving agent whose
+own managed compaction OpenRig has recorded as failing (its own preparation notice's run: three
+automatic attempts ended without `/compact` for its current occupant, its usage still above the
+threshold) is passed over, with that named, for the next route. A notice already with an agent that becomes unable this way moves, as the
 same row with its history, to the next capable recipient: a pending notice with a wake, a claimed one
 without. Unknown or unread capacity is not inability. When no capable recipient resolves, the notice
 stays with the first agent the route reached and says plainly that no capable recipient was

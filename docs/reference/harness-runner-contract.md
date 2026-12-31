@@ -191,7 +191,11 @@ Stored values, JSON/API payloads and identity
 comparisons retain the original spelling. Observation Pi paths opt into format characters without changing ordinary
 launch/resume validation; their absolute-path, traversal, length and `.jsonl` checks remain.
 Their source is `runner_reported`, displayed as “runner-reported”; existing Claude/Codex/Pi native model
-readers retain their evidence paths and labels. Omitted components retain their own sample times.
+readers retain their evidence paths and labels. A plain preset that opts into `context_reports` gets a credential for
+context observations only, in `OPENRIG_CONTEXT_REPORT_TOKEN` and `OPENRIG_CONTEXT_REPORT_RUN_ID`; its reading is
+labelled **harness-reported** and carries `reporter: "harness"`, while the source stays `runner_reported`. That
+credential cannot post turns, results, identity, model or session observations, cannot reach permission or runner
+channel routes, and cannot use the Pi usage routes. Omitted components retain their own sample times.
 An unreadable binding or report is unknown (`binding_unverified`), not evidence of replacement. The grant and
 existing receipt remain intact; retrying after verification recovers the same accepted receipt. A standing that becomes
 unverified during observation admission, including a failed standing read, returns retryable `409 runner_observation_unverified`.

@@ -28,13 +28,14 @@ import {
   type AllowlistRoot,
 } from "../domain/files/path-safety.js";
 import { sha256Hex } from "../domain/files/file-write-service.js";
-import { FILE_READ_TRUNCATION_BYTES } from "./files.js";
+import { FILE_READ_TRUNCATION_BYTES, compareDirectoryEntries } from "./files.js";
 import type { Context } from "hono";
 import type Database from "better-sqlite3";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat } from "../domain/seat-skill-apply.js";
+import { applySeatSkills, bootstrapLineChoice, inspectSeatSkills, resolveSeat, seatRunning } from "../domain/seat-skill-apply.js";
+import { seatSkillPathsForNode, type SeatSkillSelection } from "../domain/seat-skill-storage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { getDefaultOpenRigPath, userHome } from "../openrig-compat.js";
 
@@ -109,10 +110,7 @@ export function skillsRoutes(): Hono {
               mtime: stat ? stat.mtime.toISOString() : null,
             };
           })
-          .sort((a, b) => {
-            if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          }),
+          .sort(compareDirectoryEntries),
       });
     } catch (err) {
       if (err instanceof FilePathSafetyError) return pathSafetyErrorResponse(c, err);
@@ -157,8 +155,9 @@ export function skillsRoutes(): Hono {
   });
 
   // OPR.0.7.0.13 (B): one seat's own skills. GET reads what it has on disk and what its current occupant was last sent;
-  // POST /seat/apply reconciles its stored selection and, for a Codex seat whose occupant hasn't been sent this list,
-  // sends it once through the transport and reports exactly what the transport saw.
+  // POST /seat/apply reconciles its selection (as its spec declares it today, or its stored one when the spec can't be
+  // read) and, for a Codex seat whose occupant hasn't been sent this list, sends it once through the transport and
+  // reports exactly what the transport saw.
   const seatContext = (c: Context, session: string | undefined) => {
     if (!session) return { error: "a seat session is required (the CLI sends this seat's own with --seat self)" } as const;
     const db = c.get("db" as never) as Database.Database | undefined;
@@ -166,11 +165,23 @@ export function skillsRoutes(): Hono {
     const resolved = resolveSeat(db, session);
     if (!resolved.ok) return { error: resolved.error, notFound: true, unsupportedRuntime: resolved.unsupportedRuntime } as const;
     const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+    // The occupant's generation keys its delivery history; whether its agent runs is the session's own status, apart.
     const occupant = registry?.currentOccupantTenure(resolved.seat.nodeId)?.generationUuid ?? null;
-    return { seat: resolved.seat, occupant } as const;
+    return { seat: resolved.seat, occupant, running: seatRunning(db, resolved.seat.nodeId) } as const;
   };
 
-  router.get("/seat", (c) => {
+  // Discussion #5420: the seat's skills as its spec declares them today, resolved as a launch resolves them (the seat resolution
+  // a restore uses), or why that couldn't be read; undefined on a daemon without that resolution.
+  type SeatSkillSelector = { seatSkillSelection?: (rigId: string, nodeId: string) => Promise<{ ok: true; selection: SeatSkillSelection } | { ok: false; reason: string }> };
+  const seatToday = async (c: Context, seat: { rigId: string; nodeId: string }): Promise<{ ok: true; selection: SeatSkillSelection } | { ok: false; reason: string } | undefined> => {
+    const pod = c.get("podInstantiator" as never) as SeatSkillSelector | undefined;
+    return pod?.seatSkillSelection
+      ? await pod.seatSkillSelection(seat.rigId, seat.nodeId).catch((error: unknown) => ({ ok: false as const, reason: (error as Error).message }))
+      : undefined;
+  };
+  const compareWith = (today: Awaited<ReturnType<typeof seatToday>>) => today ? (today.ok ? today.selection : { unavailable: today.reason }) : undefined;
+
+  router.get("/seat", async (c) => {
     const session = c.req.query("session");
     const ctx = seatContext(c, session);
     // #2895 (b): reading a seat that keeps no seat skills is not a failure; the note says why there is nothing to list.
@@ -181,7 +192,7 @@ export function skillsRoutes(): Hono {
     if ("error" in ctx) return c.json({ error: ctx.error }, "notFound" in ctx ? 404 : 400);
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const line = store ? bootstrapLineChoice(store) : null;
-    return c.json(inspectSeatSkills(ctx.seat, ctx.occupant, c.get("db" as never) as Database.Database, line));
+    return c.json(inspectSeatSkills(ctx.seat, ctx.occupant, c.get("db" as never) as Database.Database, line, compareWith(await seatToday(c, ctx.seat)), ctx.running));
   });
 
   router.post("/seat/apply", async (c) => {
@@ -194,14 +205,41 @@ export function skillsRoutes(): Hono {
     const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
     const actor = transportSenderSession(c) ?? null;
     const db = c.get("db" as never) as Database.Database;
+    // Discussion #5420: the skills the seat's spec declares today, resolved as a launch resolves them. When that can't be read,
+    // the stored selection is applied as before, and the result says why.
+    const today = await seatToday(c, ctx.seat);
     const result = await applySeatSkills({
-      db, seat: ctx.seat, occupant: ctx.occupant, catalogRoot, resend: body.resend === true, ...(actor ? { actorSession: actor } : {}),
+      db, seat: ctx.seat, occupant: ctx.occupant, running: ctx.running, catalogRoot, resend: body.resend === true, ...(actor ? { actorSession: actor } : {}),
       bootstrapLine: store ? bootstrapLineChoice(store) : null,
+      ...(today?.ok ? { today: today.selection } : today ? { todayUnavailable: today.reason } : {}),
       ...(typeof body.waitForIdleMs === "number" && body.waitForIdleMs > 0 ? { waitForIdleMs: body.waitForIdleMs } : {}),
       ...(transport ? { sender: { send: (session, text, opts) => transport.send(session, text, { ...opts, reason: "seat skill list", actorSession: actor ?? undefined }) } } : {}),
     });
-    return c.json(result, result.disk.ok ? 200 : 409);
+    return c.json({ ...result, ...(today && !today.ok ? { todayUnavailable: today.reason } : {}) }, result.disk.ok ? 200 : 409);
   });
+
+  /** Every seat that keeps its skills in its own storage, by its latest session, with its skills' four states; undefined on a
+   *  daemon without the database or the seat resolution. A seat that can't be read is skipped, never failed. */
+  const auditSeats = async (c: Context) => {
+    const db = c.get("db" as never) as Database.Database | undefined;
+    const pod = c.get("podInstantiator" as never) as SeatSkillSelector | undefined;
+    if (!db || !pod?.seatSkillSelection) return undefined;
+    const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+    // A node's latest session is its newest by insertion order (rowid), the registry's own rule: created_at follows the wall
+    // clock, which can step back between two registrations.
+    const nodes = db.prepare(`SELECT n.id AS nodeId, (SELECT s.session_name FROM sessions s WHERE s.node_id = n.id ORDER BY s.rowid DESC LIMIT 1) AS session
+      FROM nodes n WHERE n.runtime IN ('claude-code', 'codex', 'omp-tui') ORDER BY n.rig_id, n.logical_id`).all() as Array<{ nodeId: string; session: string | null }>;
+    const seats: Array<{ session: string; runtime: string; comparison: NonNullable<ReturnType<typeof inspectSeatSkills>["comparison"]> }> = [];
+    for (const node of nodes) {
+      if (!node.session || !seatSkillPathsForNode(db, node.nodeId)) continue;
+      const resolved = resolveSeat(db, node.session);
+      if (!resolved.ok || resolved.seat.nodeId !== node.nodeId) continue;
+      const occupant = registry?.currentOccupantTenure(node.nodeId)?.generationUuid ?? null;
+      const inspection = inspectSeatSkills(resolved.seat, occupant, db, null, compareWith(await seatToday(c, resolved.seat)), seatRunning(db, node.nodeId));
+      if (inspection.comparison) seats.push({ session: node.session, runtime: resolved.seat.runtime, comparison: inspection.comparison });
+    }
+    return seats;
+  };
 
   router.get("/audit", async (c) => {
     const service = getService(c);
@@ -256,8 +294,12 @@ export function skillsRoutes(): Hono {
     const totalFindings = auditResult.entries.filter((e) => !e.shadowed).reduce((sum, e) => sum + e.findings.length, 0)
       + auditResult.mirrorDriftFindings.length;
     const rejected = [...claudeResult.rejected, ...codexResult.rejected];
+    // Discussion #5420: each seat whose skills OpenRig keeps, compared with what its spec declares today, the same comparison
+    // `rig skill loadout --seat` shows. Reported apart from the findings: the audit's result and exit code are as before.
+    const seats = await auditSeats(c);
 
-    return c.json({ ok: true, entries: auditResult.entries, mirrorDriftFindings: auditResult.mirrorDriftFindings, mirrorDriftError, mirrorDriftSkipped, totalFindings, rejected });
+    return c.json({ ok: true, entries: auditResult.entries, mirrorDriftFindings: auditResult.mirrorDriftFindings, mirrorDriftError, mirrorDriftSkipped, totalFindings, rejected,
+      ...(seats ? { seats } : {}) });
   });
 
   return router;

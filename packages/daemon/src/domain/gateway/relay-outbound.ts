@@ -84,6 +84,8 @@ export interface RelayPayloadCarry extends OutboundPostPayload {
   }>;
   quietRelease?: boolean;
   deliveryDeferralFire?: boolean;
+  /** With deliveryDeferralFire: the fire is a person's permission-alert delay (#5234), not the away deferral. */
+  permissionAlertDelay?: boolean;
 }
 
 function asRelayPayloadCarry(v: unknown): RelayPayloadCarry | null {
@@ -372,11 +374,13 @@ function renderPlainTextBody(p: OutboundPostPayload): string {
     for (const q of p.humanQuestions) {
       const header = redactSecrets(String((q as { header?: string }).header ?? "")).trim();
       if (header) qLines.push(`[${header}]`);
-      qLines.push(redactSecrets(String(q.question ?? "")).trim());
+      qLines.push(`${redactSecrets(String(q.question ?? "")).trim()}${(q as { irreversible?: boolean }).irreversible ? " (can't be undone)" : ""}`);
       for (const opt of q.options ?? []) {
-        const desc = redactSecrets(String((opt as { description?: string }).description ?? "")).trim();
+        // An option's then (what happens next if it's picked); description is the older name some senders use.
+        const desc = redactSecrets(String(opt.then ?? (opt as { description?: string }).description ?? "")).trim();
         const descSuffix = desc ? ` — ${desc}` : "";
-        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${descSuffix}`);
+        const undone = (opt as { irreversible?: boolean }).irreversible ? " (can't be undone)" : "";
+        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${undone}${descSuffix}`);
       }
     }
     if (qLines.length > 0) sections.push(qLines.join("\n"));
@@ -425,11 +429,13 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
   const binding = resolvePrimaryRelayBinding(p.destinationSession ?? decision.entityBindingRef, reg);
   if (!binding) return decision;
 
+  // The away deferral's fire is the interrupt it promised. A person's permission-alert delay (#5234) posts at the loudness
+  // their settings give now, as its Slack post does, so off stays a notify.
   const outcome: RelayDeliveryOutcome = p.deliveryDigestPost
     ? "digest"
     : p.quietRelease
       ? "notify"
-      : p.deliveryDeferralFire
+      : p.deliveryDeferralFire && p.permissionAlertDelay !== true
         ? "interrupt"
         : opts.resolveOutcome?.(p) ?? "notify";
 

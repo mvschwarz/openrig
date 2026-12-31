@@ -188,6 +188,20 @@ describe("mission-control routes Phase B (PL-005)", () => {
       expect(body.error).toBe("decision_required");
     });
 
+    it("feedback without a signal, or with one it doesn't know, is the caller's mistake: 400 signal_required, never a 500", async () => {
+      const { app } = buildApp({ bus, queueRepo, bearerToken: null, withDispatcher: false });
+      const created = await queueRepo.create({ sourceSession: "s@r", destinationSession: "d@r", body: "x" });
+      for (const extra of [{}, { signal: "loud" }]) {
+        const res = await app.request("/api/mission-control/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-OpenRig-Session": "d@r" },
+          body: JSON.stringify({ verb: "feedback", qitemId: created.qitemId, ...extra }),
+        });
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { error: string }).error).toBe("signal_required");
+      }
+    });
+
     it("resolve against a non-leg-1-parked qitem returns 409 qitem_not_leg1_parked", async () => {
       const { app } = buildApp({ bus, queueRepo, bearerToken: null, withDispatcher: false });
       const created = await queueRepo.create({ sourceSession: "s@r", destinationSession: "d@r", body: "x" });

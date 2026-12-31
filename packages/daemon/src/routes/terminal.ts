@@ -1,4 +1,6 @@
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { readTerminalMode, writeTerminalMode } from "../domain/terminal/terminal-mode.js";
+import { isTerminalMode } from "../terminal/talk-gate.js";
 // OPR.0.4.6.02 C3 — the terminal-provider-ride daemon routes.
 //
 // ONE canonical, NON-rig-scoped composer for EVERY view kind (arch R1 / guard
@@ -69,17 +71,18 @@ function readHerdrAppTarget(raw: unknown): { herdrApp?: HerdrAppTarget } | { err
   return { herdrApp: appHome !== undefined ? { appHome } : {} };
 }
 
-function readOpenBody(raw: unknown): { provider?: string; session?: string; view?: string; expectedPlan?: string; viewportColumns?: number; reuseLive?: boolean; herdrApp?: HerdrAppTarget } | { error: string } {
+function readOpenBody(raw: unknown): { provider?: string; session?: string; view?: string; expectedPlan?: string; viewportColumns?: number; reuseLive?: boolean; focusSeat?: string; alone?: boolean; herdrApp?: HerdrAppTarget } | { error: string } {
   if (raw === null || typeof raw !== "object") return {};
   const obj = raw as Record<string, unknown>;
   if (obj["session"] !== undefined && typeof obj["session"] !== "string") return { error: "session must be a session name string." };
+  if (obj["focusSeat"] !== undefined && (typeof obj["focusSeat"] !== "string" || !obj["focusSeat"].trim())) return { error: "focusSeat must be a seat's session name." };
   const target = readHerdrAppTarget(obj["herdrApp"]);
   if ("error" in target) return target;
   const provider = typeof obj["provider"] === "string" ? (obj["provider"] as string) : undefined;
   const view = typeof obj["view"] === "string" ? (obj["view"] as string) : undefined;
   const expectedPlan = typeof obj["expectedPlan"] === "string" ? obj["expectedPlan"] : undefined;
   const viewportColumns = typeof obj["viewportColumns"] === "number" ? obj["viewportColumns"] : undefined;
-  return { ...(provider !== undefined ? { provider } : {}), ...(obj["session"] !== undefined ? { session: obj["session"] as string } : {}), ...(view !== undefined ? { view } : {}), ...(expectedPlan !== undefined ? { expectedPlan } : {}), ...(viewportColumns !== undefined ? { viewportColumns } : {}), ...(typeof obj["reuseLive"] === "boolean" ? { reuseLive: obj["reuseLive"] } : {}), ...target };
+  return { ...(provider !== undefined ? { provider } : {}), ...(obj["session"] !== undefined ? { session: obj["session"] as string } : {}), ...(view !== undefined ? { view } : {}), ...(expectedPlan !== undefined ? { expectedPlan } : {}), ...(viewportColumns !== undefined ? { viewportColumns } : {}), ...(typeof obj["reuseLive"] === "boolean" ? { reuseLive: obj["reuseLive"] } : {}), ...(typeof obj["focusSeat"] === "string" ? { focusSeat: obj["focusSeat"].trim() } : {}), ...(obj["alone"] === true ? { alone: true } : {}), ...target };
 }
 
 /** The same client from query parameters (preview, status). */
@@ -209,6 +212,17 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     if ("error" in target) return c.json({ code: "body_invalid", error: target.error }, 400);
     const result = await svc.status(provider, session, "herdrApp" in target ? target.herdrApp : undefined);
     return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
+  });
+
+  // This machine's agent terminals: Talk (default; talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads
+  // it; a change goes through the terminal's own bearer (the Studio sends who asked as `by`).
+  app.get("/mode", (c) => c.json({ ok: true, ...readTerminalMode() }));
+  app.post("/mode", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null, diagnosticContext: "terminal" }), async (c) => {
+    let body: { mode?: unknown; by?: unknown } | null = null;
+    try { body = await c.req.json(); } catch { body = null; }
+    if (!body || !isTerminalMode(body.mode)) return c.json({ ok: false, code: "body_invalid", error: "mode must be talk or full" }, 400);
+    try { return c.json({ ok: true, ...writeTerminalMode(body.mode, typeof body.by === "string" ? body.by : null) }); }
+    catch { return c.json({ ok: false, code: "mode_not_saved", error: "The terminal mode couldn't be saved." }, 500); }
   });
 
   return app;

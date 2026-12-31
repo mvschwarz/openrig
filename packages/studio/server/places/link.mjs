@@ -21,6 +21,7 @@
 //   GET  /attempt/<id>                                   -> { ok, status, code? } | { ok: false, why }
 //   POST /feed             { machine }                    -> { ok } | { ok: false, why }: a linked machine's questions reach Needs you (on
 //                                                             approval it's done here by itself; this is for one linked before)
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import machinesDefault from "./machines.mjs";
@@ -45,6 +46,7 @@ const DESKTOPS = new Set(["darwin", "win32"]);
 // Words: the confirm's are drawn by the page; these are the server's own answers, by two tests (say only what's known,
 // plus one useful next step).
 export const WORDS = {
+  notLinkedYou: "This machine hasn't linked your sign-in to a person yet, so nothing was decided. Try again in a moment.",
   badAddress: "That isn't an address this machine can link. Use the other machine's Tailscale name or address, like http://mac-mini:7433.",
   noBearer: (/** @type {string} */ m) => `${m} needs an operator token before it can be linked. On ${m}, set OPENRIG_AUTH_BEARER_TOKEN, restart OpenRig, then link again.`,
   noPerson: (/** @type {string} */ m) => `Nobody on ${m} is set up to approve a link. On ${m}, add yourself with rig gateway human add, then link again.`,
@@ -76,7 +78,7 @@ export const WORDS = {
 const str = (v, n = 200) => (typeof v === "string" ? v.trim().slice(0, n) : "");
 /** Who acted, for the record: the verified person, else the admitted person's verified email, else this computer. @param {any} viewer */
 export const whoOf = (viewer) => (viewer?.actorEntityId ? `${viewer.actorEntityId}@external` : typeof viewer?.actorSession === "string" && viewer.actorSession ? viewer.actorSession
-  : typeof viewer?.admittedEmail === "string" && viewer.admittedEmail ? viewer.admittedEmail : viewer?.actorLocal === true ? "this computer" : "an admitted person");
+  : typeof viewer?.admittedEmail === "string" && viewer.admittedEmail ? viewer.admittedEmail : viewer?.actorLocal === true ? "this computer" : DOOR_SOMEONE);
 
 /** The address to link, as Core takes it (an http(s) origin, or a bare host[:port], which Core reads as http). Never a path or credentials. */
 export function linkUrl(raw) {
@@ -190,7 +192,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     // answer names the stored entry, and the same machine already linked says already: true, which is linked too.
     if (r.status === 200 && typeof r.body?.pairId === "string" && r.body.status === "approved") {
       const h = typeof r.body?.entry?.id === "string" && HOST_ID.test(r.body.entry.id) ? r.body.entry.id : id;
-      machines?.drop?.(h); await feedOn(daemon, h);
+      machines?.linked?.(h); await feedOn(daemon, h);
       return { status: 200, body: { ok: true, pairId: r.body.pairId, status: "approved", machine, id: h, ...(r.body.already === true ? { already: true } : {}) } };
     }
     if (r.status === 200 && typeof r.body?.pairId === "string") return { status: 200, body: { ok: true, pairId: r.body.pairId, code: str(r.body.code, 6), machine, id } };
@@ -259,7 +261,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const known = ["waiting-for-machine", "asking", "pending", "approved", "denied", "expired", "failed"];
     if (r.status !== 200 || !known.includes(s)) return { status: 503, body: { ok: false, why: WORDS.notNow } };
     // Shows in Locations at once; the id's kept name goes too (a different machine may be re-linked under an old id).
-    if (s === "approved") { const h = typeof r.body?.hostId === "string" ? r.body.hostId : undefined; machines?.drop?.(h); await feedOn(daemon, h); }
+    if (s === "approved") { const h = typeof r.body?.hostId === "string" ? r.body.hostId : undefined; machines?.linked?.(h); await feedOn(daemon, h); }
     // A failed or declined attempt says why, as Core recorded it on this home (e.g. "No person is registered on the target
     // host…"), never only "didn't finish". Core's own sentence, plain text, bounded.
     const reason = ["failed", "denied"].includes(s) ? str(r.body?.why, 400) : "";
@@ -271,7 +273,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const r = await daemon.get(`/api/hosts/pair/${pairId}`);
     const s = String(r.body?.status ?? "");
     if (r.status === 200 && s === "approved") {   // shows at once; the id's kept name goes too; and its questions reach Needs you
-      const h = typeof r.body?.entry?.id === "string" ? r.body.entry.id : undefined; machines?.drop?.(h); await feedOn(daemon, h);
+      const h = typeof r.body?.entry?.id === "string" ? r.body.entry.id : undefined; machines?.linked?.(h); await feedOn(daemon, h);
     }
     if (r.status === 200 && ["pending", "approved", "denied", "expired"].includes(s)) return { status: 200, body: { ok: true, status: s, ...(s === "pending" && CODE.test(String(r.body?.code ?? "")) ? { code: r.body.code } : {}) } };
     if (r.status === 404) return { status: 404, body: { ok: false, why: WORDS.unknownLink } };
@@ -303,6 +305,9 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     // checked here, not only in the page (the tailnet is the boundary, care scaled to it).
     if (decision === "approve" && DESKTOPS.has(platform) && !(await markedServer(daemon, cfg)) && body?.understood !== true) return { status: 400, body: { ok: false, why: WORDS.understand, reason: "understand" } };
     const author = viewer?.actorEntityId ? `${viewer.actorEntityId}@external` : viewer?.actorSession || null;
+    // Behind a door, a decision that lets another machine reach this one is taken only from someone this machine knows as a person: Core
+    // would record anyone else's as this computer's person. Refused in the words a local chat send uses for the same case.
+    if (viewer?.actorLocal === false && !author) return { status: 403, body: { ok: false, why: WORDS.notLinkedYou, reason: "no_person" } };   // not 409: the card keeps its buttons, so "Try again" can be done
     const r = await daemon.post("/api/hosts/pair-decision", { request, decision, ...(author ? { author } : {}) });
     if (r.status === 200 && r.body?.ok === true) { noteWho(`${decision === "approve" ? "approved" : "declined"} link request ${request}`, viewer); return { status: 200, body: { ok: true, decision } }; }
     const e = String(r.body?.error ?? "");
@@ -341,20 +346,36 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const entry = hosts.body.hosts.find((/** @type {any} */ h) => h && h.id === id);
     if (!entry) return { status: 404, body: { ok: false, why: WORDS.notLinked, reason: "not_linked" } };
     const r = await daemon.post("/api/hosts/remove", { id });
-    if (r.status === 200 && r.body?.ok === true) { machines?.drop?.(id); noteWho(`forgot ${id}`, viewer); }   // Locations reads the list fresh, without this machine
+    /** Whether its questions stopped being read: true, false (still subscribed), or null (not known). */
+    let questionsOff = /** @type {boolean | null} */ (null);
+    if (r.status === 200 && r.body?.ok === true) {
+      machines?.drop?.(id); noteWho(`forgot ${id}`, viewer);   // Locations reads the list fresh, without this machine
+      // Its questions stop being read too. Core's remove takes the machine's feed subscription with its entry, in the same step, and says
+      // so (feedSubscriptionRemoved). A Core that doesn't say left it, and its aggregate kept asking a machine it no longer has (Needs you
+      // said "Unnamed machine couldn't be checked" after Forget): this place turns it off then, at once, for the id just removed.
+      // Not off: logged, and Needs you leaves a machine the registry no longer holds out anyway (needs.mjs remoteAsks).
+      if (typeof r.body.feedSubscriptionRemoved === "boolean") {
+        questionsOff = r.body.feedSubscriptionRemoved;
+        if (!questionsOff) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core couldn't remove its subscription)`);
+      } else {
+        const off = await daemon.post(`/api/config/feed.subscriptions.${id}.enabled`, { value: "false" }).catch(() => ({ status: 0 }));
+        questionsOff = off.status === 200;
+        if (!questionsOff) log(`studio-ui link: ${id}'s questions are still subscribed after Forget (Core answered ${off.status})`);
+      }
+    }
     if (!(r.status === 200 && r.body?.ok === true)) {
       if (r.status === 403 && r.body?.error === "not a write this machine makes") return { status: 403, body: { ok: false, why: WORDS.noWrites, reason: "no_writes" } };
       if (r.status === 404) return { status: 501, body: { ok: false, why: WORDS.older, reason: "older" } };
       return { status: 503, body: { ok: false, why: WORDS.notNow, reason: String(r.body?.error ?? "unavailable") } };
     }
     // A Core that deletes the key file pairing wrote says so (tokenFileRemoved); an older one leaves it to this place, as before.
-    if (typeof r.body?.tokenFileRemoved === "boolean") return { status: 200, body: { ok: true, id, keyRemoved: r.body.tokenFileRemoved } };
+    if (typeof r.body?.tokenFileRemoved === "boolean") return { status: 200, body: { ok: true, id, keyRemoved: r.body.tokenFileRemoved, questionsOff } };
     const own = path.join(cfg?.openrigHome || openrigHome(), "secrets", `host-${id}.token`);
-    if (entry.bearer_file !== own) return { status: 200, body: { ok: true, id, keyRemoved: null } };
+    if (entry.bearer_file !== own) return { status: 200, body: { ok: true, id, keyRemoved: null, questionsOff } };
     try { await removeFile(own); } catch (e) {
-      if (/** @type {any} */ (e)?.code !== "ENOENT") return { status: 200, body: { ok: true, id, keyRemoved: false, why: WORDS.keyLeft(own) } };
+      if (/** @type {any} */ (e)?.code !== "ENOENT") return { status: 200, body: { ok: true, id, keyRemoved: false, why: WORDS.keyLeft(own), questionsOff } };
     }
-    return { status: 200, body: { ok: true, id, keyRemoved: true } };
+    return { status: 200, body: { ok: true, id, keyRemoved: true, questionsOff } };
   }
 
   async function handle(req, res, { path: p, json, daemon, viewer, cfg, readBody }) {

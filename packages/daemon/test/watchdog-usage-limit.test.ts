@@ -85,7 +85,7 @@ it("wires the daemon's real activity store and cached seat activity into watchdo
   // One reader for both: the parked-row wake and the transport's usage-limit record on a send.
   expect(src).toMatch(/const readUsageLimitState = \(session: string\) => readWatchdogUsageLimitState\(\{ db, activity: agentActivityStore,\s*structuralActivity: name => seatStructuralActivityService.getStructuralActivity\(name\) \}, session\);/);
   expect(src).toMatch(/sessionTransport\.setUsageLimitObserver\(readUsageLimitState\);/);
-  expect(src).toMatch(/deliver:\s*makeWatchdogDeliver\(\{[\s\S]*?\breadUsageLimitState,/);
+  expect(src).toMatch(/deliver:\s*recordWatchdogWakes\(makeWatchdogDeliver\(\{[\s\S]*?\breadUsageLimitState,/);
 });
 
 it.each([1, 301])("a cached idle/redraw frame does not clear the retained limit after %s seconds", seconds => {

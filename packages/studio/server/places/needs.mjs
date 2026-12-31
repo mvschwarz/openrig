@@ -1,6 +1,7 @@
 // Needs you: the place server (/api/places/needs/*).
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
@@ -96,7 +97,9 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
 export const HISTORY_MAX = 200;
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
 // machines", "Research team and 1 other machine"), and a sentence about one says "That machine".
-const downWho = (names, unnamed) => !unnamed ? names.join(", ") : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
+// Named machines read as a list ("A and B", "A, B and C"), as the not-connected line names them; "A, B couldn't" read as a slip.
+const andList = (/** @type {string[]} */ l) => l.length <= 1 ? l.join("") : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`;
+const downWho = (names, unnamed) => !unnamed ? andList(names) : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
   : `${names.join(", ")} and ${unnamed} other ${unnamed === 1 ? "machine" : "machines"}`;
 export const MACHINES_WORDS = { down: (names, unnamed = 0) => `${downWho(names, unnamed)} couldn't be checked just now, so ${names.length + unnamed === 1 ? "its" : "their"} questions for you may be missing. Check again in a moment.`,
   unread: "Your other machines couldn't be checked just now, so their questions for you may be missing. Check again in a moment.",
@@ -123,6 +126,12 @@ const studioRevision = (rev) => typeof rev === "string" && rev.startsWith("s1:")
 const machineIn = (body) => body?.machine === undefined || body?.machine === null ? { ok: true, machine: null }
   : typeof body.machine === "string" && HOST_ID.test(body.machine) && body.machine !== "local" ? { ok: true, machine: body.machine } : { ok: false };
 
+/** Core's aggregate read, with the Machines place's mark from just before it (from), so a machine linked or forgotten while it was on its
+ *  way isn't taken to have answered (machines.mjs noteAnswered). */
+const readAggregate = async (daemon) => {
+  const from = machinesPlace.mark?.();
+  return { ...(await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }))), from };
+};
 /** The team's open asks on home's OTHER machines: Core's /api/queue/attention-aggregate fans out daemon-side to each machine
  *  home subscribes to (feed-host subscriptions, set when a machine is added) and stamps each row with its hostId. Rows addressed to a person
  *  (<entityId>@external on that machine), or an agent's row parked on one, still open; each is read as the person it's for, carries its
@@ -131,16 +140,31 @@ const machineIn = (body) => body?.machine === undefined || body?.machine === nul
 export async function remoteAsks(c, daemon, agg = null) {
   // An action that already read the aggregate passes it in, so it isn't read twice. Core gives every machine up
   // to 5 s there, so one machine that doesn't answer (a laptop asleep on the tailnet) made each read 5 s.
-  agg ??= await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+  agg ??= await readAggregate(daemon);
   // covered: the other machines the aggregate asked (Core lists each machine home subscribes to in `hosts`, answered or not); a paired
   // machine missing from it isn't asked at all, so its teams' questions never reach this Studio. null when the read failed (not known).
-  if (agg.status === 404) return { known: true, items: [], note: null, down: [], covered: [] };
-  if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], covered: null };
-  const covered = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local" && HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
-  const downIds = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && h.hostId !== "local" && h.status !== "ok" && typeof h.hostId === "string").map((h) => h.hostId.slice(0, 64));
+  if (agg.status === 404) return { known: true, items: [], note: null, down: [], off: [], covered: [] };
+  if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], off: [], covered: null };
+  // A subscription Core still reads for a machine its registry no longer holds (Forget on a Studio that left the subscription on) isn't a
+  // paired machine: nothing of its can be missing, so it's neither asked nor down. Unknown (no good list yet), or a machine only an older
+  // read leaves out (linked since): counted, as before.
+  const aggIds = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).map((h) => h?.hostId).filter((id) => typeof id === "string" && HOST_ID.test(id));
+  const registered = machinesPlace.registered?.(daemon, aggIds) ?? null;
+  const hostsRead = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local"
+    && (h.status === "ok" || !registered || registered.has(h.hostId)));
+  const covered = hostsRead.filter((h) => HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
+  const unanswered = hostsRead.filter((h) => h.status !== "ok").map((h) => h.hostId.slice(0, 64));
+  // Each machine that answered is written down (machines.mjs), so one that stops answering later is told from one never heard from.
+  const answeredNow = covered.filter((id) => !unanswered.includes(id));
+  if (answeredNow.length) machinesPlace.noteAnswered?.(answeredNow, agg.from);
+  // A paired machine that isn't connected (never yet, or not for a day: machines.mjs notConnected) has nothing unread that we know of:
+  // it's named once as not connected (off), and the count no longer waits on it. Only a machine that should answer and didn't is "couldn't
+  // be checked", the 'n+' and '?' it makes.
+  const notConnected = unanswered.length ? (machinesPlace.notConnected?.(daemon) ?? new Map()) : new Map();
+  const downIds = unanswered.filter((id) => !notConnected.has(id));
   // A machine reads by its person-facing name (the order job's 'name <label>' note: 'm-<workspace id>' isn't a name), from
   // the Machines place's last good list, never waiting on a fresh one. Only when there's another machine to name; the id stays the key.
-  const named = agg.body.items.some((r) => r && typeof r.hostId === "string" && r.hostId !== "local") || downIds.length;
+  const named = agg.body.items.some((r) => r && typeof r.hostId === "string" && r.hostId !== "local") || unanswered.length;
   const names = named ? machinesPlace.names(daemon) : new Map();   // never waits (home's list read probes every machine)
   const nameOf = (/** @type {string} */ id) => names.get(id) ?? UNNAMED_MACHINE;
   const downNamed = downIds.filter((id) => names.has(id)).map((id) => names.get(id)), downUnnamed = downIds.length - downNamed.length;
@@ -169,14 +193,16 @@ export async function remoteAsks(c, daemon, agg = null) {
   for (const [key, k] of keptAsks) if (now - k.at > KEPT_ASKS_MS) keptAsks.delete(key);
   // Kept per Studio and machine: everyone here reads the same team list.
   const kk = (/** @type {string} */ id) => `${c.daemonId ?? ""}|${id}`;
-  for (const id of covered) if (!downIds.includes(id)) keptAsks.set(kk(id), { at: now, items: items.filter((it) => it.machine === id) });
-  for (const id of downIds) {
+  for (const id of covered) if (!unanswered.includes(id)) keptAsks.set(kk(id), { at: now, items: items.filter((it) => it.machine === id) });
+  for (const id of unanswered) {
     const k = keptAsks.get(kk(id));
     if (k && now - k.at <= KEPT_ASKS_MS) for (const it of k.items) items.push({ ...it, asOf: new Date(k.at).toISOString() });
     else keptAsks.delete(kk(id));
   }
   const down = [...downNamed, ...Array(downUnnamed).fill(UNNAMED_MACHINE)];
-  return { known: true, items, note: down.length ? MACHINES_WORDS.down(downNamed, downUnnamed) : null, down, covered };
+  // Its id too: a card looked up there wasn't read, so the page says it couldn't be checked rather than that it isn't waiting.
+  const off = unanswered.filter((id) => notConnected.has(id)).map((id) => ({ id, name: names.get(id) ?? null, since: notConnected.get(id)?.since ?? null }));
+  return { known: true, items, note: down.length ? MACHINES_WORDS.down(downNamed, downUnnamed) : null, down, off, covered };
 }
 /** Each other machine's last good asks, by Studio and host id, for KEPT_ASKS_MS (the same window Work keeps a machine's list). */
 const keptAsks = new Map();
@@ -605,6 +631,7 @@ export async function waiting(c, daemon, { machine, agg = null } = {}) {
     partial: [partial, remote.note].filter(Boolean).join(" ") || null,
     // The machines that couldn't be checked, so the badge and Home never say a sure 'nothing' (or a sure count) without them.
     machinesDown: remote.down ?? [],
+    machinesOff: remote.off ?? [],
     // The other machines Core's aggregate asked (null: not known), so the page can say when a paired machine's questions can't reach it.
     machinesCovered: Array.isArray(remote.covered) ? remote.covered : null,
     listBounded,
@@ -697,10 +724,17 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
 /** Who actually acted, for the record, when the write goes as someone else: an admitted person's verified email, or on the local route
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
-  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
-/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person, else Core's person at the terminal.
+  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : viewer.actorLocal === false ? DOOR_SOMEONE : null);
+/** Who acted, by name, for the records that keep a name (a workstream's createdBy, editedBy and retiredBy; a recovery card's dismissal):
+ *  who acted beside the write (actedBy), else the verified actor's own person, by name (else the email they signed in with), else, on
+ *  the local route only, the viewed person. Behind a door the view never names who acted. @param {any} viewer @param {any} c */
+export const actorName = (viewer, c) => c.actedBy
+  ?? (viewer?.actorEntityId ? viewer.people?.find((/** @type {any} */ h) => h?.id === viewer.actorEntityId)?.name ?? viewer.admittedEmail ?? viewer.actorEntityId : null)
+  ?? (c.door ? null : c.person?.name ?? null);
+/** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person (never behind a door, where the
+ *  view doesn't decide who acts), else Core's person at the terminal.
  *  @param {any} c @param {any} [it] @returns {string} */
-export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? personAddress(c.person) ?? UNATTRIBUTED;
+export const writerFor = (c, it) => c.actor ?? (typeof it?.for?.address === "string" ? it.for.address : null) ?? (c.door ? null : personAddress(c.person)) ?? UNATTRIBUTED;
 
 /** Whose receipts a write keeps: the viewed person's, else the actor's own person, else the address that acted. @param {any} c @returns {string} */
 const pidOf = (c) => c.person?.entityId ?? (typeof c.actor === "string" && PERSON_ADDR.test(c.actor) ? c.actor.slice(0, -"@external".length) : c.actedBy ?? UNATTRIBUTED);
@@ -798,6 +832,9 @@ export async function handle(req, res, args) {
     let rec = !hasRecovery ? await recP : await Promise.race([recP, needsClock.wait(RECOVERY_GRACE_MS).then(() => RECOVERY_LATE)]);
     const conditionsRefreshing = rec === RECOVERY_LATE;
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
+    // The conditions' answer came before the queue's read was in, and that read may have heard a machine the conditions excused as off:
+    // the host's same check again, now (a machine heard from since makes them unread).
+    if (hasRecovery && typeof args?.recoveryCheck === "function") rec = args.recoveryCheck(rec);
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
     // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
     // read (failed, or still being read with nothing kept), this machine's roster or a stopped agent's open work unread (rec.unread), or a
@@ -1014,6 +1051,7 @@ export async function handle(req, res, args) {
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],
+      machinesOff: Array.isArray(w.machinesOff) ? w.machinesOff.slice(0, 50) : [],
       // The team's conditions came from the kept read while a fresh one runs: the page asks again to show it.
       ...(conditionsRefreshing ? { conditionsRefreshing: true } : {}),
       // A waiting read served from before says when it was read and whether the newest read failed.
@@ -1023,6 +1061,8 @@ export async function handle(req, res, args) {
       none: streams.get("") ?? 0,
       // Everyone admitted answers any card: as themselves, or as the card's person with who acted recorded (writerFor, actedByOf).
       canWrite: c.canWrite, canAnswer: true, answerWhy: null,
+      // This Studio sends a person's words with their picks (textFor): a page served by an older one never sends them together.
+      wordsWithPicks: true,
       readOnlyWhy: c.readOnlyWhy, layersKnown: c.layersKnown, referencesKnown: c.referencesKnown,
       notices: c.missing,
     });
@@ -1102,14 +1142,14 @@ export async function handle(req, res, args) {
   // The view and the actor are split. Anyone admitted acts on any item, the pick or none: a write lands on the item's own row and is
   // recorded as the VERIFIED person (actorEntityId), or, for someone with no person of their own here, as the item's own person with who
   // acted beside it (writerFor, actedBy): "answered for <its person> by <who>". Never refused for want of a person or a pick.
-  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer);
+  c.actor = actingAs(viewer, c); c.actedBy = actedByOf(viewer); c.door = viewer?.actorLocal === false;
   // A person the host named as the actor: a verified person, or on the local route the configured customer seat (the host sets
   // actorSession there). Their own answer, never the viewed person's.
   c.verified = !!(viewer && (viewer.actorEntityId || viewer.actorSession));
 
   // The page names the perspective it was showing (viewKey). If the selected person changed since, the page's Later and Declined would be
   // another person's: the view is stale, so it's redrawn instead (correctness, not a permission).
-  if ((sub === "answer" || sub === "layer" || sub === "reply") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
+  if ((sub === "answer" || sub === "layer" || sub === "reply" || sub === "feedback") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
   // An answer or a layer change changes what waits: the served read is dropped, so the next read is Core's.
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
   const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
@@ -1125,11 +1165,12 @@ export async function handle(req, res, args) {
     return r;
   }
   if (sub === "reply") return reply(c, body, { daemon, json, res });
+  if (sub === "feedback") return giveFeedback(c, body, { daemon, json, res });
   // A team-recovery card's Dismiss: anyone here hides it for everyone while its cause stays the same (recovery.mjs createConditionHistory).
   if (sub === "recovery-dismiss") {
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so nothing was dismissed." });
     if (typeof body.id !== "string" || !body.id.startsWith("recovery:") || typeof args?.dismissRecovery !== "function") return json(res, 400, { ok: false, why: "That isn't a card Studio can dismiss." });
-    const r = args.dismissRecovery(body.id, c.actedBy ?? c.person?.name ?? null);
+    const r = args.dismissRecovery(body.id, actorName(viewer, c));
     return json(res, r.ok ? 200 : 409, r);
   }
   if (sub === "layer") {
@@ -1144,14 +1185,14 @@ export async function handle(req, res, args) {
     // skill's workstream verbs call these same routes). Who did it is recorded: the person, and the agent when one asked (by).
     // A paired machine's Press brings that machine's workstreams: they're changed there, never here (here would be a second list).
     const kept = keptOn(cfg);
-    if (kept) { const name = await machineNameOf(daemon, kept.machine); return json(res, 409, { ok: false, why: `These workstreams come with ${name}'s Press, so they're changed there: in its Studio, or by asking one of its agents.`, keptOn: { machine: kept.machine, name } }); }
+    if (kept) { const name = await machineNameOf(daemon, kept.machine); return json(res, 409, { ok: false, why: `These workstreams are kept on ${name}, with its Press, so they're changed there: in its Studio, or by asking one of its agents.`, keptOn: { machine: kept.machine, name } }); }
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so no workstream was changed." });
     const { id } = body;
     if (!(typeof id === "string" && STREAM.test(id) && id.length <= WS_LIMITS.id)) return json(res, 400, { ok: false, why: "A workstream id is lowercase letters, digits and - (at most 40)." });
     const cov = coversOf(body); if (cov.why) return json(res, 400, { ok: false, why: cov.why });
     const fl = fieldsOf(body); if (fl.why) return json(res, 400, { ok: false, why: fl.why });
     const by = typeof body.by === "string" && WS_SEAT.test(body.by) ? body.by : null;
-    const stamp = { editedAt: new Date().toISOString(), editedBy: c.actedBy ?? c.person?.name ?? null, ...(by ? { askedBy: by } : {}) };
+    const stamp = { editedAt: new Date().toISOString(), editedBy: actorName(viewer, c), ...(by ? { askedBy: by } : {}) };
     let status = 409;
     if (sub === "workstreams/retire") {
       // Retired: it leaves the registry; its code is never used again, so its Needs you numbers stay its own. Rows tagged with it keep the tag.
@@ -1225,7 +1266,7 @@ async function current(c, daemon, id, machine = null) {
     if (one.row) { const item = c.item(one.row); if (item) return { row: one.row, item: Object.assign(item, { machine, revision: remoteRevision(one.row) }), direct: true }; }
     // An older home Core (no read-through for queue rows): its one read is the aggregate's, which lists open rows only. Not listed
     // while that machine answered: it's closed or gone there. That machine not answering: unknown.
-    const agg = await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+    const agg = await readAggregate(daemon);
     if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { unknown: true };
     if (!(agg.body.hosts ?? []).some((h) => h?.hostId === machine && h.status === "ok")) return { unknown: true };
     const row = agg.body.items.find((x) => x?.hostId === machine && x?.qitemId === id);
@@ -1431,7 +1472,12 @@ async function answer(c, body, { daemon, json, res }) {
   // decision, so it writes no Decisions record.
   const alreadyDone = body.already === true;
   const choices = alreadyDone ? undefined : body.choices, text = alreadyDone ? ALREADY_DONE_WORDS : body.text;
+  const textFor = alreadyDone ? undefined : body.textFor;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
+  // The person's words beside their pick (textFor: the question they're for). Core holds an option OR words per question, so the words
+  // answer that question, after its pick's label when it has one ("Change: <words>"): typed words are never dropped from an answer.
+  const wordsFor = typeof textFor === "string" && textFor ? textFor : null;
+  if (wordsFor !== null && !(typeof text === "string" && text.trim() && text.length <= 4000)) return json(res, 400, { ok: false, outcome: "refused", why: "Write your answer first." });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
   if (typeof daemon.post !== "function") return json(res, 503, { ok: false, outcome: "refused", why: "Answering isn't set up on this machine." });
   // An item on another of the person's machines names it; the answer is forwarded there by home's Core (hostId).
@@ -1451,7 +1497,12 @@ async function answer(c, body, { daemon, json, res }) {
   const sentWords = typeof text === "string" && text.trim() ? text.trim()
     : firstChoice ? it.ask?.questions?.find((q) => q.id === firstChoice[0])?.options.find((o) => o.id === firstChoice[1])?.label ?? null : null;
   // A question in parts settles with the whole set, one "<question>: <option label>" line per part, as a person's ask writes it.
+  const wordsQ = wordsFor !== null ? it.ask?.questions?.find((q) => q.id === wordsFor) ?? null : null;
+  const wordsLabel = wordsQ && choices && typeof choices === "object" ? wordsQ.options.find((o) => o.id === choices[wordsFor])?.label ?? null : null;
+  const forWords = wordsQ ? (wordsLabel ? `${wordsLabel}: ${String(text).trim()}` : String(text).trim()) : null;
   const setWords = choices && typeof choices === "object" && !Array.isArray(choices) ? (it.ask?.questions ?? []).map((q) => {
+    // Core's own line for typed words on a question (work-rules formatHumanAnswers).
+    if (wordsQ && q.id === wordsFor) return `Typed reply to ${JSON.stringify(q.question)}: ${forWords}`;
     const o = choices[q.id] ?? it.ask?.answers?.[q.id]; const label = q.options.find((x) => x.id === o)?.label;
     return label ? `${q.question}: ${label}` : null; }).filter(Boolean).join("\n") : "";
   const toPerson = typeof now.row?.destinationSession === "string" && (PERSON_ADDR.test(now.row.destinationSession) || now.row.destinationSession === personAddress(c.person));
@@ -1463,7 +1514,7 @@ async function answer(c, body, { daemon, json, res }) {
     // the first send's (landedReceipt). Another machine's is also kept for Decided and says what happened next there, as a recorded
     // answer does (its held work was un-parked already, so only the agent's answer row is found).
     const rec = it.ask?.recorded, by = rec?.by;
-    const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords))
+    const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords) || (forWords !== null && rec.text === forWords))
       && (by?.kind === "you" || by?.address === c.actor || by?.address === personAddress(c.person));
     const mine = !!machine && landedMine;
     const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId, daemon }) : null;
@@ -1484,7 +1535,7 @@ async function answer(c, body, { daemon, json, res }) {
   const settled = async (/** @type {any} */ item, /** @type {any} */ was, /** @type {string | null} */ by, /** @type {any} */ row, /** @type {boolean} */ isConvo, /** @type {any} */ card = undefined) => {
     // The actor this answer went as (Core's answerAs when it was used), else, before a send, the one it would go as.
     const me = by !== null && (by === sentAs || by === c.actor || (!c.verified && by === personAddress(c.person)));
-    const mineLanded = was.place === "studio" && me && ((sentWords !== null && was.words === sentWords) || (!!setWords && was.words === setWords));
+    const mineLanded = was.place === "studio" && me && ((sentWords !== null && was.words === sentWords) || (!!setWords && was.words === setWords) || (forWords !== null && was.words === forWords));
     if (!mineLanded) return json(res, 409, { ok: false, outcome: "changed", why: "This was already answered, so your answer wasn't sent.", already: was, item });
     // Words on a seat's permission prompt in the person's conversation: Core's card says whether they went to its agent to judge.
     const judgeable = isConvo && !machine && typeof text === "string" && !!text.trim() && Array.isArray(row?.tags) && row.tags.includes("runner-permission");
@@ -1520,6 +1571,16 @@ async function answer(c, body, { daemon, json, res }) {
   if (!it.revision) return json(res, 409, { ok: false, outcome: "refused", why: `This item can't be answered here. Ask ${it.from?.name ?? "who sent it"} about it instead.` });
   // The page drew another machine's ask from the aggregate (Studio's own revision over what the person read); read there directly now,
   // the same fields give the same revision, so it still says whether they saw it as it is, and Core's own goes with the answer.
+  // Everything this answer would send, already held by Core as exactly this: the person's own answer landed (an unconfirmed send, then a
+  // retry at the revision it first read, which that answer changed). A part with questions still open is confirmed without another
+  // write. A complete set the ask still holds open didn't reach its asker yet, so the same answer goes again for Core to finish it.
+  const qsAll = it.ask?.questions ?? [], held = it.ask?.answers ?? {};
+  const picksIn = choices && typeof choices === "object" && !Array.isArray(choices) ? Object.entries(choices).filter(([q]) => q !== wordsFor) : [];
+  const landed = (picksIn.length > 0 || wordsFor !== null) && picksIn.every(([q, o]) => held[q] === o)
+    && (wordsFor === null || (typeof held[wordsFor]?.text === "string" && held[wordsFor].text.trim() === forWords));
+  const setComplete = qsAll.length > 0 && qsAll.every((q) => held[q.id] != null);
+  if (landed && it.open && !setComplete) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
+  const finishReturn = landed && it.open && setComplete;
   // A step's own Done answers only that step, so it's taken at Core's current revision while the ask reads as the person saw it (its
   // shape: title, words, questions; CodeRabbit A1 on #5538): two steps ticked one after the other, both sent at the revision the page
   // read, both land. A tick whose shape isn't the ask's now, or that sends none (the Conversation card), keeps the revision check: it's
@@ -1533,26 +1594,41 @@ async function answer(c, body, { daemon, json, res }) {
   const stepShaped = !!stepPick && typeof body.shape === "string" && body.shape === it.shape;
   const stepQ = stepShaped && sinceSeen(body.seen, it) ? stepPick : null;
   const stepTick = !!stepQ && ((it.ask?.answers ?? {})[stepQ.id] == null || (it.ask?.answers ?? {})[stepQ.id] === "done");
-  if (!stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
+  if (!finishReturn && !stepTick && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your answer wasn't sent. Read it again, then answer.", item: it });
   // Core's actor for a conversation question (the view person) answers it, unless the request carries a verified person of its own
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
   const actor = convo && mine.answerAs && !c.verified ? mine.answerAs : writerFor(c, mine);
   const calls = [];
-  if (choices && typeof choices === "object" && !Array.isArray(choices) && Object.keys(choices).length) {
+  if (wordsFor !== null) {
+    if (!wordsQ) return json(res, 400, { ok: false, outcome: "refused", why: "That question isn't one this item asks." });
+    // Checked before anything is sent: words for a question that's answered already would go nowhere, so nothing goes and they stay.
+    // These very words already there are this answer landing (a re-send after an unconfirmed one): not sent again, never a refusal.
+    const stored = (it.ask.answers ?? {})[wordsFor];
+    if (stored != null && !(typeof stored === "object" && typeof stored.text === "string" && stored.text.trim() === forWords))
+      return json(res, 409, { ok: false, outcome: "refused", why: "That question has an answer already, so nothing was sent. Your words are still here." });
+  }
+  if ((choices && typeof choices === "object" && !Array.isArray(choices) && Object.keys(choices).length) || wordsFor !== null) {
     const qs = it.ask.questions ?? [], answered = it.ask.answers ?? {};
-    for (const [qid, oid] of Object.entries(choices)) {
+    for (const [qid, oid] of Object.entries(choices && typeof choices === "object" && !Array.isArray(choices) ? choices : {})) {
       const q = qs.find((x) => x.id === qid);
       if (!q || !q.options.some((o) => o.id === oid)) return json(res, 400, { ok: false, outcome: "refused", why: "That option isn't one this item offers." });
-      // A question Core already holds an answer for isn't sent again.
-      if (answered[qid] !== undefined) continue;
+      // A question Core already holds an answer for isn't sent again; the words' question goes as words, last, below.
+      if (answered[qid] !== undefined || qid === wordsFor) continue;
       calls.push({ questionId: qid, optionId: oid, op: `${operationId}-${qid}` });
     }
+    // Last, so they complete the set when the picks leave only their question open (the ask then returns to its asker with all of it).
+    if (wordsFor !== null && (it.ask.answers ?? {})[wordsFor] == null) calls.push({ questionId: wordsFor, decision: forWords, op: `${operationId}-${wordsFor}` });
     // A step's tick Core already holds, on an ask whose every question holds an answer but which is still open: Core saved the set and its
     // return didn't finish. Core's own resume (an answer with no choice) sends exactly those answers, so that's what goes (CodeRabbit D
     // on #5538), never a success on the stored choice alone.
     // On the shape match, not on what's new since the page drew it: a tick whose seen is already Core's whole set resumes it too.
     if (!calls.length && stepShaped && answered[stepPick.id] === "done" && completeOpen(it)) calls.push({ op: `${operationId}-resume`, resume: true });
-    else if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
+    // Any other answer Core holds as exactly this on a complete set still open: the same answer goes again for Core to finish it.
+    else if (!calls.length && finishReturn) {
+      const [q, o] = picksIn.at(-1) ?? [];
+      calls.push(wordsFor !== null ? { questionId: wordsFor, decision: forWords, op: `${operationId}-${wordsFor}` } : { questionId: q, optionId: o, op: `${operationId}-${q}` });
+    }
+    if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first
     // and keep it open unless closeAsk says otherwise; an older Core closes it with them anyway and ignores the field.
@@ -1565,10 +1641,14 @@ async function answer(c, body, { daemon, json, res }) {
   const before = askerAddr ? await askerRows(daemon, machine, askerAddr, id, { heldOnly: true }) : null;
   const heldIds = (before?.held ?? []).map((x) => x.qitemId);
 
-  let rev = it.revision, last = null, tries = 0;
+  let rev = it.revision, last = null, tries = 0, fresh = /** @type {any} */ (null);
   for (let k = 0; k < calls.length; k++) {
     const call = calls[k];
     const { op, resume: _resume, ...rest } = call;
+    // A later part goes only to a question still open on the read just taken: an answer given there in between (another tab) is never
+    // written over, and the rest stops, saying so.
+    if (fresh && call.questionId && fresh.ask?.answers?.[call.questionId] != null) return json(res, 409, { ok: false, outcome: "refused", partlySent: true,
+      why: `Part of your answer was recorded; ${fresh.ask?.questions?.find((/** @type {any} */ q) => q.id === call.questionId)?.question ?? "one question"} has an answer already, so the rest wasn't sent.${typeof call.decision === "string" ? " Your words are still here." : ""}`, item: fresh });
     // Studio's own revision for another machine's row was checked just above against a fresh read; Core can't check it, so it isn't sent.
     const r = relayed(await daemon.post("/api/mission-control/action", { verb: "answer", qitemId: id, actorSession: actor, ...(studioRevision(rev) ? {} : { expectedRevision: rev }), auditNotes: { operationId: op, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...rest, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);
     if (r.status === 0 || r.status >= 500 || r.status === undefined) {
@@ -1611,7 +1691,7 @@ async function answer(c, body, { daemon, json, res }) {
     if (r.status >= 400) return json(res, r.status === 403 ? 403 : 400, { ok: false, outcome: "refused", why: (last ? "Part of your answer was recorded; the rest wasn't taken: " : "") + (why(r.body) ?? "OpenRig didn't take that answer."), ...(last ? { partlySent: true } : {}) });
     last = r.body;
     // A partial set changes the item's revision; the next question is answered against the revision Core holds now.
-    if (calls.length > 1) { const again = await current(c, daemon, id, machine); if (!again.item) return json(res, 200, { ok: false, outcome: "unknown", why: "Part of the answer was sent; the rest couldn't be checked." }); rev = again.item.revision; }
+    if (calls.length > 1) { const again = await current(c, daemon, id, machine); if (!again.item) return json(res, 200, { ok: false, outcome: "unknown", why: "Part of the answer was sent; the rest couldn't be checked." }); rev = again.item.revision; fresh = again.item; }
   }
   const after = await current(c, daemon, id, machine);
   // Another machine's answered row leaves its open list, so after a recorded answer 'gone' there means closed.
@@ -1641,7 +1721,8 @@ async function answer(c, body, { daemon, json, res }) {
   // it (its post-write read, the same set the completeness check below reads and the page gets back). So another person's answer that
   // completed or corrected a real question meanwhile is in the record, and a pick on a question Core had answered isn't sent, so it never
   // becomes the record's answer. Nothing the post-write read leaves out is lost (CodeRabbit on #5538).
-  const sentChoices = Object.fromEntries(calls.filter((x) => typeof x.questionId === "string").map((x) => [x.questionId, x.optionId]));
+  const sentChoices = Object.fromEntries(calls.filter((x) => typeof x.questionId === "string")
+    .map((x) => [x.questionId, typeof x.decision === "string" ? { kind: "typed-reply", text: x.decision } : x.optionId]));
   const heldAfter = { ...(it.ask?.answers ?? {}), ...sentChoices,
     ...(afterItem?.ask?.answers && typeof afterItem.ask.answers === "object" ? afterItem.ask.answers : {}) };
   const realQs = (it.ask?.questions ?? []).filter((/** @type {any} */ q) => !isStepQuestion(q));
@@ -1664,19 +1745,28 @@ async function answer(c, body, { daemon, json, res }) {
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
   // stands whatever happens here.
   if (machine && outcome === "recorded" && afterItem?.open === false) await keepRemoteDecided(c, { machine, id, title: it.title ?? null,
-    from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
+    from: askerAddr, words: forWords ?? sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId, daemon });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt, ...(closedBy ? { [closedBy]: true } : {}),
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }
+/** Who a Decisions record says decided: the verified actor by id and name; anyone with no person of their own here, by the email they
+ *  signed in with. Behind a door, someone with no person here decides as themselves only: the write goes as the card's person (writerFor),
+ *  but the record never takes that person's id or name, so Decisions never names them or marks it "you" for them.
+ *  @param {any} c @param {unknown} actor @returns {{ actorId: string | null, name: string }} */
+export function decidedBy(c, actor) {
+  if (c.door && !c.verified) return { actorId: null, name: c.actedBy ?? DOOR_SOMEONE };
+  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
+  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((/** @type {any} */ h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  return { actorId: /** @type {any} */ (actorId), name: String(name) };
+}
 async function decide(c, daemon, it, body, actor) {
   const { recordFromAnswer } = await import("./lib/decision-from-answer.mjs");
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
-  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : c.person?.entityId ?? actor;
-  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
-  return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
+  const { actorId, name } = decidedBy(c, actor);
+  return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, textFor: body.textFor, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));
 }
 /** Home's Core relays a write on another machine and, when that fails, answers 502 remote_action_failed {failureClass,
@@ -1836,6 +1926,54 @@ async function ackUpdate(c, id, layer, { json, res }) {
   return json(res, r.ok ? 200 : 503, r.ok ? { ok: true, id, record: r.result } : { ok: false, why: r.why });
 }
 
+/** A person's signal about a card of their own, for their Needs you notes: Core's mission-control feedback verb (more, fewer, later,
+ *  declined, already-done, with their words). Only the person's own act, in their own view, on a card on this machine (the notes and their
+ *  signals are this machine's): anyone else acting there, or another machine's card, teaches nothing. Best effort: a signal that doesn't
+ *  reach Core never undoes the act it came with. @returns {Promise<boolean>} */
+async function recordSignal(c, daemon, { id, to, machine = null, signal, words = null, tags = null }) {
+  const vp = viewOf(c), own = vp ? personAddress(vp) : null;
+  // A context repair (Core's context-repair:<id> tag) comes from the context check, which doesn't read the notes: no signal to teach them.
+  if (isContextRepairRow({ tags })) return false;
+  // Only the person, on a card addressed to them: someone acting on another person's card teaches nobody's notes.
+  if (!own || machine || c.actedBy || c.actor !== own || to !== own || typeof daemon.post !== "function") return false;
+  const said = typeof words === "string" && words.trim() ? words.trim().slice(0, 600) : null;
+  try {
+    const r = await daemon.post("/api/mission-control/action", { verb: "feedback", qitemId: id, actorSession: own, signal, ...(said ? { annotation: said } : {}) });
+    return !!r && r.status >= 200 && r.status < 300;
+  } catch { return false; }
+}
+
+/** A row Core's context check opened to offer a repair: its context-repair:<id> tag. */
+const isContextRepairRow = (/** @type {any} */ row) => Array.isArray(row?.tags) && row.tags.some((t) => typeof t === "string" && /^context-repair:[0-9a-f]{16}$/.test(t));
+
+/** The More like this / Fewer like this pair on a card of the person's own, open or closed. */
+async function giveFeedback(c, body, { daemon, json, res }) {
+  const { id, signal, words } = body;
+  if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
+  if (signal !== "more" && signal !== "fewer") return json(res, 400, { ok: false, why: "More like this, or fewer?" });
+  if (words !== undefined && words !== null && !(typeof words === "string" && words.length <= 600)) return json(res, 400, { ok: false, why: "Say it in a few words (600 characters at most)." });
+  const vp = viewOf(c), own = vp ? personAddress(vp) : null;
+  if (!own) return json(res, 409, { ok: false, outcome: "changed", why: FEEDBACK_WORDS.noView });
+  if (c.actedBy || c.actor !== own) return json(res, 403, { ok: false, why: FEEDBACK_WORDS.notYours(vp.name || vp.entityId) });
+  const mm = machineIn(body); if (!mm.ok || mm.machine) return json(res, 400, { ok: false, why: FEEDBACK_WORDS.otherMachine });
+  const now = await current(c, daemon, id, null);
+  if (!now.row) return json(res, now.gone ? 404 : 503, { ok: false, why: now.gone ? "This item isn't there any more." : "This item couldn't be read, so nothing was recorded." });
+  if (now.row.destinationSession !== own) return json(res, 409, { ok: false, outcome: "changed", why: FEEDBACK_WORDS.notTheirCard });
+  if (isContextRepairRow(now.row)) return json(res, 409, { ok: false, outcome: "refused", why: FEEDBACK_WORDS.contextRepair });
+  if (!(await recordSignal(c, daemon, { id, to: now.row.destinationSession, signal, words, tags: now.row.tags }))) return json(res, 502, { ok: false, why: FEEDBACK_WORDS.notRecorded });
+  return json(res, 200, { ok: true, id, signal });
+}
+
+/** The pair's refusals (the pair's own words are the page's, TEACH_WORDS). */
+export const FEEDBACK_WORDS = {
+  noView: "Choose who you are in the account menu, so this goes into your own notes.",
+  notYours: (/** @type {string} */ name) => `Only ${name} can say what to bring them.`,
+  otherMachine: "This card is on another machine, so its notes are kept there.",
+  notTheirCard: "This card isn't addressed to you, so it doesn't teach your notes.",
+  notRecorded: "That wasn't recorded. Try again in a moment.",
+  contextRepair: "OpenRig's context check asks this one, not your notes, so this wouldn't change what it brings you.",
+};
+
 /** How many layer changes made for someone else are kept (Later, Bring back, Withdraw with actedBy). */
 const LAYER_LOG_MAX = 200;
 async function setLayer(c, body, { daemon, json, res }) {
@@ -1917,6 +2055,8 @@ async function setLayer(c, body, { daemon, json, res }) {
     return { data: { ...d, byPerson, ...(layerLog ? { layerLog } : {}) }, result: mine[key] ?? { layer: "current", at } };
   });
   if (!r.ok) return json(res, 503, { ok: false, why: r.why });
+  // Later and a Decline teach the person's notes (Bring back takes nothing back: it's no signal).
+  if (layer !== "current") await recordSignal(c, daemon, { id, to: now.row?.destinationSession, machine: mm.machine, signal: layer === "later" ? "later" : "declined", words: layer === "withdrawn" ? reason : null, tags: now.row?.tags });
   return json(res, 200, { ok: true, id, record: r.result, ...(tell ? { tell } : {}) });
 }
 

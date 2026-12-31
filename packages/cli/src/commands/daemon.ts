@@ -39,8 +39,10 @@ import {
   statusBearerChecks,
   buildDaemonEnv,
   getDaemonPath,
+  addressesAnotherDaemon,
 } from "../daemon-lifecycle.js";
-import type { StartupInstall } from "../daemon-startup.js";
+import type { StartupInstall, StartupRegistration } from "../daemon-startup.js";
+import { installedVersionLine, runningVersionLines } from "../daemon-running-version.js";
 
 interface ProcessAliveDeps {
   signalCheck: (pid: number) => boolean;
@@ -608,9 +610,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .action(async () => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps);
+      // Read once: the upgrade's finish line depends on how the daemon is started, and the startup lines end the output.
+      let registration: StartupRegistration | { unread: unknown } | undefined;
+      if (deps.startupRegistration) {
+        try { registration = await deps.startupRegistration(); } catch (error) { registration = { unread: error }; }
+      }
       const pidSuffix = status.pid !== undefined ? ` (pid ${status.pid})` : "";
       switch (status.state) {
-        case "running":
+        case "running": {
           if (status.healthy === false) {
             // OPR.0.4.3.21 — process-present but unhealthy: name the real
             // cause (wedged control plane), not a bare "healthz failed", and
@@ -632,19 +639,27 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
+          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
+          const interfaces = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces());
+          const read = registration && !("unread" in registration) ? registration : undefined;
+          // rig daemon restart refuses an OPENRIG_URL that names another daemon than this home's record: that one gets no restart advice.
+          const local = interfaces !== undefined && !addressesAnotherDaemon(deps);
+          for (const line of runningVersionLines(status.version, { local, registration: read, restartMayRefuse: status.restartMayRefuse })) console.log(line);
           for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
           if (warning) console.log(`  ${warning}`);
-          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
-          const exposure = daemonExposure(status.listeners, interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()));
+          const exposure = daemonExposure(status.listeners, interfaces);
           if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
+        }
         case "stopped":
           console.log("Daemon stopped");
+          console.log(installedVersionLine());
           break;
         case "stale":
           console.log("Daemon PID is absent (stale state)");
+          console.log(installedVersionLine());
           break;
         case "unverified":
           // T2: a live start reservation names a launch in progress (listener not up yet).
@@ -685,11 +700,12 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           break;
       }
       // Whatever the daemon's state: whether a launchd agent or systemd user unit starts this install at login.
-      if (deps.startupRegistration) {
+      if (registration) {
         const { startupStatusLines } = await import("../daemon-startup.js");
         try {
+          if ("unread" in registration) throw registration.unread;
           const pid = status.state === "running" ? status.pid : undefined;
-          for (const line of startupStatusLines(await deps.startupRegistration(), currentUser(), { pid })) console.log(line);
+          for (const line of startupStatusLines(registration, currentUser(), { pid })) console.log(line);
         } catch (error) {
           console.log(`Starts at login: unknown (it couldn't be read: ${error instanceof Error ? error.message : String(error)}). This isn't evidence that it isn't set up.`);
         }
@@ -767,6 +783,45 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 1;
       }
+    });
+
+  cmd
+    .command("rig-links")
+    .description("Show where the seats' rig links in this OpenRig home lead, or point them at another installed OpenRig CLI")
+    .option("--point-to <path>", "Point every rig link OpenRig made here at that OpenRig CLI: its package folder or its rig entry file")
+    .option("--json", "Print the links (or what was done) as JSON")
+    .addHelpText("after", "\nA seat launch puts a folder first on the seat's PATH holding one rig link to the CLI that launched it. When the\n"
+      + "daemon starts, it points the links OpenRig made at its own CLI, so seats it keeps running follow it.\n"
+      + "Rolling back to a release that doesn't do that (0.8.5 or earlier): stop the daemon, run this with --point-to that\n"
+      + "release's CLI before you remove the current release (this command is the current one's), then start that release.\n"
+      + "Without this step, that release's seat launches find their link pointing\n"
+      + "elsewhere and fall back to the previous launch command, and a seat with a launch wrapper or its own account starts no agent.\n"
+      + "A link something else changed, or a folder holding anything besides rig, is left as it is and named. Nothing is removed.\n")
+    .action(async (opts: { pointTo?: string; json?: boolean }) => {
+      const { listSeatRigLinks, openrigCliEntry, pointSeatRigLinks, seatRigLinkLines } = await import("@openrig/daemon/seat-rig-links");
+      const home = path.resolve(OPENRIG_DIR);
+      if (opts.pointTo === undefined) {
+        const links = listSeatRigLinks(home);
+        if (opts.json) { console.log(JSON.stringify({ home, links }, null, 2)); return; }
+        if (links.length === 0) { console.log(`No seat rig links in ${home}.`); return; }
+        for (const link of links) {
+          console.log(`${link.folder}: rig -> ${link.target ?? "(no readable link)"}${link.owned ? "" : ` (left as it is: ${link.why})`}`);
+        }
+        return;
+      }
+      const cli = openrigCliEntry(opts.pointTo);
+      if (!cli) {
+        console.error(`${opts.pointTo} isn't an OpenRig CLI: give its package folder (the one whose package.json is named @openrig/cli) or the rig entry file that package names. Nothing was changed.`);
+        process.exitCode = 1;
+        return;
+      }
+      const results = pointSeatRigLinks(home, cli);
+      const failed = results.filter((result) => result.outcome === "failed").length;
+      if (failed > 0) process.exitCode = 1;
+      if (opts.json) { console.log(JSON.stringify({ home, cli, results }, null, 2)); return; }
+      const count = (outcome: string) => results.filter((result) => result.outcome === outcome).length;
+      for (const line of seatRigLinkLines(results)) console.log(line);
+      console.log(`Rig links in ${home}: ${count("pointed")} pointed at ${cli}, ${count("current")} already there, ${count("kept")} left as they are, ${failed} not pointed.`);
     });
 
   cmd

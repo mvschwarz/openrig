@@ -39,7 +39,8 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import type { RigSpec, SessionSourceSpec } from "../src/domain/types.js";
-import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { applySeatSkills } from "../src/domain/seat-skill-apply.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -1475,6 +1476,25 @@ profiles:
     } finally { db.close(); }
   });
 
+  it.each([["agy", true], ["claude-code", false]] as const)("points a %s seat at its notes only where startup guidance isn't delivered", async (runtime, pointed) => {
+    const presets = nodePath.join(process.env["OPENRIG_HOME"]!, "community-harnesses");
+    const preset = nodePath.join(presets, "agy.yaml");
+    fs.mkdirSync(presets, { recursive: true });
+    fs.writeFileSync(preset,"format: 1\nname: agy\ncommand: agy\nmaintainer: Example\nlimits: []\n");
+    const { db, inst, tmux } = setup(undefined, { agy: mockAdapter("agy") });
+    try {
+      const spec = makeRigSpec();
+      spec.pods[0]!.members[0]!.runtime = runtime;
+      const result = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+
+      const identity = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map(([, text]) => String(text))
+        .find((text) => text.includes("OpenRig session identity:"));
+      expect(identity).toBeDefined();
+      expect(identity!.includes("rig context trace --rig test-rig --seat dev-impl --name LEARNED.md")).toBe(pointed);
+    } finally { db.close(); fs.rmSync(preset, { force: true }); }
+  });
+
   it("injects rig identity context into launched agent startup actions", async () => {
     const { db, inst, tmux } = setup();
     const yaml = RigSpecCodec.serialize(makeRigSpec());
@@ -2200,6 +2220,180 @@ edges: []
     delete files[agentPath];
     expect(await inst.seatContinuityPolicy(rigId, nodeId)).toEqual({ ok: true, compactionStrategy: "default-compaction", mechanic: undefined, runtime: "codex" });
     db.close();
+  });
+
+  it("discussion #5420: seatSkillSelection names the startup files a launch installs as skills, by the folder each goes to, beside the agent spec's skills", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "seat-declared-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    try {
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const rigRoot = nodePath.join(root, "rig");
+      const agent = nodePath.join(rigRoot, "agents", "impl");
+      put(nodePath.join(agent, "skills", "tdd", "SKILL.md"), "---\nname: tdd\ndescription: Use when testing first.\n---\n\n# tdd\n");
+      put(nodePath.join(agent, "onboard", "SKILL.md"), "---\nname: onboard\ndescription: Use when starting.\n---\n\n# onboard\n");
+      put(nodePath.join(agent, "guidance", "role.md"), "# Role\n");
+      put(nodePath.join(agent, "agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  skills:\n    - id: tdd\n      path: skills/tdd\n'
+        + "startup:\n  files:\n    - path: onboard/SKILL.md\n    - path: guidance/role.md\n      delivery_hint: guidance_merge\n"
+        + "profiles:\n  default:\n    uses:\n      skills: [tdd]\n");
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      db = fixture.db;
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: declared-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const out = await fixture.inst.seatSkillSelection(rigId, nodeId);
+      expect(out.ok, JSON.stringify(out)).toBe(true);
+      if (!out.ok) return;
+      expect(out.selection.declared).toEqual([{ id: "tdd", source: nodePath.join(agent, "skills", "tdd") }]);
+      expect(out.selection.startupSkills).toEqual([{ id: "onboard", source: nodePath.join(agent, "onboard", "SKILL.md") }]);
+    } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("discussion #5420: an automatic startup skill whose file can't be read stays declared, and an apply keeps its saved copy", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "seat-unread-startup-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    let storage: string | undefined;
+    try {
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const rigRoot = nodePath.join(root, "rig");
+      const agent = nodePath.join(rigRoot, "agents", "impl");
+      const text = (id: string) => `---\nname: ${id}\ndescription: Use when ${id}.\n---\n\n# ${id}\n`;
+      // onboard and notes are classified by OpenRig (auto): onboard by its name, notes/howto.md only by its content. boot says
+      // skill_install itself.
+      const sources = { onboard: nodePath.join(agent, "onboard", "SKILL.md"), boot: nodePath.join(agent, "boot", "SKILL.md"), notes: nodePath.join(agent, "notes", "howto.md") };
+      put(sources.onboard, text("onboard")); put(sources.boot, text("boot")); put(sources.notes, "# SKILL howto\n");
+      put(nodePath.join(agent, "agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  skills: []\n'
+        + "startup:\n  files:\n    - path: onboard/SKILL.md\n    - path: boot/SKILL.md\n      delivery_hint: skill_install\n    - path: notes/howto.md\n"
+        + "profiles:\n  default:\n    uses:\n      skills: []\n");
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      db = fixture.db;
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: unread-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: codex
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const paths = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "codex" }, process.env["OPENRIG_HOME"]);
+      storage = paths.root;
+      // OpenRig installed each into the seat's storage and recorded it, and an earlier spec's skill too. Then the three
+      // startup files' sources go, while the spec still declares them.
+      const copies: Record<string, string> = {};
+      for (const [id, source] of Object.entries({ ...sources, retired: nodePath.join(agent, "retired", "SKILL.md") })) {
+        const copy = nodePath.join(paths.skillsRoot, id, nodePath.basename(source));
+        const bytes = id === "notes" ? "# SKILL howto\n" : text(id);
+        put(copy, bytes);
+        recordSeatSkillWrite(paths.skillsRoot, copy, source, bytes);
+        copies[id] = copy;
+      }
+      for (const id of ["onboard", "boot", "notes"]) fs.rmSync(nodePath.join(agent, id), { recursive: true, force: true });
+
+      const out = await fixture.inst.seatSkillSelection(rigId, nodeId);
+      expect(out.ok, JSON.stringify(out)).toBe(true);
+      if (!out.ok) return;
+      expect(out.selection.startupSkills).toEqual([
+        { id: "onboard", source: sources.onboard, unread: "skill" },
+        { id: "boot", source: sources.boot },
+        { id: "notes", source: sources.notes, unread: "maybe" },
+      ]);
+      const seat = { nodeId, rigId, logicalId: "dev.impl", runtime: "codex" as const, sessionName: "dev-impl@unread-rig", cwd: rigRoot };
+      const applied = await applySeatSkills({ db: fixture.db, seat, occupant: null, catalogRoot: nodePath.join(root, "catalog"), today: out.selection });
+      expect(applied.disk.ok, JSON.stringify(applied.disk)).toBe(true);
+      // Only the skill no spec declares any more goes; a read that failed isn't a deselection.
+      expect(applied.disk.declared?.noLongerDeclared.removed).toEqual(["retired"]);
+      expect(fs.existsSync(copies["retired"]!)).toBe(false);
+      for (const id of ["onboard", "boot", "notes"]) {
+        expect(fs.readFileSync(copies[id]!, "utf8")).toBe(id === "notes" ? "# SKILL howto\n" : text(id));
+        expect(fs.readFileSync(paths.projectionsPath, "utf8")).toContain(JSON.stringify(copies[id]!));
+      }
+      const rows = applied.inspection.comparison?.skills ?? [];
+      expect(rows.find((row) => row.id === "onboard")).toMatchObject({ declared: "declared", declaredBy: "startup_file", resolved: "unresolved" });
+      expect(rows.find((row) => row.id === "boot")).toMatchObject({ declared: "declared", declaredBy: "startup_file", resolved: "unresolved" });
+      expect(rows.find((row) => row.id === "notes")).toMatchObject({ declared: "unknown", resolved: "unknown" });
+      expect(rows.find((row) => row.id === "notes")?.notes.join(" ")).toContain("can't tell whether it installs this skill");
+    } finally {
+      db?.close();
+      fs.rmSync(root, { recursive: true, force: true });
+      if (storage) fs.rmSync(storage, { recursive: true, force: true });
+    }
+  });
+
+  it("discussion #5420: a fresh launch removes no copy the seat's storage holds of a skill its spec no longer declares; only an explicit apply does", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "seat-fresh-keeps-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    let storage: string | undefined;
+    try {
+      const put = (file: string, text: string) => { fs.mkdirSync(nodePath.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+      const rigRoot = nodePath.join(root, "rig");
+      const agent = nodePath.join(rigRoot, "agents", "impl");
+      put(nodePath.join(agent, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Use when alpha.\n---\n\n# alpha\n");
+      const beta = "---\nname: beta\ndescription: Use when beta.\n---\n\n# beta\n";
+      put(nodePath.join(agent, "skills", "beta", "SKILL.md"), beta);
+      put(nodePath.join(agent, "agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  skills:\n    - id: alpha\n      path: skills/alpha\nprofiles:\n  default:\n    uses:\n      skills: [alpha]\n');
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined,
+        { fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: (p: string) => fs.existsSync(p) } });
+      db = fixture.db;
+      const result = await fixture.inst.instantiate(`
+version: "0.2"
+name: fresh-keeps-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`, rigRoot);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      const rigId = result.result.rigId;
+      const nodeId = fixture.rigRepo.getRig(rigId)!.nodes[0]!.id;
+      const paths = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, process.env["OPENRIG_HOME"]);
+      storage = paths.root;
+      // An earlier spec declared beta: OpenRig copied it into the seat's storage and recorded the copy. Today's declares alpha only.
+      const copy = nodePath.join(paths.skillsRoot, "beta", "SKILL.md");
+      put(copy, beta);
+      recordSeatSkillWrite(paths.skillsRoot, copy, nodePath.join(agent, "skills", "beta", "SKILL.md"), beta);
+      for (const session of fixture.sessionRegistry.getSessionsForRig(rigId)) fixture.sessionRegistry.markDetached(session.id);
+      fixture.sessionRegistry.clearBinding(nodeId);
+      const fresh = await fixture.inst.launchPersistedFresh(rigId, nodeId);
+      expect(fresh.status, JSON.stringify(fresh)).toBe("launched");
+      expect(fs.readFileSync(copy, "utf8")).toBe(beta);
+    } finally {
+      db?.close();
+      fs.rmSync(root, { recursive: true, force: true });
+      if (storage) fs.rmSync(storage, { recursive: true, force: true });
+    }
   });
 
   describe("a seat moved with rig seat set-runtime", () => {
