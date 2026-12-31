@@ -511,8 +511,14 @@ rig seat clear-attention <session> --json
 ```
 
 `--reason <text>` can acknowledge startup-status and subset-restore attention.
-It does not bypass full-restore continuity checks or an active pane-identity
-mismatch/missing-pane check; those run first. Successful identity re-verification
+Full-restore continuity checks and an active pane-identity mismatch/missing-pane
+check run first. When the full-restore check can't settle the outcome (an
+unreadable process list, an older runner, a timeout), `--reason` acknowledges
+that attempt's attention for the current occupant and prints what stays
+unproven; the outcome is unchanged and nothing records the conversation as
+resumed. It does not bypass a pane-identity mismatch, and a newer occupant,
+changed binding or token, or a restore that includes the seat while it was
+checked is not acknowledged. Successful identity re-verification
 can also clear coexisting startup or subset-restore attention. If neither earlier
 path clears attention, omitting `--reason` requires activity or send evidence.
 Startup and restore clears write their corresponding audit events; an identity-only
@@ -1207,7 +1213,14 @@ moves alone with `rig provider switch --seat` (above).
    - Check you can read each subscription's usage, and name any you can't.
 2. **Read before deciding.**
    - Use `rig provider status --all-hosts --json` (add `--refresh` for fresh native readings). Each allowance has
-     its windows, reset times and when it was observed, and when it was last observed exhausted.
+     its windows, reset times and when it was observed, and when it was last observed exhausted. Usage windows are
+     off by default (`rig config set provider.usage_windows true`), and `--refresh` reads each machine's daemon login
+     (its Codex login's windows and its Claude login's identity), not every saved profile.
+   - **The display doesn't hold anything:** usage windows show the allowance. What parks a seat's pending row at its limit
+     is a limit signal in its pool. A Claude seat shares a pool with the other Claude seats on the same declared
+     home, or `claude:local` when none is declared (unless their windows conflict); a Codex seat shares one with the
+     seats bound to the same account. The `usage-limit suppressed` note names the pool and its blocker row. Only a
+     Claude seat's stated reset moves its retry to that time.
    - **One allowance seen on two machines is one allowance:** never add its headroom twice.
    - **A stale reading** is usable only with its age recorded, or after a refresh.
    - **An unknown or unavailable reading is never observed room.**

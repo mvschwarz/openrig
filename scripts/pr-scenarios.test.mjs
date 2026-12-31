@@ -16,6 +16,10 @@ const mcp = {
   instructions: 'OPENRIG_SESSION_NAME\nrig_queue_create\nnot idle\nrig_queue_wait\nreserved for a person\nrig_queue_claim',
 };
 
+// #5108: the plain send at the real prompt comes back kept as a queue row, nothing typed.
+const kept = { ok: true, outcome: 'queued', sent: false, verified: false, qitemId: 'qitem-kept', reason: 'target_needs_input' };
+const keptSend = changes => JSON.stringify({ ...kept, ...changes });
+
 // Pure result-admission fixture; not a pane/daemon execution claim.
 function promptStateProof() {
   const codex = 'dev-codex@prompt-state';
@@ -29,7 +33,7 @@ function promptStateProof() {
     attention: seen(true), clear: seen(false),
     working: ['quoted-selector', 'quoted-permission'].map(kind => ({ kind, marker: kind, before: ['Frame', '❯ ', '⏵⏵ accept edits on (shift+tab to cycle) · ← for agents', ...Array(42).fill('')].join('\n') + '\n',
       send: { code: 0 }, pane: kind, wake: { id: 'wake-' + kind, pane: 'wake-' + kind } })),
-    waiting: { marker: 'must-not-type', send: { code: 1, stdout: 'target_needs_input', stderr: '' },
+    waiting: { marker: 'must-not-type', send: { code: 0, stdout: JSON.stringify(kept), stderr: '' },
       pane: 'real prompt', wake: { id: 'must-not-wake', fired: false, delivery: 'failed', pane: 'real prompt', jobId: 'watchdog-waiting',
         job: { state: 'active', lastFireAt: null },
         retryNote: 'park wake failed: occurrence remains owed; retry at 2026-01-01T00:05:00.000Z',
@@ -137,7 +141,12 @@ test('a passing-only case admits only a clean PASS of its own scenario', () => {
         delivery: { session: 'worker', marker: 'nonce', before: '', after: 'nonce' } });
       pass.reducedEnv.poll.verdicts = snapshot.verdicts.map(row => ({ ...row,
         verdict: 'tmux_unavailable', observed_pid: null, observed_pane_pid: null, observed_at: '2026-01-01T00:00:01Z' }));
+      // With the record in place the reduced restart keeps the seats' server and re-verifies each recorded process.
+      Object.assign(pass.reducedEnv, { kept: structuredClone(snapshot), keptPoll: structuredClone(snapshot),
+        recordAside: [{ from: '/h/tmux-server.json', to: '/h/tmux-server.json.reduced-env-blind' }] });
+      pass.reducedEnv.keptPoll.verdicts = snapshot.verdicts.map(row => ({ ...row, verdict: 'verified', observed_at: '2026-01-01T00:00:01Z' }));
       pass.reducedEnv.gone = { stage: 'complete', processAbsent: true, recovery: 'complete', outcome: 'detached',
+        recordAside: [{ from: '/h/tmux-server.json', to: '/h/tmux-server.json.reduced-env-gone' }],
         absenceProbe: { code: 1, stderr: 'No such process' },
         absenceProbes: [222, 444].map(pid => ({ pid, code: 1, stderr: 'No such process' })),
         target: { nodeId: 'peer', sessionId: 's2', pid: 222, pids: [222, 444] }, before: structuredClone(snapshot), after: structuredClone(snapshot) };
@@ -162,7 +171,15 @@ test('a passing-only case admits only a clean PASS of its own scenario', () => {
         { gone: { ...pass.reducedEnv.gone, absenceProbe: { code: null, stderr: 'unknown' } } },
         { gone: { ...pass.reducedEnv.gone, absenceProbes: pass.reducedEnv.gone.absenceProbes.slice(0, 1) } },
         { gone: { ...pass.reducedEnv.gone, absenceProbes: pass.reducedEnv.gone.absenceProbes.map((row, i) => i ? { ...row, code: 0 } : row) } },
-        { gone: { ...pass.reducedEnv.gone, after: snapshot } } ]) {
+        { gone: { ...pass.reducedEnv.gone, after: snapshot } },
+        // The kept-server phase: missing, stale, blind, or re-verifying a different process.
+        { kept: undefined }, { keptPoll: pass.reducedEnv.kept },
+        { keptPoll: { ...pass.reducedEnv.keptPoll, verdicts: pass.reducedEnv.poll.verdicts } },
+        { keptPoll: { ...pass.reducedEnv.keptPoll, verdicts: pass.reducedEnv.keptPoll.verdicts.map(row => ({ ...row, verdict: 'unconfirmed' })) } },
+        { keptPoll: { ...pass.reducedEnv.keptPoll, verdicts: pass.reducedEnv.keptPoll.verdicts.map(row => ({ ...row, observed_pane_pid: 999 })) } },
+        // The blind restarts need the record moved aside first.
+        { recordAside: undefined }, { recordAside: pass.reducedEnv.gone.recordAside },
+        { gone: { ...pass.reducedEnv.gone, recordAside: undefined } } ]) {
         assert.throws(() => verifyPassingRun(0, { ...pass, reducedEnv: { ...pass.reducedEnv, ...change } }, caseName));
       }
       const detached = snapshot.sessions.map(row => ({ ...row, status: 'detached' }));
@@ -275,20 +292,22 @@ test('the packet-off control admits the parked row only as labelled context', ()
 
 for (const failure of [null, 'after-restart', 'before-private-panes', 'after-private-panes',
   'after-default-panes', 'second-restart', 'recovery-restart', 'recovered-delivery', 'gone-restart', 'wrong-owned-pane',
-  'shell-survives', 'child-survives', 'missing-poll']) {
+  'shell-survives', 'child-survives', 'missing-poll', 'kept-restart', 'record-aside', 'missing-blind-poll']) {
   test(`reduced-env sequence retains proof at ${failure ?? 'completion'}`, async () => {
-    // Only synthetic command/SQLite seams; no process, addon, socket or real poll.
+    // Only synthetic command/SQLite/record seams; no process, addon, socket, file or real poll.
     const proof = {}, controls = {}, events = [];
-    let blind = 0, recovered = false, killed = false, goneRestart = false, ticks = 0, marker = '';
+    let starts = 0, asideBlind = false, recovered = false, killed = false, goneRestart = false, ticks = 0, marker = '';
     const sessions = [{ id: 's1', node_id: 'worker', session_name: 'worker', status: 'running' },
       { id: 's2', node_id: 'peer', session_name: 'peer', status: 'running' }];
     const evidence = sessions.map((row, i) => ({ node_id: row.node_id, session_name: row.session_name, pid: 111 + i }));
     const withDatabase = read => read({ prepare: sql => ({ all: () => {
       if (sql.includes('coalesce')) return evidence;
+      // A kept server re-verifies the recorded processes; with the record set aside the daemon is blind until recovery.
+      const unseen = asideBlind && !recovered;
       if (sql.includes('seat_identity_verdicts')) return sessions.map((row, i) => ({ node_id: row.node_id,
-        session_name: row.session_name, verdict: blind && !recovered ? 'tmux_unavailable' : 'match', observed_pid: blind && !recovered ? null : 211 + i,
-        observed_pane_pid: blind && !recovered ? null : 111 + i,
-        observed_at: new Date(failure === 'missing-poll' ? 0 : ticks * 1000).toISOString() }));
+        session_name: row.session_name, verdict: unseen ? 'tmux_unavailable' : 'verified', observed_pid: unseen ? null : 211 + i,
+        observed_pane_pid: unseen ? null : 111 + i,
+        observed_at: new Date(failure === 'missing-poll' || failure === 'missing-blind-poll' && unseen ? 0 : ticks * 1000).toISOString() }));
       if (sql.includes('FROM nodes')) return sessions.map(row => ({ id: row.node_id }));
       if (sql.includes('FROM bindings')) return sessions.map(row => ({ id: row.id, node_id: row.node_id }));
       assert.ok(sql.includes('FROM sessions'));
@@ -317,9 +336,9 @@ for (const failure of [null, 'after-restart', 'before-private-panes', 'after-pri
         }
         assert.equal(env.TMUX, undefined); assert.equal(env.TMUX_TMPDIR, undefined);
         assert.ok(!env.PATH.includes('/fixture/bin'));
-        blind++; events.push(killed ? 'gone-blind' : 'blind' + blind);
+        starts++; events.push(killed ? 'gone-blind' : starts === 1 ? 'kept' : 'blind' + (starts - 1));
         if (killed) goneRestart = true;
-        if (failure === (killed ? 'gone-restart' : blind === 1 ? 'after-restart' : 'second-restart')) throw new Error('synthetic restart failure');
+        if (failure === (killed ? 'gone-restart' : starts === 1 ? 'kept-restart' : starts === 2 ? 'after-restart' : 'second-restart')) throw new Error('synthetic restart failure');
         return { stdout: '' };
       }
       // tmux renders literal tabs in format output as underscores (as in CI).
@@ -338,8 +357,14 @@ for (const failure of [null, 'after-restart', 'before-private-panes', 'after-pri
         if (killed) goneRestart = true; else recovered = true;
       } };
     const run = () => reducedEnvRestart(daemon,
-      { root: '/fixture', stateDir: '/fixture/state', tmuxSocketPath: '/fixture/tmux.sock' },
-      '/fixture/rig.cjs', proof, { execute, withDatabase, controls, pause: async () => { ticks++; events.push('poll-read'); } });
+      { root: '/fixture', stateDir: '/fixture/state', openrigHome: '/fixture/home', tmuxSocketPath: '/fixture/tmux.sock' },
+      '/fixture/rig.cjs', proof, { execute, withDatabase, controls, pause: async () => { ticks++; events.push('poll-read'); },
+        moveRecord: async (from, to) => {
+          assert.equal(from, '/fixture/home/tmux-server.json');
+          const label = to.slice((from + '.reduced-env-').length); events.push('aside-' + label);
+          if (failure === 'record-aside') throw new Error('synthetic record move failure');
+          if (label === 'blind') asideBlind = true;
+        } });
     if (['gone-restart', 'wrong-owned-pane', 'shell-survives', 'child-survives'].includes(failure)) {
       await run(); await assert.rejects(controls.goneProcess());
       assert.equal(proof.gone.failedStage, failure === 'gone-restart' ? 'restart' : failure === 'wrong-owned-pane' ? 'confirm-owned-pane' : 'kill-owned-seat');
@@ -359,7 +384,10 @@ for (const failure of [null, 'after-restart', 'before-private-panes', 'after-pri
       await controls.goneProcess();
       assert.equal(proof.gone.stage, 'complete');
       assert.deepEqual(proof.gone.before.privatePanes, ['peer:%2:112:0', 'worker:%1:111:0']);
-      assert.deepEqual(events, ['blind1', 'poll-read', 'blind2', 'recovery-restart', 'send', 'kill', 'gone-blind', 'gone-recovery']);
+      assert.deepEqual(events, ['kept', 'poll-read', 'aside-blind', 'blind1', 'poll-read', 'blind2', 'recovery-restart', 'send',
+        'kill', 'aside-gone', 'gone-blind', 'gone-recovery']);
+      assert.deepEqual(proof.recordAside.map(row => row.to), ['/fixture/home/tmux-server.json.reduced-env-blind']);
+      assert.deepEqual(proof.gone.recordAside.map(row => row.to), ['/fixture/home/tmux-server.json.reduced-env-gone']);
     }
   });
 }
@@ -385,7 +413,10 @@ test('prompt-state result rejects every escaped regression and missing control',
     p => { p.working[0].send.code = 1; },
     p => { p.working[1].pane = ''; },
     p => { p.working[0].wake.pane = ''; },
-    p => { p.waiting.send.code = 0; },
+    p => { p.waiting.send = { code: 1, stdout: 'target_needs_input', stderr: '' }; },
+    p => { p.waiting.send.stdout = keptSend({ outcome: 'delivered' }); },
+    p => { p.waiting.send.stdout = keptSend({ sent: true }); },
+    p => { p.waiting.send.stdout = keptSend({ qitemId: undefined }); },
     p => { p.waiting.pane += p.waiting.marker; },
     p => { p.waiting.wake.fired = true; },
     p => { delete p.waiting.wake.fired; },

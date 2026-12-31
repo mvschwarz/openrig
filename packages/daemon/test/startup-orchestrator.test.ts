@@ -27,6 +27,7 @@ import type { SettingsStore } from "../src/domain/user-settings/settings-store.j
 import { assessNativeResumeProbe } from "../src/domain/native-resume-probe.js";
 import { createHash } from "node:crypto";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
@@ -38,6 +39,20 @@ import * as nodeFs from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 import { Hono } from "hono";
+import type { ProcessTableRow } from "../src/domain/process-table.js";
+
+// The shared process table and a census begun now, as the orchestrator reads them when it's given no lister of its own (as
+// the daemon's startup builds it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => ProcessTableRow[]), now: null as null | (() => ProcessTableRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+afterEach(() => { processTable.shared = null; processTable.now = null; });
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
@@ -367,6 +382,123 @@ describe("StartupOrchestrator", () => {
       binding: { ...makeBinding(), nodeId: seed.nodeId, tmuxPane: "%1" } }));
     expect(result.startupStatus).toBe("attention_required");
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
+  });
+
+  // "refused file" turns red when a refused optional file lets the next startup file be pasted.
+  it.each(["optional file", "refused file", "action", "challenge", "Enter", "thrown Enter", "thrown paste"])(
+    "holds Windows Codex startup after a failed %s", async source => {
+      const seed = seedSession();
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+      tmux = mockTmux({ isNativeWindows: true });
+      const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+        fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+      const file = (path: string): ResolvedStartupFile => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: false, appliesOn: ["fresh_start"],
+      });
+      const target = source.endsWith("Enter") ? tmux.sendKeys : tmux.sendText;
+      const files = source.endsWith("file");
+      const second = source === "refused file" ? "refused" : "uncertain";
+      if (files) vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true });
+      if (source === "refused file") vi.mocked(tmux.sendText)
+        .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write", inputIssued: false });
+      else if (source.startsWith("thrown")) vi.mocked(target).mockRejectedValueOnce(new Error("delivery lost"));
+      else vi.mocked(target).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+        resolvedStartupFiles: files ? [file("accepted"), file(second), file("next")] : [],
+        startupActions: [source === "challenge" ? makeAction({ type: "startup_proof", value: "authenticated" })
+          : makeAction({ type: "send_text", value: "first" }), makeAction({ value: "/later" })],
+      }));
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(files
+        ? ["accepted", second] : [source === "challenge" ? expect.stringContaining("startup-proof submit") : "first"]);
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(files || source.endsWith("Enter") ? 1 : 0);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      if (!result.ok) expect(result.errors.join(" ")).toMatch(source === "refused file" ? /no write This text was not sent\./ : /delivery lost.*inspect/i);
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+    });
+
+  // Red when the adapter's note on a startup text it delivered (psmux: a Windows Codex pane whose reader it couldn't
+  // confirm) doesn't reach the startup's warnings.
+  it("reports the adapter's warning on a delivered Windows Codex startup text", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true, warnings: ["reader not confirmed"] });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "role.md", ownerRoot: ".", deliveryHint: "send_text", required: true,
+        appliesOn: ["fresh_start"] }],
+    }));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(["role.md"]);
+    expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining(["reader not confirmed"]) });
+  });
+
+  // Red when the person isn't told which required files Codex didn't get, or reads that nothing at all was sent.
+  it("names the required startup files a Windows Codex did not get", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write.", inputIssued: false });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: ["accepted.md", "refused.md", "held.md"].map(path => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] })),
+    }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", errors: [
+      "Post-launch file delivery failed: refused.md: no write. This text was not sent.",
+      "Post-launch file delivery failed: held.md: Later startup input was held: no write. This text was not sent.",
+    ] });
+  });
+
+  // Red when a failed prompt that carried startup files doesn't name them, so the person can't tell what to give by hand.
+  // macOS and Linux keep main's message.
+  it.each([["initial_identity", true], ["restore_preload", true], ["initial_identity", false]] as const)(
+    "names the startup files a failed Codex %s prompt carried, native Windows %s", async (source, windows) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: windows });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("extra.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(!windows ? /^Initial session identity prompt failed: delivery lost(?![^]*carried)/
+      : source === "initial_identity"
+        ? /^Initial session identity prompt failed: delivery lost.* It carried these startup files: role\.md, extra\.md\.$/
+        : /^Restore preload prompt failed: delivery lost.* It carried these startup files: role\.md\. These required startup files were not sent: extra\.md\.$/);
+  });
+
+  // Red when a failed prompt doesn't name the required files left for after it (the identity prompt folds files up to
+  // its budget; the restore preload carries one), which then never go. An optional one isn't named.
+  it.each(["initial_identity", "restore_preload"] as const)("names the required startup files left behind a failed Windows Codex %s prompt", async (source) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string, required = true): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => path === "big.md" ? "x".repeat(60_000) : `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("big.md"), file("optional.md", false), file("tail.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(
+      / It carried these startup files: role\.md\. These required startup files were not sent: big\.md, tail\.md\.$/);
   });
 
   describe("OMP native input acknowledgement", () => {
@@ -1453,7 +1585,8 @@ describe("StartupOrchestrator", () => {
       const notice = "1 held message was kept for this seat and not delivered: read it with rig seat held-messages r01-impl.";
       expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
       expect(result.warnings).toContain(notice);
-      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true }]]);
+      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true,
+        wake: { decider: "startup-held-notice", kind: "notice", subject: "r01-impl", evidenceKey: expect.any(String) } }]]);
     } finally { send.mockRestore(); }
   });
 
@@ -1474,6 +1607,84 @@ describe("StartupOrchestrator", () => {
     expect(tmux.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("rig queue list --destination r01-impl --state pending,in-progress,blocked"));
     expect(tmux.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining(makeIdentityAction().value));
     expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
+  });
+
+  // Through the real producer: a Claude resume whose launch the pane's shell hasn't read by the end of the
+  // wait is kept as Claude may still be starting. That's no gate and no other occupant, so startup records it as unproven.
+  it("records a real Claude launch kept while Claude may still be starting as an unproven resume", async () => {
+    const seed = seedSession();
+    const pane = { pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: "-zsh", executableName: "zsh", startedAt: "Fri Oct 16 15:00:00 2026" };
+    const tmux = mockTmux({ getPaneCommand: vi.fn(async () => "zsh"), capturePaneContent: vi.fn(async () => "") });
+    Object.assign(tmux, { sendShellCommand: vi.fn(async () => ({ ok: true as const })), stagedLaunchUnread: vi.fn(() => true),
+      stagedLaunchTypedLine: vi.fn(() => "( . '/tmp/openrig-tmux-send-fixture.txt' )"), getPanePid: vi.fn(async () => 10) });
+    const adapter = new ClaudeCodeAdapter({ tmux, sleep: async () => {}, readinessTimeoutMs: 6_000, listProcesses: () => [pane] as never,
+      seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+      fsOps: { readFile: () => { throw new Error("fixture file missing"); }, writeFile: () => {}, exists: () => false, mkdirp: () => {},
+        copyFile: () => {}, listFiles: () => [] } });
+    const result = await createOrchestrator(tmux).startNode(makeInput(seed, {
+      adapter, binding: { ...makeBinding(), tmuxPane: "%1", cwd: "/project" },
+      isRestore: true, resumeToken: "saved-conversation", resumeType: "claude_id", allowFreshFallback: false,
+    }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", resumeUnproven: true });
+    expect((result as { errors?: string[] }).errors?.join(" ")).toContain("Claude may still be starting, so the launch was kept");
+    const event = JSON.parse((db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").get() as { payload: string }).payload);
+    expect(event).toMatchObject({ stage: "harness_launch", requestedResumeToken: "saved-conversation", resumeUnproven: true });
+  });
+
+  // The real producer followed by its late proof: a managed Claude launch kept before Claude
+  // started records no launch process, so a Claude that starts after the failure record settles only under the pane's own
+  // shell that was already running at that record. Without the shell's start time, nothing settles (fail open).
+  it.each([
+    ["under the pane's shell that ran before the failure record", true],
+    ["without the shell's start time", false],
+  ] as const)("settles a late Claude proof of a launch kept while starting only %s", async (_case, withShell) => {
+    const seed = seedSession();
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'saved-conversation' WHERE id = ?").run(seed.sessionId);
+    const paneStart = "Fri Oct 16 15:00:00 2026";
+    const pane = { pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: "-zsh", executableName: "zsh", startedAt: paneStart };
+    const tmux = mockTmux({ getPaneCommand: vi.fn(async () => "zsh"), capturePaneContent: vi.fn(async () => "") });
+    Object.assign(tmux, { sendShellCommand: vi.fn(async () => ({ ok: true as const })), stagedLaunchUnread: vi.fn(() => true),
+      stagedLaunchTypedLine: vi.fn(() => "( . '/tmp/openrig-tmux-send-fixture.txt' )"), getPanePid: vi.fn(async () => 10) });
+    const adapter = new ClaudeCodeAdapter({ tmux, sleep: async () => {}, readinessTimeoutMs: 6_000, listProcesses: () => [pane] as never,
+      seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+      fsOps: { readFile: () => { throw new Error("fixture file missing"); }, writeFile: () => {}, exists: () => false, mkdirp: () => {},
+        copyFile: () => {}, listFiles: () => [] } });
+    const result = await createOrchestrator(tmux).startNode(makeInput(seed, {
+      adapter, binding: { ...makeBinding(), tmuxPane: "%1", cwd: "/project" },
+      isRestore: true, resumeToken: "saved-conversation", resumeType: "claude_id", allowFreshFallback: false,
+    }));
+    expect(result).toMatchObject({ ok: false, resumeUnproven: true });
+    // The launch recorded no process: none was observed while it was still starting.
+    expect((db.prepare("SELECT resume_launch_process AS p FROM sessions WHERE id = ?").get(seed.sessionId) as { p: string | null }).p).toBeNull();
+    // The restore's receipt for this seat, as the restore records the startup result.
+    const start = eventBus.emit({ type: "restore.started", rigId: seed.rigId, snapshotId: "s1", intendedRoster: [{ nodeId: seed.nodeId, logicalId: "impl" }] } as never) as { seq: number };
+    eventBus.emit({ type: "restore.completed", rigId: seed.rigId, snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: null, rigResult: "partially_restored",
+      warnings: [], nodes: [{ nodeId: seed.nodeId, logicalId: "impl", status: "attention_required", resumeUnproven: true }] } } as never);
+    // Later, Claude has started in that pane: its process is newer than the failure record; the pane's shell is not.
+    const { RestoreOrchestrator } = await import("../src/domain/restore-orchestrator.js");
+    const restore = Object.create(RestoreOrchestrator.prototype) as InstanceType<typeof RestoreOrchestrator>;
+    Object.assign(restore, { db, sessionRegistry, eventBus });
+    const late = new Date(Date.now() + 60_000).toISOString();
+    const settled = restore.settleUnprovenResume(seed.sessionId, { pid: 12, startedAt: late, token: "saved-conversation", ...(withShell ? { shellStartedAt: paneStart } : {}) });
+    expect(settled).toBe(withShell);
+    const reconciled = db.prepare("SELECT payload FROM events WHERE type = 'restore.outcome_reconciled'").all() as { payload: string }[];
+    expect(reconciled.map((r) => JSON.parse(r.payload).to)).toEqual(withShell ? ["resumed"] : []);
+    expect(start.seq).toBeGreaterThan(0);
+  });
+
+  // A resume's harness-launch attention records whether it was only unproven, so status can call it unverified and a
+  // later proof can settle it. The adapter's own report decides; a gate or a proven other conversation records false.
+  it.each([
+    ["an unproven resume", { resumeUnproven: true as const }, true],
+    ["a gate", {}, false],
+  ] as const)("records whether a resume's attention was only unproven: %s", async (_case, report, marked) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({ launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Codex resume could not be proven", ...report })) });
+    const result = await orch.startNode(makeInput(seed, { adapter, isRestore: true, resumeToken: "saved-thread", resumeType: "codex_id" }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect((result as { resumeUnproven?: true }).resumeUnproven).toBe(marked ? true : undefined);
+    const event = JSON.parse((db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").get() as { payload: string }).payload);
+    expect(event).toMatchObject({ stage: "harness_launch", requestedResumeToken: "saved-thread", resumeUnproven: marked });
   });
 
   it("persists the authored context before a native gate and exposes only the matching continuation", async () => {
@@ -1634,6 +1845,9 @@ describe("StartupOrchestrator", () => {
 
   it("an exact resume that types nothing says so on its ready event (inputSent: false), for the hook bridge", async () => {
     const seed = seedSession();
+    // This resume's notice was already typed (a retry of the same resume), so nothing is typed now.
+    db.prepare(`INSERT INTO events (rig_id, node_id, type, payload) VALUES ('r', ?, 'node.startup_resume_notice', ?)`)
+      .run(seed.nodeId, JSON.stringify({ nodeId: seed.nodeId, sessionId: "an-earlier-attempt", resumedAfter: "none" }));
     const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter(), isRestore: true, resumeToken: "requested-native", resumeType: "claude_id" }));
     expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
     expect(tmux.sendText).not.toHaveBeenCalled();
@@ -2618,6 +2832,28 @@ describe("StartupOrchestrator", () => {
     expect(tmux.sendText).not.toHaveBeenCalled();
   });
 
+  it("Claude additional-directory trust withholds startup text and stops at attention immediately", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({
+      checkReady: vi.fn(async () => ({ ready: false, code: "claude_additional_directory_gate",
+        reason: "Claude is asking whether to add a working directory." })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter, readinessTimeoutMs: 1500,
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }],
+      startupActions: [makeAction({ type: "send_text", value: "Start the assigned task" })],
+    }));
+    expect(result.ok).toBe(false);
+    expect(result.startupStatus).toBe("attention_required");
+    expect(adapter.checkReady).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files)).toEqual([]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(seed.sessionId))
+      .toMatchObject({ startup_status: "attention_required" });
+  });
+
   it("Claude MCP approval blockers become attention_required", async () => {
     const seed = seedSession();
     const adapter = mockAdapter({
@@ -2687,23 +2923,28 @@ describe("StartupOrchestrator", () => {
     const sendText = vi.fn(async () => ({ ok: true as const }));
     const tmuxOverride = mockTmux({ sendText });
     const orch = createOrchestrator({ tmux: tmuxOverride });
+    const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: true, sent: true } as never);
 
-    const result = await orch.startNode(makeInput(seed, {
-      startupActions: [
-        makeIdentityAction(),
-        makeAction({ value: "/rename impl" }),
-      ],
-      isRestore: true,
-      resumeToken: "claude-session-123",
-    }));
+    try {
+      const result = await orch.startNode(makeInput(seed, {
+        startupActions: [
+          makeIdentityAction(),
+          makeAction({ value: "/rename impl" }),
+        ],
+        isRestore: true,
+        resumeToken: "claude-session-123",
+      }));
 
-    expect(result).toEqual({
-      ok: true,
-      startupStatus: "ready",
-      continuityOutcome: "resumed",
-    });
-    expect(sendText).toHaveBeenCalledTimes(1);
-    expect(sendText).toHaveBeenCalledWith("r01-impl", "/rename impl");
+      expect(result).toEqual({
+        ok: true,
+        startupStatus: "ready",
+        continuityOutcome: "resumed",
+      });
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendText).toHaveBeenCalledWith("r01-impl", "/rename impl");
+      // Its resume notice goes as an OpenRig notice, not as replayed startup.
+      expect(send.mock.calls.map(([, text]) => text.startsWith("Your existing conversation has resumed."))).toEqual([true]);
+    } finally { send.mockRestore(); }
   });
 
   // OPR.0.4.7.17 restore-order-correction (qitem-e99624f7). On a real automatic
@@ -2772,6 +3013,305 @@ describe("StartupOrchestrator", () => {
     // And the preload must not be re-sent as a duplicate separate turn.
     const preloadDeliveries = inputs.filter((t) => t.includes("BEFORE you do anything else")).length;
     expect(preloadDeliveries).toBe(1);
+  });
+
+  // A resumed conversation is told first that it resumed, and when it stopped as far as OpenRig recorded it (resume-notice.ts).
+  describe("a resumed conversation's notice", () => {
+    const NOTICE = "Your existing conversation has resumed.";
+    const event = (nodeId: string, type: string, payload: Record<string, unknown>, sqlTime: string) =>
+      Number(db.prepare(`INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES ('r', ?, ?, ?, datetime('now', ?))`)
+        .run(nodeId, type, JSON.stringify({ nodeId, ...payload }), sqlTime).lastInsertRowid);
+    const notices = (nodeId: string) => (db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_resume_notice'`)
+      .all(nodeId) as Array<{ payload: string }>).map((row) => JSON.parse(row.payload) as { resumedAfter: string; sessionId: string });
+    const lastReady = (nodeId: string) => JSON.parse((db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_ready'
+      ORDER BY seq DESC LIMIT 1`).get(nodeId) as { payload: string }).payload) as { inputSent?: boolean };
+    const transportSend = () => vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: true, sent: true } as never);
+    const exactResume = (seed: ReturnType<typeof seedSession>) => makeInput(seed, { isRestore: true, resumeToken: "native-1" });
+
+    it("goes as the only input of an exact resume, through the same send as the held-message notice", async () => {
+      const seed = seedSession();
+      const run = event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const sendText = vi.fn(async () => ({ ok: true as const }));
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(sendText).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledTimes(1);
+        const [session, text, opts] = send.mock.calls[0]!;
+        expect([session, opts]).toEqual(["r01-impl", { openrigNotice: true }]);
+        expect(text.startsWith(NOTICE)).toBe(true);
+        expect(text).toMatch(/OpenRig recorded this seat stopping at .*, 1[56] days before this resume\./);
+        expect(notices(seed.nodeId)).toEqual([expect.objectContaining({ sessionId: seed.sessionId, resumedAfter: String(run) })]);
+        // It begins a turn, so the ready event says input was sent (the hook bridge then waits for that turn).
+        expect(lastReady(seed.nodeId).inputSent).toBe(true);
+      } finally { send.mockRestore(); }
+    });
+
+    // An OMP seat types the notice through its own acknowledged input. An input it couldn't prepare (the acknowledgement
+    // unavailable, or its request file not written) stopped before any paste: the resume still goes ahead with a warning, the
+    // notice stays untold, and the ready event says no input was sent. A paste that went, or may have, still counts.
+    const ompResume = (seed: ReturnType<typeof seedSession>, prepareInput: RuntimeAdapter["prepareInput"]) => {
+      db.prepare("UPDATE nodes SET runtime = 'omp-tui' WHERE id = ?").run(seed.nodeId);
+      return makeInput(seed, { adapter: mockAdapter({ runtime: "omp-tui", prepareInput, launchHarness: vi.fn(async () => ({ ok: true })) }),
+        isRestore: true, resumeToken: "native-1" });
+    };
+    /** The real adapter's preparation, with OMP ready and its input request file failing to write. */
+    const unwritableRequest = () => {
+      const fsOps = { readFile: () => { throw new Error("ENOENT"); }, writeFile: () => { throw new Error("EACCES: input request not written"); } };
+      const launcher = { readState: () => ({ ready: true, launchId: "launch-1", inputProtocol: 1 }), paths: () => ({ statePath: "/state/r01-impl" }) };
+      const real = new OmpTuiRuntimeAdapter({ tmux: mockTmux() as never, fsOps: fsOps as never, launcher: launcher as never });
+      return (session: string, text: string) => real.prepareInput(session, text);
+    };
+    it.each([
+      ["the acknowledgement unavailable", () => () => { throw new Error("OMP input acknowledgement unavailable; no text was sent."); }],
+      ["its input request not written (the real adapter)", unwritableRequest],
+    ] as const)("an exact OMP resume whose notice couldn't be prepared (%s) types nothing and says inputSent: false", async (_case, make) => {
+      const seed = seedSession();
+      event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const tmux = mockTmux();
+      const prepareInput = vi.fn(make());
+      const result = await createOrchestrator({ tmux }).startNode(ompResume(seed, prepareInput));
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed",
+        warnings: expect.arrayContaining([expect.stringContaining("Resume notice submission unconfirmed")]) });
+      expect(prepareInput).toHaveBeenCalledOnce();
+      expect(prepareInput.mock.calls[0]![1].startsWith(NOTICE)).toBe(true);
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(notices(seed.nodeId)).toEqual([]);
+      expect(lastReady(seed.nodeId).inputSent).toBe(false);
+    });
+    it.each([true, false])("an exact OMP resume whose notice was pasted counts it as sent (acknowledged=%s)", async (acknowledged) => {
+      const seed = seedSession();
+      event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const tmux = mockTmux();
+      const received = Object.assign(vi.fn(async () => { if (!acknowledged) throw new Error("notice receipt timed out"); }), { cancel: vi.fn() });
+      const result = await createOrchestrator({ tmux }).startNode(ompResume(seed, vi.fn(() => received)));
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(acknowledged ? 1 : 0);
+      // Told only when the notice began its turn; a paste whose receipt didn't come may be at the prompt, so it isn't "no input".
+      expect(notices(seed.nodeId)).toHaveLength(acknowledged ? 1 : 0);
+      expect(lastReady(seed.nodeId).inputSent).toBe(true);
+    });
+
+    it("leads the held-message line in that one input", async () => {
+      const seed = seedSession();
+      db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
+      new OutboxHandler(db).retain({ outboxId: "held-1", senderSession: "planner@test-rig", destinationSession: "r01-impl", body: "Real work" },
+        { nodeId: seed.nodeId, session: "r01-impl", occupant: null, pane: null });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        const held = "1 held message was kept for this seat and not delivered: read it with rig seat held-messages r01-impl.";
+        expect(result.warnings).toContain(held);
+        expect(send).toHaveBeenCalledTimes(1);
+        const text = send.mock.calls[0]![1];
+        expect(text.startsWith(NOTICE)).toBe(true);
+        expect(text.endsWith(`\n\n${held}`)).toBe(true);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads the restore's leading input, ahead of the preload and the role file, when the start types one", async () => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const PRELOAD = "BEFORE you do anything else, load your skills.";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }), readFile: (path) => path === "/tmp/role.md" ? ROLE : "" })
+          .startNode(makeInput(seed, {
+            resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+              required: true, appliesOn: ["fresh_start", "restore"] }],
+            startupActions: [makeAction({ type: "send_text", value: PRELOAD, phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true })],
+            isRestore: true, resumeToken: "native-1",
+          }));
+
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        const [first] = inputs;
+        expect(first!.indexOf(NOTICE)).toBe(0);
+        expect(first!.indexOf(NOTICE)).toBeLessThan(first!.indexOf(PRELOAD));
+        expect(first!.indexOf(PRELOAD)).toBeLessThan(first!.indexOf(ROLE));
+        // No record of an earlier start: the time is unknown, never a guessed span.
+        expect(first).toContain("how long it was stopped is unknown");
+        // Told once: the leading input carried it, so the end of startup sends no second notice.
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads the first file the start types when no preload carries it, and isn't typed alone ahead of it", async () => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        // As a restore's own start is wired: no reader for startup files, so the adapter types the file.
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+          adapter: mockAdapter({ deliverStartup: vi.fn(async (files, _binding, sendInteractiveText) => {
+            for (const file of files) if (file.deliveryHint === "send_text") await sendInteractiveText?.(ROLE);
+            return { delivered: files.length, failed: [] };
+          }) }),
+          resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+            required: true, appliesOn: ["fresh_start", "restore"] }],
+          isRestore: true, resumeToken: "native-1",
+        }));
+
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0]!.startsWith(NOTICE)).toBe(true);
+        expect(inputs[0]!.endsWith(`\n\n${ROLE}`)).toBe(true);
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leads a startup text action when that is the first input the start types, as one input", async () => {
+      const seed = seedSession();
+      const ACTION = "Run the release checklist.";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+          startupActions: [makeAction({ type: "send_text", value: ACTION, phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true })],
+          isRestore: true, resumeToken: "native-1",
+        }));
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0]!.startsWith(NOTICE)).toBe(true);
+        expect(inputs[0]!.endsWith(`\n\n${ACTION}`)).toBe(true);
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it.each([
+      ["an optional", false],
+      ["a required", true],
+    ] as const)("keeps %s startup file's send failure as it is without the notice", async (_name, required) => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const sendText = vi.fn(async () => ({ ok: false as const, message: "the paste was refused" }));
+      const send = transportSend();
+      try {
+        // As the Claude adapter delivers files: a failed required file fails the start; a failed optional one doesn't.
+        const deliverStartup = vi.fn(async (files: ResolvedStartupFile[], _binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>) => {
+          const failed: { path: string; error: string }[] = [];
+          for (const file of files) {
+            try { if (file.deliveryHint === "send_text") await sendInteractiveText?.(ROLE); } catch (error) {
+              if (file.required) failed.push({ path: file.path, error: (error as Error).message });
+            }
+          }
+          return { delivered: files.length - failed.length, failed };
+        });
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }), readFile: () => ROLE }).startNode(makeInput(seed, {
+          adapter: mockAdapter({ deliverStartup }),
+          resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+            required, appliesOn: ["fresh_start", "restore"] }],
+          isRestore: true, resumeToken: "native-1",
+        }));
+        if (required) {
+          expect(result.ok).toBe(false);
+          expect(result.ok ? [] : result.errors.join(" ")).toContain("Post-launch file delivery failed");
+          expect(notices(seed.nodeId)).toEqual([]);
+        } else {
+          // The start goes on as it would have; the notice then goes at the end of it.
+          expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+          expect(send.mock.calls.filter(([, text]) => text.startsWith(NOTICE))).toHaveLength(1);
+          expect(notices(seed.nodeId)).toHaveLength(1);
+        }
+      } finally { send.mockRestore(); }
+    });
+
+    it("isn't recorded as told, or as a turn begun, when the seat's input protection keeps it", async () => {
+      const seed = seedSession();
+      const kept = "Retained, not delivered. Inspect with rig seat held-messages r01-impl; changing protection does not replay held messages.";
+      const send = vi.spyOn(SessionTransport.prototype, "send")
+        .mockResolvedValue({ ok: true, sessionName: "r01-impl", outcome: "retained", sent: false, verified: false, warning: kept } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(result.warnings).toEqual(expect.arrayContaining([`Resume notice kept, not typed: ${kept}`]));
+        expect(notices(seed.nodeId)).toEqual([]);
+        expect(lastReady(seed.nodeId).inputSent).toBe(false);
+      } finally { send.mockRestore(); }
+    });
+
+    it("isn't sent again for a retry of the same resume, and is for a later resume after the seat ran", async () => {
+      const seed = seedSession();
+      const run = event(seed.nodeId, "node.startup_ready", {}, "-2 days");
+      event(seed.nodeId, "node.startup_resume_notice", { sessionId: "an-earlier-attempt", resumedAfter: String(run) }, "-1 hours");
+      const send = transportSend();
+      try {
+        expect(await createOrchestrator().startNode(exactResume(seed))).toMatchObject({ ok: true });
+        expect(send).not.toHaveBeenCalled();
+        // That start reached ready; the seat then stops and resumes again: a new resume, told again.
+        event(seed.nodeId, "session.stopped", { reason: "rig down" }, "+0 seconds");
+        expect(await createOrchestrator().startNode(exactResume(seed))).toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0]![1]).toMatch(/^Your existing conversation has resumed\. OpenRig recorded this seat stopping at .*, \d+ seconds? before this resume\./);
+        expect(notices(seed.nodeId)).toHaveLength(2);
+      } finally { send.mockRestore(); }
+    });
+
+    it.each([
+      ["a fresh start", { isRestore: true }],
+      ["a fork", { forkSource: { kind: "native_id" as const, value: "parent-1" } }],
+      ["a start that skips the harness launch", { isRestore: true, resumeToken: "native-1", skipHarnessLaunch: true }],
+    ] as const)("isn't given on %s", async (_name, overrides) => {
+      const seed = seedSession();
+      const sendText = vi.fn(async () => ({ ok: true as const }));
+      const send = transportSend();
+      try {
+        await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, overrides as Partial<StartupInput>));
+        const typed = [...sendText.mock.calls, ...send.mock.calls].map((call) => (call as unknown as [string, string])[1]);
+        expect(typed.filter((text) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toEqual([]);
+      } finally { send.mockRestore(); }
+    });
+
+    it("leaves the resume ready when its notice can't be typed, and says so", async () => {
+      const seed = seedSession();
+      const send = vi.spyOn(SessionTransport.prototype, "send").mockResolvedValue({ ok: false, error: "the pane refused input" } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(result.warnings).toEqual(expect.arrayContaining(["Resume notice not delivered: the pane refused input."]));
+        expect(notices(seed.nodeId)).toEqual([]);
+        // Nothing was typed, so no turn began for the hook bridge to wait on.
+        expect(lastReady(seed.nodeId).inputSent).toBe(false);
+      } finally { send.mockRestore(); }
+    });
+
+    it.each([
+      ["written, Enter not sent", { sent: true, inputPhase: "written", reason: "submit_refused",
+        error: "Text was written to 'r01-impl' but Enter was not sent: a prompt opened" }, true],
+      ["attempted, its result lost", { inputPhase: "attempted", reason: "delivery_indeterminate",
+        error: "A text write to 'r01-impl' was issued, but its result was lost: the server stopped answering" }, true],
+      ["not reached", { sent: false, inputPhase: "not_reached", reason: "tmux_unavailable", error: "tmux is unavailable" }, false],
+    ] as const)("a resume notice whose send failed after its paste was %s counts as input sent, untold and not sent again", async (_case, failure, sentInput) => {
+      const seed = seedSession();
+      const send = vi.spyOn(SessionTransport.prototype, "send")
+        .mockResolvedValue({ ok: false, sessionName: "r01-impl", outcome: "failed", ...failure } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(result.warnings).toEqual(expect.arrayContaining([`Resume notice not delivered: ${failure.error}.`]));
+        // Not told: the notice's own record stays unwritten, so nothing claims the seat read it.
+        expect(notices(seed.nodeId)).toEqual([]);
+        // The paste may be in the pane, so the hook bridge waits for the turn it may have begun.
+        expect(lastReady(seed.nodeId).inputSent).toBe(sentInput);
+      } finally { send.mockRestore(); }
+    });
   });
 
   it("sends the identity prompt first when restore falls back to a fresh launch", async () => {
@@ -4410,6 +4950,12 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
     /** Runs while `--version` reads its file: an update landing then. */
     duringRead?: (file: string) => void;
+    /** The first process read after the launch's environment read shows its pid with another start time: a pid reused. */
+    pidReusedAtEnvRead?: boolean;
+    /** No lister of its own, as the daemon's startup builds the orchestrator: process reads go to the shared table, which
+     *  lists `rows` throughout (a read under way since before the environment read), and to a census begun now, which shows
+     *  the reused pid once the environment was read (with pidReusedAtEnvRead). */
+    defaultLister?: boolean;
     /** The pane's foreground label (`claude` unless given), and whether the start is expected to succeed. */
     paneCommand?: string; expectOk?: boolean }) {
     db = createFullTestDb();
@@ -4419,11 +4965,22 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const session = sessions.registerSession(node.id, "r01-impl");
     sessions.updateStatus(session.id, "running");
     const versionsRead: string[] = [];
+    let reusedOnce = false;
+    const reusedRows = () => opts.rows.map((row) => ({ ...row, startedAt: "Sat Jan  1 00:00:00 2101" }));
+    if (opts.defaultLister) {
+      processTable.shared = () => opts.rows as never;
+      processTable.now = () => (reusedOnce ? reusedRows() : opts.rows) as never;
+    }
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db),
       tmuxAdapter: mockTmux(opts.paneCommand ? { getPaneCommand: vi.fn(async () => opts.paneCommand!) } : {}),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
-      sleep: async () => {}, listProcesses: async () => opts.rows as never,
-      claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
+      sleep: async () => {},
+      ...(opts.defaultLister ? {} : { listProcesses: async () => {
+        if (!reusedOnce) return opts.rows as never;
+        reusedOnce = false;
+        return reusedRows() as never;
+      } }),
+      claudeLaunchIo: { readLaunch: async () => { if (opts.pidReusedAtEnvRead) reusedOnce = true; return opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null; },
         readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
     const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
       ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
@@ -4477,6 +5034,66 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
       launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
     expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // A managed launch's PATH is the daemon's own, with no seat link: the record names the first rig on it, followed through
+  // its bin link to the OpenRig CLI file, so rig ps can compare it with the daemon's.
+  it.skipIf(process.platform === "win32")("managed: the record names the first rig on the launched process's own PATH, its bin link and the file it leads to", async () => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
+  });
+
+  // The environment is read by pid. When the process read after it shows that pid with another start time, the environment
+  // may be another process's: the record is kept without a rig, so rig ps reads the seat unknown and rig doctor reads it live.
+  it.skipIf(process.platform === "win32")("adds no rig to the record when the launched pid is another process's after its environment was read", async () => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` },
+      pidReusedAtEnvRead: true });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
+    expect(record).not.toHaveProperty("rigCli");
+  });
+
+  // The daemon's startup gives the orchestrator no lister of its own. A shared read of the process table already under way may
+  // have listed the processes before the launched pid was reused, so the rig is confirmed by a census begun after the
+  // environment read: here the shared read still lists the launched process, while the census shows the pid reused.
+  it.skipIf(process.platform === "win32").each([
+    ["adds no rig when the census begun after its environment read shows the launched pid with another start time", true],
+    ["adds the rig when that census shows the launched process", false],
+  ] as const)("with no lister of its own, %s, whatever a shared read under way lists", async (_name, reused) => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` },
+      pidReusedAtEnvRead: reused, defaultLister: true });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
+    if (reused) expect(record).not.toHaveProperty("rigCli");
+    else expect(record).toMatchObject({ rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
   });
 
   // A Windows npm Claude runs as Node with the package's cli.js, and its pane reads `node`. The launch is observed as Node

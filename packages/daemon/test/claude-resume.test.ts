@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,6 +50,10 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  // These exact command assertions describe the default launch; explicit daemon roots have their own launch matrix.
+  beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("resumes an automatic Auto seat with prior defaults when managed support is unavailable", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
@@ -875,6 +879,17 @@ describe("ClaudeResumeAdapter", () => {
       const result = await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo");
 
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT });
+    });
+
+    it("additional-directory trust returns attention without selecting or dismissing it", async () => {
+      const dialog = readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+        .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+      const tmux = mockTmux({ capturePaneContent: vi.fn(async () => dialog) });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const result = await adapter.resume("r99-worker", "claude_name", "my-session", "/repo");
+      expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringContaining("working directory") });
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
     });
 
     // OPR.0.3.4.5 — regression guard behavior 05: CONSUMER human gate.

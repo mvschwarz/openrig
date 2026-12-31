@@ -83,6 +83,48 @@ export function findComposerInputLineIndex(lines: string[], promptClass: string 
   return -1;
 }
 
+/**
+ * True when the agent's composer is in its shell mode: the next Enter runs the line as a shell command, not as a prompt. Claude Code
+ * swaps its `❯` for `!` on the input line and shows "! for shell mode" under it. Read from the screen, so it also catches a `!` line
+ * brought back from history. Only the composer's own block counts: the input line sits between two horizontal rules near the bottom,
+ * and agent output above it that happens to start with "!" is not the input.
+ */
+export function composerShellMode(screen: string): boolean {
+  const lines = screen.replace(/\s+$/, "").split("\n").slice(-12);
+  const promptRow = (l: string) => new RegExp(`^[${COMPOSER_PROMPT_CLASS}!](\\s|$)`).test(l);
+  const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
+  // The labels are the harness's status rows, under the composer: after the composer's bottom rule (Claude Code draws one), else, where the
+  // harness draws no rule under it (Codex), after the first blank row below its prompt row. A draft's own lines, blank rows between them
+  // included, that happen to say "! for shell mode" or "Shell mode" are words, not the mode (CodeRabbit on #5770). With no prompt row on the
+  // screen, every row is read, as before.
+  let p = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (promptRow(lines[i]!)) { p = i; break; }
+  let after = p < 0 ? 0 : lines.length;
+  if (p >= 0) {
+    const bottom = lines.findIndex((l, i) => i > p && rule(l));
+    if (bottom >= 0) after = bottom + 1;
+    else for (let i = p + 1; i < lines.length; i++) if (lines[i]!.trim() === "") { after = i + 1; break; }
+  }
+  const status = lines.slice(after);
+  if (status.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
+  // Codex (CLI 0.171): its prompt glyph "›" becomes "!" on the input row, and "Shell mode" is drawn right-aligned under its status row. No
+  // rules around its composer, and its history above still holds earlier "›" rows. So: the label set apart at a status row's end, or the
+  // composer's own row (the last prompt row near the bottom) starting with "!" instead of a glyph. A prompt row starts at column 0 (both
+  // harnesses draw their glyph there, and Codex its "!"): an indented row is a draft's continuation, and one starting "! " is just words.
+  if (status.some((l) => /(^|\S)\s{4,}Shell mode\s*$/.test(l))) return true;
+  const last = p >= 0 ? lines[p] : undefined;
+  if (last !== undefined && /^!(\s|$)/.test(last)) return true;
+  for (let i = lines.length - 1; i > 0; i--) {
+    if (!rule(lines[i])) continue;
+    // The input block: the lines between this rule and the one above it.
+    let j = i - 1;
+    while (j >= 0 && !rule(lines[j])) j--;
+    if (j < 0) return false;
+    return /^\s*!(\s|$)/.test(lines[j + 1] ?? "");
+  }
+  return false;
+}
+
 /** Strip a leading prompt glyph from a composer line. */
 export function stripComposerPromptGlyph(line: string, promptClass: string = COMPOSER_PROMPT_CLASS): string {
   return line.replace(promptPattern(promptClass, ""), "");
@@ -142,6 +184,8 @@ export interface ComposerInput {
   /** Conservative visible capacity of the recognized Codex fullscreen composer. */
   pasteViewport?: { columns: number; rows: number };
   cursor?: ComposerSnapshot["cursor"];
+  /** Where the cursor sits in `rows.join("\n")`: where typing lands. Absent when it can't be placed (a cursor inside a wide character). */
+  cursorIndex?: number;
   unknownReason?: string;
   suggestionRows?: string[];
   frame?: string;
