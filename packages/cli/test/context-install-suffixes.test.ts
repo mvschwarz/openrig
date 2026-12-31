@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { validateContextPackManifestForInstall } from "../src/lib/context-install.js";
 import { parseManifest } from "../../daemon/src/domain/context-packs/manifest-parser.js";
 import { ContextPackLibraryService } from "../../daemon/src/domain/context-packs/context-pack-library-service.js";
+import { resolveLibraryAddress } from "../../daemon/src/domain/context-packs/library-address.js";
 
 describe("install and serving agree on context-pack text assets", () => {
   let root: string;
@@ -24,10 +25,35 @@ describe("install and serving agree on context-pack text assets", () => {
     expect(() => validateContextPackManifestForInstall(path)).not.toThrow();
   });
 
-  it.each([".exe", ".png", ".mjs.exe", ""])("still refuses unsupported suffix %s", (suffix) => {
+  it.each([".MD", ".Markdown", ".YAML", ".Yml", ".TXT", ".SH", ".TS", ".MJS", ".PY"])("accepts uppercase or mixed-case %s as inert text", (suffix) => {
+    const { path, raw } = manifest(suffix);
+    expect(parseManifest(raw, path).files[0]!.path).toBe(`helper${suffix}`);
+    expect(() => validateContextPackManifestForInstall(path)).not.toThrow();
+  });
+
+  it.each([".exe", ".EXE", ".png", ".PNG", ".mjs.exe", ".MJS.EXE", ".MD.BAK", ".md/", ".MD/", ".MD\\", ""])("still refuses unsupported suffix %s", (suffix) => {
     const { path, raw } = manifest(suffix);
     expect(() => parseManifest(raw, path)).toThrow(/unsupported suffix/);
     expect(() => validateContextPackManifestForInstall(path)).toThrow(/unsupported suffix/);
+  });
+
+  it("installs, discovers and resolves section addresses on uppercase README.MD", () => {
+    const packDir = join(root, "docs-pack");
+    mkdirSync(packDir, { recursive: true });
+    const markdown = "# Guide\n\n## Section\n\nUppercase markdown body.\n";
+    writeFileSync(join(packDir, "README.MD"), markdown);
+    const raw = `name: docs-pack\nversion: 1.0.0\ntaxonomy: world\nfiles:\n  - path: README.MD\n    role: reference\natoms:\n  - id: section-atom\n    address: README.MD#section\n    taxonomy: world\n    situations: [fresh]\n    purpose: width\n    order: 10\n    priority: core\n`;
+    const manifestPath = join(packDir, "manifest.yaml");
+    writeFileSync(manifestPath, raw);
+    expect(() => validateContextPackManifestForInstall(manifestPath)).not.toThrow();
+    const parsed = parseManifest(raw, manifestPath);
+    expect(parsed.files[0]!.path).toBe("README.MD");
+    expect(parsed.atoms?.[0]!.address).toBe("README.MD#section");
+    const service = new ContextPackLibraryService({ roots: [{ path: root, sourceType: "user_file" }] });
+    expect(service.scan()).toEqual({ count: 1, errors: [] });
+    const resolved = resolveLibraryAddress(service, "docs-pack/README.MD#section");
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) expect(resolved.body.text).toContain("Uppercase markdown body.");
   });
 });
 

@@ -113,6 +113,92 @@ files:
     ]);
   });
 
+  it("accepts uppercase and mixed-case allowed suffixes while preserving path casing", () => {
+    const ok = `name: upper
+version: 1
+taxonomy: world
+files:
+  - { path: README.MD, role: r }
+  - { path: Guide.Markdown, role: r }
+  - { path: SPEC.YAML, role: r }
+  - { path: Config.Yml, role: r }
+  - { path: NOTES.TXT, role: r }
+  - { path: scripts/Run.SH, role: r }
+  - { path: scripts/Helper.TS, role: r }
+  - { path: scripts/Tool.MJS, role: r }
+  - { path: scripts/Check.PY, role: r }
+`;
+    const m = parseManifest(ok, "/upper.yaml");
+    expect(m.files.map((file) => file.path)).toEqual([
+      "README.MD",
+      "Guide.Markdown",
+      "SPEC.YAML",
+      "Config.Yml",
+      "NOTES.TXT",
+      "scripts/Run.SH",
+      "scripts/Helper.TS",
+      "scripts/Tool.MJS",
+      "scripts/Check.PY",
+    ]);
+  });
+
+  it("accepts header-addressed atoms on uppercase/mixed-case markdown files and still rejects non-markdown targets", () => {
+    const ok = `name: upper-atoms
+version: 1
+taxonomy: world
+files:
+  - { path: README.MD, role: world }
+  - { path: Guide.Markdown, role: world }
+  - { path: NOTES.TXT, role: notes }
+atoms:
+  - id: readme-section
+    address: README.MD#section
+    taxonomy: world
+    situations: [fresh]
+    purpose: width
+    order: 10
+    priority: core
+  - id: guide-subsection
+    address: Guide.Markdown#intro/details
+    taxonomy: world
+    situations: [fresh]
+    purpose: width
+    order: 20
+    priority: core
+  - id: project-spec
+    address: project:SPEC.MD#overview
+    taxonomy: mission
+    situations: [fresh]
+    purpose: width
+    order: 30
+    priority: core
+`;
+    const parsed = parseManifest(ok, "/upper-atoms.yaml");
+    expect(parsed.atoms?.map((atom) => atom.address)).toEqual([
+      "README.MD#section",
+      "Guide.Markdown#intro/details",
+      "project:SPEC.MD#overview",
+    ]);
+
+    for (const badAddr of ["NOTES.TXT#section", "NOTES.TXT#intro.md"]) {
+      const bad = `name: upper-atoms
+version: 1
+taxonomy: world
+files:
+  - { path: NOTES.TXT, role: notes }
+atoms:
+  - id: notes-header
+    address: ${badAddr}
+    taxonomy: world
+    situations: [fresh]
+    purpose: width
+    order: 10
+    priority: core
+`;
+      expect(() => parseManifest(bad, "/upper-atoms.yaml")).toThrow(/header addressing only applies to markdown files/);
+    }
+  });
+
   it("ignores estimated_tokens when not a finite number", () => {
     const m = parseManifest("name: x\nversion: 1\ntaxonomy: world\nfiles: []\nestimated_tokens: 'not-a-number'", "/x.yaml");
     expect(m.estimatedTokens).toBeUndefined();
