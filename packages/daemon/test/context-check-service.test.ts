@@ -320,6 +320,14 @@ describe("checkSeat and applyRepair", () => {
     expect(resolve("team", "profile")).toMatchObject({ ok: false, message: expect.stringMatching(/declares no atoms/) });
   });
 
+  // Two packs with one name: the reference needs qualifying, nothing is missing. A name no pack has is missing, as before.
+  it("a name more than one pack has is ambiguous, not missing; a name no pack has is missing", () => {
+    const a = { sourcePath: "/l/a/team", relativePath: "a/team", name: "team" }, b = { sourcePath: "/l/b/team", relativePath: "b/team", name: "team" };
+    const resolve = libraryResolver({ getByRef: () => null, list: () => [a, b], resolveFileWithinPack: () => null } as never);
+    expect(resolve("team", "get")).toEqual({ ok: false, message: "more than one pack is named 'team'.", candidates: ["a/team", "b/team"], ambiguous: true });
+    expect(resolve("crew", "get")).not.toHaveProperty("ambiguous");
+  });
+
   it("checks every seat of a rig", () => {
     expect(checkRig(deps(), rigId).map((r) => r.seat.logicalId)).toEqual(["dev1.impl"]);
   });

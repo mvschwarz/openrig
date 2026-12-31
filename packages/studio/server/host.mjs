@@ -34,11 +34,13 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
+import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
 import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
@@ -250,6 +252,15 @@ export function rootsOf(c, env = process.env) {
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
 }
+/** The config's mirrors of other machines' folders: "m:<machine>:<folder>" -> a folder here (absolute; "~" is the home folder), which
+ *  Files serves that machine's same files from (machinefiles raw). Anything that isn't a paired folder id or a folder name is left out.
+ *  @param {any} c */
+export function mirrorsOf(c, env = process.env) {
+  const home = env.HOME ?? "", m = c?.mirrors;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return {};
+  return Object.fromEntries(Object.entries(m).filter(([id, p]) => /^m:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[^:\x00-\x1f\x7f]{1,120}$/.test(id) && typeof p === "string" && p)
+    .map(([id, p]) => [id, path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p))]));
+}
 /** studio-host's arguments: its private socket, who made an edit from this host, each Files root, and --versioned <folder> for each
  *  versioned root id that is one of these roots (an id that isn't is skipped, never a folder of its own).
  *  @param {{ socket: string, roots: Record<string, string>, versioned?: string[] }} o */
@@ -299,6 +310,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
     roots: rootsOf(c, env),
+    // Mirrors of other machines' folders here ("m:<machine>:<folder>" -> a folder): their same files are served from here (mirrorsOf).
+    mirrors: mirrorsOf(c, env),
     // Files roots whose saves are versioned in git by studio-host (Writing): root ids from roots. Each is passed as --versioned <its
     // folder>; none by default, so no flag. An older studio-host ignores the flag and keeps .files-backups, as every other root does.
     versioned: Array.isArray(c.versioned) ? [...new Set(c.versioned.filter((/** @type {unknown} */ id) => typeof id === "string" && id))] : [],
@@ -635,6 +648,10 @@ export function appReadme(cfg, id, { readFile = (f) => fs.readFileSync(f), stat 
   }
   return { ok: false, code: "none" };
 }
+/** The shell contract's two frame rules an app may declare (shell-protocol.md, "Surface lifecycle"): unmountOnBlur (its frame goes when
+ *  another app is shown, and starts again on return) and popout (it opens in a new tab, never in a frame). Read from its manifest row,
+ *  at the top or under "surface"; only a true is passed on. */
+export const frameRules = (m) => Object.fromEntries(["unmountOnBlur", "popout"].filter((k) => m?.[k] === true || m?.surface?.[k] === true).map((k) => [k, true]));
 export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")) {
   if (!cfg.studioDir) return null;
   const j = (f) => { try { return JSON.parse(readFile(f)); } catch { return null; } };
@@ -703,7 +720,7 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
   }
   return out;
 }
@@ -1418,7 +1435,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } catch { return { status: 503, body: null }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
-  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
+  // off, so where the person left off would otherwise last only until a restart.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync,
+    writeFile: (/** @type {string} */ f, /** @type {string} */ v) => { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, v); } });
   // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
@@ -2140,13 +2160,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) return false;
     return !Object.keys(req.headers).some((h) => h.startsWith("cf-") || h.startsWith("x-forwarded-") || h === "forwarded" || h === "via");
   };
+  /** Core's word on Herdr on this machine: installed (available) and running (alive); null when it can't be read. */
+  const herdrStatus = async () => {
+    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
+    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
+    // Core's status is a socket check: answering, Herdr is installed and running; silent, it may be stopped or not installed, so
+    // installed is unknown (null), never a false "not installed". The show rule reads running only.
+    return h ? { installed: h.status?.available ? true : null, running: Boolean(h.status?.available && h.liveness?.alive) } : st.status === 200 ? { installed: null, running: false } : null;
+  };
   const herdrDesktop = async (req) => {
     // Not "|| herdrForwarded(cfg)": a local Studio always has a direct SDK runtime, so it always looks able to carry /team/, yet its
     // SDK place offers no /team/ (team null), so that check would hide the desktop button.
     if (!ownComputer(req)) return false;
-    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
-    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
-    return Boolean(h?.status?.available && h?.liveness?.alive);
+    return (await herdrStatus())?.running === true;
   };
   // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
   if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
@@ -3087,7 +3113,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
   // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
   // ingress listener never reads the agent header or the agent cookie.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // Core's longest seat name: a 40-character pod, a dash and a 40-character member (81) before the @.
+  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -3143,14 +3170,71 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
    *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
    *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
+  /** One agent write per board at a time: each reads the board, merges, and writes the whole board back, so two at once would lose
+   *  one's marks (the runtime keeps the last write). Keyed by the board's scope; a turn runs once the one before it has settled. */
+  const boardTurns = new Map();
+  const inBoardTurn = (/** @type {string} */ key, /** @type {() => Promise<any>} */ fn) => {
+    const run = (boardTurns.get(key) ?? Promise.resolve()).then(fn, fn), tail = run.then(() => {}, () => {});
+    boardTurns.set(key, tail); tail.then(() => { if (boardTurns.get(key) === tail) boardTurns.delete(key); });
+    return run;
+  };
+  /** The marks the runtime holds for one board (its scope), or null when it couldn't say. A page's save reads it with that page's own
+   *  forwarded headers (its door credentials, as sdkProxy forwards them), so an apps runtime behind a door admits the read. */
+  const readBoard = async (/** @type {string} */ scope, /** @type {Record<string, string>} */ headers = {}) => {
+    const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
+    if (scope) read.searchParams.set("scope", scope);
+    try { const g = await fetch(read, { headers, redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
+  };
+  /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
+   *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
+   *  page's read stays. A save with no base goes to the runtime as it came. */
+  const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
+    // A save is written even if its page has gone while it waited (its tab closed): it carries only that page's own change, applied by
+    // mark id to the board as it is in its turn, so it can't bring back or erase anyone else's mark, and dropping it would lose the
+    // person's last mark. (An agent's write is dropped in that case only because its caller was already told nothing was written.)
+    const viewer = viewerOf(req, cfg);
+    // The save carries what the page last read (base) and its list now, each up to a board's size: room for both, so a board up to 4 MB
+    // saves from a page as it does from an agent.
+    const raw = await readBody(req, 2 * AGENT_BOARD_MAX).catch(() => null);
+    if (raw === null) return json(res, 413, { ok: false, why: "That request is too large." });
+    let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+    if (!b || typeof b !== "object" || !Array.isArray(b.base) || !Array.isArray(b.records)) return sdkProxy(req, res, cfg, url, viewer, undefined, raw);
+    const bad = requestGuard(req, cfg, { write: true });
+    if (bad) return json(res, 403, { ok: false, why: bad });
+    if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
+    const scope = typeof b.scope === "string" ? b.scope : "";
+    // Both of the merge's requests carry the page's own forwarded headers (its door credentials too, behind a door), as any page request
+    // does through sdkProxy: an apps runtime behind a cookie door admits them as that person.
+    const fwd = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+    return inBoardTurn(scope, async () => {
+      const held = await readBoard(scope, fwd);
+      if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
+      const { base: _base, ...rest } = b;
+      // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
+      let r; try {
+        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { ...fwd, "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
+          body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+      // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
+      let text; try { text = await readCapped(r.body, AGENT_BOARD_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
+      // Over 4 MB: the write was made (the runtime accepted it); only its answer, the whole board, is too long to carry back.
+      if (text === null) return json(res, 502, { ok: false, why: r.ok ? "The apps runtime saved the board, but its answer was too long to read." : "The apps runtime's answer was too long to read." });
+      res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC }); res.end(text);
+    });
+  };
   const agentWrite = async (req, res, url) => {
+    // The caller waits at most 15 s (the daemon's forward): a write still waiting its board's turn when the caller has gone, or past this
+    // Studio's own budget (12 s, inside those 15), is never written. A write whose turn starts inside the budget runs to its end: its read
+    // and forward can outlast the daemon's 15 s, and the caller then hears that Studio didn't answer while the write may have been made.
+    const t0 = Date.now(); let left = false;
+    res.on("close", () => { if (!res.writableEnded) left = true; });
     const key = req.headers["x-openrig-daemon-key"];
     if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
     const bad = requestGuard(req, cfg);
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
     const m = AGENT_WRITE.exec(url.pathname);
-    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    if (!m || !(req.method === "POST" || req.method === "GET")) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const [, app, verb] = m;
@@ -3163,23 +3247,128 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const e = (registeredApps(cfg) ?? cfg.apps ?? []).find((a) => a?.id === app);
       return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
     })();
-    let body;
+    let body, merge = null, turn = "";
+    /** Marks this write gave ids to, by their place in it: said in the answer. */
+    const assigned = /** @type {Array<{ record: number, id: string }>} */ ([]);
     if (req.method === "POST") {
-      let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
-      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
-      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+      // Refused as the runtime refuses, with the contract's { ok: false, error }: an empty body too (an op of nothing but a surface).
+      const raw = await readBody(req, 256 * 1024);
+      let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, error: `${verb} write is not a JSON object — send the app contract's request as one` });
+      // A seat writes only its own marks. The runtime replaces a scope's whole board, so the board is read first and the agent's list is
+      // applied to the marks that are this seat's (stored with `by` = this seat); every other stored mark (a person's, another agent's, an
+      // older agent mark with no `by`) stays exactly as stored, where it was. In the agent's list: a mark new to the board is added as
+      // this seat's (source agent, `by` this seat: every write on this path comes from this checked, live seat, and a caller's own `by`
+      // is ignored), so the seat can change or remove it later; one of this seat's own marks is replaced and keeps `by`; one of this
+      // seat's marks the list leaves out is removed; and a mark naming an id the board holds for someone else is ignored (the stored one
+      // stays). So no later write moves a mark onto the agent that happened to carry it, and an agent's write never erases anyone else's.
+      if (verb === "annotations" && Array.isArray(b.records)) {
+        // Each mark is one JSON object with its own id, or the write is refused whole (a stored null stops the layer drawing the board).
+        const ids = new Set();
+        for (const [i, r] of b.records.entries()) {
+          if (!r || typeof r !== "object" || Array.isArray(r)) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} is not an object — each mark is one JSON object` });
+          // A mark with no id is given one here, so this seat can change or remove it later (its list is matched by id); the answer says
+          // which id each such record got (assigned, by its place in the write). A caller's own id is kept as it came.
+          if (typeof r.id !== "string" || !r.id) { const id = `mark-${randomUUID().replace(/-/g, "").slice(0, 12)}`; b.records[i] = { ...r, id }; assigned.push({ record: i + 1, id }); }
+          const id = b.records[i].id;
+          if (ids.has(id)) return json(res, 400, { ok: false, error: `annotations write names mark "${id}" twice — each mark has its own id` });
+          ids.add(id);
+        }
+        // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
+        turn = typeof b.scope === "string" ? b.scope : "";
+        merge = async () => {
+          const held = await readBoard(turn);
+          if (!held) return { fail: [502, "The apps runtime couldn't say which marks it holds."] };
+          const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
+          const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
+          const byId = new Map(held.filter((x) => idOf(x) !== null).map((/** @type {any} */ x) => [x.id, x]));
+          /** This seat's held marks as the write gives them, by id; then the marks new to the board, in the write's order. */
+          const replaced = new Map(), added = [];
+          for (const r of b.records) {
+            const { by: _sent, ...rest } = r, k = idOf(r), had = k !== null ? byId.get(k) : undefined;
+            if (had) { if (mine(had)) replaced.set(k, { ...rest, by: seat }); continue; }
+            added.push({ ...rest, source: "agent", by: seat });
+          }
+          return { body: JSON.stringify({ ...b, records: [
+            // This seat's own marks are its list now: one it held with no id (written before ids were required) goes with the rest.
+            ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) ? [x] : k !== null && replaced.has(k) ? [replaced.get(k)] : []; }),
+            ...added,
+          ], by: seat }) };
+        };
+      }
+      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it. A focus write that leaves surface
+      // out (a selection, a view or a note alone) is this app's too, so the agent's own read and --since find it; an explicit null stays no
+      // app's, and a write naming no focus field gets the runtime's refusal as it is.
+      const focusOwn = verb === "focus" && b.surface === undefined && ["selection", "view", "note"].some((k) => b[k] !== undefined);
+      // The runtime keeps the fields a write doesn't name, so a write that makes the record this app's must not inherit another app's
+      // selection, view or note: read the record first, and unless it's already this app's, clear (null) the ones this write leaves out.
+      // An unreadable record is treated as not this app's: the write says what this app shows, and nothing is carried over from unknown.
+      let cleared = {};
+      if (focusOwn) {
+        const held = await fetch(new URL(AGENT_VERB_PATH.focus, cfg.sdkRuntime), { signal: AbortSignal.timeout(5000) })
+          .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const record = held && typeof held === "object" ? held.focus : undefined;
+        const another = record && typeof record === "object" && record.surface !== surface;
+        if (!held || another)
+          cleared = Object.fromEntries(["selection", "view", "note"].filter((k) => b[k] === undefined).map((k) => [k, null]));
+      }
+      body = JSON.stringify({ ...b, ...((verb === "drive" && typeof b.surface !== "string") || focusOwn ? { surface } : {}), ...cleared, by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
+      // A board read: every mark on it, a person's and another agent's too (inside the room nothing is hidden, and an agent answering a
+      // person's comment has to read it). With no scope it's the app's own board, keyed by its catalog id as the page's layer keys a board
+      // with no context (annotations-host.mjs scopeKey), never the runtime's empty answer for no scope.
+      if (verb === "annotations" && !target.searchParams.get("scope")) target.searchParams.set("scope", app);
     }
-    let r; try {
-      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
-    } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-    let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
-    if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
-    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
-    return res.end(text);
+    /** The request to the runtime and its whole answer, or the 502 to give. */
+    const forward = async (/** @type {string | undefined} */ sent) => {
+      let r; try {
+        r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
+      // A board, read or answering a write, is carried up to the size of a board a merge reads (4 MB); any other answer up to 1 MB.
+      const max = merge || verb === "annotations" ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
+      let text; try { text = await readCapped(r.body, max); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
+      if (text === null) return { fail: [502, `The apps runtime's answer was too long to carry back (over ${max === AGENT_ANSWER_MAX ? "1" : "4"} MB).`] };
+      return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
+    };
+    // A marks write reads, merges and writes back in its board's turn; anything else goes straight through.
+    const budget = cfg.agentWriteBudgetMs ?? AGENT_WRITE_BUDGET_MS;
+    const stale = () => (left ? { fail: [499, "The request was given up before its turn, so nothing was written."] }
+      : Date.now() - t0 > budget ? { fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] } : null);
+    // Waiting for the board's turn has its own deadline (the budget), so the caller hears the refusal while the daemon still waits, even
+    // if the write ahead runs long; the turn, when it comes, then writes nothing. Once the turn starts, the deadline is off: a write under
+    // way is never reported as one that wasn't made.
+    const queued = () => new Promise((done) => {
+      let settled = false;
+      const finish = (/** @type {any} */ v) => { if (!settled) { settled = true; clearTimeout(timer); done(v); } };
+      const timer = setTimeout(() => finish({ fail: [504, "This write waited too long behind others on its board, so nothing was written. Send it again."] }), Math.max(0, budget - (Date.now() - t0)));
+      inBoardTurn(turn, async () => {
+        if (settled) return;
+        clearTimeout(timer);
+        const s0 = stale(); if (s0) return finish(s0);
+        const m = await merge(); if (m.fail) return finish(m);
+        finish(stale() ?? await forward(m.body));
+      }).catch(() => finish({ fail: [502, "The apps runtime isn't answering."] }));
+    });
+    const out = merge ? await queued() : await forward(body);
+    if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
+    // A write that gave marks their ids says which, in the runtime's own answer (one added field; the answer is otherwise as it came).
+    if (assigned.length && out.status >= 200 && out.status < 300) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      if (j && typeof j === "object" && !Array.isArray(j)) out.text = JSON.stringify({ ...j, assigned });
+    }
+    // The runtime keeps one focus record, whichever app wrote it last: a read for this app answers with it only when it's this app's
+    // surface's, never another app's view or selection as this one's.
+    if (verb === "focus" && req.method === "GET" && out.status === 200) {
+      let j = null; try { j = JSON.parse(out.text); } catch { j = null; }
+      // A record that names no app (surface null or missing, as a partial focus write can leave it) is no app's, this one's included.
+      const owner = j?.focus && typeof j.focus === "object" ? j.focus.surface : undefined;
+      if (j?.focus && typeof j.focus === "object" && owner !== surface) return json(res, 200, { ok: true, focus: null,
+        why: typeof owner === "string" && owner ? `${app} hasn't said what it's showing yet; the focus this machine holds is another app's.` : `${app} hasn't said what it's showing yet.` });
+    }
+    res.writeHead(out.status, { "content-type": out.type, "cache-control": "no-store", ...SEC });
+    return res.end(out.text);
   };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
@@ -3256,6 +3445,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
+      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url);
       return sdkProxy(req, res, cfg, url, viewerOf(req, cfg));
     }
     if (!p.startsWith("/api/")) {
@@ -3511,6 +3701,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
       }
+      // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
+      // text only, never an error. The page matches one this machine already holds as a row by its ref against the row's hubKey.
+      const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
+      if (wkm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -3555,7 +3753,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), ...(typeof x.hubKey === "string" && /^[0-9a-f]{16}$/.test(x.hubKey) ? { hubKey: x.hubKey } : {}), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
@@ -3574,7 +3772,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // step that takes an app out of studio.json yet.
       if (p === "/api/studio/apps/shipped" && req.method === "GET") {
         const r = await daemon("/api/studio/apps/shipped");
-        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
+        // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
+        // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
+        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
           .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
@@ -3621,7 +3821,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // The team made it (registeredApps): Home's Today lists only these.
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
-            ...(x.readme === true ? { readme: true } : {}) };
+            ...(x.readme === true ? { readme: true } : {}),
+            // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
+            ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),
           archive: arch.ok ? { state: "available" } : { state: "unknown", why: arch.why },
           ...(appsList.length ? {} : { why: "No apps are registered on this machine yet." }) });
@@ -3702,11 +3904,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, body);
       }
       // Where side-by-side terminals open for this viewer, for Everything's group actions (the Terminal tab learns it from its own
-      // read): 'desktop' (Herdr on this computer; one status read, only on the owner's own computer), 'forwarded' (Herdr's /team/ through
-      // this host; config only), or null.
+      // read): 'desktop' (Herdr on this computer, the viewer on the owner's own computer), 'forwarded' (Herdr's /team/ through this host),
+      // or null. One status read for every viewer: whether Herdr runs decides every button.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
-        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+        // The one answer every "Open in Herdr" reads (shown when Herdr is installed on this machine; Studio's Herdr app isn't needed).
+        // installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr app (a
+        // fact only, no button waits on it); herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while
+        // it runs, 'forwarded' through /team/, else null).
+        const st = await herdrStatus();
+        const desktop = ownComputer(req) && st?.running === true;
+        return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -3715,15 +3923,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
-        let one = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; } catch { one = null; }
+        // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
+        // else opens just that agent in a space of its own, never its whole rig (alone).
+        let one = null, seat = null;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");
           const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
-          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true }, 30000);
+          // A seat is a session name. One that isn't is refused, never widened to the whole rig; no seat opens the rig.
+          if (seat !== null && !AGENT_SEAT.test(seat)) return json(res, 400, { ok: false, why: "That isn't an agent on this machine." });
+          const focusSeat = seat;
+          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat, alone: true } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
-          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0 });
+          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,
+            ...(focusSeat ? { focused: v.body.focusedSeat === focusSeat } : {}) });
         }
         const r = await daemonPost("/api/terminal/open-all", { provider: "herdr", reuseLive: true }, 30000);
         const rigs = Array.isArray(r.body?.rigs) ? r.body.rigs : [];
@@ -3732,7 +3947,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { ok: true, opened, absent });
       }
       // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
-      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // per live seat, in member order, pages of nine with each pod kept whole where that costs no page, a near-square grid of equal
+      // splits), read whether or not Herdr runs. Only the
       // shape and each pane's seat go to the page: the plan's tmux commands stay here.
       if (p === "/api/studio/terminal/layout" && req.method === "GET") {
         const one = url.searchParams.get("rig") ?? "";
@@ -4116,9 +4332,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
       // read (and an earlier version by ?rev=), versions, the bytes, and a save (places/machinefiles.mjs, through this Core and its
-      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search and pages
-      // stay each machine's own.
+      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search stays each
+      // machine's own.
       const mfAt = machineRootOf(url.searchParams.get("root") ?? ""), mfRoot = mfAt ? String(url.searchParams.get("root")) : null;
+      // Another machine's page at its own address (page/<m:root>/<path>, as this machine's pages are): the same bytes as its raw, so the
+      // page's relative links (style.css, img/a.png) land beside it on that machine. Read only; its HTML is sandboxed as any foreign bytes.
+      const mfPage = (() => {
+        if (!p.startsWith("/api/studio/files/page/")) return null;
+        try { const segs = p.slice("/api/studio/files/page/".length).split("/").map(decodeURIComponent), at = machineRootOf(segs[0] ?? "");
+          return at ? { at, root: String(segs[0]), rel: segs.slice(1).join("/") } : null; } catch { return null; }
+      })();
+      if (mfPage) {
+        const mf = await placeFor("machinefiles");
+        if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
+        const asRaw = Object.create(req, { url: { value: `/api/studio/files/raw?${new URLSearchParams({ root: mfPage.root, path: mfPage.rel })}` } });
+        const done = await mf(asRaw, res, { path: `/${encodeURIComponent(mfPage.at.machine)}/raw`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: cfg.mirrors?.[mfPage.root] ?? null,
+          noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
+        if (done !== false) return;
+        return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+      }
       // A save names its folder in its body: read it once here, and hand it on to this machine's Files when it isn't another machine's.
       let writeBody;
       if (p === "/api/studio/files/write" && req.method === "POST") {
@@ -4142,6 +4375,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const mf = await placeFor("machinefiles"), machine = mfAt.machine;
         if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
         const done = await mf(req, res, { path: `/${encodeURIComponent(machine)}/${mfVerb}`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: mfVerb === "raw" && mfRoot ? cfg.mirrors?.[mfRoot] ?? null : null,
           noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
         if (done !== false) return;
       }
@@ -4245,11 +4479,12 @@ export function attachHost(server, handler) {
 // Plus the few root-level files the shipped app pages load by absolute path (/signal.js came back as Studio's own page,
 // a module MIME error). An exact list, never a pattern: Studio's own routes stay Studio's. /team/ (Herdr) and /terminal/ (the Terminal
 // app's ttyd) are the SDK's terminal pages; their sockets go through teamUpgrade and shellUpgrade.
-export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/surfaces.json", "/canvas-license.json"]);
+// /annotations.js and /annotations.css are the SDK's annotation layer, which Apps mounts over the open app (web/places/apps/annotations-host.mjs).
+export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/annotations.js", "/annotations.css", "/surfaces.json", "/canvas-license.json"]);
 // /api/studio/place is the SDK's (it holds the verified role, the label, the account link and the desktop): Apps pages framed here ask for
 // it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours, and so are
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
-export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
+export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer|annotations)\.js$|annotations\.css$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 // Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
@@ -4279,6 +4514,8 @@ export function passHeaders(r, keys) {
 
 /** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
 export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+/** How long an agent's write may wait for its board's turn and read before it's written: inside the daemon's 15 s forward. */
+export const AGENT_WRITE_BUDGET_MS = 12_000;
 export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
 /** The same secret, compared in constant time; an empty one is never a match. */
 export function sameSecret(given, want) {
@@ -4287,7 +4524,7 @@ export function sameSecret(given, want) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {
+async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o), /** @type {string | undefined} */ preread = undefined) {
   const bad = guard(req, { write: req.method !== "GET" && req.method !== "HEAD" });
   if (bad) return json(res, 403, { ok: false, why: bad });
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
@@ -4302,11 +4539,18 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
   const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
-  const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
+  const body = req.method === "GET" || req.method === "HEAD" ? undefined : preread !== undefined ? preread : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
+  // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
+  // pipeBody cancels it when the page goes. (A limit on the whole fetch cut every app's stream at 30 s, and the app fell to polling.)
+  // So a runtime that stalls after its headers on an ordinary answer holds this request open until the page leaves; that's the cost
+  // of carrying streams, and the page's own request timeout still applies.
+  const answer = new AbortController(), late = setTimeout(() => answer.abort(), cfg.sdkAnswerMs ?? 30000);
+  // The page going ends the runtime's request, while its answer is still being read (a stalled body too, which no time limit covers here).
+  res.once("close", () => { if (!res.writableEnded) answer.abort(); });
   let r; try {
-    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30000) });
-  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
+  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); } finally { clearTimeout(late); }
   // An app page keeps its own policy (the SDK's); ours isn't imposed on it. It may only be framed by this Studio.
   const out = { "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "content-security-policy": "frame-ancestors 'self'" };
   Object.assign(out, passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control", "content-security-policy", "location"]));
@@ -4773,21 +5017,52 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
 }
 
+/** Another machine's bytes are typed here, from the file's name, never as that machine's answer says: a page shows as a page (Core answers
+ *  html, css and js as text/plain), and nothing it sends (its type, its policy, its sniffing header) decides how this Studio's origin runs
+ *  it. Anything unknown is bytes. */
+const FOREIGN_TYPE = Object.freeze({
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8",
+  csv: "text/plain; charset=utf-8", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  webp: "image/webp", avif: "image/avif", ico: "image/x-icon", bmp: "image/bmp", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm",
+  mov: "video/quicktime", ogv: "video/ogg", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", pdf: "application/pdf",
+  woff: "font/woff", woff2: "font/woff2",
+});
+/** A picture, film, sound or PDF: shown by the browser's own viewer, which a sandbox would stop (a PDF's viewer most of all). */
+const FOREIGN_MEDIA = /^(image\/(?!svg)|video\/|audio\/|application\/pdf$)/;
+/** Another machine's file, as this Studio sends it: its type from its name, nosniff (SEC), and this Studio's own sandbox. A page's scripts,
+ *  forms and dialogs run in an opaque origin, never as this Studio (no allow-same-origin); anything else that isn't a picture, film, sound
+ *  or PDF is sandboxed bare. Only its length and range headers are kept from the far answer. @param {any} res @param {any} r @param {string} rel */
+function sendForeignBytes(res, r, rel) {
+  const h = passHeaders(r, ["content-length", "content-range", "accept-ranges"]);
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const type = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "application/octet-stream";
+  h["content-type"] = type;
+  if (/^text\/html/.test(type)) h["content-security-policy"] = "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'";
+  else if (!FOREIGN_MEDIA.test(type)) h["content-security-policy"] = "sandbox; frame-ancestors 'self'";
+  const base = String(rel).split("/").filter(Boolean).at(-1) ?? "";
+  if (base) h["content-disposition"] = inlineDisposition(base);
+  res.writeHead(r.status, { ...SEC, ...h });
+  return pipeBody(res, r.body);
+}
+
 /** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
- *  and the sandbox every team-made page or picture opens in. @param {any} res @param {Response} r @param {string} rel */
+ *  and the sandbox every team-made page or picture opens in. Another machine's bytes go to sendForeignBytes. @param {any} res
+ *  @param {Response} r @param {string} rel */
 async function sendBytes(res, r, rel, { foreign = false } = {}) {
+  if (foreign) return sendForeignBytes(res, r, rel);
   const h = passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "content-security-policy", "x-content-type-options"]);
-  // Older studio-host exports use octet-stream for PDFs. Keep the byte/range stream, but require the browser's PDF parser (never HTML).
-  if (/\.pdf$/i.test(rel)) h["content-type"] = "application/pdf";
+  // Older studio-host exports use octet-stream for PDFs, and the file server sends some sounds untyped (.ogg): a picture, film, sound or
+  // PDF it didn't type as one is named from its file, so the browser's viewer or player takes it. Keep the byte/range stream; never HTML.
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const named = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "";
+  if (named && FOREIGN_MEDIA.test(named) && !FOREIGN_MEDIA.test(String(h["content-type"] ?? ""))) h["content-type"] = named;
   // A page or picture a team made always opens in its own opaque origin: never as Studio (no Studio cookies or same-origin API), no
   // forms, no top navigation. The file server's own policy is kept (the SDK's is `sandbox allow-scripts` for html, so a page's own
   // scripts run in that opaque origin); when it sends none, plain `sandbox` applies, which also stops scripts.
-  // By its name; and another machine's bytes also by the type they were answered with (x.png answered as html is sandboxed the same).
-  // This machine's Files names a file's type from its name.
-  const risky = /\.(html?|svg)$/i.test(rel) || (foreign && /html|svg|xml/i.test(String(h["content-type"] ?? "")));
+  // By its name: this machine's Files names a file's type from its name.
+  const risky = /\.(html?|svg)$/i.test(rel);
   if (risky && !h["content-security-policy"]) h["content-security-policy"] = "sandbox";
-  // Another machine's bytes always carry a sandbox: its own policy is kept only with one added when it has none.
-  else if (risky && foreign && !/(^|;)\s*sandbox\b/i.test(String(h["content-security-policy"]))) h["content-security-policy"] = `${h["content-security-policy"]}; sandbox`;
   // A page whose own scripts run (the file server's `sandbox allow-scripts`) gets its forms and printing too (a team's
   // "Make my summary" form, with a submit listener that calls preventDefault, did nothing: a sandbox without allow-forms blocks the
   // submission before the submit event fires). It adds nothing scripts and links can't already do in that opaque origin: still no Studio
@@ -4801,6 +5076,8 @@ async function sendBytes(res, r, rel, { foreign = false } = {}) {
 }
 
 const AGENT_ANSWER_MAX = 1024 * 1024;
+/** The stored board an agent's write reads first: the size Studio takes for a write. */
+const AGENT_BOARD_MAX = 4 * 1024 * 1024;
 
 /** A fetched body as text, read up to `max` bytes. Past that the read stops, the fetch is cancelled and the answer is null; a body that
  *  stops partway throws. @param {ReadableStream<Uint8Array> | null} body @param {number} max @returns {Promise<string | null>} */
@@ -4821,11 +5098,21 @@ export async function readCapped(body, max) {
  *  only: its headers are out, so the connection closes and the browser sees a cut-off answer; nothing is thrown. A reader that leaves
  *  first cancels the fetch. @param {any} res @param {ReadableStream<Uint8Array>} body */
 export async function pipeBody(res, body) {
-  const rd = body.getReader();
+  // No body (a 416, a 204): the answer is its headers, and it ends. A body that can't be read (already read, locked) ends this answer
+  // too: once the headers are out, nothing here may leave it open.
+  if (!body) { res.end(); return; }
+  let rd; try { rd = body.getReader(); } catch { res.destroy(); return; }
   const leave = () => { rd.cancel().catch(() => {}); };
+  // A browser that left before this began (an abandoned seek): its close has already fired, so the read from Core is cancelled here.
+  if (res.destroyed) { leave(); return; }
   res.once("close", leave);
   try {
-    for (;;) { const { done, value } = await rd.read(); if (done) break; res.write(value); }
+    // Only as fast as the reader takes it: a reader that stops never makes this hold the rest of the body in memory.
+    for (;;) {
+      if (res.destroyed) return;
+      const { done, value } = await rd.read(); if (done) break;
+      if (!res.write(value)) await new Promise((ok) => { const go = () => { res.off("drain", go); res.off("close", go); ok(undefined); }; res.once("drain", go); res.once("close", go); });
+    }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }
 }
