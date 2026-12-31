@@ -21,7 +21,7 @@ interface Selection {
 function git(checkout: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}): string {
   try {
     // Automatic housekeeping can do foreground work even when Git asks it to detach.
-    const maintenance = args[0] === "fetch" || args[0] === "merge" ? ["-c", "maintenance.auto=false"] : [];
+    const maintenance = args[0] === "fetch" || args[0] === "merge" ? ["-c", "maintenance.auto=false", "-c", "gc.auto=0"] : [];
     return execFileSync("git", ["-C", checkout, ...maintenance, ...args], {
       encoding: "utf8", timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, ...extraEnv, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", GIT_MERGE_AUTOEDIT: "no" },

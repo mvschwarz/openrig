@@ -2145,13 +2145,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) return false;
     return !Object.keys(req.headers).some((h) => h.startsWith("cf-") || h.startsWith("x-forwarded-") || h === "forwarded" || h === "via");
   };
+  /** Core's word on Herdr on this machine: installed (available) and running (alive); null when it can't be read. */
+  const herdrStatus = async () => {
+    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
+    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
+    // Core's status is a socket check: answering, Herdr is installed and running; silent, it may be stopped or not installed, so
+    // installed is unknown (null), never a false "not installed". The show rule reads running only.
+    return h ? { installed: h.status?.available ? true : null, running: Boolean(h.status?.available && h.liveness?.alive) } : st.status === 200 ? { installed: null, running: false } : null;
+  };
   const herdrDesktop = async (req) => {
     // Not "|| herdrForwarded(cfg)": a local Studio always has a direct SDK runtime, so it always looks able to carry /team/, yet its
     // SDK place offers no /team/ (team null), so that check would hide the desktop button.
     if (!ownComputer(req)) return false;
-    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
-    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
-    return Boolean(h?.status?.available && h?.liveness?.alive);
+    return (await herdrStatus())?.running === true;
   };
   // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
   if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
@@ -3092,7 +3098,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
   // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
   // ingress listener never reads the agent header or the agent cookie.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // Core's longest seat name: a 40-character pod, a dash and a 40-character member (81) before the @.
+  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -3742,7 +3749,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // step that takes an app out of studio.json yet.
       if (p === "/api/studio/apps/shipped" && req.method === "GET") {
         const r = await daemon("/api/studio/apps/shipped");
-        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
+        // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
+        // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
+        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
           .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
@@ -3872,11 +3881,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, body);
       }
       // Where side-by-side terminals open for this viewer, for Everything's group actions (the Terminal tab learns it from its own
-      // read): 'desktop' (Herdr on this computer; one status read, only on the owner's own computer), 'forwarded' (Herdr's /team/ through
-      // this host; config only), or null.
+      // read): 'desktop' (Herdr on this computer, the viewer on the owner's own computer), 'forwarded' (Herdr's /team/ through this host),
+      // or null. One status read for every viewer: whether Herdr runs decides every button.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
-        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+        // The one answer every "Open in Herdr" reads (shown when Herdr is installed on this machine; Studio's Herdr app isn't needed).
+        // installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr app (a
+        // fact only, no button waits on it); herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while
+        // it runs, 'forwarded' through /team/, else null).
+        const st = await herdrStatus();
+        const desktop = ownComputer(req) && st?.running === true;
+        return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -3885,15 +3900,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
-        let one = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; } catch { one = null; }
+        // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
+        // else opens just that agent in a space of its own, never its whole rig (alone).
+        let one = null, seat = null;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");
           const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
-          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true }, 30000);
+          // A seat is a session name. One that isn't is refused, never widened to the whole rig; no seat opens the rig.
+          if (seat !== null && !AGENT_SEAT.test(seat)) return json(res, 400, { ok: false, why: "That isn't an agent on this machine." });
+          const focusSeat = seat;
+          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat, alone: true } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
-          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0 });
+          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,
+            ...(focusSeat ? { focused: v.body.focusedSeat === focusSeat } : {}) });
         }
         const r = await daemonPost("/api/terminal/open-all", { provider: "herdr", reuseLive: true }, 30000);
         const rigs = Array.isArray(r.body?.rigs) ? r.body.rigs : [];
@@ -3902,7 +3924,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { ok: true, opened, absent });
       }
       // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
-      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // per live seat, in member order, pages of nine with each pod kept whole where that costs no page, a near-square grid of equal
+      // splits), read whether or not Herdr runs. Only the
       // shape and each pane's seat go to the page: the plan's tmux commands stay here.
       if (p === "/api/studio/terminal/layout" && req.method === "GET") {
         const one = url.searchParams.get("rig") ?? "";

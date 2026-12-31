@@ -52,7 +52,7 @@ function fixture() {
 }
 
 describe("Git context update housekeeping", () => {
-  it.each(["fetch", "merge"])("serves the updated pack before slow %s housekeeping completes", async (step) => {
+  it.each(["fetch", "merge", "legacy gc"])("serves the updated pack before slow %s housekeeping completes", async (step) => {
     const f = fixture();
     git(f.checkout, "-c", "maintenance.auto=false", "repack", "-d");
     writeFileSync(join(f.checkout, f.pack, "local.md"), "Local improvement\n"); commit(f.checkout, "local");
@@ -83,17 +83,31 @@ process.exit(1); // Refuse GC after the delay: even failed housekeeping must not
     const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
     writeFileSync(hook, `#!/bin/sh\nexec ${quote(process.execPath.replace(/\\/g, "/"))} ${quote(hookProgram.replace(/\\/g, "/"))}\n`);
     chmodSync(hook, 0o755);
+    const legacySteps: string[] = [];
     vi.mocked(childProcess.execFileSync).mockImplementation(((file, args, options) => {
       const updating = file === "git" && (args?.includes("fetch") || args?.includes("merge"));
       // Isolate merge's own maintenance from fetch's in the second regression.
       const argv = step === "merge" && args?.includes("fetch") ? ["-c", "maintenance.auto=false", ...args] : args;
-      return realExecFileSync(file, argv, { ...options, ...(updating ? { timeout: 1_000, killSignal: "SIGKILL" } : {}) });
+      const bounded = { ...options, ...(updating ? { timeout: 1_000, killSignal: "SIGKILL" as const } : {}) };
+      const result = realExecFileSync(file, argv, bounded);
+      if (step === "legacy gc" && updating) {
+        // Git 2.28 invokes gc --auto directly; maintenance.auto does not suppress it.
+        const command = args!.findIndex((arg) => arg === "fetch" || arg === "merge");
+        legacySteps.push(args![command]);
+        realExecFileSync(file, [...args!.slice(0, command), "gc", "--auto"], bounded);
+      }
+      return result;
     }) as typeof execFileSync);
     try {
       const result = updateGitContext(f.target);
       expect(result.checkout).toMatchObject({ status: "", selectedRevisionMatches: true });
       expect(readFileSync(join(f.target, "upstream.md"), "utf8")).toBe("Revision B\n");
       expect(readFileSync(join(f.target, "local.md"), "utf8")).toBe("Local improvement\n");
+      if (step === "legacy gc") {
+        expect(legacySteps).toEqual(["fetch", "merge"]);
+        expect(git(f.checkout, "config", "gc.auto")).toBe("1");
+        expect(git(f.checkout, "config", "maintenance.auto")).toBe("true");
+      }
       await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5_000 });
       expect(existsSync(finished)).toBe(false);
       expect(readFileSync(started, "utf8")).toBe("Revision B\n");
