@@ -1844,7 +1844,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       if ("error" in target) return { status: 400, data: target };
       const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
       return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
-    }, remoteHostOf(host) !== undefined, host);
+    }, remoteHostOf(host) !== undefined, host, body === undefined);
   }));
 
   cmd
@@ -3717,7 +3717,7 @@ Examples:
       if (opts.state) params.set("state", opts.state);
       if (opts.limit) params.set("limit", String(opts.limit));
       if (opts.after) params.set("after", opts.after);
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         if (await pullSenderNotLocal(client, opts.json ?? false)) return;
         const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
         const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
@@ -3973,7 +3973,7 @@ Examples:
     .action(async (destinationSession: string, opts: { json?: boolean }) => {
       const deps = getDeps();
       const params = new URLSearchParams({ destinationSession });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/inbox/pending?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -4049,7 +4049,7 @@ Examples:
       }
       const deps = getDeps();
       const params = new URLSearchParams({ ...(senderSession ? { senderSession } : { rig: opts.rig! }), limit: opts.limit });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/outbox/list?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });

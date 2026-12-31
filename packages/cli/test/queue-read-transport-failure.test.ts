@@ -42,11 +42,12 @@ describe("queue transport failures warn about a write only for a write", () => {
     const reject = vi.fn(async () => { throw error; });
     const deps: QueueDeps = {
       lifecycleDeps: {} as QueueDeps["lifecycleDeps"],
-      clientFactory: () => ({ get: reject, post: reject }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
+      clientFactory: () => ({ get: reject, post: reject, isLocalInstance: async () => true }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
     };
     const program = createProgram({ queueDeps: deps });
     program.exitOverride();
-    await expect(program.parseAsync(["node", "rig", "queue", ...argv, "--json"])).rejects.toBe(error);
+    const json = argv[0] === "transfer" && argv[1] !== "status" ? [] : ["--json"];
+    await expect(program.parseAsync(["node", "rig", "queue", ...argv, ...json])).rejects.toBe(error);
   }
 
   const READS: string[][] = [
@@ -56,10 +57,16 @@ describe("queue transport failures warn about a write only for a write", () => {
     ["overdue"],
     ["undelivered"],
     ["whoami"],
+    ["wait"],
+    ["artifact", "qitem-1"],
+    ["staged", "--for", "vps-b"],
+    ["inbox-pending", "dev@rig-a"],
+    ["outbox-list", "lead@rig-a"],
+    ["transfer", "status"],
   ];
 
   for (const argv of READS) {
-    it(`${argv[0]} that gets no answer says so last, with no write warning`, async () => {
+    it(`${argv.slice(0, argv[0] === "transfer" ? 2 : 1).join(" ")} that gets no answer says so last, with no write warning`, async () => {
       await fail(argv, new DaemonTimeoutError("no answer within 5000ms"));
       expect(stderr.join("\n")).not.toContain("write outcome");
       expect(stderr.at(-1)).toBe("queue request got no answer in time: no answer within 5000ms");
@@ -72,8 +79,20 @@ describe("queue transport failures warn about a write only for a write", () => {
     expect(stderr.at(-1)).toBe("queue transport failure: connection refused");
   });
 
-  it("claim, a write, still says its outcome is indeterminate", async () => {
-    await fail(["claim", "qitem-1"], new DaemonTimeoutError("no answer within 5000ms"));
-    expect(stderr.join("\n")).toContain("The write outcome is INDETERMINATE");
-  });
+  const WRITES: Array<[string, () => string[]]> = [
+    ["claim", () => ["claim", "qitem-1"]],
+    ["staged --push", () => ["staged", "--push", "--for", "vps-b"]],
+    ["transfer replay", () => {
+      const file = path.join(home, "record.json");
+      fs.writeFileSync(file, "{}");
+      return ["transfer", "replay", file];
+    }],
+  ];
+
+  for (const [name, argv] of WRITES) {
+    it(`${name}, a write, still says its outcome is indeterminate`, async () => {
+      await fail(argv(), new DaemonTimeoutError("no answer within 5000ms"));
+      expect(stderr.join("\n")).toContain("The write outcome is INDETERMINATE");
+    });
+  }
 });
