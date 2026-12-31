@@ -337,7 +337,7 @@ async function olderDaemonLines(deps: LifecycleDeps): Promise<string[]> {
     let registration: StartupRegistration | undefined;
     if (deps.startupRegistration) { try { registration = await deps.startupRegistration(); } catch { registration = undefined; } }
     const local = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()) !== undefined && !addressesAnotherDaemon(deps);
-    return runningVersionLines(status.version, { local, registration });
+    return runningVersionLines(status.version, { local, registration, restartMayRefuse: status.restartMayRefuse });
   } catch { return []; }
 }
 

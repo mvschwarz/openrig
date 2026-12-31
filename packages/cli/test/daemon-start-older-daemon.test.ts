@@ -59,6 +59,14 @@ describe("rig daemon start finds this home's daemon already running", () => {
     expect(message).toContain("  Finish the upgrade with: `rig daemon restart`; the seats keep running.");
   });
 
+  // Its process can't be seen from this shell, and its address answers: the start's advice says what rig daemon status says, that
+  // a restart may refuse here and what to do then.
+  it("an older daemon whose process this shell can't see: the advice keeps the may-refuse words status gives", async () => {
+    const message = await startError({ ...deps(stamped("0.0.1")), processLiveness: () => "unknown" } as LifecycleDeps);
+    expect(message).toMatch(/Daemon already running/);
+    expect(message).toContain("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this shell can't see the daemon's process, so it stops it only through a service manager that runs it. If it refuses (nothing is stopped), run it from a shell that can see that process.");
+  });
+
   it.each([
     ["the same version", stamped(CLI_SEMVER)],
     ["a newer version", stamped("999.0.0")],
