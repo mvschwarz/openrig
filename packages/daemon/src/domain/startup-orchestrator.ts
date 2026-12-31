@@ -52,6 +52,7 @@ import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } fro
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
+import { resumeNotice, type ResumeNotice } from "./resume-notice.js";
 import { launchedRigRecord } from "./seat-rig-cli.js";
 
 // Why a startup prompt's submission could not be confirmed, as told to the operator when the
@@ -316,8 +317,13 @@ type StartupDeliveryInput = StartupInput & {
   oneShotSent?: boolean;
   /** Later startup actions must not paste over unconfirmed input or press Enter. */
   inputDeliveryFailure?: string;
+  /** A paste this start made reached the pane, or may have. `sendOrder` counts every send attempt, including one that stopped
+   *  before any paste (an OMP input that couldn't be prepared), so the ready event's `inputSent` reads this instead. */
+  inputIssued?: boolean;
   /** Input was held because the agent had exited to its shell; `emptyShell`: nothing else runs under that shell. */
   agentExited?: { emptyShell: boolean };
+  /** A resumed conversation's notice: it leads the first text this start types (sendLed), and is `told` once that is typed. */
+  resumeNotice?: ResumeNotice & { told?: boolean };
 };
 
 export type StartupResult = {
@@ -1305,6 +1311,17 @@ export class StartupOrchestrator {
     // deliverInitialSessionPrompt identity+role.md bundle. Sequencing (not
     // timing) guarantees the preload precedes the role-triggered work turn; the
     // bundled actions are marked consumed so step 9 does not re-send them.
+    //
+    // A resumed conversation is told first that it has resumed, and when it stopped as far as OpenRig recorded it, so it
+    // checks what changed before acting on an older plan (resume-notice.ts). It leads the first text this start types (the
+    // preload, a startup file typed through the checked send, the proof challenge, or a send_text action; sendLed), in that
+    // same input, and adds no input or failure of its own there. When none of those types anything (an exact resume, above
+    // all), it goes with the held-message notice at the end, as one input. A retry of the same resume isn't told again. A
+    // fresh start (a resume's fallback included), a fork, a rebuilt seat and a forked seat's reopen (which starts no native
+    // turn, as for the held-message notice) get none, and so does a start with no terminal.
+    const notice = continuityOutcome === "resumed" && !fork && !input.skipHarnessLaunch && !guestInputPassed && input.binding.tmuxSession
+      ? resumeNotice(this.db, input.nodeId, new Date()) : null;
+    if (notice) deliveryInput.resumeNotice = { ...notice };
     if (continuityOutcome !== "fresh") {
       const preloadActions = input.startupActions.filter(
         (a) =>
@@ -1331,7 +1348,7 @@ export class StartupOrchestrator {
         // Keep reads/provisioning and required/optional errors in the adapter. Check input as for startup actions.
         const checkedSend = input.adapter.runtime === "claude-code" || input.adapter.runtime === "omp-tui"
           || (input.adapter.runtime === "codex" && this.tmuxAdapter.isNativeWindows) ? async (content: string) => {
-          const failure = await this.sendInteractiveText(deliveryInput, content, "post_launch_file");
+          const failure = await this.sendLed(deliveryInput, content, (text) => this.sendInteractiveText(deliveryInput, text, "post_launch_file"));
           if (failure) throw new Error(failure.error);
         } : undefined;
         // An adapter that types its own files (Codex, Pi) runs the same check before each one, so an agent that exits
@@ -1366,7 +1383,8 @@ export class StartupOrchestrator {
     // Challenge-only delivery remains best-effort. Staging is reported without
     // turning a recoverable composer into a startup failure/occupant rollback.
     if (standaloneChallenge && input.binding.tmuxSession) {
-      const challengeFailure = await this.sendInteractiveText(deliveryInput, standaloneChallenge.promptBlock, "challenge");
+      const challengeFailure = await this.sendLed(deliveryInput, standaloneChallenge.promptBlock,
+        (text) => this.sendInteractiveText(deliveryInput, text, "challenge"));
       if (!challengeFailure) await this.sendProofInstruction(deliveryInput, standaloneChallenge.challengeId);
     }
 
@@ -1465,26 +1483,40 @@ export class StartupOrchestrator {
     // A seat that starts with messages waiting is told once, as the launch is (#2431): those kept while it slept are typed
     // now, in order; any other held message isn't replayed.
     const heldNotice = input.binding.tmuxSession ? launchHeldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
+    if (heldNotice) warnings.push(heldNotice);
+    // A resume's notice that no earlier input carried (an exact resume's) goes first in the same input as the held-message line.
+    const resumeLine = deliveryInput.resumeNotice && !deliveryInput.resumeNotice.told ? deliveryInput.resumeNotice.text : null;
+    const typedNotice = [resumeLine, heldNotice].filter((line): line is string => !!line).join("\n\n");
     let noticeTyped = false;
-    if (heldNotice) {
-      warnings.push(heldNotice);
-      // For a fork reopen, report in the result without starting a native turn.
-      if (!fork) {
-        noticeTyped = true;
-        if (input.adapter.runtime === "omp-tui") {
-          const held = !!deliveryInput.continuationDeferred;
-          const asked = this.wakeGate?.consider({ sessionName: input.binding.tmuxSession!, decider: "startup-held-notice", kind: "notice",
-            subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}`, route: "terminal" });
-          const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
-          // Submission is confirmed when it returns nothing, unless the input was held for a deferred continuation.
-          this.wakeGate?.complete(asked?.attemptId ?? null, { reporter: "openrig-observed", route: "terminal",
-            fact: held ? "held" : failure ? "unknown" : "accepted" });
-          if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
-        } else {
-          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true,
-            wake: { decider: "startup-held-notice", kind: "notice", subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}` } }).catch(() => undefined);
-        }
+    // For a fork reopen, report in the result without starting a native turn.
+    if (typedNotice && !fork) {
+      let typed: boolean;
+      if (input.adapter.runtime === "omp-tui") {
+        const held = deliveryInput.heldInputs ?? 0;
+        // A held-message line in this input is a wake, recorded as one (#5185); a resume's notice alone isn't.
+        const deferred = !!deliveryInput.continuationDeferred;
+        const asked = heldNotice ? this.wakeGate?.consider({ sessionName: input.binding.tmuxSession!, decider: "startup-held-notice", kind: "notice",
+          subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}`, route: "terminal" }) : undefined;
+        const failure = await this.sendInteractiveText(deliveryInput, typedNotice, "after_ready");
+        // Submission is confirmed when it returns nothing, unless the input was held for a deferred continuation.
+        this.wakeGate?.complete(asked?.attemptId ?? null, { reporter: "openrig-observed", route: "terminal",
+          fact: deferred ? "held" : failure ? "unknown" : "accepted" });
+        typed = !failure && (deliveryInput.heldInputs ?? 0) === held;
+        if (failure) warnings.push(`${resumeLine ? "Resume notice" : "Held-message notice"} submission unconfirmed: ${failure.error}`);
+      } else {
+        const sent = await this.sessionTransport.send(input.binding.tmuxSession!, typedNotice, { openrigNotice: true,
+          ...(heldNotice ? { wake: { decider: "startup-held-notice", kind: "notice", subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}` } } : {}) }).catch(() => undefined);
+        // Retained input (the seat's input protection kept it as a held message) was accepted, not typed.
+        typed = sent?.ok === true && sent.sent !== false;
+        // A failed send whose paste reached the pane, or may have, is input this startup issued: not the notice told, and
+        // never typed again, but a turn may have begun from it.
+        if (!typed && (sent?.inputPhase === "written" || sent?.inputPhase === "attempted")) deliveryInput.inputIssued = true;
+        if (resumeLine && !typed) warnings.push(sent?.ok ? `Resume notice kept, not typed${sent.warning ? `: ${sent.warning}` : "."}`
+          : `Resume notice not delivered${sent?.error ? `: ${sent.error}` : ""}.`);
       }
+      // The held-message line alone counts as before; with the resume's notice, only a typed input began a turn.
+      noticeTyped = resumeLine ? typed : true;
+      if (resumeLine && typed) this.noticeTold(deliveryInput);
     }
 
     // Local native runtimes and terminal seats need a new pane observation after launch and context delivery,
@@ -1541,9 +1573,10 @@ export class StartupOrchestrator {
           ...(deliveryInput.submissionDiagnostics.length ? { diagnostics: deliveryInput.submissionDiagnostics } : {}),
           ...(deliveryInput.stagedSubmissionWarning ? { warning: deliveryInput.stagedSubmissionWarning } : {}) }
       : undefined;
-    // Whether this startup typed anything (each typed input counts in sendOrder) or passed it at launch: a seat that got no
-    // input begins no turn, so the hook bridge needn't wait for one.
-    const inputSent = deliveryInput.sendOrder > 0 || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
+    // Whether this startup typed anything (a paste that reached the pane, or may have: inputIssued) or passed it at launch: a
+    // seat that got no input begins no turn, so the hook bridge needn't wait for one. Not sendOrder: an OMP input whose
+    // preparation failed counted as a send but typed nothing.
+    const inputSent = !!deliveryInput.inputIssued || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
     this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, inputSent, ...(submission ? { submission } : {}) });
 
     return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}) };
@@ -1745,7 +1778,9 @@ export class StartupOrchestrator {
           continue;
         }
 
-        const sendError = await this.sendInteractiveText(input, action.value, phase, { actionIndex });
+        // A send_text action can carry a resume's notice; a slash command is typed as it is.
+        const send = (text: string) => this.sendInteractiveText(input, text, phase, { actionIndex });
+        const sendError = action.type === "send_text" ? await this.sendLed(input, action.value, send) : await send(action.value);
         if (sendError) {
           errors.push(`Action failed (${action.type}): ${sendError.error}`);
         }
@@ -1902,12 +1937,29 @@ export class StartupOrchestrator {
       }
     }
 
-    const sendError = await this.sendInteractiveText(input, parts.join("\n\n"), "restore_preload");
+    const sendError = await this.sendLed(input, parts.join("\n\n"), (text) => this.sendInteractiveText(input, text, "restore_preload"));
     if (sendError) {
       return { ok: false, error: `Restore preload prompt failed: ${sendError.error}${this.filesAtFailedPrompt(input, postLaunchFiles, remainingFiles)}` };
     }
 
     return { ok: true, remainingFiles };
+  }
+
+  /** Type one startup input, led by a resumed conversation's notice while none has gone (resume-notice.ts). The notice counts
+   *  as told only when this input was typed: not on a failure, and not when the input was held. */
+  private async sendLed(input: StartupDeliveryInput, text: string,
+    send: (text: string) => Promise<StartupSendFailure | null>): Promise<StartupSendFailure | null> {
+    const notice = input.resumeNotice?.told ? undefined : input.resumeNotice;
+    const held = input.heldInputs ?? 0;
+    const failure = await send(notice ? `${notice.text}\n\n${text}` : text);
+    if (notice && !failure && (input.heldInputs ?? 0) === held) this.noticeTold(input);
+    return failure;
+  }
+
+  private noticeTold(input: StartupDeliveryInput): void {
+    input.resumeNotice!.told = true;
+    this.eventBus.emit({ type: "node.startup_resume_notice", rigId: input.rigId, nodeId: input.nodeId,
+      sessionId: input.sessionId, resumedAfter: input.resumeNotice!.resumedAfter });
   }
 
   /** Windows Codex: the startup files a failed prompt carried, and the required ones left for after it, which stop with
@@ -2141,6 +2193,7 @@ export class StartupOrchestrator {
       const textResult = beforePaste
         ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
         : await this.tmuxAdapter.sendText(tmuxSession, text);
+      if (textResult.ok || textResult.inputIssued === true) input.inputIssued = true;
       // A new paste of startup's own that went in, or may have: text it left staged before is no longer the box's only text
       // (#14). One refused or failed before any input (its temp file or tmux buffer, say) leaves that text, and its record.
       if (input.adapter.runtime === "claude-code" && (textResult.ok || textResult.inputIssued === true)) {
@@ -2158,6 +2211,8 @@ export class StartupOrchestrator {
         if (warning) input.warnings.push(warning);
       } else await this.sleep(200);
     } catch (error) {
+      // A throw once the paste began may have left text at the prompt; only the continuation's own stop before it pasted didn't.
+      if (!input.continuationDeferred) input.inputIssued = true;
       if (!received && !windowsCodex) throw error;
       input.inputDeliveryFailure = `${(error as Error).message} Enter was not sent; input may be staged. Inspect it before retrying.`;
       input.lastSubmissionUnconfirmedReason = input.inputDeliveryFailure;
