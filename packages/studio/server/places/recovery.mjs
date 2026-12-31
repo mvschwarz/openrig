@@ -102,7 +102,8 @@ export function machineRead(m, r) {
   // A read cut short of agents or rigs (truncated, or rigs it couldn't read) hasn't seen every agent: an absence there proves nothing,
   // so the machine's prompt and sign-in cards keep their state. A services-only cut is a whole agent list.
   const t = r.body.truncated, cut = !!(t?.agents || t?.rigs) || (Array.isArray(r.body.unreadRigs) && r.body.unreadRigs.length > 0);
-  return { machine: { id: m.id, name: r.body.machine?.name ?? m.name, page: r.body.machine?.page ?? m.page ?? null, agents: r.body.agents, stale },
+  // cut: this read didn't see every agent, so a count built on it isn't a sure one (host.mjs makes the read unread).
+  return { machine: { id: m.id, name: r.body.machine?.name ?? m.name, page: r.body.machine?.page ?? m.page ?? null, agents: r.body.agents, stale }, cut,
     unknown: cut ? [`recovery:prompt:${m.id}:`, `recovery:signin:${m.id}:`] : stale ? [`recovery:prompt:${m.id}:`] : [] };
 }
 

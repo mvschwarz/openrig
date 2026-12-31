@@ -216,10 +216,16 @@ export function agentOf(n, machineId) {
 
 /** The mark on a machine list whose read went wrong (a symbol, so it never reaches a page's JSON). */
 const LIST_FAILED = Symbol("list read failed");
+/** The mark on a list read that Forget made old while it was out (never published, never read on). */
+const LIST_OLD = Symbol("list read made old");
 
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
-  let list = null, listFlight = null;
+  // listGen: Forget (drop) makes every list read still out old: its answer is never published (the list, a machine's reach), and an agents
+  // read waiting on it stops there rather than read or save a machine Forget dropped.
+  let list = null, listFlight = null, listGen = 0;
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
+  // A part read's answer while a whole one stays kept (byMachine): reused for AGENTS_MS like a whole one, never saved or shown as last seen.
+  const partOf = new Map();
   // slowness: a machine whose last agents read was only slow, and when it may be read again ({ wait, until }); gone once it answers or can't be reached.
   const slowness = new Map();
   // The reach Core's latest /api/hosts check gave each machine (a list read or an agents request), so a read that started before it
@@ -323,8 +329,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
 
   async function machines(daemon) {
     if (list && now() - list.at < LIST_MS) return list.value;
-    return (listFlight ??= (async () => {
+    if (listFlight) return listFlight;
+    const gen = listGen;
+    const flight = (async () => {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
+      if (gen !== listGen) return { machines: [], why: WORDS.list, [LIST_OLD]: true };
       // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below). LIST_FAILED
       // (never sent to a page): the read went wrong (anything but a Core with no list, 404), so a count built on it isn't a sure one.
       if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };
@@ -373,7 +382,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
       list = { at: now(), value };
       return value;
-    })().finally(() => { listFlight = null; }));
+    })().finally(() => { if (listFlight === flight) listFlight = null; });
+    listFlight = flight;
+    return flight;
   }
 
   /** One machine's agents and services from its rigs' node lists (null: a rig that couldn't be read), within the bounds; what the bounds
@@ -455,7 +466,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   }
 
   async function agents(daemon, id) {
-    const { machines: ms, why } = await machines(daemon);
+    const listing = await machines(daemon), { machines: ms, why } = listing;
+    // Forget dropped the list while this read waited on it: nothing from that listing is read or kept.
+    if (listing?.[LIST_OLD]) return { status: 404, body: { ok: false, why: WORDS.unknown } };
     const m = ms.find((x) => x.id === id);
     if (!m) return { status: why ? 503 : 404, body: { ok: false, why: why ?? WORDS.unknown } };
     const kept = byMachine.get(id);
@@ -464,6 +477,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
     const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
     if (kept && !kept.restored && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    const part = partOf.get(id);
+    if (part && now() - part.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(part.value.agents), ...part.value } };
     // One read in flight per machine. What it found is kept as it lands: good agents (and the machine isn't slow), slow (read again only
     // after a wait that doubles while it stays slow), or can't be reached.
     const start = () => {
@@ -476,7 +491,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           // A read that began while the machine was reachable and ended slow after Core's check turned it unreachable: the fresh reach
           // decides, so slow isn't put back (it reads as couldn't be reached).
           if (r?.slow && reachNow.get(id) === "unreachable") r = null;
-          if (r && !r.slow) { byMachine.set(id, { at: now(), value: r }); slowness.delete(id); saveAgents(); }
+          // A part read (rigs it couldn't read, not a timeout) is this read's answer, but a whole one kept stays the last good agents a slow
+          // read shows: a subset never replaces it, here or on disk.
+          const part = Array.isArray(r?.unreadRigs) && r.unreadRigs.length > 0, whole = byMachine.get(id);
+          const keepWhole = part && whole && !(Array.isArray(whole.value?.unreadRigs) && whole.value.unreadRigs.length > 0);
+          if (r && !r.slow) { if (keepWhole) partOf.set(id, { at: now(), value: r }); else { byMachine.set(id, { at: now(), value: r }); partOf.delete(id); saveAgents(); } slowness.delete(id); }
           else if (r?.slow) {
             const first = !slowness.has(id), wait = Math.min(first ? SLOW_FIRST_MS : slowness.get(id).wait * 2, SLOW_MAX_MS); slowness.set(id, { wait, until: now() + wait });
             // Its load, with this read and never on its own: asked again on each later slow read until it's known, since on a loaded
@@ -576,9 +595,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
   handle.drop = (/** @type {string | undefined} */ id) => {
-    list = null; listFlight = null;
+    list = null; listFlight = null; listGen++;
     if (id) {
-      const had = byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      const had = byMachine.delete(id); partOf.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
       // Its slow spell, load and reach go too, and a read still in flight is the old link's (linkGen): a machine linked again under the
       // same id starts fresh.
       slowness.delete(id); busyOf.delete(id); reachNow.delete(id); linkGen.set(id, (linkGen.get(id) ?? 0) + 1);

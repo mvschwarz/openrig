@@ -2928,8 +2928,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
-        const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
+        // A read cut short of agents or rigs (recovery.mjs machineRead's cut, a rig that couldn't be read among them) didn't see every agent:
+        // unread, never a sure 0. A services-only cut is a whole agent count.
+        if (!got.machine || got.machine.stale || got.cut) remoteUnread = true;
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });

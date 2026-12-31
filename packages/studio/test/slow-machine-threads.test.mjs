@@ -1,0 +1,71 @@
+// The slow-machine place (server/places/machines.mjs) and team recovery's read of it (server/places/recovery.mjs): a list answer that
+// lands after Forget, a part read after a whole one, and a read cut short of agents. Invented machines and seats only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createMachines, AGENTS_MS } from "../server/places/machines.mjs";
+import { machineRead } from "../server/places/recovery.mjs";
+
+const hosts = [{ id: "laptop", transport: "http", url: "http://laptop:7433", name: "laptop", status: "reachable" }];
+const nodeOf = (seat) => [{ nodeId: `n-${seat}`, canonicalSessionName: seat, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running", logicalId: `x.${seat.split("@")[0]}` }];
+const savedFor = (file, id) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).machines?.[id] ?? null : null);
+
+test("a host list that answers after Forget is never kept, and the agents read waiting on it neither goes on nor saves the machine back", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "forget-")), file = join(dir, "machine-agents.json");
+  let release = () => {}, listReads = 0, nodesRead = 0;
+  const held = new Promise((r) => { release = r; });
+  const daemon = async (p) => {
+    if (p === "/api/hosts") { listReads++; if (listReads === 1) await held; return { status: 200, body: { hosts } }; }
+    if (p.startsWith("/api/rigs/nodes")) return { status: 404, body: null };
+    if (p.startsWith("/api/ps?")) return { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }] };
+    if (p.includes("/nodes")) { nodesRead++; return { status: 200, body: nodeOf("lead@team") }; }
+    return { status: 404, body: null };
+  };
+  const m = createMachines({ now: () => 1_000_000 }); m.useDataDir?.(dir);
+  const reading = m.agents(daemon, "laptop");   // waits on the list
+  await new Promise((r) => setTimeout(r, 10));
+  m.drop("laptop");                              // Forget, while the list is still out
+  release(); const r = await reading;
+  assert.notEqual(r.status, 200, `the read stops at the listing Forget made old: ${JSON.stringify(r.body)}`);
+  assert.equal(nodesRead, 0, "its agents were never read on that listing");
+  assert.equal(savedFor(file, "laptop"), null, "and never saved back");
+  await m.machines(daemon);
+  assert.equal(listReads, 2, "the old answer wasn't kept as the list: the next read asks again");
+});
+
+test("a part read after a whole one is the answer now, but the whole one stays the last good agents a slow read shows", async () => {
+  let rig2 = "ok", slow = false;
+  const daemon = async (p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts } };
+    if (slow && p.includes("host=laptop")) return { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+    if (p.startsWith("/api/rigs/nodes")) return { status: 404, body: null };
+    if (p.startsWith("/api/ps?")) return { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }, { rigId: "r2", name: "lab", rigName: "lab" }] };
+    if (p.startsWith("/api/rigs/r1/nodes")) return { status: 200, body: nodeOf("lead@team") };
+    if (p.startsWith("/api/rigs/r2/nodes")) return rig2 === "ok" ? { status: 200, body: nodeOf("scout@lab") } : { status: 502, body: { error: "remote_read_failed", failureClass: "remote-error" } };
+    return { status: 404, body: null };
+  };
+  let t = 1_000_000; const m = createMachines({ now: () => t });
+  const whole = await m.agents(daemon, "laptop");
+  assert.equal(whole.body.agents.length, 2);
+  t += AGENTS_MS + 1; rig2 = "fails";   // one rig refuses (not a timeout): a part read
+  const part = await m.agents(daemon, "laptop");
+  assert.equal(part.body.agents.length, 1); assert.deepEqual(part.body.unreadRigs, ["lab"], "said as a part read");
+  t += AGENTS_MS + 1; slow = true;      // then the machine is slow
+  const later = await m.agents(daemon, "laptop");
+  assert.equal(later.body.slow, true);
+  assert.equal(later.body.agents.length, 2, `the last whole read's agents, never the part: ${JSON.stringify(later.body.agents.map((a) => a.seat))}`);
+});
+
+test("a read cut short of agents or rigs is unread for team recovery (no sure 0); a services-only cut is a whole agent count", () => {
+  const m = { id: "laptop", name: "Laptop" };
+  const read = (body) => machineRead(m, { status: 200, body: { agents: [], ...body } });
+  assert.equal(read({ truncated: { agents: 6, rigs: 0, services: 0 } }).cut, true, "agents cut");
+  assert.equal(read({ truncated: { agents: 0, rigs: 2, services: 0 } }).cut, true, "rigs cut");
+  assert.equal(read({ unreadRigs: ["lab"] }).cut, true, "a rig that couldn't be read");
+  assert.equal(read({ truncated: { agents: 0, rigs: 0, services: 3 } }).cut, false, "services only: every agent was seen");
+  assert.equal(read({}).cut, false);
+  const src = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(!got\.machine \|\| got\.machine\.stale \|\| got\.cut\) remoteUnread = true;/, "recovery makes a cut read unread");
+});

@@ -36,8 +36,7 @@ window.harness={run:async()=>{
   }
   // A paired agent this Studio doesn't type into: the locked box says why in its tooltip only, on hover and
   // keyboard focus, as its accessible description; it stays ticked and can't be unticked; the page's own line is unchanged.
-  for (const [typing, says] of [["off", "Build VM doesn't let Studio type to its agents, so this goes as a queue request. lead picks it up the next time it checks its work."],
-    ["unknown", "Studio can't check Build VM right now, so this goes as a queue request. lead picks it up the next time it checks its work."]]) {
+  for (const [typing, says] of [["off", "Build VM doesn't let Studio type to its agents, so this goes as a queue request. lead picks it up the next time it checks its work."]]) {
     _forgetConversations();const store=new Map();const ctrl=new AbortController();
     const ctx={workspace:"Harbor",lead:null,href:()=>"#",store:{get:(k,d)=>store.has(k)?store.get(k):d,set:(k,v)=>store.set(k,v)},api:async()=>({ok:false})};
     await conversation(document.querySelector("#host"),{id,name:"lead",capabilities:{}},{},ctx,ctrl.signal,{canSend:false,api:{plainMs:20,latest:null,sessions:async()=>({ok:true,supported:false}),
@@ -53,6 +52,20 @@ window.harness={run:async()=>{
     box?.click();
     check(`typing ${typing}: a click leaves it ticked`,box?.checked===true);
     check(`typing ${typing}: the page's own line is unchanged`,document.querySelector(".v2a-chint")?.textContent==="Answers show in Work",document.querySelector(".v2a-chint")?.textContent);
+    ctrl.abort();document.querySelector("#host").replaceChildren();
+  }
+  // A paired agent whose typing check can't tell (unknown): its read makes no Send decision (machine-seat.mjs: only on or off decides), so
+  // the box fails open: not locked, no reason, Send on.
+  {
+    _forgetConversations();const store=new Map();const ctrl=new AbortController();
+    const ctx={workspace:"Harbor",lead:null,href:()=>"#",store:{get:(k,d)=>store.has(k)?store.get(k):d,set:(k,v)=>store.set(k,v)},api:async()=>({ok:false})};
+    let reads=0;
+    await conversation(document.querySelector("#host"),{id,name:"lead",capabilities:{}},{},ctx,ctrl.signal,{api:{plainMs:20,latest:null,sessions:async()=>({ok:true,supported:false}),
+      read:async()=>{reads++;return{ok:true,typing:"unknown",machine:"Build VM",messages:[]};}},request:{send:async()=>({ok:true})}});
+    await until(()=>reads>0,1000);await wait(60);
+    const box=document.querySelector("[data-as-request]"),tip=document.querySelector(".v2a-asreq-tip");
+    check("typing unknown: not locked, no reason, Send on (it fails open)",!!box&&box.getAttribute("aria-disabled")!=="true"&&!box.checked&&!(tip?.textContent)&&!box.hasAttribute("aria-describedby")
+      &&document.querySelector("#send button[type=submit], form button[type=submit]")?.disabled!==true,`${box?.outerHTML} | ${tip?.textContent}`);
     ctrl.abort();document.querySelector("#host").replaceChildren();
   }
   // Not locked: no tooltip.
