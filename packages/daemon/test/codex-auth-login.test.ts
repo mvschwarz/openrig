@@ -242,6 +242,22 @@ describe("authLogin", () => {
     expect(fs.existsSync(path.join(leftover, "auth.json"))).toBe(true);
   });
 
+  it("names no kept folder when the run that saved it has removed that folder already (#5262)", async () => {
+    const leftover = path.join(loginDir(), "earlier");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z", profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    holdLock();
+    vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+      otherSave(`{"leftover":"${SENTINEL}"}`);
+      fs.rmSync(leftover, { recursive: true });
+      return "timed-out";
+    });
+    const { result } = await run("save");
+    expect(result).toMatchObject({ outcome: "saved", withoutLock: true, fromEarlierAttempt: true });
+    expect(result.attemptDir).toBeUndefined();
+  });
+
   it("reports signed in, not saved when codex exits 0 without writing auth.json", async () => {
     const { result, events } = await run("nofile");
     expect(result.outcome).toBe("signed_in_not_saved");

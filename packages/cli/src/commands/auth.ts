@@ -222,8 +222,8 @@ home, account name, profile path, the switch to activate it and, when one is kep
           console.log(`activate_with: rig auth switch ${shellWord(r.name)}${via} --codex-home ${shellWord(home.codexHome)}`);
           if (r.storeNote) console.log(`note: ${r.storeNote}`);
           console.log("note: Nothing was activated and no seat was restarted.");
-          if (r.withoutLock) {
-            console.log(WITHOUT_LOCK_NOTE);
+          if (r.withoutLock) console.log(WITHOUT_LOCK_NOTE);
+          if (r.withoutLock && r.attemptDir) {
             console.log(`note: This sign-in's login is kept as well; the next rig auth login here removes it if the profile holds it: ${r.attemptDir}`);
           } else if (r.attemptDir) {
             console.log(`note: The sign-in's own folder couldn't be removed; the next rig auth login here removes it: ${r.attemptDir}`);

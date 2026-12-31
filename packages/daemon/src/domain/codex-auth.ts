@@ -987,7 +987,10 @@ function reconcileAttempt(
     profilePath: path.join(paths.profileDir, `${name}.json`),
   };
   // Without the lock, the other command's login may still replace this one: the attempt then holds the only copy.
-  if ((saved.ok && saved.withoutLock) || elsewhere === "kept_without_lock") return { ...done, withoutLock: true, attemptDir };
+  // The run that saved it may have removed the attempt already.
+  if ((saved.ok && saved.withoutLock) || elsewhere === "kept_without_lock") {
+    return { ...done, withoutLock: true, ...(lstatSafe(attemptDir) === null ? {} : { attemptDir }) };
+  }
   return (elsewhere === null ? removeAttemptHome(attemptDir) : elsewhere === "removed") ? done : { ...done, attemptDir };
 }
 
