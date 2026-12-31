@@ -3,7 +3,7 @@ import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
-import { transportClaudeSettings } from "./claude-settings-transport.js";
+import { transportClaudeSettings, withClaudeSeatFolder } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
 import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
@@ -176,8 +176,7 @@ export class ClaudeResumeAdapter {
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
     const seatFolder = this.options.prepareSeatFolder?.(tmuxSessionName);
-    let launchArgs = [...withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules),
-      ...(seatFolder ? ["--add-dir", seatFolder] : [])];
+    let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
       if (!this.options.seatLaunchEnvironment) return { ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." };
@@ -192,7 +191,7 @@ export class ClaudeResumeAdapter {
     const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
-      replacedRosterRules, modelChoice, seatFolder);
+      replacedRosterRules, modelChoice);
     if (continuation?.args) {
       const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
       if (warning) tokenWarnings.push(warning);
@@ -212,12 +211,15 @@ export class ClaudeResumeAdapter {
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
-    const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
-      args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
-      onStatusLineDecision: decision => { statusLineDecision = decision; },
-      configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-      executable: managed?.executable ?? executable, warnings: tokenWarnings,
-    }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    const transportSettings = async (args: string[]) => {
+      if (!nodeId || !this.options.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, cwd, tokenWarnings);
+      return transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
+        args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName, seatFolder,
+        onStatusLineDecision: decision => { statusLineDecision = decision; },
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
+        executable: managed?.executable ?? executable, warnings: tokenWarnings,
+      }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");

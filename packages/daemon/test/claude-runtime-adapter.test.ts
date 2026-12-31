@@ -17,7 +17,7 @@ import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.
 import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
-import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import { lastClaudeSettingsEntry, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { prepareCodexSeatFolder } from "../src/domain/codex-team-workspace.js";
 
@@ -27,7 +27,7 @@ describe("Claude's own topology folder", () => {
     `claude() { printf '%s\\n' "$@"; }; ${command}`], { encoding: "utf8" }).trimEnd().split("\n");
 
   it.each([false, true].flatMap(managed => ["fresh", "resume", "fork"].map(kind => ({ managed, kind }))))(
-    "$kind (managed: $managed) adds only the destination seat folder as one argument", async ({ managed, kind }) => {
+    "$kind (managed: $managed) adds only the destination seat folder in launch settings", async ({ managed, kind }) => {
       const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-seat's folder-"));
       try {
         const folder = nodePath.join(root, "rigs", "lab", "seats", "dev-builder");
@@ -45,16 +45,19 @@ describe("Claude's own topology folder", () => {
         expect(result.ok).toBe(true);
         if (!managed) args = argvOf(vi.mocked(tmux.sendText).mock.calls[0]![1]);
         expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name);
-        expect(args.filter(arg => arg === "--add-dir")).toHaveLength(1);
-        expect(args[args.indexOf("--add-dir") + 1]).toBe(folder);
+        expect(args).not.toContain("--add-dir");
+        const settings = JSON.parse(lastClaudeSettingsEntry(args)!.value);
+        expect(settings.permissions.additionalDirectories).toEqual([folder]);
         expect(fs.statSync(folder).isDirectory()).toBe(true);
         if (managed) expect(args.slice(0, 2)).toEqual(["--permission-mode", "plan"]);
         if (kind === "fork") expect(args).toContain("--fork-session");
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
 
-  it.each([[], ["--add-dir", "/authored", "/topology/own"], ["--add-dir=/topology/own"]].map(captured => ({ captured })))(
-    "a captured continuation retains authored directories and adds its own only once: $captured", async ({ captured }) => {
+  it.each([[], ["--add-dir", "/authored", "--settings", JSON.stringify({ permissions: {
+    additionalDirectories: ["/kept"], deny: ["Write(/blocked/**)"] }, env: { EDITOR: "fixture" } })],
+    [`--settings=${JSON.stringify({ permissions: { additionalDirectories: ["/topology/own"] } })}`]].map(captured => ({ captured })))(
+    "a captured continuation preserves authored settings and adds its own folder only once: $captured", async ({ captured }) => {
       const folder = "/topology/own";
       const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
       let args: string[] = [];
@@ -62,8 +65,13 @@ describe("Claude's own topology folder", () => {
         claudeManagedLaunch: { prepare: async () => ({ command: (sent: readonly string[]) => { args = [...sent]; return "managed"; }, configDir: "/fixture" }) } as never });
       expect((await adapter.launchHarness({ ...makeBinding(), permissionMode: "plan", claudeLaunch: { args: captured, warnings: [] } },
         { name, resumeToken: "same" })).ok).toBe(true);
-      expect(args.filter(arg => arg === folder || arg === `--add-dir=${folder}`)).toHaveLength(1);
-      for (const arg of captured) expect(args).toContain(arg);
+      const settings = JSON.parse(lastClaudeSettingsEntry(args)!.value);
+      expect(settings.permissions.additionalDirectories.filter((dir: string) => dir === folder)).toEqual([folder]);
+      expect(args.filter(arg => arg === "--settings" || arg.startsWith("--settings="))).toHaveLength(1);
+      if (captured.includes("/authored")) {
+        expect(args.slice(0, 2)).toEqual(["--add-dir", "/authored"]);
+        expect(settings).toMatchObject({ permissions: { additionalDirectories: ["/kept", folder], deny: ["Write(/blocked/**)"] }, env: { EDITOR: "fixture" } });
+      } else expect(args).not.toContain("--add-dir");
       expect(args).toContain("same");
     });
 
@@ -79,7 +87,9 @@ describe("Claude's own topology folder", () => {
       const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), prepareSeatFolder });
       expect((await adapter.launchHarness(makeBinding(), { name })).ok).toBe(true);
       expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name);
-      expect(argvOf(vi.mocked(tmux.sendText).mock.calls[0]![1])).not.toContain("--add-dir");
+      const args = argvOf(vi.mocked(tmux.sendText).mock.calls[0]![1]);
+      expect(args).not.toContain("--add-dir");
+      expect(JSON.parse(lastClaudeSettingsEntry(args)?.value ?? "{}").permissions?.additionalDirectories).toBeUndefined();
       expect(fs.readdirSync(target)).toEqual([]);
     } finally { warn.mockRestore(); fs.rmSync(root, { recursive: true, force: true }); }
   });
@@ -88,7 +98,7 @@ describe("Claude's own topology folder", () => {
     const prepareSeatFolder = vi.fn(() => "/new-topology/own");
     const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(), prepareSeatFolder });
     const result = await adapter.buildRestartCommand(makeBinding(), { resumeToken: "same", executable: "claude", configDir: null,
-      args: ["--add-dir", "/recorded/own", "--permission-mode", "plan"] });
+      args: ["--settings", JSON.stringify({ permissions: { additionalDirectories: ["/recorded/own"] } }), "--permission-mode", "plan"] });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.command).toContain("/recorded/own");

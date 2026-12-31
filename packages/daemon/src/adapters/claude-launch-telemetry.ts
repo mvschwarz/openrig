@@ -7,7 +7,7 @@ import { type ActivityRelayEvent, managedClaudeNodeCommand, parseManagedClaudeNo
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { throttledCollectorCommand } from "../domain/claude-statusline-throttle.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
-import { composeClaudeLaunchSettings, readSettingsFile, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
+import { composeClaudeLaunchSettings, claudeSeatFolderSettings, readSettingsFile, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
 
 export type ClaudeLaunchTelemetry = (input: {
   args: string[];
@@ -15,6 +15,8 @@ export type ClaudeLaunchTelemetry = (input: {
   cwd: string;
   session: string;
   paneSession: string;
+  /** Prepared own notes folder, composed only on ordinary launches/restores, never a kept-arguments restart. */
+  seatFolder?: string;
   configDir?: string;
   executable?: string;
   activitySelected?: boolean;
@@ -102,6 +104,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   cwd: string;
   configDir: string;
   collector: string | undefined;
+  seatFolder?: string;
   relay: string;
   /** Undefined when the selected fallback or its manifest could not be staged. Keep the previous hooks in that case. */
   events: readonly ActivityRelayEvent[] | undefined;
@@ -129,7 +132,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   let decision: StatusLineDecision = { decision: "unknown", reason: layersReadable ? "collector_unavailable" : "settings_unreadable", collectorAdded: false };
   let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
-    const result = { ...settings };
+    const result = { ...claudeSeatFolderSettings(settings, material.seatFolder, warnings) };
     if (material.events) {
       if (layersReadable) cleanup = material.prepareLocalCleanup?.();
       const cleanupFile = cleanup && settingsPath(cleanup.file);

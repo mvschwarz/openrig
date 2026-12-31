@@ -9,6 +9,7 @@ import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
 import { shellWords } from "../src/adapters/shell-quote.js";
 
 const CLAUDE_FLOOR_EFFECT = {
@@ -72,8 +73,9 @@ describe("ClaudeResumeAdapter", () => {
       expect((await adapter.resume(...args)).ok).toBe(true);
       if (!managed) sent = shellWords(vi.mocked(tmux.sendText).mock.calls[0]![1])!;
       expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith("dev-builder@lab");
-      expect(sent.filter(arg => arg === folder)).toHaveLength(1);
-      expect(sent[sent.indexOf(folder) - 1]).toBe("--add-dir");
+      const settings = JSON.parse(lastClaudeSettingsEntry(sent)!.value);
+      expect(settings.permissions.additionalDirectories).toEqual([folder]);
+      expect(sent.filter(arg => arg === "--add-dir")).toHaveLength(captured ? 1 : 0);
       if (captured) expect(sent).toContain("/authored");
       if (managed) expect(sent[sent.indexOf("--permission-mode") + 1]).toBe("plan");
     });

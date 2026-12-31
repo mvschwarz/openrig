@@ -162,6 +162,31 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
   return replaceSelected(raw);
 }
 
+/** Add only the prepared own folder; malformed authored permissions stay intact. Applied in the same composition
+ *  as telemetry so a file-backed settings source is read once and neither overlay discards the other. */
+export function claudeSeatFolderSettings(settings: Record<string, unknown>, folder: string | undefined, warnings: string[]): Record<string, unknown> {
+  if (!folder) return settings;
+  const raw = settings["permissions"];
+  if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) {
+    warnings.push("OpenRig did not add the seat folder because permissions is not a settings object.");
+    return settings;
+  }
+  const permissions = (raw ?? {}) as Record<string, unknown>;
+  const directories = permissions["additionalDirectories"];
+  if (directories !== undefined && (!Array.isArray(directories) || !directories.every(dir => typeof dir === "string"))) {
+    warnings.push("OpenRig did not add the seat folder because permissions.additionalDirectories is not a directory list.");
+    return settings;
+  }
+  const kept = (directories ?? []) as string[];
+  if (kept.includes(folder)) return settings;
+  return { ...settings, permissions: { ...permissions, additionalDirectories: [...kept, folder] } };
+}
+
+/** The same launch-settings composition when no telemetry composer is installed. */
+export function withClaudeSeatFolder(args: string[], folder: string | undefined, seat: ClaudeSettingsSeat, cwd: string, warnings: string[]): string[] {
+  return folder ? composeClaudeLaunchSettings(args, seat, cwd, warnings, settings => claudeSeatFolderSettings(settings, folder, warnings)) : args;
+}
+
 /** After all composition, stage exact JSON bytes before dispatch; on write failure retain inline bytes and warn.
  * Captured live arguments protect their files while the new launch is prepared. No shared settings are written. */
 export function transportClaudeSettings(args: string[], seat: ClaudeSettingsSeat, warnings: string[], liveArgs: readonly string[] = []): string[] {

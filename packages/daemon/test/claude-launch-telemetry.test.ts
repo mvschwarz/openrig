@@ -4,11 +4,12 @@ import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { shellWords } from "../src/adapters/shell-quote.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
-import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import { ownClaudeSettings, transportClaudeSettings, lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
@@ -444,4 +445,42 @@ describe("Claude seat launch telemetry", () => {
     expect(fs.readFileSync(f.local, "utf8")).toBe(original);
     expect(fs.existsSync(path.join(f.cwd, ".openrig", "context-collector.cjs"))).toBe(false);
   });
+});
+
+
+it.each(["fresh", "fork", "resume", "legacy"] as const)("keeps the own folder and telemetry together through %s composition", async kind => {
+  const f = fixture(), folder = path.join(f.openrigHome, "own notes");
+  const source = path.join(f.cwd, "operator.json");
+  const original = JSON.stringify({ permissions: { additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"] }, privateMarker: "file-only" });
+  fs.writeFileSync(source, original);
+  const sendText = vi.fn(async (_session: string, _command: string) => ({ ok: true as const }));
+  const tmux = { sendText, sendKeys: async () => ({ ok: true as const }), getPaneCommand: async () => "claude", getPanePid: async () => null,
+    capturePaneContent: async () => `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+  const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+    withClaudeLaunchTelemetry(input.args, { ...f.material, seatFolder: input.seatFolder }, input.warnings);
+  const continuation = { args: ["--settings", "operator.json"], warnings: [] };
+  if (kind === "legacy") {
+    const args: Parameters<ClaudeResumeAdapter["resume"]> = [f.session, "claude_id", "same", f.cwd];
+    args[7] = "node"; args[16] = "/native/claude"; args[19] = continuation;
+    expect(await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, prepareSeatFolder: () => folder,
+      maxWaitMs: 1, sleep: async () => {} }).resume(...args)).toMatchObject({ ok: true });
+  } else {
+    const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry, prepareSeatFolder: () => folder,
+      fsOps: { readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, copyFile: fs.copyFileSync,
+        exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } });
+    expect(await adapter.launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session,
+      ...(kind === "resume" ? { claudeExecutable: "/native/claude", claudeLaunch: continuation } : {}) },
+    { name: f.session, ...(kind === "resume" ? { resumeToken: "same" } : {}),
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) })).toMatchObject({ ok: true });
+  }
+  const args = shellWords(sendText.mock.calls[0]![1]);
+  const raw = lastClaudeSettingsEntry(args)!.value;
+  const settings = JSON.parse(raw.startsWith("{") ? raw : fs.readFileSync(raw, "utf8"));
+  expect(settings.permissions.additionalDirectories).toEqual([...(kind === "resume" || kind === "legacy" ? ["/authored"] : []), folder]);
+  expect(settings).toMatchObject({ statusLine: { command: expect.stringContaining(f.collector) }, hooks: { SessionStart: expect.any(Array) } });
+  if (kind === "resume" || kind === "legacy") {
+    expect(settings).toMatchObject({ privateMarker: "file-only", permissions: { deny: ["Write(/blocked/**)"] } });
+    expect(sendText.mock.calls[0]![1]).not.toContain("file-only");
+  }
+  expect(fs.readFileSync(source, "utf8")).toBe(original);
 });

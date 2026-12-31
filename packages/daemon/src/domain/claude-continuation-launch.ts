@@ -348,25 +348,15 @@ function withoutAllowRules(args: string[], rules: readonly string[], seat?: Clau
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
  *  leaves captured settings as they are, except for the automatic rules named by `replacedAllows`.
  *  `model` is resolveContinuationModel's choice for these captured arguments: a kept or saved model replaces or adds
- *  --model; the running --model, or none, leaves them as they are. Undefined changes no model option.
- *  `seatFolder` adds a freshly prepared own topology folder missing from captured argv; fallback already carries it. */
+ *  --model; the running --model, or none, leaves them as they are. Undefined changes no model option. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
   autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = [],
-  model?: ContinuationModel, seatFolder?: string): string[] {
+  model?: ContinuationModel): string[] {
   if (!launch?.args) return fallback;
   const captured = withoutAllowRules(launch.args, replacedAllows, seat);
   const ruled = policy === undefined ? captured : withPermissions(captured, policy, seat) ?? captured;
   const settled = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
   const args = model ? withContinuationModel(settled, model) : settled;
-  // A continuation can predate the own-folder grant. Keep authored directories and don't grow argv on each resume.
-  if (seatFolder) {
-    let inAddDirs = false, present = false;
-    for (const arg of args) {
-      if (arg.startsWith("-")) inAddDirs = arg === "--add-dir";
-      if ((inAddDirs && arg === seatFolder) || arg === `--add-dir=${seatFolder}`) present = true;
-    }
-    if (!present) args.push("--add-dir", seatFolder);
-  }
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {
     const at = args.findIndex(a => a === "--effort" || a.startsWith("--effort="));

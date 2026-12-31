@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { composeClaudeLaunchSettings, transportClaudeSettings, ownClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import { composeClaudeLaunchSettings, transportClaudeSettings, ownClaudeSettings, withClaudeSeatFolder, lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import { resumedClaudeArguments, sentClaudeAutoMode, continuationChoiceNotes } from "../src/domain/claude-continuation-launch.js";
 
@@ -275,3 +275,56 @@ it.each([[false, false], [false, true], [true, false], [true, true]])(
       ? ["This seat's permission choices no longer include the team's automatic roster edit allowance, so Claude may ask before editing the roster."] : []);
     expect(warnings).toEqual([]);
   });
+
+
+describe("own seat folder launch settings", () => {
+  const folder = "/topology/rigs/demo/seats/dev-builder";
+  it.each([false, true])("merges the effective settings once and preserves other options (equals: %s)", inline => {
+    const context = seat(), warnings: string[] = [];
+    const earlier = JSON.stringify({ permissions: { additionalDirectories: ["/ignored"] } });
+    const original = { env: { EDITOR: "fixture" }, hooks: { Stop: [] }, permissions: {
+      additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"], defaultMode: "plan", blockWritesOutsideWorkingDirectories: true } };
+    const args = ["--settings", earlier, ...(inline ? [`--settings=${JSON.stringify(original)}`] : ["--settings", JSON.stringify(original)]),
+      "--add-dir", "/explicit", "--permission-mode", "plan"];
+    const composed = withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings);
+    expect(JSON.parse(lastClaudeSettingsEntry(composed)!.value)).toEqual({ ...original,
+      permissions: { ...original.permissions, additionalDirectories: ["/authored", folder] } });
+    expect(composed.slice(0, 2)).toEqual(["--settings", earlier]);
+    expect(composed.slice(-4)).toEqual(["--add-dir", "/explicit", "--permission-mode", "plan"]);
+    expect(withClaudeSeatFolder(composed, folder, context, context.openrigHome, warnings)).toEqual(composed);
+    expect(warnings).toEqual([]);
+  });
+
+  it("composes a relative captured settings file privately without changing it", () => {
+    const context = seat(), warnings: string[] = [];
+    const original = JSON.stringify({ privateMarker: "own-folder-fixture", permissions: { additionalDirectories: ["/authored"], ask: ["Write"] } });
+    const source = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, original);
+    const args = withClaudeSeatFolder(["--settings=operator.json"], folder, context, context.openrigHome, warnings);
+    const file = lastClaudeSettingsEntry(args)!.value;
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ ...JSON.parse(original),
+      permissions: { additionalDirectories: ["/authored", folder], ask: ["Write"] } });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(source, "utf8")).toBe(original);
+    expect(args.join(" ")).not.toContain("own-folder-fixture");
+    const again = withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings);
+    expect(again).toEqual(args);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each([{ permissions: null }, { permissions: { additionalDirectories: "invalid" } }])(
+    "leaves malformed authored permissions intact and warns: %j", settings => {
+      const context = seat(), warnings: string[] = [];
+      const args = ["--settings", JSON.stringify(settings)];
+      expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings)).toEqual(args);
+      expect(warnings).toEqual([expect.stringContaining("did not add the seat folder")]);
+    });
+
+  it("keeps unreadable captured settings and reports the missing composition", () => {
+    const context = seat(), warnings: string[] = [];
+    const args = ["--settings", path.join(context.openrigHome, "missing.json")];
+    expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings)).toEqual(args);
+    expect(warnings).toEqual([expect.stringContaining("could not read a settings object")]);
+    expect(withClaudeSeatFolder(args, undefined, context, context.openrigHome, [])).toBe(args);
+  });
+});
