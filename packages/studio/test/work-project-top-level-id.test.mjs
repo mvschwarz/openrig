@@ -1,0 +1,22 @@
+// A project.yaml may declare its id at the top level: Core reads `id`, then `metadata.id`, so Work does too. Invented records.
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+import {metadataId,projectDirOf} from '../server/places/work.mjs';
+
+const dirs=[];test.afterEach(()=>{for(const d of dirs.splice(0))fs.rmSync(d,{recursive:true,force:true});});
+const PROJECT='openrig.project/v0alpha1',head=`schema: ${PROJECT}\nkind: project\n`;
+
+test('a top-level id finds the project folder, as metadata.id does',async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'top-level-id-'));dirs.push(root);
+  const dir=path.join(root,'projects','garden');fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'project.yaml'),`${head}id: garden\nmissions:\n  root: missions\n`);
+  assert.equal(await projectDirOf({work:root},'garden'),dir);
+});
+
+test('the id is read the way Core reads it',()=>{
+  assert.equal(metadataId(`${head}id: "garden" # the plot\n`,PROJECT),'garden');
+  assert.equal(metadataId(`${head}id: garden\nmetadata:\n  name: Garden\n`,PROJECT),'garden');
+  assert.equal(metadataId(`${head}id: garden\nmetadata:\n  id: shed\n`,PROJECT),'garden','Core takes the top-level id first');
+  assert.equal(metadataId(`${head}id: garden\nid: shed\n`,PROJECT),null,'two ids are no identity');
+  assert.equal(metadataId(`${head}scope:\n  id: nested\n`,PROJECT),null,'only the top level');
+  assert.equal(metadataId('schema: openrig.mission/v0alpha1\nid: m1\n','openrig.mission/v0alpha1'),null,'other records keep metadata.id');
+});

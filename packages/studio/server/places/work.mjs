@@ -117,6 +117,14 @@ async function recordedIdsOf(roots, dir, folder) {
 }
 function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
+  // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
+  if (schema === "openrig.project/v0alpha1") {
+    const own = text.split(/\r?\n/).filter((l) => /^id:(\s|$)/.test(l));
+    if (own.length) {
+      const id = own[0].slice(3).replace(/\s+#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2");
+      return own.length === 1 && DIR.test(id) ? id : null;
+    }
+  }
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
   // metadata block or a second direct id is an anomaly: no identity (Not known), never a choice.
   let inside = false, seen = false, childIndent = null; const ids = [];
