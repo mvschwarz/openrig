@@ -50,6 +50,7 @@ import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 import { nativeIdFromLine } from "../domain/native-record-identity.js";
+import { readStandbyStop } from "../domain/seat-standby.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -430,8 +431,11 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
-  if (node.podId || body.snapshotId !== undefined) {
-    if (body.snapshotId === undefined) {
+  // A seat the idle reaper put to sleep keeps its session with a dead pane (a wake that failed leaves it so). Launching it
+  // is the same resume the wake does, in that pane: a new session would collide with the kept one.
+  const standby = body.snapshotId === undefined && !keepModel ? readStandbyStop(rigRepo.db, node.id) : null;
+  if (node.podId || body.snapshotId !== undefined || standby) {
+    if (body.snapshotId === undefined && !standby) {
       const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
       const firstStart = await instantiator?.launchFirstMaterializedNode(rigId, node.id);
       if (firstStart) {
@@ -444,7 +448,11 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const guard = getDeps(c).tmuxAdapter?.deliveryGuard;
+    const launchOpts = { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) };
+    const result = standby && guard
+      ? await guard.lifecycle([node.id], () => restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby }))
+      : await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
