@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { HELD_RETRY_NOT_ADMITTED, OutboxHandler } from "../src/domain/outbox-handler.js";
+import * as outboxHandler from "../src/domain/outbox-handler.js";
 import { STANDBY_WAKE_HELD_TAG } from "../src/domain/standby-send.js";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
@@ -180,7 +181,18 @@ describe("rig launch of a seat whose wake failed", () => {
   });
   afterEach(() => db.close());
 
-  async function launchWith(kept: "present" | "absent" | "transport_unavailable" | "throws") {
+  /** The process table, as the route reads it for the kept server's end: the server the stop recorded ($7|4242|1700000000)
+   *  still runs, its pid is gone, or now names a later process; or the table can't be read, or hides that pid. */
+  // A day before the recorded start (1700000000, 14 Nov 2023 22:13:20 UTC), whatever the local time zone ps reads in.
+  const SERVER_START = "Mon Nov 13 22:13:20 2023";
+  const tables = {
+    serverRuns: { rows: [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: -1, executableName: "tmux: server", startedAt: SERVER_START, command: "tmux" }], permissionHiddenPids: [] },
+    serverGone: { rows: [], permissionHiddenPids: [] },
+    pidReused: { rows: [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: -1, executableName: "bash", startedAt: "Sun Dec 31 04:00:00 2026", command: "bash" }], permissionHiddenPids: [] },
+    hidden: { rows: [], permissionHiddenPids: [4242] },
+    unreadable: null,
+  } as const;
+  async function launchWith(kept: "present" | "absent" | "transport_unavailable" | "throws", table: keyof typeof tables = "serverRuns") {
     const launches: Array<Record<string, unknown>> = [];
     const leased: string[][] = [];
     const probed: string[] = [];
@@ -194,6 +206,7 @@ describe("rig launch of a seat whose wake failed", () => {
         return { ok: true, launched: [{ nodeId: "worker", logicalId, status: "resumed" }], alreadyRunning: [], failedTargets: [], unmatchedIds: [] };
       }) } as never);
       c.set("podInstantiator" as never, { launchFirstMaterializedNode: async () => undefined } as never);
+      c.set("processCensus" as never, (async () => tables[table]) as never);
       await next();
     });
     app.route("/api/rigs/:rigId/nodes", nodesRoutes);
@@ -220,9 +233,39 @@ describe("rig launch of a seat whose wake failed", () => {
     expect(launches[0]).not.toHaveProperty("requireCurrentOccupant");
   });
 
-  it.each(["transport_unavailable", "throws"] as const)("3c: a kept session tmux couldn't be asked about (%s) isn't taken for gone: the resume stays", async kept => {
-    const { launches } = await launchWith(kept);
+  it.each([["transport_unavailable", "serverRuns"], ["transport_unavailable", "hidden"], ["transport_unavailable", "unreadable"],
+    ["throws", "serverGone"]] as const)("3c: a kept session tmux couldn't be asked about (%s, process table: %s) isn't taken for gone: the resume stays", async (kept, table) => {
+    const { launches } = await launchWith(kept, table);
     expect(launches).toHaveLength(1);
     expect(launches[0]).toMatchObject({ standby: expect.objectContaining({ nodeId: "worker" }) });
+  });
+
+  it.each(["serverGone", "pidReused"] as const)("3d: a reaped seat whose tmux server has ended (unreachable, and the process table shows it %s) takes the ordinary launch", async table => {
+    const { status, launches } = await launchWith("transport_unavailable", table);
+    expect(status).toBe(201);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).not.toHaveProperty("standby");
+  });
+});
+
+describe("what a launch says about messages waiting for the seat", () => {
+  it("7: kept messages are counted whether still kept or already being typed, and said to be typed now, in order; other held ones keep their line", async () => {
+    const db = cloneAllMigrationsTestDb(); const outbox = new OutboxHandler(db);
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker','rig','worker','claude-code','/tmp')").run();
+    for (const id of ["w1", "w2", "w3"]) {
+      outbox.retain({ outboxId: id, senderSession: "lead@team", destinationSession: SEAT, body: id, tags: [STANDBY_WAKE_HELD_TAG] }, OLD, false, { coalesce: false });
+    }
+    // The kept-message pass has already taken the first one as the launch is told.
+    expect(outbox.reopenHeld("w1")).toBe(true);
+    expect(outbox.claimForDelivery("w1")).toBe(true);
+    const notice = (outboxHandler as { launchHeldMessagesNotice?: (...args: unknown[]) => string | null }).launchHeldMessagesNotice;
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are typed now, in the order sent.");
+    outbox.retain({ outboxId: "draft-held", senderSession: "lead@team", destinationSession: SEAT, body: "held" }, OLD, false, { coalesce: false });
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are typed now, in the order sent. "
+      + `1 held message was kept for this seat and not delivered: read it with rig seat held-messages ${SEAT}.`);
+    // A handover or runtime switch replays nothing, so its line is unchanged.
+    expect(outboxHandler.heldMessagesNotice(db, "worker", SEAT)).toBe(`3 held messages were kept for this seat and not delivered: read them with rig seat held-messages ${SEAT}.`);
+    db.close();
   });
 });
