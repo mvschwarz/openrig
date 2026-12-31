@@ -949,7 +949,7 @@ async function retainNetworkWait(deps: NetworkRequestDeps, binding: NetworkBindi
       transitionNote: wait?.kind === "requester-question" ? "The network work is waiting on a question to its requester."
         : wait?.kind === "not-taken" ? NOT_TAKEN_NOTE[wait.blockerState === "quiet" ? "quiet" : "woken"]
         : wait ? "The network work is waiting on another request; its details are not visible here."
-        : prior?.kind === "not-taken" ? "The agent this request went to is active on the network again."
+        : prior?.kind === "not-taken" ? "The network no longer reports the earlier pickup status for this request."
         : "The network work is no longer blocked on another request." }))) return;
   }
   deps.db.prepare("UPDATE network_requests SET remote_wait = ? WHERE local_qitem_id = ? AND settled_at IS NULL")

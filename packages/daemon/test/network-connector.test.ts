@@ -2534,7 +2534,7 @@ describe("network connector", () => {
       } else expect(repo.getById("readable-answer")!.state).toBe("blocked");
     });
 
-    it("a pending request whose holder was woken and didn't take it keeps a not-taken wait, with this daemon's words, until it's active again", async () => {
+    it("a pending request whose holder was woken and didn't take it keeps a not-taken wait, with this daemon's words, until the hub stops reporting it", async () => {
       const binding = bind();
       const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "gone-holder", body: "Check the build" });
       const since = "2026-12-28T20:00:00.000Z";
@@ -2552,11 +2552,36 @@ describe("network connector", () => {
       delete (hub.items.get(sent.hubQitemId) as { holderPickup?: unknown }).holderPickup;
       await runNetworkBindingPass(deps, binding);
       expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
-      expect(notes().at(-1)).toBe("The agent this request went to is active on the network again.");
+      expect(notes().at(-1)).toBe("The network no longer reports the earlier pickup status for this request.");
       // An unknown state from the hub is no wait at all.
       Object.assign(hub.items.get(sent.hubQitemId)!, { holderPickup: { state: "asleep", since } });
       await runNetworkBindingPass(deps, binding);
       expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
+    });
+
+    it.each(["missing", "unknown", "malformed", "taken", "canceled", "denied"] as const)("clearing a known pickup warning after %s does not infer activity", async (change) => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "pickup-clear", body: "Check the build" });
+      const item = hub.items.get(sent.hubQitemId)!;
+      Object.assign(item, { state: "pending", holderPickup: { state: "woken-not-taken", since: "2026-12-28T20:00:00.000Z" } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("pickup-clear")).toMatchObject({ state: "blocked", networkWait: { kind: "not-taken" } });
+      const notes = () => (db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE qitem_id = 'pickup-clear' ORDER BY rowid").all() as Array<{ n: string | null }>).map(r => r.n ?? "");
+      if (change === "missing") delete item.holderPickup;
+      else if (change === "unknown") Object.assign(item, { holderPickup: { state: "asleep", since: "2026-12-28T20:00:00.000Z" } });
+      else if (change === "malformed") Object.assign(item, { holderPickup: { state: "woken-not-taken", since: null } });
+      else Object.assign(item, { state: change === "taken" ? "in-progress" : change, resolution: "The hub's disposition" });
+      await runNetworkBindingPass(deps, binding);
+      const cleared = repo.getById("pickup-clear")!;
+      expect(cleared).not.toHaveProperty("networkWait");
+      expect(notes()).toContain("The network no longer reports the earlier pickup status for this request.");
+      expect(notes().some(note => note.includes("active on the network again"))).toBe(false);
+      if (change === "canceled" || change === "denied") {
+        expect(cleared).toMatchObject({ state: "done", closureReason: change, resolution: "The hub's disposition" });
+      } else expect(cleared.state).toBe("blocked");
+      const count = notes().length;
+      await runNetworkBindingPass(deps, binding);
+      expect(notes()).toHaveLength(count);
     });
 
     it("projects not-taken and quiet changes, repeat observations and clear through waiting on both reads", async () => {
