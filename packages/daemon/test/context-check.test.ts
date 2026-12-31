@@ -119,6 +119,21 @@ describe("reading references in text", () => {
     expect(finding?.repair?.after).toBe(`export PYTHONPATH=${quote}${replacement}:vendor${quote}`);
     expect(fs.readFileSync(s.guidanceFile, "utf8")).toBe(original);
   });
+  it("keeps a search-path gap without inserting the only colon-containing candidate", () => {
+    const s = seat(({ home }) => `export PYTHONPATH="${home}/missing/lib:vendor"`);
+    write(path.join(s.home, "shared:tools/lib"), "Only same-named candidate");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find(f => f.ref === `${s.home}/missing/lib`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair).toBeUndefined();
+  });
+  it("still repairs an ordinary colon filename beside a search-path assignment", () => {
+    const s = seat(({ home }) => `PYTHONPATH=${home}/existing:vendor Read ${home}/missing/shared:tool.`);
+    write(path.join(s.home, "existing"), "Existing search-path entry");
+    const candidate = write(path.join(s.home, "shared:tools/shared:tool"), "Only ordinary file candidate");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find(f => f.ref === `${s.home}/missing/shared:tool`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair?.after).toBe(`PYTHONPATH=${s.home}/existing:vendor Read ${candidate}.`);
+  });
   it("preserves namespaced filenames outside known search-path assignments on the same line", () => {
     expect(pathsIn('PYTHONPATH=/home/me/lib:vendor; FILE=/skills/provider:skill Read /skills/provider:skill')).toEqual([
       { path: "/home/me/lib", line: 1 }, { path: "/skills/provider:skill", line: 1 }, { path: "/skills/provider:skill", line: 1 },
