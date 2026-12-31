@@ -156,9 +156,9 @@ export async function runCrossHostCommand(
   // (OPENRIG_HOST_SELECTED=local, which outranks a selection in the home's config), so a selection saved there can't send the
   // command to another host first: a home alone then reaches the daemon that home records. A home also unsets the state the
   // login shell names in place of that home's own (INHERITED_HOME_STATE_ENV: its credentials and its database). A home with
-  // no address also sets REQUIRE_HOME_DAEMON_ENV, so the remote CLI stops with an error naming the home when the home is
-  // missing, unreadable or records no daemon, instead of falling back to the default address (selected-home.ts; an older
-  // remote CLI ignores it). The address goes without its one root slash, so the remote probe has one slash. A CLI alone
+  // no address also sets REQUIRE_HOME_DAEMON_ENV, so a remote command that needs a daemon stops with an error naming the
+  // home when the home is missing, unreadable or names no daemon, instead of falling back to the default address
+  // (selected-home.ts; an older remote CLI ignores it). The address goes without its one root slash, so the remote probe has one slash. A CLI alone
   // changes only the program. Any other command (doctor's shell probes) and an entry without them keep the line
   // byte-unchanged.
   const rigCommand = argv[0] === "rig";

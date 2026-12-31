@@ -13,7 +13,7 @@ import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 import { REQUIRE_HOME_DAEMON_ENV } from "./cross-host-executor.js";
-import { assertSelectedEndpoint, SelectedEndpointError } from "./selected-endpoint.js";
+import { assertSelectedEndpoint, SelectedEndpointError, selectedRecordUnusable } from "./selected-endpoint.js";
 import { wantsJsonOutput } from "./cli-error.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -684,6 +684,9 @@ export function getDaemonPath(): string {
 }
 
 function readState(deps: LifecycleDeps): DaemonState | null {
+  // #5755: a selected home's command whose daemon.json is there but can't be used runs on that home's config endpoint
+  // (selected-home.ts). The record isn't read again, so it can't crash a step, name an invalid port or block on a FIFO.
+  if (selectedRecordUnusable()) return null;
   const stateFile = resolveLifecycleFile(deps, "daemon.json");
   if (!deps.exists(stateFile)) return null;
   const raw = deps.readFile(stateFile);

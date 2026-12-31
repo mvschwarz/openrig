@@ -263,10 +263,15 @@ describe("rig host add / edit with a remote installation", () => {
       "daemon's origin as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an",
       "optional port, and at most one slash after it. A path, query, fragment, credentials, a backslash or port 0 are refused.",
       "With --remote-url alone the command keeps the login shell's home, and with it that home's identity, so rig queue pull",
-      "from a separate installation needs its --remote-home too. With --remote-home and no --remote-url, a home that doesn't",
-      "exist, can't be read or records no daemon stops the command with an error that names it, instead of falling back to",
-      "the default daemon address (a remote rig older than this setting doesn't check, and falls back as before).",
+      "from a separate installation needs its --remote-home too. With --remote-home and no --remote-url, a command that",
+      "needs a daemon uses the selected home's daemon.json. If that file is unusable, rig warns on stderr. If the file",
+      "is missing or unusable, rig uses a valid daemon.port from the same home's config.json. Without a valid endpoint,",
+      "the command stops with an error naming the home. It never falls back to the default address or the login user's legacy",
+      "record. An older remote rig that ignores this setting can still fall back as before. Commands that need no daemon,",
+      "such as rig auth list, run without one.",
     ]) expect(text).toContain(line);
+    // The help no longer says a home with no daemon stops every command.
+    expect(text).not.toContain("records no daemon stops the command");
   });
 
   it.each([

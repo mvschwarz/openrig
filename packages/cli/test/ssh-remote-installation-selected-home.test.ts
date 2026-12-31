@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawn as spawnChild, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
-import { runCrossHostCommand, shellQuote, type CrossHostResult, type SpawnFn } from "../src/cross-host-executor.js";
+import { REQUIRE_HOME_DAEMON_ENV, runCrossHostCommand, shellQuote, type CrossHostResult, type SpawnFn } from "../src/cross-host-executor.js";
 import { validateHostRegistry } from "../src/host-registry.js";
 
 const CLI_ENTRY = path.resolve(import.meta.dirname, "../dist/index.js");
@@ -64,8 +64,11 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
   let loginHome: string;
   let connectLog: string;
   let cli: string;
+  /** The line each command's ssh hop carried, in order. */
+  let sshLines: string[];
 
   beforeEach(async () => {
+    sshLines = [];
     expect(fs.existsSync(CLI_ENTRY), `build the CLI first (npm run build -w packages/cli): ${CLI_ENTRY}`).toBe(true);
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-install-selected-home-it's "));
     selected = await daemon();
@@ -109,8 +112,10 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
   async function runAll(entry: Record<string, string>, commands = COMMANDS, before?: () => void): Promise<CrossHostResult[]> {
     const loaded = validateHostRegistry({ hosts: [{ id: "b2", transport: "ssh", target: "b", ...entry }] }, "/fixture/hosts.yaml");
     if (!loaded.ok) throw new Error(loaded.error);
-    const loginShell = ((_command: string, args: readonly string[]) =>
-      spawnChild("sh", ["-c", String(args[args.length - 1])], { cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin" } })) as unknown as SpawnFn;
+    const loginShell = ((_command: string, args: readonly string[]) => {
+      sshLines.push(String(args[args.length - 1]));
+      return spawnChild("sh", ["-c", String(args[args.length - 1])], { cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin" } });
+    }) as unknown as SpawnFn;
     const results: CrossHostResult[] = [];
     for (const { argv, stdin } of commands) {
       before?.();
@@ -152,59 +157,196 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     expectStoppedAt(home, "can't be read", await runAll({ remote_home: home }));
   }, 120_000);
 
-  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)("a home whose daemon.json can't be read", async () => {
-    const home = path.join(dir, "home with a locked record");
-    fs.mkdirSync(home);
-    const record = path.join(home, "daemon.json");
-    fs.writeFileSync(record, JSON.stringify({ pid: process.pid, port: selected.port, host: "127.0.0.1" }));
-    fs.chmodSync(record, 0o000);
-    // The record is unreadable for this user; the home itself can be listed.
-    expect(() => fs.readFileSync(record)).toThrow(/EACCES/);
-    expect(fs.readdirSync(home)).toEqual(["daemon.json"]);
-    loginProfile([]);
-    try {
-      expectStoppedAt(home, "has a daemon.json that can't be read", await runAll({ remote_home: home }));
-    } finally {
-      fs.chmodSync(record, 0o644);
+  // PR 5934, maintainer comment 8261572126: a daemon.json that is there but unusable is a warning, not a stop. The command
+  // warns on stderr, naming the record and why it is unusable, and uses the selected home's own validated config endpoint.
+  // With no valid endpoint there, it stops before any contact, as a home without a record does. It never takes the default
+  // address, the login user's legacy record or another installation's address, and each case offers all three: the login
+  // profile exports the other daemon's OPENRIG_URL, the login HOME holds a live legacy record, and the connection recorder
+  // logs any attempt, the default 127.0.0.1:7433 included.
+  type BadRecord = "JSON null" | "an empty object" | "an out-of-range port" | "text that isn't JSON"
+    | "a file this user can't read" | "a directory" | "a FIFO" | "a real symlink loop" | "a dangling link";
+  const BAD_RECORDS: Array<{ record: BadRecord; reason: string }> = [
+    { record: "JSON null", reason: "names no usable daemon endpoint" },
+    { record: "an empty object", reason: "names no usable daemon endpoint" },
+    { record: "an out-of-range port", reason: "names no usable daemon endpoint" },
+    { record: "text that isn't JSON", reason: "can't be parsed" },
+    { record: "a file this user can't read", reason: "can't be read" },
+    { record: "a directory", reason: "is not a regular file" },
+    { record: "a FIFO", reason: "is not a regular file" },
+    { record: "a real symlink loop", reason: "is a link that can't be followed" },
+    { record: "a dangling link", reason: "is a link that can't be followed" },
+  ];
+  const IS_ROOT = typeof process.getuid === "function" && process.getuid() === 0;
+  const output = (result: CrossHostResult) => ("stdout" in result ? `${result.stdout}${result.stderr}` : result.sshStderr);
+  const stderrOf = (result: CrossHostResult) => ("stderr" in result ? result.stderr : result.sshStderr);
+  const exitOf = (result: CrossHostResult) => ("remoteExitCode" in result ? result.remoteExitCode : result.failedStep);
+
+  /** Makes the selected home's daemon.json the given bad record, checked for what it is. A record with an endpoint names
+   *  the other daemon, which no case allows, so a read of it shows as a blocked attempt. */
+  function writeBadRecord(record: string, kind: BadRecord): void {
+    const withEndpoint = (port: number) => JSON.stringify({ pid: process.pid, port, host: "127.0.0.1" });
+    if (kind === "JSON null") fs.writeFileSync(record, "null");
+    else if (kind === "an empty object") fs.writeFileSync(record, "{}");
+    else if (kind === "an out-of-range port") fs.writeFileSync(record, withEndpoint(65536));
+    else if (kind === "text that isn't JSON") {
+      fs.writeFileSync(record, "{ this is not JSON");
+      expect(() => JSON.parse(fs.readFileSync(record, "utf8"))).toThrow(SyntaxError);
+    } else if (kind === "a file this user can't read") {
+      fs.writeFileSync(record, withEndpoint(other.port));
+      fs.chmodSync(record, 0o000);
+      expect(() => fs.readFileSync(record)).toThrow(/EACCES/);
+    } else if (kind === "a directory") fs.mkdirSync(record);
+    else if (kind === "a FIFO") {
+      expect(spawnSync("mkfifo", [record]).status).toBe(0);
+      expect(fs.lstatSync(record).isFIFO()).toBe(true);
+    } else if (kind === "a real symlink loop") {
+      fs.symlinkSync("daemon.json", record);
+      expect(() => fs.statSync(record)).toThrow(/ELOOP/);
+    } else {
+      fs.symlinkSync(path.join(path.dirname(record), "no such record.json"), record);
+      expect(() => fs.statSync(record)).toThrow(/ENOENT/);
     }
-  }, 120_000);
+    // The entry is there, so the home has a daemon.json.
+    expect(fs.readdirSync(path.dirname(record))).toContain("daemon.json");
+  }
 
-  // A daemon.json that is there and readable but isn't JSON is its own reason: the home's record is broken, so the
-  // command stops, whether or not the home's config names a port.
+  /** Runs `run` while, for a FIFO record, the test opens the FIFO for writing every 200 ms. A command that opens the FIFO
+   *  waits there for a writer; each open lets one waiting reader go on (to an empty read) and is counted. */
+  async function countingFifoReaders<T>(record: string, isFifo: boolean, run: () => Promise<T>): Promise<{ value: T; fifoReadersReleased: number }> {
+    let fifoReadersReleased = 0;
+    const releaser = isFifo ? setInterval(() => {
+      try {
+        fs.closeSync(fs.openSync(record, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+        fifoReadersReleased += 1;
+      } catch { /* ENXIO: no reader is waiting */ }
+    }, 200) : undefined;
+    try {
+      return { value: await run(), fifoReadersReleased };
+    } finally {
+      if (releaser) clearInterval(releaser);
+    }
+  }
+
+  // Port 0 passes the config's own check (it is a bind setting there) but is no daemon a client can reach.
+  const CONFIGS = ["a valid daemon port", "no daemon port", "an invalid daemon port", "daemon port 0"] as const;
+  const configText = (config: (typeof CONFIGS)[number]) => config === "a valid daemon port"
+    ? JSON.stringify({ daemon: { port: selected.port } }) : config === "an invalid daemon port" ? JSON.stringify({ daemon: { port: 70000 } })
+      : config === "daemon port 0" ? JSON.stringify({ daemon: { port: 0 } }) : "{}";
+
+  it.for(BAD_RECORDS.flatMap((bad) => CONFIGS.map((config) => ({ ...bad, config }))))(
+    "a daemon.json that is $record, with $config in the home's config", async ({ record: kind, reason, config }, { skip }) => {
+      if (kind === "a file this user can't read" && IS_ROOT) skip();
+      const home = path.join(dir, "home with a bad record");
+      fs.mkdirSync(home);
+      writeHomeIdentity(home, "selected-home-host");
+      const record = path.join(home, "daemon.json");
+      writeBadRecord(record, kind);
+      fs.writeFileSync(path.join(home, "config.json"), configText(config));
+      writeLegacyRecord();
+      selected.identity = "selected-home-host";
+      legacy.identity = "legacy-home-host";
+      loginProfile([selected]);
+      const { value: results, fifoReadersReleased } = await countingFifoReaders(record, kind === "a FIFO", () => runAll({ remote_home: home }));
+      const why = JSON.stringify({ results, connections: connections(), selected: selected.requests, legacy: legacy.requests, fifoReadersReleased }, null, 1);
+      console.log(`bad record, ${kind}, ${config}: exits ${results.map(exitOf).join(", ")}; `
+        + `warning in ${results.filter((r) => stderrOf(r).includes(record) && stderrOf(r).includes(reason)).length} of ${results.length}; `
+        + `${connections().length} attempts (${[...new Set(connections())].join(", ") || "none"}); `
+        + `${selected.requests.length} selected, ${other.requests.length} other, ${legacy.requests.length} legacy requests; ${fifoReadersReleased} FIFO readers released`);
+      // The entry selects a home alone, so each command carried the marker.
+      expect(sshLines.length, why).toBe(results.length);
+      expect(sshLines.every((line) => line.includes(`${REQUIRE_HOME_DAEMON_ENV}=1`)), why).toBe(true);
+      // The warning reaches the caller on stderr, naming the record and why.
+      for (const result of results) {
+        expect.soft(stderrOf(result), why).toMatch(/warning/i);
+        expect.soft(stderrOf(result), why).toContain(record);
+        expect.soft(stderrOf(result), why).toContain(reason);
+      }
+      if (config === "a valid daemon port") {
+        // Reason and exit: each command succeeded, with valid JSON on stdout.
+        for (const result of results) {
+          expect.soft(exitOf(result), why).toBe(0);
+          expect.soft(() => JSON.parse("stdout" in result ? result.stdout : ""), why).not.toThrow();
+        }
+        // Attempts: only the config endpoint's.
+        expect.soft(connections().length, why).toBeGreaterThan(0);
+        expect.soft(connections().filter((c) => c !== `allowed 127.0.0.1:${selected.port}`), why).toEqual([]);
+        // Recorder requests: ps, staged and staged-ack at the same home's daemon, none elsewhere.
+        expect.soft(selected.requests.some((r) => r.startsWith("GET /api/ps")), why).toBe(true);
+        expect.soft(selected.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
+        expect.soft(selected.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
+      } else {
+        // Reason and exit: no valid endpoint, so each command stopped and named the home.
+        for (const result of results) {
+          expect.soft(exitOf(result), why).toBe(1);
+          expect.soft(output(result), why).toContain(`the selected OpenRig home ${home} records no daemon`);
+        }
+        // Attempts: none, the default address and port 0 included.
+        expect.soft(connections().filter((c) => c.endsWith(":7433") || c.endsWith(":0")), why).toEqual([]);
+        expect.soft(connections(), why).toEqual([]);
+        // Recorder requests: none.
+        expect.soft(selected.requests, why).toEqual([]);
+      }
+      expect.soft(other.requests, why).toEqual([]);
+      expect.soft(legacy.requests, why).toEqual([]);
+      // No command opened a FIFO record.
+      expect.soft(fifoReadersReleased, why).toBe(0);
+    }, 120_000);
+
+  // Controls for the entry check. With no daemon.json entry the config port is reached; a link to a readable record and a
+  // regular record are each used before the config port; an explicit address and a command with no settings keep their
+  // daemon though a home's daemon.json is a symlink loop.
   it.each([
-    { label: "and no daemon port in its config", config: "{}" },
-    { label: "even when its config names a daemon port", config: "port" },
-  ])("a home whose daemon.json can't be parsed, $label", async ({ config }) => {
-    const home = path.join(dir, "home with a broken record");
-    fs.mkdirSync(home);
-    fs.writeFileSync(path.join(home, "daemon.json"), "{ this is not JSON");
-    fs.writeFileSync(path.join(home, "config.json"), config === "port" ? JSON.stringify({ daemon: { port: selected.port } }) : config);
-    expect(() => JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"))).toThrow(SyntaxError);
-    loginProfile([selected]);
-    expectStoppedAt(home, "has a daemon.json that can't be parsed", await runAll({ remote_home: home }));
+    { label: "no daemon.json entry: the config port's daemon is reached", entry: "none", settings: "home" },
+    { label: "a link to a readable record: the record's daemon is reached, not the config port's", entry: "link", settings: "home" },
+    { label: "a regular record: its daemon is reached, not the config port's", entry: "file", settings: "home" },
+    { label: "an explicit address, and a symlink loop in the home: the address is reached", entry: "loop", settings: "home and address" },
+    { label: "no settings, and a symlink loop in the login home: the login shell's daemon is reached", entry: "loop", settings: "none" },
+  ] as const)("entry control, $label", async ({ entry, settings }) => {
+    const home = settings === "none" ? loginHome : path.join(dir, "selected-home");
+    if (settings !== "none") {
+      fs.mkdirSync(home);
+      writeHomeIdentity(home, "selected-home-host");
+    }
+    const record = path.join(home, "daemon.json");
+    const recordText = JSON.stringify({ pid: process.pid, port: selected.port, host: "127.0.0.1" });
+    if (entry === "link") {
+      fs.writeFileSync(path.join(dir, "linked record.json"), recordText);
+      fs.symlinkSync(path.join(dir, "linked record.json"), record);
+      expect(fs.lstatSync(record).isSymbolicLink() && fs.statSync(record).isFile()).toBe(true);
+    } else if (entry === "file") {
+      fs.writeFileSync(record, recordText);
+    } else if (entry === "loop") {
+      writeBadRecord(record, "a real symlink loop");
+    }
+    // With no entry the config names the selected daemon; otherwise it names the other one, which isn't allowed, so a
+    // fallback to the config would show as a blocked attempt and the row fails.
+    if (settings !== "none") {
+      fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { port: (entry === "none" ? selected : other).port } }));
+    }
+    const [target, away] = settings === "none" ? [other, selected] : [selected, other];
+    target.identity = settings === "none" ? "login-home-host" : "selected-home-host";
+    loginProfile([target]);
+    const results = await runAll(settings === "none" ? {} : settings === "home" ? { remote_home: home } : { remote_home: home, remote_url: selected.url });
+    const why = JSON.stringify({ results, connections: connections(), requests: target.requests, sshLines }, null, 1);
+    console.log(`entry control, ${entry} with ${settings}: exits ${results.map(exitOf).join(", ")}; ${connections().length} attempts; `
+      + `${target.requests.length} target, ${away.requests.length} away, ${legacy.requests.length} legacy requests`);
+    expect(sshLines.every((line) => line.includes(`${REQUIRE_HOME_DAEMON_ENV}=1`)), why).toBe(settings === "home");
+    expect(connections().length, why).toBeGreaterThan(0);
+    expect(connections().every((c) => c === `allowed 127.0.0.1:${target.port}`), why).toBe(true);
+    expect(away.requests, why).toEqual([]);
+    expect(legacy.requests, why).toEqual([]);
+    expect(target.requests.some((r) => r.startsWith("GET /api/ps")), why).toBe(true);
+    expect(target.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
+    expect(target.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
   }, 120_000);
 
-  // A daemon.json that parses but gives no usable endpoint is a broken record too: the command stops on it, even though
-  // the home's config names the port of a daemon that would answer.
   it.each([
-    { label: "JSON null", record: "null" },
-    { label: "an empty object", record: "{}" },
-    { label: "an out-of-range port", record: "port 65536" },
-  ])("a home whose daemon.json parses but names no usable endpoint ($label), even when its config names a daemon port", async ({ record }) => {
-    const home = path.join(dir, "home with an unusable record");
-    fs.mkdirSync(home);
-    const text = record === "port 65536" ? JSON.stringify({ pid: process.pid, port: 65536, host: "127.0.0.1" }) : record;
-    fs.writeFileSync(path.join(home, "daemon.json"), text);
-    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { port: selected.port } }));
-    expect(() => JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"))).not.toThrow();
-    loginProfile([selected]);
-    expectStoppedAt(home, "has a daemon.json that names no usable daemon endpoint", await runAll({ remote_home: home }));
-  }, 120_000);
-
-  it("a home that records no daemon (no daemon.json, and its config names no daemon port)", async () => {
+    { label: "its config names no daemon port", config: "{}" },
+    { label: "its config names daemon port 0, which no client can reach", config: JSON.stringify({ daemon: { port: 0 } }) },
+  ])("a home that records no daemon (no daemon.json, and $label)", async ({ config }) => {
     const home = path.join(dir, "home without a daemon");
     fs.mkdirSync(home);
-    fs.writeFileSync(path.join(home, "config.json"), "{}");
+    fs.writeFileSync(path.join(home, "config.json"), config);
     loginProfile([]);
     expectStoppedAt(home, "records no daemon", await runAll({ remote_home: home }));
   }, 120_000);
@@ -396,5 +538,167 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
       }
       expect(other.requests).toEqual([]);
       expect(legacy.requests).toEqual([]);
+    }, 300_000);
+
+  // Maintainer comment 8261572126, point 1: only a command that talks to a daemon needs the selected home's endpoint.
+  // `rig auth list --host <entry>` here goes through this CLI's own host dispatch (run-on-host.ts and the executor's ssh
+  // line) to a stand-in ssh that runs that line in a local login shell, and lists the profile saved in that machine's
+  // Codex home (the login HOME's .codex, a dummy file), with no connection on either side.
+  function localCaller(entry: Record<string, string>): { env: NodeJS.ProcessEnv; connectLog: string; sshLog: string } {
+    const caller = path.join(dir, "caller");
+    const callerHome = path.join(caller, "openrig-home");
+    const bin = path.join(caller, "bin");
+    fs.mkdirSync(callerHome, { recursive: true });
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(callerHome, "hosts.yaml"), JSON.stringify({ hosts: [{ id: "b2", transport: "ssh", target: "b", ...entry }] }));
+    const sshLog = path.join(caller, "ssh-lines.log");
+    const ssh = path.join(bin, "ssh");
+    // The caller's PATH is this folder alone, so `ssh` can only be the stand-in, never a real ssh: the TCP preload can't
+    // see a separate ssh program. The stand-in sets the login shell's PATH itself, with absolute programs before that.
+    fs.writeFileSync(ssh, [
+      "#!/bin/sh",
+      "for line; do :; done",
+      `printf '%s\\n' "$line" >> ${shellQuote(sshLog)}`,
+      `cd ${shellQuote(dir)} && exec /usr/bin/env -i HOME=${shellQuote(dir)} PATH=/usr/bin:/bin /bin/sh -c "$line"`, "",
+    ].join("\n"), { mode: 0o755 });
+    const callerConnectLog = path.join(caller, "connections.log");
+    const env = { HOME: caller, PATH: bin, OPENRIG_HOME: callerHome, OPENRIG_PORT: "9",
+      OPENRIG_TEST_CONNECT_LOG: callerConnectLog, OPENRIG_TEST_CONNECT_ALLOW: "" };
+    // The stand-in resolves on that PATH and runs here: `command -v ssh` in a shell with the caller's PATH names it, and a
+    // line through it prints in this folder's login shell.
+    expect(spawnSync("/bin/sh", ["-c", "command -v ssh"], { env, encoding: "utf8" }).stdout.trim()).toBe(ssh);
+    const probe = spawnSync(ssh, ["-o", "BatchMode=yes", "--", "b", "printf stand-in-ran:; pwd"], { env, encoding: "utf8" });
+    expect(probe.stdout).toBe(`stand-in-ran:${fs.realpathSync(dir)}\n`);
+    return { env, connectLog: callerConnectLog, sshLog };
+  }
+
+  function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      const child = spawnChild(process.execPath, ["--import", BLOCK_NETWORK, CLI_ENTRY, ...args], { cwd: dir, env });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    });
+  }
+
+  it.each([
+    { label: "a home that records no daemon", setup: "no daemon" },
+    { label: "a home that does not exist", setup: "missing" },
+    { label: "a home whose daemon.json is a real symlink loop and whose config names no daemon port", setup: "loop" },
+    { label: "a home whose daemon.json is JSON null and whose config names a daemon port (the warning reaches the caller)", setup: "null" },
+  ] as const)("auth list --host for $label lists that machine's saved profiles", async ({ setup }) => {
+    const home = path.join(dir, setup === "missing" ? "no such home" : "home without a daemon");
+    const record = path.join(home, "daemon.json");
+    if (setup !== "missing") {
+      fs.mkdirSync(home);
+      if (setup === "loop") writeBadRecord(record, "a real symlink loop");
+      if (setup === "null") writeBadRecord(record, "JSON null");
+      fs.writeFileSync(path.join(home, "config.json"), setup === "null" ? JSON.stringify({ daemon: { port: selected.port } }) : "{}");
+    }
+    writeLegacyRecord();
+    loginProfile([]);
+    fs.mkdirSync(path.join(dir, ".codex", "auth-profiles"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, ".codex", "auth-profiles", "dummy-remote-profile.json"), "{}", { mode: 0o600 });
+    const caller = localCaller({ remote_home: home });
+    const run = await runCli(["auth", "list", "--runtime", "codex", "--host", "b2"], caller.env);
+    const callerConnections = fs.existsSync(caller.connectLog) ? fs.readFileSync(caller.connectLog, "utf8").split("\n").filter(Boolean) : [];
+    const lines = fs.existsSync(caller.sshLog) ? fs.readFileSync(caller.sshLog, "utf8") : "";
+    const why = JSON.stringify({ run, callerConnections, connections: connections(), lines }, null, 1);
+    console.log(`auth list --host, ${setup}: exit ${run.status}; profile listed ${run.stdout.split("\n").includes("dummy-remote-profile")}; `
+      + `${callerConnections.length} caller and ${connections().length} remote attempts; `
+      + `${selected.requests.length} selected, ${other.requests.length} other, ${legacy.requests.length} legacy requests`);
+    // The dispatch carried the entry's home alone, with the marker.
+    expect(lines, why).toContain(`${REQUIRE_HOME_DAEMON_ENV}=1`);
+    // Reason and exit: the command ran there and its answer came back.
+    expect.soft(run.status, why).toBe(0);
+    expect.soft(run.stdout.split("\n"), why).toContain("dummy-remote-profile");
+    expect.soft(run.stderr, why).toContain("[via host=b2");
+    if (setup === "null") {
+      expect.soft(run.stderr, why).toMatch(/warning/i);
+      expect.soft(run.stderr, why).toContain(record);
+      expect.soft(run.stderr, why).toContain("names no usable daemon endpoint");
+    }
+    // Attempts: none here or there.
+    expect.soft(callerConnections, why).toEqual([]);
+    expect.soft(connections(), why).toEqual([]);
+    // Recorder requests: none.
+    expect.soft(selected.requests, why).toEqual([]);
+    expect.soft(other.requests, why).toEqual([]);
+    expect.soft(legacy.requests, why).toEqual([]);
+  }, 120_000);
+
+  // Point 1 keeps the no-fallback rule for every command that talks to a daemon. With no endpoint, each command below (more
+  // than ps and the queue calls, and crash-cart, which probes on its own) stops before any connection and names the home,
+  // though a live legacy record and the login shell's address are there. A local command (config get) runs.
+  it("no endpoint: each daemon command stops before any contact and names the home; a local command runs", async () => {
+    const home = path.join(dir, "home without a daemon");
+    fs.mkdirSync(home);
+    writeHomeIdentity(home, "selected-home-host");
+    fs.writeFileSync(path.join(home, "config.json"), "{}");
+    writeLegacyRecord();
+    loginProfile([]);
+    const runs: Array<{ argv: string[]; result: CrossHostResult; connections: string[] }> = [];
+    for (const command of [...LIFECYCLE_COMMANDS, { argv: ["rig", "crash-cart", "--json"] }, { argv: ["rig", "config", "get", "daemon.host"] }]) {
+      fs.writeFileSync(connectLog, "");
+      const [result] = await runAll({ remote_home: home }, [command]);
+      runs.push({ argv: command.argv, result: result!, connections: connections() });
+    }
+    const reason = `the selected OpenRig home ${home} records no daemon`;
+    console.log(`no endpoint:\n${runs.map((run) => `  ${run.argv.slice(1).join(" ")}: exit ${exitOf(run.result)}; reason ${output(run.result).includes(reason)}; ${run.connections.length} attempts`).join("\n")}`);
+    for (const run of runs) {
+      const why = JSON.stringify(run, null, 1);
+      if (run.argv[1] === "config") {
+        expect.soft(exitOf(run.result), why).toBe(0);
+        expect.soft("stdout" in run.result ? run.result.stdout.trim() : "", why).toBe("127.0.0.1");
+      } else {
+        expect.soft(exitOf(run.result), why).toBe(1);
+        expect.soft(output(run.result), why).toContain(reason);
+      }
+      expect.soft(run.connections.filter((c) => c.endsWith(":7433") || c.endsWith(":0")), why).toEqual([]);
+      expect.soft(run.connections, why).toEqual([]);
+    }
+    expect.soft(selected.requests).toEqual([]);
+    expect.soft(other.requests).toEqual([]);
+    expect.soft(legacy.requests).toEqual([]);
+  }, 300_000);
+
+  // The later daemon handling of a command with a bad record (its status check, record cleanup, send's later client) must
+  // neither crash on the record nor try its port: each command's probes and requests go to the config endpoint only.
+  it.for(["JSON null", "an empty object", "an out-of-range port", "a real symlink loop", "a FIFO"] as const)(
+    "later handling, a daemon.json that is %s and a config port: no crash, no invalid port, no other destination", async (kind) => {
+      const home = path.join(dir, "home with a bad record");
+      fs.mkdirSync(home);
+      writeHomeIdentity(home, "selected-home-host");
+      const record = path.join(home, "daemon.json");
+      writeBadRecord(record, kind);
+      fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { port: selected.port } }));
+      writeLegacyRecord();
+      selected.identity = "selected-home-host";
+      loginProfile([selected]);
+      const runs: Array<{ argv: string[]; result: CrossHostResult; connections: string[]; requests: string[]; fifoReadersReleased: number }> = [];
+      for (const command of LIFECYCLE_COMMANDS.slice(COMMANDS.length)) {
+        fs.writeFileSync(connectLog, "");
+        selected.requests.length = 0;
+        const { value: [result], fifoReadersReleased } = await countingFifoReaders(record, kind === "a FIFO", () => runAll({ remote_home: home }, [command]));
+        runs.push({ argv: command.argv, result: result!, connections: connections(), requests: [...selected.requests], fifoReadersReleased });
+      }
+      console.log(`later handling ${kind}:\n${runs.map((run) => `  ${run.argv.slice(1).join(" ")}: exit ${exitOf(run.result)}; ${run.requests.length} requests; `
+        + `${run.connections.length} attempts; ${run.fifoReadersReleased} FIFO readers released`).join("\n")}`);
+      for (const run of runs) {
+        const why = JSON.stringify(run, null, 1);
+        // No crash and no refused address.
+        expect.soft(output(run.result), why).not.toMatch(/TypeError|Cannot read properties/);
+        expect.soft(output(run.result), why).not.toContain("so this command stopped before reaching");
+        // Attempts: only the config endpoint's, never port 65536 or another daemon.
+        expect.soft(run.connections.filter((c) => c !== `allowed 127.0.0.1:${selected.port}`), why).toEqual([]);
+        // Recorder requests: send and daemon status reach the same home's daemon.
+        if (["send", "daemon"].includes(run.argv[1]!)) expect.soft(run.requests.length, why).toBeGreaterThan(0);
+        expect.soft(run.fifoReadersReleased, why).toBe(0);
+      }
+      expect.soft(other.requests).toEqual([]);
+      expect.soft(legacy.requests).toEqual([]);
     }, 300_000);
 });

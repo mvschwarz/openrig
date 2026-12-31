@@ -23,6 +23,7 @@ import {
 } from "../lib/codex-auth.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { realDeps } from "./daemon.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
 
 export interface AuthCommandDeps {
   /** env source (default process.env) — tests point CODEX_HOME at a fixture. */
@@ -89,9 +90,12 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     }, depsOverride?.host);
   };
 
-  const auth = new Command("auth").description(
+  // CLI-local: no auth command needs an OpenRig daemon (they work on a Codex home, and login starts the Codex CLI), so
+  // each runs for a selected home that names no daemon (#5755). With --host it runs on another machine, where the same
+  // holds.
+  const auth = markNeedsNoDaemon(new Command("auth").description(
     "Manage agent auth profiles (CLI-local; runtime via --runtime). Tokens are never printed, logged, or stored.",
-  );
+  ));
 
   withHome(withRuntime(auth.command("status")))
     .description("Auth-file presence + login state (no secrets).")

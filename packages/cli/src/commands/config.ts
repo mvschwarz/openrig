@@ -3,6 +3,7 @@ import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSe
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
 
 /** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
  *  takes them from there, not from config.json. */
@@ -372,7 +373,8 @@ Precedence: CLI flag > environment variable > config file > default`)
       }
     });
 
-  cmd.addCommand(getCmd);
+  // `config get` only reads the store, so it runs for a selected home that names no daemon; `config set` probes one.
+  cmd.addCommand(markNeedsNoDaemon(getCmd));
   cmd.addCommand(setCmd);
   cmd.addCommand(resetCmd);
   cmd.addCommand(initWorkspaceCommand(configPath));

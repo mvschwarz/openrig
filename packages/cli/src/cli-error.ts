@@ -15,7 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
-import { selectedHomeProblem } from "./selected-home.js";
+import { checkSelectedHome, SelectedHomeStop, stopUnlessNoDaemonNeeded } from "./selected-home.js";
 import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
@@ -254,15 +254,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Each run starts clean: an earlier in-process run's failure isn't this run's status, and its sender isn't this run's.
   process.exitCode = undefined;
   resetSenderSession();
-  // #5755: a command run for an ssh entry's selected home stops here when that home names no daemon of its own, before
-  // any request, so it never falls back to another installation's daemon.
-  const homeProblem = selectedHomeProblem(argv.slice(2));
-  if (homeProblem) {
-    if (json) out(JSON.stringify({ error: { code: "selected_home_unavailable", message: homeProblem } }));
-    else err(`error: ${homeProblem}`);
-    exit(1);
-    return 1;
-  }
+  // #5755: a command run for an ssh entry's selected home warns first about a daemon.json there that can't be used. When
+  // that home names no daemon of its own, a command that talks to a daemon stops before its action, so before any
+  // request, and never falls back to another installation's daemon; one that needs no daemon (rig auth) runs.
+  const home = checkSelectedHome(argv.slice(2));
+  if (home.warning) err(`warning: ${home.warning}`);
+  stopUnlessNoDaemonNeeded(program, home.problem);
   try {
     await program.parseAsync(argv);
     // An action's own failure sets process.exitCode. It's returned, not passed to process.exit(), which can drop output
@@ -270,6 +267,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
     return typeof process.exitCode === "number" ? process.exitCode : 0;
   } catch (e) {
     if (isCleanCommanderExit(e)) return 0;
+    if (e instanceof SelectedHomeStop) {
+      if (json) out(JSON.stringify({ error: { code: "selected_home_unavailable", message: e.message } }));
+      else err(`error: ${e.message}`);
+      exit(1);
+      return 1;
+    }
     // Response-integrity: render daemon transport failures honestly (3-part, both
     // modes, honest nonzero exit) before the generic path — otherwise a thrown
     // bad-response/timeout is cryptic under --json and SILENT for a human run.
