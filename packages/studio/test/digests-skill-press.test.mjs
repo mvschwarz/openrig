@@ -26,6 +26,12 @@ const page = (h, body = "<article data-story><h2>Story</h2><p>Words.</p></articl
 test("a link goes where a reader can open it: https as is, a change as its page in Studio (hosted or local), a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
   assert.equal(hrefOf({ target: "https://github.com/demo/app/pull/7" }), "https://github.com/demo/app/pull/7");
   assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `/work/change/github.com/demo/app@${BASE}..${REV}`, "the Change page offers the forge's own page");
+  // A team on another machine: its change isn't in any folder this Studio reads, so a hosted one goes to the forge's own compare
+  // page and a local-only one has no address (it stays words, as the skill says).
+  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://github.com/demo/app/compare/${BASE}...${REV}`);
+  // GitLab's compare page is under /-/ (its legacy URLs without it were removed), as Studio's own forge links have it.
+  assert.equal(hrefOf({ target: `gitlab.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://gitlab.com/demo/app/-/compare/${BASE}...${REV}`);
+  assert.equal(hrefOf({ target: `app@${BASE}..${REV}`, elsewhere: true }), null);
   assert.equal(hrefOf({ target: "ND-0141" }, press), "/needs?ref=ND-0141"); assert.equal(hrefOf({ target: "ND-0141" }), null, "only Studio's own rule makes a Needs you ref");
   assert.equal(hrefOf({ target: "https://x.example/a b(c)" }), "https://x.example/a%20b%28c%29", "a ) or a space can't break the link");
   assert.equal(hrefOf({ target: "/home/2030-01-14/posts/checkout" }), "/home/2030-01-14/posts/checkout");

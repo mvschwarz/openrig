@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import { describe, expect, it } from "vitest";
+import { buildSessionIdentityAction } from "../src/domain/session-identity-action.js";
 import { withSeatNotesPointer } from "../src/domain/seat-notes-pointer.js";
 
 describe("the seat notes pointer command", () => {
@@ -21,4 +22,12 @@ describe("the seat notes pointer on harnesses that take startup files", () => {
       expect(withSeatNotesPointer(identity, { runtime, rigName: "test-rig", sessionName: "dev-impl@test-rig" })).toBe(identity);
     } finally { fs.rmSync(preset, { force: true }); }
   });
+});
+
+// Rename extracts identity construction from the instantiator; main's notes pointer must travel with it.
+it("the extracted identity builder keeps the community seat's notes pointer after a rename", () => {
+  const action = buildSessionIdentityAction({ rigName: "test-rig", pod: { id: "dev", label: "Development" },
+    member: { id: "renamed", label: "Renamed builder" }, runtime: "agy", sessionName: "dev-renamed@test-rig" });
+  expect(action.value).toContain("- session: dev-renamed@test-rig");
+  expect(action.value).toContain("rig context trace --rig test-rig --seat dev-renamed --name LEARNED.md");
 });

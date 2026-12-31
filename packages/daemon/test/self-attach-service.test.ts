@@ -52,6 +52,19 @@ describe("SelfAttachService", () => {
     db.close();
   });
 
+  it.each(["tmux", "external_cli"] as const)("refuses a pending rename before %s binding or capture", async attachmentType => {
+    const rig = rigRepo.createRig("pending-attach"), node = rigRepo.addNode(rig.id, "dev.new", { runtime: "codex" });
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-attach',?,'dev.old','dev.new','dev-old@pending-attach','dev-new@pending-attach',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@pending-attach" }));
+    const result = await selfAttachService.attachToNode({ rigId: rig.id, logicalId: node.logicalId,
+      context: attachmentType === "tmux" ? { attachmentType, tmuxSession: "dev-new@pending-attach", tmuxPane: "%9" } : { attachmentType, sessionName: "dev-new@pending-attach" } });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", error: expect.stringMatching(/rename-attach.*rig seat rename/s) });
+    expect(sessionRegistry.getBindingForNode(node.id)).toBeNull();
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
+    expect(startPipePaneSpy).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, "/another/server"])("rejects a foreign or unreported socket before creating any binding: %s", async socketPath => {
     const service = new SelfAttachService({ db, rigRepo, podRepo, sessionRegistry, eventBus,
       tmuxServer: { socketPath: "/selected/server", mode: "isolated" } });

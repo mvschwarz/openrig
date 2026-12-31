@@ -1,4 +1,4 @@
-import { resolveCurrentSessionAddress } from "./session-registry.js";
+import { resolveCurrentSessionAddress, seatReleasedAddress } from "./session-registry.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -208,9 +208,10 @@ export class WhoamiService {
     } else if (query.sessionName) {
       // Find sessions matching this name — check for ambiguity across rigs
       const current = resolveCurrentSessionAddress(this.db, query.sessionName);
-      const sessionRows = current && current.sessionName !== query.sessionName
+      const savedRows = current && current.sessionName !== query.sessionName
         ? this.db.prepare("SELECT * FROM sessions WHERE id=?").all(current.sessionId) as SessionRow[]
         : this.db.prepare("SELECT * FROM sessions WHERE session_name = ? ORDER BY id DESC").all(query.sessionName) as SessionRow[];
+      const sessionRows = savedRows.filter(s => !seatReleasedAddress(this.db, s.node_id, query.sessionName!));
 
       if (sessionRows.length === 0) return null;
 

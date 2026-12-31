@@ -466,7 +466,7 @@ const withdrawWords = (/** @type {any} */ i, /** @type {any} */ named = pageName
   const who = askerWords(i, named);
   return gone ? html`${WITHDRAW.gone(who)} <span data-wd-gone>${WITHDRAW.note}</span>` : WITHDRAW.tell(who);
 };
-/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; Settings › What I
+/** Under a card of the person's own: "Fewer like this · More like this", which teaches their notes (what agents bring them; People › What I
  *  bring you). */
 export const TEACH_WORDS = {
   fewer: "Fewer like this", more: "More like this",
@@ -478,7 +478,7 @@ export const NOTES_CHANGE_WORDS = { undo: "Undo it", see: "See what I bring you"
 /** The update's Undo and its link, or what came of the Undo: done, or why not, with Undo still there to try again.
  *  @param {any} i @param {Map<string, any>} notes @param {any} ctx */
 export const notesChangeRow = (i, notes, ctx) => {
-  const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ settings: { notes: true } }) : "/settings/notes";
+  const k = keyOf(i), said = notes.get(`notes-undo:${k}`), href = ctx?.href ? ctx.href({ people: { who: "you", notes: true } }) : "/people/you/notes";
   return html`<p class="muted nd-notes-change" data-notes-change=${k}>${said?.ok ? html`${NOTES_CHANGE_WORDS.undone} ` : html`${said?.why ? html`${said.why} ` : nothing}<button class="btn ghost sm" type="button" data-notes-undo=${k} data-person=${i.notesChange.person} data-of=${i.notesChange.revision} ?disabled=${!!said?.busy}>${NOTES_CHANGE_WORDS.undo}</button> `}<a class="or-link" href=${href}>${NOTES_CHANGE_WORDS.see}</a></p>`;
 };
 /** The pair shows on a card addressed to the person themselves, on this machine, where they can act; never on a link request, never on
@@ -2268,7 +2268,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Undo an agent's change to the person's notes, from its update: What I bring you's own undo, by the revision the update names.
       // One Undo at a time, kept in the view's state (as the Fewer/More pair is), not on the button: a page entered again while it's out
       // draws it waiting, and a second press waits for the first.
-      if (ds.notesUndo) { if (notes.get(`notes-undo:${ds.notesUndo}`)?.busy) return; notes.set(`notes-undo:${ds.notesUndo}`, { busy: true }); drawLive(); const res = await writeApi("/api/places/settings/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); drawLive(); return; }
+      if (ds.notesUndo) { if (notes.get(`notes-undo:${ds.notesUndo}`)?.busy) return; notes.set(`notes-undo:${ds.notesUndo}`, { busy: true }); drawLive(); const res = await writeApi("/api/places/people/notes/undo", { method: "POST", body: { person: ds.person, of: ds.of } }); notes.set(`notes-undo:${ds.notesUndo}`, res.ok === false ? { ok: false, why: res.why ?? "That wasn't undone." } : { ok: true }); drawLive(); return; }
       // Fewer or More like this: one signal for the person's notes. The card stays as it is; the pair becomes the line saying it was noted.
       // One press at a time for the pair: both wait (busy) until it's answered, then the row says what came of it, or offers both again.
       // Answered after the person left the page, it's kept and drawn only on Needs you's page open now for the same view (drawLive): the

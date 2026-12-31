@@ -18,6 +18,7 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { whoamiRoutes } from "../src/routes/whoami.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -34,7 +35,7 @@ describe("whoami routes", () => {
     sessionRegistry = new SessionRegistry(db);
   });
 
-  afterEach(() => { db.close(); });
+  afterEach(() => { setSelfHostId(null); db.close(); });
 
   function createApp(permissionDriftObserver?: { diagnose(nodeId: string): unknown }) {
     const transcriptStore = new TranscriptStore({ transcriptsRoot: "/tmp/transcripts", enabled: true });
@@ -81,6 +82,34 @@ describe("whoami routes", () => {
     const body = await res.json();
     expect(body.resolvedBy).toBe("session_name");
     expect(body.identity.logicalId).toBe("dev.impl");
+  });
+
+  it("prefers an exact bound physical session over its normalized address", async () => {
+    setSelfHostId("self-host-1");
+    const { node: canonical } = seedRig();
+    const rig = rigRepo.createRig("physical");
+    const physical = rigRepo.addNode(rig.id, "dev.physical", { runtime: "codex" });
+    const address = "dev-impl@my-rig@self-host-1";
+    const sess = sessionRegistry.registerSession(physical.id, address);
+    sessionRegistry.updateStatus(sess.id, "running");
+    sessionRegistry.updateBinding(physical.id, { tmuxSession: address });
+    const app = createApp();
+    const res = await app.request(`/api/whoami?sessionName=${address}&compact=1`);
+    expect(res.status).toBe(200);
+    expect((await res.json()).identity.nodeId).toBe(physical.id);
+    const byId = await app.request(`/api/whoami?sessionName=${address}&nodeId=${canonical.id}&compact=1`);
+    expect(byId.status).toBe(200);
+    expect((await byId.json()).identity.nodeId).toBe(canonical.id);
+    const missingId = await app.request(`/api/whoami?sessionName=${address}&nodeId=missing&compact=1`);
+    expect(missingId.status).toBe(404);
+  });
+
+  it("falls back to the self-host address only when no exact session exists", async () => {
+    setSelfHostId("self-host-1");
+    const { node } = seedRig();
+    const res = await createApp().request("/api/whoami?sessionName=dev-impl@my-rig@self-host-1&compact=1");
+    expect(res.status).toBe(200);
+    expect((await res.json()).identity.nodeId).toBe(node.id);
   });
 
   it("runs the permission observer only for the explicit current-seat diagnostic", async () => {
