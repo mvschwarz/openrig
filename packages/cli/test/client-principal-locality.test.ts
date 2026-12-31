@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DaemonClient } from "../src/client.js";
+import { actingAsSeat, currentActingSeat, DaemonClient } from "../src/client.js";
 
 const PRINCIPAL = { source: "file" as const, id: "alice" };
 const BASE = "http://127.0.0.1:7999";
@@ -35,6 +35,32 @@ describe("DaemonClient's principal header goes only to this host's own daemon", 
     await client.get("/api/queue/list");
     return sent[0]!;
   }
+
+  it.each([
+    { label: "proven local", direct: true, endpointId: "this-host", origin: "this-host", remote: false, allowed: true },
+    { label: "foreign direct endpoint", direct: true, endpointId: "other-host", origin: "this-host", remote: false, allowed: false },
+    { label: "forwarded explicit endpoint", direct: false, endpointId: "other-host", origin: "this-host", remote: false, allowed: false },
+    { label: "unidentified endpoint", direct: true, endpointId: undefined, origin: "this-host", remote: false, allowed: false },
+    { label: "unknown origin", direct: true, endpointId: "this-host", origin: undefined, remote: false, allowed: false },
+    { label: "registered remote", direct: true, endpointId: "this-host", origin: "this-host", remote: true, allowed: false },
+  ])("caller-node metadata and response names stay local: $label", async options => {
+    vi.stubEnv("OPENRIG_URL", options.direct ? BASE : "");
+    let sent = new Headers();
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (String(url).endsWith("/healthz")) return Response.json({ selfHostId: options.endpointId });
+      sent = new Headers(init?.headers);
+      return Response.json([], { headers: { "X-OpenRig-Caller-Session": "renamed@team" } });
+    };
+    const client = new DaemonClient(BASE, { sessionName: "alice@team", fetchImpl });
+    client.originSelfHostId = options.origin;
+    client.remoteTarget = options.remote;
+    const effective = await actingAsSeat("alice@team", "alice@team", async () => {
+      await client.get("/api/queue/list");
+      return currentActingSeat();
+    }, "fixture-caller-node");
+    expect(sent.get("x-openrig-caller-node")).toBe(options.allowed ? "fixture-caller-node" : null);
+    expect(effective).toBe(options.allowed ? "renamed@team" : "alice@team");
+  });
 
   it("sends it to an endpoint that answers with this host's own id, configured or not", async () => {
     for (const headers of [await headersSent({ endpointId: "this-host" }), await headersSent({ direct: true, endpointId: "this-host" })]) {

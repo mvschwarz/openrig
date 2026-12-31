@@ -64,11 +64,11 @@ export function senderIdentityHeaders(
  *  own (rig_join's handle), and the connection's own seat it stands in for. For that call only, a client that acts for the
  *  connection (no seat of its own, or built for the connection's own seat) stamps the chosen seat instead. A client built
  *  for another session, such as the person a grant names, keeps that session: a person's answer stays the person's. */
-const actingSeat = new AsyncLocalStorage<{ seat: string; insteadOf: string | undefined }>();
+const actingSeat = new AsyncLocalStorage<{ seat: string; insteadOf: string | undefined; nodeId?: string }>();
 
 /** Run `fn` with the daemon requests it makes for the connection's own seat (`insteadOf`) stamped as `seat`'s. */
-export function actingAsSeat<T>(seat: string, insteadOf: string | undefined, fn: () => T): T {
-  return actingSeat.run({ seat, insteadOf }, fn);
+export function actingAsSeat<T>(seat: string, insteadOf: string | undefined, fn: () => T, nodeId?: string): T {
+  return actingSeat.run({ seat, insteadOf, nodeId }, fn);
 }
 
 /** The seat the current call acts as, when one was chosen for it. */
@@ -441,8 +441,14 @@ export class DaemonClient {
     return acting && (this.sessionName === undefined || this.sessionName === acting.insteadOf) ? acting.seat : this.sessionName;
   }
 
+  private callerNode(): string | undefined {
+    const acting = actingSeat.getStore();
+    return !this.remoteTarget && acting && (this.sessionName === undefined || this.sessionName === acting.insteadOf)
+      ? acting.nodeId : undefined;
+  }
+
   private identityFor(): Promise<Record<string, string>> {
-    const key = this.session() === this.sessionName ? "" : this.session() ?? "";
+    const key = JSON.stringify([this.session(), this.callerNode()]);
     let identity = this.identities.get(key);
     if (!identity) {
       identity = this.identityHeaders();
@@ -452,7 +458,11 @@ export class DaemonClient {
   }
 
   private async identityHeaders(): Promise<Record<string, string>> {
-    const { headers: sender, local } = await this.senderHeaders();
+    const { headers: named, local } = await this.senderHeaders();
+    // An explicit loopback URL may be forwarded too; reuse the principal header's own-host proof.
+    const candidateNode = this.callerNode();
+    const nodeId = candidateNode && local && await this.endpointIsThisHost() ? candidateNode : undefined;
+    const sender = nodeId ? { ...named, "X-OpenRig-Caller-Node": nodeId } : named;
     // A scoped caller's roots go wherever its requests go: they can only narrow what a daemon attaches for it. Root names
     // are written as JSON with everything past ASCII escaped, as the principal is.
     const headers = this.fileRoots === undefined || this.session() === undefined ? sender
@@ -758,6 +768,11 @@ export class DaemonClient {
         },
       );
       init.signal?.throwIfAborted();
+      // A node-aware local daemon names the caller at its effect, for the rest of this call's scopes and reply.
+      const acting = actingSeat.getStore();
+      const current = response.headers.get("X-OpenRig-Caller-Session");
+      const sentNode = new Headers(init.headers).get("X-OpenRig-Caller-Node");
+      if (acting && this.callerNode() && sentNode === this.callerNode() && current) acting.seat = current;
       // A request that asked to be quiet neither prints the line nor uses it up: the next ordinary request still says it.
       if (response.ok && this.originUnknown && !quietOrigin) {
         console.error("Origin instance unknown: local durable identity is unavailable; delivery continues with origin-unknown provenance.");

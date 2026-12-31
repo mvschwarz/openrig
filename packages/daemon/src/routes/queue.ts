@@ -24,7 +24,7 @@ import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
-import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
+import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, senderAtEffect, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, heldWorkReturnRoute, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
@@ -1687,7 +1687,8 @@ export function queueRoutes(opts: {
     const derived = requireSenderIdentity(c, { verb: "queue create", bodyClaim: body.sourceSession });
     const identity: typeof derived = !derived.ok && issued ? { ok: true, session: issued, provenance: "claimed:v1" } : derived;
     if (!identity.ok) return identity.response;
-    const sourceSession = identity.session;
+    let sourceSession = identity.session;
+    const sourceAtEffect = senderAtEffect(c, getRepo(c).db, sourceSession);
     c.set("refusalSource" as never, sourceSession as never); // read by traceCreateOutcome
     let route: { address: string; basis: ReturnRouteBasis } | null = requestedRoute === undefined ? null
       : requestedRoute === "auto" ? { address: issued!, basis: derived.ok ? "issued" : "issued-actor" }
@@ -1718,7 +1719,7 @@ export function queueRoutes(opts: {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
-    const recorded = resolveQueueWriterIdentity(c, identity);
+    let recorded = resolveQueueWriterIdentity(c, identity);
     const lateAnswerRecipient = body.lateAnswerRecipient;
     if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
       || typeof lateAnswerRecipient !== "string" || !/^[a-z0-9][a-z0-9._-]*@external$/.test(lateAnswerRecipient)
@@ -1944,6 +1945,9 @@ export function queueRoutes(opts: {
     // A create that starts parked on another host's item reads it first, as a park does. Its refusal is answered below,
     // only for a row this create would make: a same-id retry gets the stored row back, as with a local blocker.
     const remoteBlocker = await remoteBlockerParkCheck(c, body.blockedOn);
+    sourceSession = sourceAtEffect();
+    recorded = resolveQueueWriterIdentity(c, { ...identity, session: sourceSession });
+    if (route?.basis === "caller") route = { ...route, address: sourceSession };
     try {
       const fence = classificationRefusal(c, sourceSession, body.classificationBinding);
       if (fence) return fence;
@@ -2801,7 +2805,8 @@ export function queueRoutes(opts: {
     // an equal body claim is a no-op.
     const identity = requireSenderIdentity(c, { verb: "queue update", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
-    const actorSession = identity.session;
+    let actorSession = identity.session;
+    const actorAtEffect = senderAtEffect(c, getRepo(c).db, actorSession);
     { const held = switchCustody(c, actorSession); if (held) return held; }
 
     try {
@@ -2824,6 +2829,7 @@ export function queueRoutes(opts: {
         }
       }
       const remoteBlocker = body.state === "blocked" ? await remoteBlockerParkCheck(c, parkBlockedOn) : null;
+      actorSession = actorAtEffect();
       if (remoteBlocker && "refusal" in remoteBlocker) return remoteBlocker.refusal;
       // #3269: where a write from another host that names its sender (or says it has none) goes. Resolved right before the
       // write, with nothing awaited between, so no create can add an item under the id in between.
@@ -2868,7 +2874,7 @@ export function queueRoutes(opts: {
         summary: body.summary,
         evidenceRef: body.evidenceRef,
         evidenceRefRoots: evidenceRefRootsFrom(c),
-        ...resolveQueueWriterIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...resolveQueueWriterIdentity(c, { ...identity, session: actorSession }), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item, remoteBlocker) : null,
@@ -3354,10 +3360,11 @@ export function queueRoutes(opts: {
     const repo = getRepo(c);
     const sender = transportSenderSession(c);
     const ownWait = !!sender && repo.isSameSession(sender, seat);
-    if (ownWait) repo.recordInboxCheckIn(sender);
-    const result = await waitForInboxWork(repo, getEventBus(c), seat, since, seconds, c.req.raw.signal);
+    const seatAtEffect = ownWait ? senderAtEffect(c, repo.db, sender) : () => seat;
+    if (ownWait) repo.recordInboxCheckIn(seatAtEffect());
+    const result = await waitForInboxWork(repo, getEventBus(c), seatAtEffect, since, seconds, c.req.raw.signal);
     // Its answer is the seat's latest read, written past the once-a-minute limit so listening counts from it.
-    if (ownWait) repo.recordInboxCheckIn(sender, new Date(), { everyRead: true });
+    if (ownWait) repo.recordInboxCheckIn(seatAtEffect(), new Date(), { everyRead: true });
     return c.json(result);
   });
 

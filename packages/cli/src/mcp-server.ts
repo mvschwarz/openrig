@@ -1431,6 +1431,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   /** An HTTP grant's further seats, beside `seat`, that its caller may choose to act as (rig_join). Without `seat`, the
    *  stdio server's come from OPENRIG_SEATS beside OPENRIG_SESSION_NAME. */
   seats?: readonly string[];
+  /** Pinned nodes beside the current acting names, carried through one call including its chosen as seat. */
+  seatNodes?: Readonly<Record<string, string>>;
   /** The credential's secret that rig_join's handles are signed with, so a handle verifies only for the credential that was
    *  given it: an HTTP grant's token digest. Without it, the stdio server uses this home's terminal token. */
   handleKey?: string;
@@ -1643,17 +1645,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const given = Buffer.from(mac);
     return given.length === expected.length && timingSafeEqual(given, expected) ? seat : null;
   };
-  if (severalSeats) {
+  const ownNode = readOpenRigEnv("OPENRIG_NODE_ID", "RIGGED_NODE_ID")?.trim();
+  const seatNodes = options.seatNodes ?? (options.seat === undefined && own && ownNode
+    ? { [own]: ownNode } : undefined);
+  if (severalSeats || seatNodes) {
     const others = (seat: string | undefined) => seatChoices.filter((choice) => choice !== seat);
     const asField = z.string().optional().describe(`Which of this connection's seats this call acts as: the handle rig_join returned for it. Pass the same handle on every call in this conversation. Without it, the call acts as ${own ?? "no seat"}.`);
     const register = server.registerTool.bind(server) as unknown as (name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => unknown) => unknown;
     (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) => {
       if (name === "rig_join" || name === "rig_startup_proof_submit") return register(name, config, handler);
-      const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
+      const schema = severalSeats && config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
       return register(name, { ...config, inputSchema: schema }, async (args: unknown, ctx: unknown) => {
         const { as, ...rest } = (args ?? {}) as Record<string, unknown>;
         let seat = own;
-        if (as !== undefined) {
+        if (severalSeats && as !== undefined) {
           const chosen = handleSeat(as);
           if (chosen === null) {
             const message = `That handle isn't one this connection gave for one of its seats (${seatChoices.join(", ")}), so nothing was done. Call rig_join with the seat this conversation acts as for its handle${own ? `, or leave out as to act as ${own}` : ""}.`;
@@ -1661,15 +1666,21 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
           seat = chosen;
         }
-        const run = () => handler(rest, ctx) as Promise<TextResult>;
-        const result = seat !== undefined && seat !== own ? await actingAsSeat(seat, own, run) : await run();
+        const run = async () => {
+          const result = await (handler(rest, ctx) as Promise<TextResult>);
+          seat = currentActingSeat() ?? seat;
+          return result;
+        };
+        const nodeId = seat === undefined ? undefined : seatNodes?.[seat];
+        const result = seat !== undefined && (seat !== own || nodeId !== undefined) ? await actingAsSeat(seat, own, run, nodeId) : await run();
+        if (!severalSeats) return result;
         const said = as !== undefined ? `Acted as ${seat}.`
-          : `Acted as ${own ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
+          : `Acted as ${seat ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
         return { ...result, content: [...result.content, { type: "text" as const, text: said }],
           structuredContent: { ...(result.structuredContent ?? {}), effectiveSeat: seat ?? null, ...(as === undefined ? { joinHint: said } : {}) } };
       });
     };
-    server.registerTool(
+    if (severalSeats) server.registerTool(
       "rig_join",
       {
         description: `Choose which of this connection's seats this conversation acts as, so it keeps its own requests, claims and answers apart from other conversations on this connection. Without seat, lists the seats. With seat, returns a handle: pass it as as on every later call in this conversation. A call without as acts as ${own ?? "no seat"}.`,
@@ -2887,7 +2898,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ since, waitSeconds }, ctx) => {
       try {
-        const seat = seatOf();
+        let seat = seatOf();
         if (!seat) {
           const message = "Waiting for work needs this server's seat (rig_whoami says how to give it one).";
           return errorResult(JSON.stringify({ ok: false, code: "seat_required", error: message }), "seat_required", message);
@@ -2905,6 +2916,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const params = new URLSearchParams({ seat, waitSeconds: String(chunk), ...(cursor !== null ? { since: String(cursor) } : {}) });
           const res = await hostGet(target, `/api/queue/wait?${params.toString()}`, { timeoutMs: chunk * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS, signal });
           if (res.status >= 400) return mapResult(res);
+          seat = currentActingSeat() ?? seat;
           const answer = structured(res.data) as { items?: unknown; cursor?: unknown };
           if (typeof answer.cursor !== "number" || !Array.isArray(answer.items)) {
             const message = "The daemon's answer to the wait had no cursor or items; it may be older than this CLI.";
