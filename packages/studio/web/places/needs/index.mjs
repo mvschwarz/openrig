@@ -1815,7 +1815,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
         // reads again. An interim line ("The files are under…") between tool calls isn't the end of the answer.
-        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !ownerBusy(r.open)) return;
+        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !notes.get(k)?.heldQuestion && !ownerBusy(r.open)) return;
         if (!signal.aborted) threadPoll();
       }, threadDelay(r.open ? notes.get(`thread:${r.open}`) : null));
       threadTimer?.unref?.();
@@ -1829,7 +1829,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(`thread:${id}`, { ...(th ?? { msgs: null }), open: true, until: keep ? th.until : Date.now() + THREAD_FOR_MS, since: keep ? th.since : Date.now(), idle: false });
       draw();
       if (await threadRead(id) && !signal.aborted) draw();
-      if (!signal.aborted && (notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
+      if (!signal.aborted && (notes.get(`thread:${id}`)?.heldQuestion || notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
     };
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
