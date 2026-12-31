@@ -34,6 +34,7 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
@@ -3700,6 +3701,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
       }
+      // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
+      // text only, never an error. The page matches one this machine already holds as a row by its ref against the row's hubKey.
+      const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
+      if (wkm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -3744,7 +3753,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), ...(typeof x.hubKey === "string" && /^[0-9a-f]{16}$/.test(x.hubKey) ? { hubKey: x.hubKey } : {}), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
