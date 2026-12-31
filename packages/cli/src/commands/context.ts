@@ -13,8 +13,6 @@
 import { Command } from "commander";
 import { DaemonGuardError } from "../daemon-reachability.js";
 import { statusGuardCode } from "../daemon-lifecycle.js";
-import { interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
-import { networkInterfaces } from "node:os";
 import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
@@ -810,12 +808,13 @@ Examples:
           // mission. Only when it can't (the mission isn't there) does a scoped profile take the project work-install selects (the
           // seat's rig, else the working directory), when that project has the mission, and it says so. Neither has it: the request
           // goes as before, and the warning names the --project to pass.
-          // Only for a daemon on this machine: this machine's paths say nothing about another host's workspace, so a remote
-          // profile goes as it is.
+          // Only for this home's own daemon: this home's paths say nothing about another daemon's workspace, whether it's on another
+          // host or another home on this machine (a loopback address alone doesn't say which). The client's bounded identity read
+          // (/healthz's selfHostId against this home's recorded origin) decides; a mismatch, or an identity that can't be read,
+          // sends the profile as it is, project-less.
           const store = new ConfigStore();
           const slicesRoot = String(store.resolveWithSource("workspace.slices_root").value);
-          const daemonHere = interfacesWhenLocal(new URL(client.baseUrl).hostname, networkInterfaces()) !== undefined;
-          if (daemonHere && !existsSync(join(slicesRoot, opts.mission))) {
+          if (!existsSync(join(slicesRoot, opts.mission)) && await client.localInstanceId() !== undefined) {
             const selection = resolveWorkProject({
               workspaceRoot: String(store.resolveWithSource("workspace.root").value),
               catalogPath: String(store.resolveWithSource("workspace.catalog_path").value),

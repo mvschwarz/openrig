@@ -13,9 +13,12 @@ import type { DaemonClient } from "../src/client.js";
 
 let requests: URL[] = [];
 let baseUrl = "http://127.0.0.1:7433";
+// What the client's identity read answers: this home's id when the daemon it reaches is this home's own, else undefined.
+let instanceId: string | undefined = "this-home";
 function deps() {
   const client = {
     baseUrl,
+    localInstanceId: async () => instanceId,
     get: async (path: string) => {
       const url = new URL(path, "http://daemon");
       requests.push(url);
@@ -55,6 +58,7 @@ describe("rig context profile with --mission and no --project", () => {
   const saved = { ws: process.env["OPENRIG_WORKSPACE_ROOT"], cat: process.env["OPENRIG_WORKSPACE_CATALOG_PATH"], session: process.env["OPENRIG_SESSION_NAME"] };
   beforeEach(() => {
     baseUrl = "http://127.0.0.1:7433";
+    instanceId = "this-home";
     root = realpathSync(mkdtempSync(join(tmpdir(), "profile-project-")));
     for (const id of ["acme", "other"]) mkdirSync(join(root, id, "missions", "reports", "slices", "01-weekly"), { recursive: true });
     process.env["OPENRIG_WORKSPACE_ROOT"] = root;
@@ -133,9 +137,22 @@ describe("rig context profile with --mission and no --project", () => {
     catalog("team-a");
     process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
     baseUrl = "http://10.9.8.7:7433";
+    instanceId = undefined;
     const r = await profile(scoped);
     expect(r.project).toBeNull();
     expect(r.errs.join("\n")).not.toMatch(/using project|pass --project/);
+  });
+
+  // Another home's daemon on this machine's loopback: the address is local, but the daemon isn't this home's, so this home's
+  // paths say nothing about its workspace. The profile goes as it is, project-less; an explicit --project still goes.
+  it("another home's daemon on this machine's loopback: no inference from this home, the request as before", async () => {
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
+    instanceId = undefined;
+    const r = await profile(scoped);
+    expect(r.project).toBeNull();
+    expect(r.errs.join("\n")).not.toMatch(/using project|pass --project/);
+    expect((await profile([...scoped, "--project", "acme"])).project).toBe("acme");
   });
 
   // An inferred id a request can't carry (the catalog allows ids the profile route's bounded segment doesn't): said, and the
