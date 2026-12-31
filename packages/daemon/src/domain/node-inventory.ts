@@ -741,12 +741,15 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
             && evidence.runner?.rpcConfirmed === true && evidence.runner?.identityConfirmed === true));
       // #4443: a later proof of an unproven resume (settleUnprovenResume) is proof of the requested conversation too, for
       // that attempt: it clears "conversation unverified" as a strict reconcile does, whatever second it was recorded in.
-      // The attempt is the node's own: the latest full restore's start, or (for a single-seat or keep-alive launch) the
-      // subset completion it was indexed under.
+      // The proof must name the node's current attempt: the one its outcome is indexed under (a full restore's start, or the
+      // subset completion of a single-seat or keep-alive launch). The rig's last full restore stands in only when the node has
+      // no attempt of its own yet, so an older full restore never stands in for a newer launch of this node.
       const key = restoreKey(row.rig_id, event.nodeId);
+      const nodeAttempt = attemptOf.get(key)?.seq;
+      const currentAttempt = nodeAttempt !== undefined && nodeAttempt > 0 ? nodeAttempt : attempt?.seq;
       const laterProof = event.rigId === row.rig_id && event.nodeId === row.node_id && event.to === "resumed"
         && event.from === "attention_required" && evidence?.source === "later_proof" && typeof event.attemptId === "number"
-        && ((!!attempt && attempt.seq === event.attemptId) || attemptOf.get(key)?.seq === event.attemptId);
+        && currentAttempt === event.attemptId;
       map.set(key, {
         outcome: mapStatus(event.to),
         ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",

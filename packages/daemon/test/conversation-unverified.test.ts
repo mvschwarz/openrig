@@ -320,6 +320,23 @@ describe("an explicitly unproven resume, and its later proof", () => {
     expect(entry.conversationUnverified).toBeUndefined();
   }));
 
+  // A later proof must match the node's current attempt: an older full restore's start doesn't stand in for a newer subset
+  // launch of the same node, so a proof naming it leaves the newer launch's label; one naming the newer launch clears it.
+  it.each([false, true])("later proof uses the newer subset attempt, not the older full attempt (current=%s)", (current) => withDb((db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    const bus = new EventBus(db);
+    const olderFull = markedReceipt(bus, true);
+    unprovenFailure(db, { resumeUnproven: true });
+    const subset = bus.emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s2", result: { snapshotId: "s2",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never) as { seq: number };
+    expect(subset.seq).toBeGreaterThan(olderFull);
+    expect(read(db).conversationUnverified).toBeDefined();
+    bus.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n1", attemptId: current ? subset.seq : olderFull,
+      from: "attention_required", to: "resumed", evidence: { source: "later_proof" } } as never);
+    if (current) expect(read(db).conversationUnverified).toBeUndefined();
+    else expect(read(db).conversationUnverified).toBeDefined();
+  })());
+
   // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
   // unverified" at once, not only after a later-second stamp.
   // A marked unproven resume clears only by the proof bound to the launch's own process: a later `resumable` stamp alone (written
