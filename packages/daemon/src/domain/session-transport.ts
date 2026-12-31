@@ -5384,8 +5384,11 @@ export class SessionTransport {
     let draftSinceRead = undefined as PersonDraft | undefined;
     const personGuard = boxRuntime && checksAuthor && !promptOverride && !opts?.preserveInput && this.draftDeliveryChoice() === "deliver"
       ? this.tmuxAdapter.deliveryGuard : undefined;
+    // Whether that check found a writable terminal attached: with none, the check before the Enter doesn't ask tmux again.
+    let terminalAttached = true;
     const draftBeforePaste = personGuard ? async () => {
       const seen = await personGuard.personInputSince(sessionName, boxReadAt).catch(() => null);
+      if (seen?.seen === false && seen.why === "no_writable_client") terminalAttached = false;
       if (!seen?.seen) return;
       const box = await this.captureInputBox(readTarget, boxRuntime!, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       if (box.status !== "typed" && box.status !== "typed-with-suggestion" && !(box.status === "unknown" && box.input)) return;
@@ -5598,7 +5601,7 @@ export class SessionTransport {
       // the Enter is held back. Both stay in the box: nothing is submitted or removed, and the paste isn't recorded as
       // OpenRig's own (it sits beside a person's words). Any other reading, an unreadable one included, sends as before.
       if (personGuard) {
-        const seen = await personGuard.personInputSince(sessionName, pastedAt).catch(() => null);
+        const seen = await personGuard.personInputSince(sessionName, pastedAt, { terminalClients: terminalAttached }).catch(() => null);
         if (seen?.seen) {
           const pane = await this.tmuxAdapter.capturePaneContent(readTarget, 30).catch(() => null);
           if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));

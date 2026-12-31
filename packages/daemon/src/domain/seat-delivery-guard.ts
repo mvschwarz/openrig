@@ -443,11 +443,13 @@ export class SeatDeliveryGuard {
    *  or input through OpenRig's own terminal (humanInput). tmux reports a client's last activity in whole seconds,
    *  session-wide, and counts an attach, so activity in the second of `since` counts. A read-only client doesn't. A tmux
    *  failure or an unreadable client row is no observation (`activity_unreadable`), never "no input". */
-  async personInputSince(name: string, since: number): Promise<PersonInput> {
+  async personInputSince(name: string, since: number, opts: { terminalClients?: boolean } = {}): Promise<PersonInput> {
     const target = this.resolve(name);
     if (!target) return { seen: false, why: "not_observed" };
     const viaOpenRig = this.humanInputAt.get(target.nodeId);
     if (viaOpenRig !== undefined && viaOpenRig >= since) return { seen: true, via: "openrig_terminal", at: new Date(viaOpenRig).toISOString() };
+    // `terminalClients: false`: the caller has just found no writable client attached, so tmux isn't asked again.
+    if (opts.terminalClients === false) return { seen: false, why: "no_writable_client" };
     if (!this.inputActivity) return { seen: false, why: "not_observed" };
     const last = await this.inputActivity(target).then(at => ({ at }), () => null);
     if (!last) return { seen: false, why: "activity_unreadable" };
