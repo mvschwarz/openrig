@@ -13,9 +13,16 @@ import {
   type BrokerTmux,
   type TerminalSessionBroker,
   type TerminalSubscriber,
+  type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
+import { OutputClock, TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { inspectComposerInput } from "../domain/session-transport.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
+import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
 
 const MAX_EARLY_TERMINAL_FRAMES = 32;
+/** How often an open Talk viewer's socket looks at what's in front of the pane (one tmux read). */
+const TALK_FRONT_MS = 3000;
 const MAX_EARLY_TERMINAL_FRAME_BYTES = 256 * 1024;
 
 type RelaySocket = { send(data: string | Uint8Array): void; close(code: number, reason: string): void };
@@ -35,7 +42,7 @@ const relayedClose = (code: number, reason: string): [number, string] =>
  *  upstream that errors without closing, which undici does for a failed upgrade, an upgrade that isn't answered within its
  *  bound, its own close, or this side closing) goes through one settle: the client's socket closes once and no upstream,
  *  timer or queued input is kept. */
-function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
+function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, wantsTalk: boolean, deps: RemoteTerminalDeps) {
   let upstream: ClientSocket | null = null;
   let client: RelaySocket | null = null;
   let settled = false;
@@ -92,7 +99,9 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         const target = reach.ok ? reach : reach.open!;
         let socket: ClientSocket;
         try {
-          socket = (deps.openSocket ?? openClientSocket)(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+          // The seat's own machine runs Talk for it, under that machine's own Talk | Full terminal switch; its lines come back as frames.
+          const query = [wantsGeometry ? "geometry=1" : "", wantsTalk ? "talk=1" : ""].filter(Boolean).join("&");
+          socket = (deps.openSocket ?? openClientSocket)(query ? `${target.socketUrl}?${query}` : target.socketUrl,
             { ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}), ...(target.headers ?? {}) });
         } catch {
           console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
@@ -167,8 +176,10 @@ export function registerTerminalWs(
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number },
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number; terminalMode?: () => TerminalMode },
 ): () => Promise<void> {
+  // Talk (the default) or Full terminal, read for each frame so a change applies to open sockets at their next key.
+  const modeNow = opts.terminalMode ?? (() => readTerminalMode().mode);
   const terminalAuth = terminalAuthMiddleware(opts);
   let shuttingDown = false;
 
@@ -229,10 +240,15 @@ export function registerTerminalWs(
       // `{"type":"geometry","cols":N,"rows":M}`. Terminal output is always a text frame, so the two can't be confused.
       // Without the flag, the frames on this socket are unchanged.
       const wantsGeometry = c.req.query("geometry") === "1";
+      // `?talk=1` opts this viewer in to Talk's lines as BINARY frames of UTF-8 JSON, drawn beside the terminal, not in it (an agent's
+      // redraw wiped a line written into the stream): `{"type":"talk","why","line"}` for refused input, and `{"type":"talk-front",
+      // "shell":bool,"why"?,"line"?}` when what's in front of the pane changes (an agent that quit leaves a view-only command line).
+      // Without the flag a refusal is a text line in the stream, as before.
+      const wantsTalk = c.req.query("talk") === "1";
       // `?host=<id>`: that seat is on a registered machine, so its own daemon serves this terminal through the relay.
       const hostParam = typeof c.req.query("host") === "string" ? c.req.query("host").trim() : "";
       if (hostParam && !resolvesToLocalHost(hostParam)) {
-        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, {
+        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, wantsTalk, {
           loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
           fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
           openTimeoutMs: opts.remoteOpenTimeoutMs,
@@ -258,9 +274,28 @@ export function registerTerminalWs(
       // registers this broker before any frame arrives, so a frame never counts against another one.
       const earlyFrames: { data: string; generation: number }[] = [];
       let earlyFrameBytes = 0;
+      // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
+      let talk: TalkGate | null = null;
+      // When the pane last wrote to this viewer on its own: Talk's sign that the agent is writing (a Codex answer streaming draws no
+      // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
+      const outClock = new OutputClock();
+      let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
+      let frontTimer: ReturnType<typeof setTimeout> | null = null;
+      const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
+      const rigRepo = c.get("rigRepo") as { listUnarchivedRigNames?: () => string[] } | undefined;
+      const machineLabel = thisMachineName({ setting: () => (settings?.resolveOne?.("host.name") as never) ?? null, rigNames: () => rigRepo?.listUnarchivedRigNames?.() ?? [] }) ?? "this machine";
+      // Input frames are judged and sent one at a time, in arrival order: the gate awaits a pane read, and frames aren't awaited by the
+      // socket, so without this a later key could pass an earlier one (and the gate's line would be read out of order).
+      let inputChain: Promise<void> = Promise.resolve();
 
       // `generation`: for a frame that waited for attach, the broker's failure count when it arrived (see input).
-      const handleFrame = async (target: TerminalSessionBroker, data: string, generation?: number): Promise<void> => {
+      const handleFrame = (target: TerminalSessionBroker, data: string, generation?: number): Promise<void> => {
+        outClock.input();
+        const run = inputChain.then(() => handleOne(target, data, generation)).finally(() => outClock.input());
+        inputChain = run.catch(() => {});
+        return run;
+      };
+      const handleOne = async (target: TerminalSessionBroker, data: string, generation?: number): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
@@ -268,6 +303,25 @@ export function registerTerminalWs(
         const submit = msg.type === "text" && msg.submit === true;
         const sendId = submit && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id) ? msg.id : undefined;
         try {
+          // Talk: refused input gets one line to this viewer and never reaches the pane. A composer submit is judged with the Enter it
+          // ends with (the broker presses it after the words), so what it would submit is checked, and Talk's line stays in step.
+          const input: TerminalInputMessage | null = msg.type === "keys" && Array.isArray(msg.keys) ? { type: "keys", keys: (msg.keys as unknown[]).map(String) }
+            : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: submit ? `${msg.text}\r` : msg.text } : null;
+          if (input && talk && modeNow() === "talk") {
+            const d = await talk.admit(input);
+            outClock.input();
+            if (!d.ok) {
+              // The composer hears it too, so its words come back to its box (nothing of them reached the pane).
+              if (submit && subscriber?.refused) subscriber.refused(`talk_${d.why}`, { staged: false, ...(sendId ? { id: sendId } : {}) });
+              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
+              else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
+              return;
+            }
+          } else if (input && talk) {
+            // Full terminal: the input goes to the pane without Talk, so Talk's own record of this viewer's line is stale from here; it reads
+            // the screen when Talk resumes (CodeRabbit on #5770).
+            talk.bypassed();
+          }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined, generation);
           } else if (msg.type === "text" && typeof msg.text === "string") {
@@ -332,7 +386,7 @@ export function registerTerminalWs(
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
           const sub: TerminalSubscriber = {
-            send: (data: string) => { try { ws.send(data); } catch { /* closed socket */ } },
+            send: (data: string) => { outClock.output(); try { ws.send(data); } catch { /* closed socket */ } },
             close: (code: number, reason: string) => { try { ws.close(code, reason); } catch { /* already closed */ } },
           };
           if (wantsGeometry) {
@@ -357,6 +411,19 @@ export function registerTerminalWs(
             };
           }
           subscriber = sub;
+          if (wantsTalk) sendTalk = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
+          // Async so a tmux without these reads (or one that throws) fails open inside the gate, never failing the frame.
+          talk = new TalkGate({
+            lastOutputAt: () => outClock.last(),
+            foreground: async () => (typeof tmux.getPaneCommand === "function" ? tmux.getPaneCommand(sessionName, true) : null),
+            screen: async () => (typeof tmux.capturePaneContent === "function" ? tmux.capturePaneContent(sessionName, 20, undefined, true) : null),
+            composer: async () => {
+              if (typeof tmux.captureSessionComposerSnapshot !== "function") return null;
+              const input = inspectComposerInput(await tmux.captureSessionComposerSnapshot(sessionName));
+              // With where its cursor is, so Talk checks a frame's text where it lands (CodeRabbit on #5770).
+              return input.state === "empty" ? { text: "", at: 0 } : input.state === "text" ? { text: input.rows.join("\n"), at: input.cursorIndex ?? null } : null;
+            },
+          });
           let b: TerminalSessionBroker;
           try {
             b = await getRegistry(tmux as unknown as BrokerTmux).attach(sessionName, sub);
@@ -374,6 +441,8 @@ export function registerTerminalWs(
           // broker does not retain a dead subscriber (detach is idempotent).
           attached = b;
           if (closed) { b.detach(sub); return; }
+          // The seed screen answered this socket opening; it isn't the agent writing.
+          outClock.opened();
           // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
           // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
           // On native Windows a text that failed after a frame arrived, from any viewer, cancels it.
@@ -383,6 +452,25 @@ export function registerTerminalWs(
             await handleFrame(b, next.data, next.generation);
           }
           broker = b;
+          // What's in front of the pane, said when it changes (and once now), so the tab can say an agent quit before anyone types. Read in
+          // either mode: Full terminal changes what input may do, not what's in front (CodeRabbit on #5770: Full reported an agent in front of a
+          // shell, and Studio cleared its quit state). Read every few seconds while this socket is open.
+          if (sendTalk && talk) {
+            let said = "";
+            const look = async () => {
+              frontTimer = null;
+              if (closed || !talk || !sendTalk) return;
+              const f = await talk.front();
+              if (closed) return;
+              // Not read yet isn't a state to say: only the input it holds back says so.
+              if (!(f.shell && f.why === "unread")) {
+                const now = f.shell ? `shell:${f.why}` : "agent";
+                if (now !== said) { said = now; sendTalk(f.shell ? { type: "talk-front", shell: true, why: f.why, line: talkLine(f, machineLabel) } : { type: "talk-front", shell: false }); }
+              }
+              frontTimer = setTimeout(look, TALK_FRONT_MS);
+            };
+            void look();
+          }
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -403,12 +491,14 @@ export function registerTerminalWs(
             earlyFrameBytes += bytes;
             return;
           }
-          // The broker's failure count when this frame arrived (native Windows cancels input queued behind a failed text).
+          // The broker's failure count when this frame arrived, taken before the route's input queue and Talk's check: a text that
+          // fails while this frame waits cancels it (native Windows), as for a frame that waited for attach.
           await handleFrame(broker, data, broker.inputGeneration);
         },
 
         async onClose() {
           closed = true;
+          if (frontTimer) { clearTimeout(frontTimer); frontTimer = null; }
           if (attached && subscriber) {
             attached.detach(subscriber);
           }

@@ -152,3 +152,12 @@ test("a refusal of an earlier Send changes nothing once a newer one went: the ne
   assert.equal(c.box.value, "a new draft");
   assert.equal(c.said.length, said, "nothing said about it");
 });
+
+test("Talk keeping a Send from the terminal: the words come back to the box and the page says Talk kept them", async () => {
+  const c = composer();
+  c.box.value = "!ls";
+  const sending = c.sender.submit(); c.answer(); await sending;
+  c.sender.held("talk_bang", { staged: false, id: c.sent[0].id });
+  assert.equal(c.box.value, "!ls");
+  assert.equal(c.said.at(-1), COMPOSER_WORDS.talkHeld("dev-coder"));
+});

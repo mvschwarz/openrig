@@ -1581,6 +1581,33 @@ function coerceAndValidate(key: ValidKey, raw: string, workspaceRoot: string): s
 // closure expects (raw, coerced) to drive its regex check too; pass the
 // stringified value so a string-typed file value (e.g., "80abc" written
 // directly into config.json) still trips the regex.
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: unknown; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  // Any other value keeps exactly the effect it had: the value itself, which OpenRig's own check reads by truthiness and the
+  // launcher's strict check (=== true) doesn't read as an opt-in, so Claude's own idle compaction stays. Its description
+  // never throws (a value too deep to serialize is named by its type).
+  let shown: string;
+  try { shown = JSON.stringify(value) ?? String(value); } catch { shown = Array.isArray(value) ? "an array" : `a ${typeof value}`; }
+  if (shown.length > 80) shown = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+  return { value, warning: `file value for policies.claude_compaction.enabled is ${shown}, not a JSON boolean; `
+    + `it keeps its effect from before (OpenRig's own compaction reads it as ${value ? "on" : "off"}; Claude's own idle compaction stays). `
+    + "Write true or false (rig config set policies.claude_compaction.enabled true|false)" };
+}
+
+/** The warning above, printed once per distinct text in this process, not on every policy read. */
+const warnedCompactionValues = new Set<string>();
+function warnCompactionValueOnce(prefix: string, warning: string): void {
+  if (warnedCompactionValues.has(warning)) return;
+  warnedCompactionValues.add(warning);
+  process.stderr.write(`${prefix} ${warning}\n`);
+}
+
 function validateTypedFileValue(key: ValidKey, value: string | number | boolean): void {
   const check = KEY_CONSTRAINTS[key];
   if (!check) return;
@@ -2019,6 +2046,11 @@ export class ConfigStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return undefined;
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) warnCompactionValueOnce("[openrig-config]", read.warning);
+        return read.value as string | number | boolean;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back

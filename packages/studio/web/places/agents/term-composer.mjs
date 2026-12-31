@@ -20,6 +20,7 @@ export const COMPOSER_WORDS = Object.freeze({
   draftWords: (/** @type {string} */ n) => `${n}'s prompt already has text in it, so your words weren't sent: Enter would send both together. Clear it in the terminal, then Send.`,
   joinedWords: (/** @type {string} */ n) => `Your words reached ${n}'s prompt, but other text joined them there, so Enter wasn't pressed. Check the terminal: send it from there, or clear it.`,
   stagedWords: (/** @type {string} */ n) => `Your words reached ${n}'s prompt, but Enter wasn't pressed. Check the terminal: send them from there, or clear them.`,
+  talkHeld: (/** @type {string} */ n) => `Talk kept your words from ${n}'s terminal (its line beside the terminal says why). They're back in the box.`,
   unconfirmed: (/** @type {string} */ n) => `OpenRig couldn't confirm your words were sent to ${n}. Check the terminal before sending again.`,
   notSent: (/** @type {string} */ n) => `Your words didn't reach ${n}'s prompt. They're back in the box: Send again.`,
 });
@@ -103,7 +104,8 @@ export function composerSender(io) {
       // itself failing, a paste whose end wasn't confirmed) may have gone: say it couldn't be confirmed, never that it didn't go.
       if (staged) { io.say(why === "choice_waiting" || why === "terminal_closed" ? COMPOSER_WORDS.stagedWords(io.name) : COMPOSER_WORDS.unconfirmed(io.name)); return; }
       if (!io.box.value && lastSent.words) io.box.value = lastSent.words;
-      io.say(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(io.name) : why === "choice_waiting" ? COMPOSER_WORDS.waitingWords(io.name) : COMPOSER_WORDS.notSent(io.name));
+      io.say(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(io.name) : why === "choice_waiting" ? COMPOSER_WORDS.waitingWords(io.name)
+        : why.startsWith("talk_") ? COMPOSER_WORDS.talkHeld(io.name) : COMPOSER_WORDS.notSent(io.name));
     },
   };
 }

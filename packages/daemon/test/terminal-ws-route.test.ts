@@ -21,6 +21,8 @@ beforeAll(async () => {
       startPipePane: async () => ({ ok: true }),
       stopPipePane: async () => ({ ok: true }),
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async () => ({ ok: true }),
       resizeWindow: async () => ({ ok: true }),
     });
@@ -114,6 +116,8 @@ describe("terminal WebSocket DNS rebinding and origin protection", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -244,6 +248,8 @@ describe("terminal WebSocket input ordering", () => {
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async (name: string) => name === "failed-target"
           ? { ok: false, code: "guard_target_changed", message: "target changed" } : { ok: true },
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => {
           await new Promise((resolve) => setTimeout(resolve, text === "e" ? 30 : 0));
           textCompletions.push(text);
@@ -317,6 +323,8 @@ describe("terminal WebSocket lifecycle (session death)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -390,6 +398,8 @@ describe("terminal WebSocket broker (multi-subscriber route)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -485,6 +495,8 @@ describe("terminal WebSocket detach-during-attach race", () => {
         },
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -549,6 +561,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => { sentTexts.push(text); return { ok: true }; },
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -612,7 +626,9 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         onMessage: (evt: any, ws: any) => { frames += 1; return events.onMessage(evt, ws); },
       };
     });
-    registerTerminalWs(app, counted as never, { bearerToken: EARLY_TOKEN });
+    // These are raw-input tests (what reaches the pane, in what order): Full terminal, so Talk's gate (its own tests in
+    // terminal-ws-talk.test.ts) doesn't judge the input, and the machine's own setting doesn't decide.
+    registerTerminalWs(app, counted as never, { bearerToken: EARLY_TOKEN, terminalMode: () => "full" });
     const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
     injectWebSocket(server);
     await new Promise<void>((resolve) => {
@@ -643,6 +659,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       },
       stopPipePane: async () => ({ ok: true }),
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async (_name: string, text: string) => {
         order.push(text);
         if (text === "E1") await firstHeld;
@@ -696,6 +714,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       },
       stopPipePane: async (name: string) => { stopped.push(name); return { ok: true }; },
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async (_name: string, text: string) => {
         order.push(text);
         if (text === "A1") await firstHeld;
@@ -792,6 +812,54 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       expect(shown).not.toContain("private input");
     } finally {
       releaseAttach();
+      failText();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // After attach too: a live frame keeps the broker's failure count from when it arrived, through the route's own input queue, so an
+  // Enter sent while a text write is still in flight is cancelled when that text fails, never sent after it.
+  it("on native Windows, after attach, an Enter sent while a text write is in flight is cancelled when the text fails", async () => {
+    const keys: string[] = [];
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-live-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
+      // Attached: the broker's redraw nudge (empty keys) has gone.
+      await vi.waitFor(() => { expect(keys.length).toBeGreaterThan(0); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "private input" }));
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-m"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(messages.join("")).toContain("terminal_input_cancelled"); }, { timeout: 2000 });
+      expect(keys).not.toContain("C-m");
+      // A later key still goes through.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      expect(messages.join("")).not.toContain("private input");
+    } finally {
       failText();
       ws.close();
       served.close();
@@ -957,6 +1025,8 @@ describe("terminal WebSocket attach rejection", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText,
         capturePaneScreen: async () => "ready",
         getPaneCursorPosition: async () => null,
@@ -1013,6 +1083,8 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => "screen",
         getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 132, height: 41 }),

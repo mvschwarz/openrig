@@ -148,12 +148,12 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * A local agent whose session runs but whose agent doesn't (Core saw a shell in front: `gone`) is "Not running", never Idle.
+ * A local agent whose session runs but whose agent doesn't (Core saw a shell in front: `gone`) is "Stopped", never Idle.
  * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, gone?: boolean }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
 // A local agent with a shell in front of it: its terminal is open, the agent isn't in it.
-export const GONE_WORDS = Object.freeze({ words: "Not running", detail: "Not running: its terminal is open, but the agent isn't running in it" });
+export const GONE_WORDS = Object.freeze({ words: "Stopped", detail: "Stopped: its terminal is open, but the agent isn't running in it" });
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
   const seen = (/** @type {any} */ iso) => { const t = sinceWords(iso, new Date(now)); return t ? `Last seen ${t}` : "Last seen"; };
