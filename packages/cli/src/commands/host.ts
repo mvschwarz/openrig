@@ -25,13 +25,19 @@ import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigUrl } from "../openrig-compat.js";
-import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, selectableHostEntries, updateHostEntry, removeHostEntry, removePairingTokenFile, recordPairingTokenFile, undoPairingTokenFile, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, hostRequestHeaders, isPullReceiverEntry, isReverseEntry, type HostEntry, type HttpHostEntry, type RegistryEntry, type ReverseHostEntry } from "../host-registry.js";
 import { headersFileOpenToOthers, readHostHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, RemoteOutcomeUnconfirmedError, homeDaemonUrl, operatorAuthHeaders, unconfirmedAnswer } from "../client.js";
 import { readOwnHostName, readSelectedHost } from "../host-selection.js";
 import { parseFeedHostSubscriptionKey } from "../config-store.js";
+
+/** rig host dial-home turned away by Cloudflare's own refusal in front of the home (lastLink.blocked): who can let this computer through. */
+export function dialBlockedWords(home: string | undefined): string {
+  const h = home || "the home machine", H = home || "The home machine";   // an address keeps its own case
+  return `${H} turned this computer away before OpenRig could answer: the web protection in front of it blocked the connection, which can happen from some data-center addresses. Nothing on this computer is wrong. If ${h} is a Hosted machine, ask support at https://app.openrig.ai/account#help and we'll let this computer through. If it's a server you run, allow this computer in its web protection.`;
+}
 
 // ---------------------------------------------------------------------------
 // rig host pair — the approval wait is BOUNDED.
@@ -741,7 +747,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
           process.exitCode = 1;
           return;
         }
-        const ids = loaded.registry.hosts.map((h) => h.id);
+        const ids = selectableHostEntries(loaded.registry).map((h) => h.id);
         if (!ids.includes(id)) {
           console.error(
             `cannot select '${id}': not a registered host id. Registered: ${ids.length > 0 ? ids.join(", ") : "(none)"}. Add it first: rig host add --id ${id} --transport <ssh|http> ... (or select 'local').`,
@@ -833,7 +839,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
     .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
-    .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value)")
+    .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value). It covers what goes through this daemon's relay: typing and sends from Studio, and every --host verb to a machine that dials in. A rig send --host (or rig_send with a host) from here to an http entry goes from the CLI straight to that machine's daemon, outside the relay, so this list doesn't stop it; nor does it stop that machine's own users")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
     .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; typingOff?: string; json?: boolean }) => {
@@ -1213,7 +1219,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string; why?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
+        lastLink?: { outcome: string; at: string; attempt?: string; why?: string; blocked?: true; home?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
@@ -1295,6 +1301,11 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
+              // The connection never opened: what answered instead, and that the link command wasn't used (nothing reached the home).
+              : outcome === "unreached" && st.lastLink?.blocked ? dialBlockedWords(st.lastLink.home)
+              : outcome === "unreached" && st.lastLink?.why
+                ? `The link didn't start: ${st.lastLink.why}`
+              : outcome === "not-opened" && st.lastLink?.why ? `The link didn't start: ${st.lastLink.why}`
               : st.lastLink?.attempt === opts.attempt.trim() && st.lastLink.why
                 ? `The link didn't complete (${outcome}): this machine refused the pairing. ${st.lastLink.why} Then make a new link command on the home machine: this one was used.`
                 : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);

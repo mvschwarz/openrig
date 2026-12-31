@@ -120,6 +120,21 @@ function redactResumeToken<T extends Pick<AgentImageEntry, "sourceResumeToken">>
   return { ...entry, sourceResumeToken: "(redacted)" };
 }
 
+const AGENT_IMAGE_ERROR_STATUS: Record<AgentImageError["code"], 400 | 404 | 409 | 500> = {
+  image_not_found: 404,
+  manifest_missing: 404,
+  runtime_mismatch: 400,
+  manifest_invalid: 400,
+  manifest_parse_error: 400,
+  image_referenced: 409,
+  image_pinned: 409,
+  stats_write_failed: 500,
+};
+
+function agentImageErrorStatus(code: AgentImageError["code"]): 400 | 404 | 409 | 500 {
+  return Object.hasOwn(AGENT_IMAGE_ERROR_STATUS, code) ? AGENT_IMAGE_ERROR_STATUS[code] : 500;
+}
+
 export interface AgentImageRoutesDeps {
   /** Spec-library roots scanned by the evidence guard. v0 includes
    *  the canonical user spec directory + workspace specs root. */
@@ -170,11 +185,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       });
     } catch (err) {
       if (err instanceof AgentImageError) {
-        const status = err.code === "image_not_found" ? 404
-          : err.code === "runtime_mismatch" ? 400
-          : err.code === "image_referenced" ? 409
-          : 500;
-        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "snapshot_failed", message: (err as Error).message }, 500);
     }
@@ -210,7 +221,6 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         hint: "POST body must include { sourceSession, rigId, pod, member }",
       }, 400);
     }
-    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : ".";
 
     // Resolve the source seat's launch shape so the successor mirrors it
     // (agent_ref / profile / cwd / codex profile). The native resume id is
@@ -222,6 +232,13 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         message: `Source session '${sourceSession}' not found. Run 'rig ps --nodes' to see what's running.`,
       }, 404);
     }
+
+    // Where the source seat's agent ref (local:agents/...) resolves: --rig-root when given, else its rig's own spec folder as
+    // its recorded launch recipe holds it (the root a launch of this seat from that recipe resolves against), else, as
+    // before, the daemon's working folder.
+    const recordedRoot = typeof body.rigRoot === "string" ? undefined : new RigRepository(db).getNodeLaunchRecipe(source.nodeId)?.rigRoot;
+    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : recordedRoot ?? ".";
+    const rigRootUnknown = typeof body.rigRoot !== "string" && recordedRoot === undefined;
 
     // The rest of the source's stored launch settings, parsed as `rig export` reads them, from the source node alone so
     // another seat in its rig can't fail the fork: without them the successor launches on its agent spec's effort,
@@ -268,11 +285,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         keptImage = { id: cap.imageId, name: imageName, version, pinned: true };
       } catch (err) {
         if (err instanceof AgentImageError) {
-          const status = err.code === "image_not_found" ? 404
-            : err.code === "runtime_mismatch" ? 400
-            : err.code === "image_referenced" ? 409
-            : 500;
-          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
         }
         return c.json({ error: "fork_snapshot_failed", message: (err as Error).message }, 500);
       }
@@ -354,9 +367,19 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         : outcome.code === "member_conflict" ? 409
         : outcome.code === "edge_unresolved" || outcome.code === "validation_failed" || outcome.code === "preflight_failed" ? 400
         : 500;
+      // A local agent ref the preflight couldn't resolve from the daemon's working folder (the seat has no readable record
+      // of its spec folder) says how to name the folder. Any other refusal is left as it is: --rig-root wouldn't help it.
+      const refusedLocalRef = outcome.code === "preflight_failed" && rigRootUnknown && !!source.agentRef?.startsWith("local:")
+        && "errors" in outcome && Array.isArray(outcome.errors)
+        // The preflight's own failure for this member ("<pod>.<member>: agent_ref resolution failed: …"), not the phrase
+        // anywhere in an error: another refusal can quote a path that contains it.
+        && outcome.errors.some((error) => String(error).startsWith(`${pod}.${member}: agent_ref resolution failed: `));
+      const hint = refusedLocalRef
+        ? `OpenRig has no record of ${sourceSession}'s spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
+        : undefined;
       // A kept image is already pinned/protected even if launch failed — report
       // it honestly so the operator knows it was retained.
-      return c.json({ ...outcome, ...(keptImage ? { image: keptImage } : {}) }, status);
+      return c.json({ ...outcome, ...(hint ? { errors: [...("errors" in outcome && Array.isArray(outcome.errors) ? outcome.errors : []), hint], hint } : {}), ...(keptImage ? { image: keptImage } : {}) }, status);
     }
     const { launchAdditions: carry, ...result } = outcome.result;
     return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
@@ -454,8 +477,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.pin(id);
       return c.json({ ok: true, id, pinned: true });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "pin_failed", message: (err as Error).message }, 500);
     }
@@ -469,8 +492,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.unpin(id);
       return c.json({ ok: true, id, pinned: false });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "unpin_failed", message: (err as Error).message }, 500);
     }
