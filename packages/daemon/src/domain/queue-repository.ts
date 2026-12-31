@@ -11197,9 +11197,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const inHand = listed?.row && listed.row.qitem_id === qitemId ? listed.row : undefined;
     const reads = listed?.reads && inHand ? { ...listed.reads, row: inHand } : listed?.reads;
     const view = readWaitingView(this.db, qitemId, listed?.reads?.activity ?? this.activityReader, target => this.acceptsDestination(target), reads);
-    if (view?.blocker?.owner === OPENRIG_SENDER) {
-      const networkWait = this.networkWaitFor(view.blocker.ref);
-      if (networkWait) view.blocker.networkWait = networkWait;
+    if (view?.blocker) {
+      // The network request itself and work waiting on it share the connector's observed state.
+      const networkId = view.owner === OPENRIG_SENDER ? qitemId : view.blocker.owner === OPENRIG_SENDER ? view.blocker.ref : null;
+      const networkWait = networkId ? this.networkWaitFor(networkId) : null;
+      if (networkWait) {
+        view.blocker.networkWait = networkWait;
+        if (networkWait.kind === "not-taken") view.blocker.state = networkWait.blockerState;
+      }
     }
     // A blocker on another host's item: what this daemon last read of it. Its state and owner only when it was read.
     const remoteRef = view?.blocker ? parseHostBlockerRef(view.blocker.ref) : null;

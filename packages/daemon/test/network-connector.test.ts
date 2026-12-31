@@ -2559,6 +2559,43 @@ describe("network connector", () => {
       expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
     });
 
+    it("projects not-taken and quiet changes, repeat observations and clear through waiting on both reads", async () => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "waiting-projection", body: "Check the build" });
+      await repo.create({ qitemId: "waiting-parent", sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "Use the answer", nudge: false });
+      await repo.update({ qitemId: "waiting-parent", actorSession: "dev-impl@lab", state: "blocked", blockedOn: "waiting-projection" });
+      const latest = () => db.prepare("SELECT transition_id AS id, ts AS at FROM queue_transitions WHERE qitem_id = 'waiting-projection' ORDER BY transition_id DESC LIMIT 1").get();
+      const check = (state: string | null, changed: unknown) => {
+        const own = repo.getById("waiting-projection")!;
+        expect(own.waiting!.blocker!.state).toBe(state);
+        expect(own.waiting!.lastMeaningfulChange).toEqual(changed);
+        expect(repo.waitingView("waiting-projection")).toEqual(own.waiting);
+        const parent = repo.getById("waiting-parent")!;
+        expect(parent.waiting!.blocker!.state).toBe(state ?? "blocked");
+        expect(parent.waiting!.lastMeaningfulChange).toEqual(changed);
+        for (const id of ["waiting-projection", "waiting-parent"]) {
+          expect(repo.list({ limit: 1000 }).find((item) => item.qitemId === id)!.waiting).toEqual(repo.getById(id)!.waiting);
+        }
+      };
+      check(null, latest());
+      for (const state of ["woken-not-taken", "quiet"] as const) {
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "pending", holderPickup: { state, since: "2026-12-28T20:00:00.000Z" } });
+        await runNetworkBindingPass(deps, binding);
+        const changed = latest();
+        check(state, changed);
+        expect(repo.getById("waiting-projection")!.networkWait!.blockerState).toBe(state);
+        await runNetworkBindingPass(deps, binding);
+        expect(latest()).toEqual(changed);
+        check(state, changed);
+      }
+      delete (hub.items.get(sent.hubQitemId) as { holderPickup?: unknown }).holderPickup;
+      await runNetworkBindingPass(deps, binding);
+      check(null, latest());
+      expect(repo.getById("waiting-projection")).not.toHaveProperty("networkWait");
+      expect(repo.getById("waiting-projection")!.waiting!.blocker).not.toHaveProperty("networkWait");
+      expect(repo.getById("waiting-parent")!.waiting!.blocker).not.toHaveProperty("networkWait");
+    });
+
     it("CR an unreadable hub handoff clears a previous wait projection", async () => {
       const binding = bind();
       const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "handoff-wait", body: "Which audience?" });
