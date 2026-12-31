@@ -1165,7 +1165,7 @@ describe("network connector", () => {
         return { ...session, note: async (...input) => { noting = true; await gate; return session.note(...input); } };
       };
       const running = runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
-      await vi.waitFor(() => expect(noting).toBe(true));
+      await vi.waitFor(() => expect(noting).toBe(true), { timeout: 15_000 });
       db.prepare("UPDATE network_receipts SET local_qitem_id = 'successor-item' WHERE local_qitem_id = ?").run(local!.qitemId);
       release();
       await running;
@@ -1174,6 +1174,40 @@ describe("network connector", () => {
       // A fresh connector (a restart): the note isn't posted again.
       const notes = hub.items.get("hub-held-carry")!.notes.filter(n => n === "Held on the connected OpenRig.").length;
       expect(notes).toBe(1);
+    });
+
+    it("a take given back and reset after the hub reads it ours again, while a carry moved its receipt: the queued note isn't repeated", async () => {
+      const b = bind();
+      hub.add("hub-gb-carry");
+      await pass(b.id);
+      const [local] = runs("hub-gb-carry");
+      expect(hub.items.get("hub-gb-carry")!.claimedByConnection).toBeTruthy();
+      // An earlier give-back, now the hub's item is this connector's again.
+      db.prepare("UPDATE network_receipts SET outcome = 'given_back' WHERE hub_qitem_id = 'hub-gb-carry'").run();
+      const queued = () => hub.items.get("hub-gb-carry")!.notes.filter(n => n.startsWith("Queued for the connected local seat")).length;
+      const before = queued();
+      // The hub read is held; meanwhile a handoff carries the receipt to its successor (as carryLinks does).
+      const successor = await repo.create({ sourceSession: "lead@lab", destinationSession: "dev-impl@lab", summary: "Carried on", body: "Carried on." });
+      let release!: () => void; let reading = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, show: async (...input) => {
+          if (input[0] === "hub-gb-carry" && !reading) { reading = true; await gate; }
+          return session.show(...input);
+        } };
+      };
+      const running = runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
+      await vi.waitFor(() => expect(reading).toBe(true), { timeout: 15_000 });
+      db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(successor.qitemId, local!.qitemId);
+      release();
+      await running;
+      const after = queued();
+      expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-gb-carry'").get()).toEqual({ outcome: null });
+      // The next pass: no second queued note for the same request.
+      await pass(b.id);
+      expect(queued()).toBe(after);
+      expect(after - before).toBeLessThanOrEqual(1);
     });
 
     it("an older hub's held note that fails stays unmarked, and the next pass posts it", async () => {

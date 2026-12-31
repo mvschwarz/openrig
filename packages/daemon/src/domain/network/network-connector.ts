@@ -1042,7 +1042,8 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // (the take loop claims it back from pending), with its queued stage said afresh.
         if (custody !== "ours") continue;
         if (givenBack) {
-          deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
+          // By its binding and hub item, as every receipt mark: a carry during the hub read above moves only its local item.
+          deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE binding_id = ? AND hub_qitem_id = ?").run(receipt.binding_id, receipt.hub_qitem_id);
           receipt.queued_sent_at = null;
         }
         local = current;
@@ -1242,7 +1243,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         }
         shown = await hub.show(receipt.hub_qitem_id);
         if (!HUB_CLOSED.has(shown.state)) {
-          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run("The close didn't take: the hub item still reads open. Trying again.", receipt.local_qitem_id);
+          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run("The close didn't take: the hub item still reads open. Trying again.", receipt.binding_id, receipt.hub_qitem_id);
           continue;
         }
       }
@@ -1266,7 +1267,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
     } catch (error) {
       if (!(error instanceof HubError) || error.kind !== "refused") throw error;
-      deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run(error.message.slice(0, 500), receipt.local_qitem_id);
+      deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run(error.message.slice(0, 500), receipt.binding_id, receipt.hub_qitem_id);
     }
   }
 }
