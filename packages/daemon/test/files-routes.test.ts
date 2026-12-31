@@ -14,10 +14,10 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { filesRoutes } from "../src/routes/files.js";
+import { compareDirectoryEntries, filesRoutes, type DirectoryEntryType } from "../src/routes/files.js";
 import { FileWriteService } from "../src/domain/files/file-write-service.js";
 import type { AllowlistRoot } from "../src/domain/files/path-safety.js";
 
@@ -103,6 +103,63 @@ describe("UI Enhancement Pack v0 — /api/files routes", () => {
       const dirCount = types.findIndex((t) => t !== "dir");
       const allDirsFirst = types.slice(0, dirCount === -1 ? types.length : dirCount).every((t) => t === "dir");
       expect(allDirsFirst).toBe(true);
+    });
+
+    it("sorts dirs, then files, then other entries (symlinks) alphabetically", async () => {
+      const mixed = join(tempDir, "workspace", "mixed");
+      mkdirSync(join(mixed, "z-dir"), { recursive: true });
+      mkdirSync(join(mixed, "a-dir"), { recursive: true });
+      writeFileSync(join(mixed, "z-file.txt"), "z");
+      writeFileSync(join(mixed, "a-file.txt"), "a");
+      symlinkSync(join(mixed, "a-file.txt"), join(mixed, "m-link"));
+      symlinkSync(join(mixed, "z-file.txt"), join(mixed, "a-link"));
+
+      const res = await app.request("/api/files/list?root=workspace&path=mixed");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { entries: Array<{ name: string; type: string }> };
+      expect(body.entries.map((e) => [e.type, e.name])).toEqual([
+        ["dir", "a-dir"],
+        ["dir", "z-dir"],
+        ["file", "a-file.txt"],
+        ["file", "z-file.txt"],
+        ["other", "a-link"],
+        ["other", "m-link"],
+      ]);
+    });
+
+    it("compareDirectoryEntries defines an antisymmetric, transitive order across dir/file/other permutations", () => {
+      const canonical: Array<{ name: string; type: DirectoryEntryType }> = [
+        { name: "a-dir", type: "dir" },
+        { name: "z-dir", type: "dir" },
+        { name: "a-file.txt", type: "file" },
+        { name: "z-file.txt", type: "file" },
+        { name: "a-link", type: "other" },
+        { name: "m-link", type: "other" },
+      ];
+      for (const a of canonical) {
+        expect(compareDirectoryEntries(a, a)).toBe(0);
+        for (const b of canonical) {
+          expect(Math.sign(compareDirectoryEntries(a, b)) + Math.sign(compareDirectoryEntries(b, a))).toBe(0);
+          if (a !== b) expect(compareDirectoryEntries(a, b)).not.toBe(0);
+          for (const c of canonical) {
+            if (compareDirectoryEntries(a, b) <= 0 && compareDirectoryEntries(b, c) <= 0) {
+              expect(compareDirectoryEntries(a, c)).toBeLessThanOrEqual(0);
+            }
+          }
+        }
+      }
+      const permute = <T,>(items: T[]): T[][] => {
+        if (items.length <= 1) return [items];
+        const out: T[][] = [];
+        for (let i = 0; i < items.length; i++) {
+          const rest = [...items.slice(0, i), ...items.slice(i + 1)];
+          for (const tail of permute(rest)) out.push([items[i]!, ...tail]);
+        }
+        return out;
+      };
+      for (const perm of permute(canonical)) {
+        expect([...perm].sort(compareDirectoryEntries)).toEqual(canonical);
+      }
     });
 
     it("rejects '..' escape with 400", async () => {

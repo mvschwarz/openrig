@@ -182,6 +182,12 @@ export const SETTINGS_VALID_KEYS = [
   // Codex runtime. When false, operator is managing Codex config
   // independently — daemon does NOT mutate.
   "runtime.codex.hooks_enabled",
+  // Opt-in pre-review window for a Codex seat's PermissionRequest hook.
+  // 0/unset (default) = off, byte-identical to the pre-feature path. A
+  // whole number of seconds, clamped to 0..120; the permission-answer
+  // hook clamps again defensively since this value is also readable as
+  // a seat env var outside the store's own validation.
+  "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
   // 9 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
@@ -380,6 +386,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   // OPENRIG_X primary only per the post-rename 5-key boundary doctrine
   // (no RIGGED_X legacy on net-new keys).
   "runtime.codex.hooks_enabled": { primary: "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED" },
+  "runtime.codex.prereview_window_seconds": { primary: "OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS" },
   "runtime.readiness_timeout_seconds": { primary: "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS" },
   // Slice 27 — Claude auto-compaction policy. Net-new keys; OPENRIG_X
   // primary only.
@@ -519,6 +526,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "feed.subscriptions.progress": ["feed", "subscriptions", "progress"],
   "feed.subscriptions.audit_log": ["feed", "subscriptions", "auditLog"],
   "runtime.codex.hooks_enabled": ["runtime", "codex", "hooksEnabled"],
+  "runtime.codex.prereview_window_seconds": ["runtime", "codex", "prereviewWindowSeconds"],
   "runtime.readiness_timeout_seconds": ["runtime", "readinessTimeoutSeconds"],
   "policies.claude_compaction.preparation_root": ["policies", "claudeCompaction", "preparationRoot"],
   "policies.claude_compaction.enabled": ["policies", "claudeCompaction", "enabled"],
@@ -924,6 +932,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // Daemon ensures `codex_hooks = true` in ~/.codex/config.toml on
     // launch unless operator explicitly sets to false.
     case "runtime.codex.hooks_enabled": return true;
+    case "runtime.codex.prereview_window_seconds": return 0;
     case "runtime.readiness_timeout_seconds": return 30;
     // Slice 27 — Claude auto-compaction policy defaults. Opt-in
     // default-off; threshold 80% per spec. Pre/post defaults point at
@@ -1020,6 +1029,15 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
 function coerceValue(key: SettingsValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const def = getDefaultValue(key, workspaceRoot);
   if (typeof def === "number") {
+    // This key caps rather than rejects an out-of-range whole number, so a person (or a seat
+    // launched with a hand-set env var) who overshoots the window gets the longest/shortest
+    // window instead of a failed write.
+    if (key === "runtime.codex.prereview_window_seconds") {
+      if (!/^-?\d+$/.test((raw ?? "").trim())) {
+        throw new Error(`Invalid value for ${key}: must be a whole number of seconds, got "${raw}"`);
+      }
+      return Math.min(120, Math.max(0, parseInt(raw, 10)));
+    }
     const n = parseInt(raw, 10);
     if (isNaN(n)) throw new Error(`Invalid value for ${key}: expected a number, got "${raw}"`);
     return n;
@@ -1115,6 +1133,13 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
     positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
     if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
+  },
+  // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
+  // (a hand-edited config.json) against a value of the wrong shape entirely.
+  "runtime.codex.prereview_window_seconds": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isInteger(value)) {
+      throw new Error("Codex pre-review window must be a whole number of seconds");
+    }
   },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
@@ -1425,6 +1450,33 @@ function coerceAndValidate(key: SettingsValidKey, raw: string, workspaceRoot: st
   return coerced;
 }
 
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: unknown; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  // Any other value keeps exactly the effect it had: the value itself, which OpenRig's own check reads by truthiness and the
+  // launcher's strict check (=== true) doesn't read as an opt-in, so Claude's own idle compaction stays. Its description
+  // never throws (a value too deep to serialize is named by its type).
+  let shown: string;
+  try { shown = JSON.stringify(value) ?? String(value); } catch { shown = Array.isArray(value) ? "an array" : `a ${typeof value}`; }
+  if (shown.length > 80) shown = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+  return { value, warning: `file value for policies.claude_compaction.enabled is ${shown}, not a JSON boolean; `
+    + `it keeps its effect from before (OpenRig's own compaction reads it as ${value ? "on" : "off"}; Claude's own idle compaction stays). `
+    + "Write true or false (rig config set policies.claude_compaction.enabled true|false)" };
+}
+
+/** The warning above, printed once per distinct text in this process, not on every policy read. */
+const warnedCompactionValues = new Set<string>();
+function warnCompactionValueOnce(prefix: string, warning: string): void {
+  if (warnedCompactionValues.has(warning)) return;
+  warnedCompactionValues.add(warning);
+  process.stderr.write(`${prefix} ${warning}\n`);
+}
+
 function validateTypedFileValue(key: SettingsValidKey, value: string | number | boolean): void {
   const check = KEY_CONSTRAINTS[key];
   if (!check) return;
@@ -1594,6 +1646,11 @@ export class SettingsStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) warnCompactionValueOnce("[openrig-settings]", read.warning);
+        return { value: read.value as string | number | boolean, source: "file", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json
       // with a bad threshold (0, "80abc", 80.5, etc.) falls back to

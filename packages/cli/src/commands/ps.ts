@@ -1,4 +1,5 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { turnResultLine } from "../lib/turn-results.js";
 import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
@@ -12,11 +13,12 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleD
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, VIA_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
 import type { AggregatedPayload, PerHostStatus } from "../lib/hosts/fanout-contract.js";
+import { isSeatRigState, seatRigLine, type SeatRigState } from "../lib/seat-rig-cli.js";
 
 interface PsEntry {
   rigId: string;
@@ -77,6 +79,10 @@ export interface NodeEntry {
   intentionallyStopped?: boolean;
   standbyStopped?: true;
   onDemand?: true;
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  lastWokeAt?: string;
   keepAlive?: boolean;
   keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
@@ -107,9 +113,13 @@ export interface NodeEntry {
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
+  /** A running agent seat's rig command against the daemon's (stale, broken, current or unknown). Missing on an older
+   *  daemon and for a seat that isn't a running agent. */
+  seatRig?: SeatRigState;
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
@@ -270,6 +280,10 @@ const ALLOWED_NODE_FIELDS = new Set([
   "intentionallyStopped",
   "standbyStopped",
   "onDemand",
+  "wakeState",
+  "wakeReason",
+  "wakeStartedAt",
+  "lastWokeAt",
   "keepAlive",
   "keepAliveIncident",
   "startupStatus",
@@ -300,6 +314,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "identityVerdict",
   "agentSummary",
   "label",
+  "seatRig",
 ]);
 
 interface PsCliOptions {
@@ -732,14 +747,62 @@ function livenessLine(seat: string, node: NodeEntry): string {
  *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
  *  policy. Not known stopped: the agent can run behind a wrapper. */
 function agentNotVerified(node: NodeEntry): boolean {
-  return node.agentLiveness?.state === "not_verified";
+  return node.agentLiveness?.state === "not_verified" || node.agentLiveness?.state === "exited";
 }
 
-function agentLivenessLine(seat: string, node: NodeEntry): string {
-  const { command, observedAt } = node.agentLiveness!;
+function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): string {
+  const liveness = node.agentLiveness!;
+  const { command, observedAt } = liveness;
+  if (liveness.state === "exited") {
+    // An adopted seat (origin=claimed) refuses rig seat stop, so it gets rig unclaim, as rig seat status gives it.
+    return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
+      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat, remoteHost)
+        : exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })}`;
+  }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
     + `wrapper; rig capture ${seat} shows the pane.`;
+}
+
+/** The registered host a nodes read comes from, when it isn't this machine's daemon: this machine's id for it, and how this
+ *  machine reaches it. Only through an SSH entry can `rig seat restart --host` run a restart there (run-on-host.ts). */
+export interface NodesHost { id: string; transport: "ssh" | "http" }
+
+/** A remote seat's restart step, made right for running on this machine, once, before every view (the table's lines,
+ *  --json, --full, --fields seatRig and --all-hosts). Read through an SSH entry, it gains `--host <id>`, so it reaches
+ *  that host's daemon rather than this machine's. Read through any other entry, which `rig seat restart --host` can't use,
+ *  it names the host to run it on. A step that isn't a restart command, and every seat read from this machine's daemon,
+ *  is kept as served. */
+export function withSeatRigHost(nodes: NodeEntry[], host?: NodesHost): NodeEntry[] {
+  if (!host) return nodes;
+  return nodes.map((n) => {
+    const rig = n.seatRig;
+    if (!isSeatRigState(rig) || (rig.state !== "stale" && rig.state !== "broken") || !rig.nextStep.startsWith("rig seat restart ")) return n;
+    const nextStep = host.transport === "ssh" ? `${rig.nextStep} --host ${shellQuote(host.id)}` : `On host ${host.id}, run: ${rig.nextStep}`;
+    return { ...n, seatRig: { ...rig, nextStep } };
+  });
+}
+
+/** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
+ *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
+ *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
+ *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. Each step is printed as given: a remote
+ *  seat's was made right for this machine before every view (withSeatRigHost). `hostId`: the registered host the nodes
+ *  were read from, when it isn't this machine's daemon; the unknown line then names it, as rig doctor reads its own
+ *  machine's seats. */
+export function seatRigLines(nodes: NodeEntry[], hostId?: string): string[] {
+  const lines: string[] = [];
+  let unknown = 0;
+  for (const n of nodes) {
+    if (!isSeatRigState(n.seatRig)) continue;
+    if (n.seatRig.state === "unknown") { unknown += 1; continue; }
+    const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig);
+    if (line) lines.push(line);
+  }
+  if (unknown > 0 && lines.length > 0) {
+    lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor${hostId ? ` on host ${hostId}` : ""} reads ${unknown === 1 ? "it" : "them"} live.`);
+  }
+  return lines;
 }
 
 /** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
@@ -899,6 +962,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
     if (n.onDemand) compact.onDemand = true;
+    for (const key of ["wakeState", "wakeReason", "wakeStartedAt", "lastWokeAt"] as const) if (n[key]) compact[key] = n[key];
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
       const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
@@ -918,6 +982,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
     // #4443: the unproven conversation and its receipt, beside a ready startup.
     if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
+    // A seat whose rig command is stale, broken or unknown, as served (a remote seat's restart step made right for this
+    // machine: withSeatRigHost); a current one stays on --full and --fields seatRig.
+    if (n.seatRig && n.seatRig.state !== "current") compact.seatRig = n.seatRig;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -973,7 +1040,7 @@ const IDENTITY_SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "tcsh", "c
 function identityContradiction(n: NodeEntry): "shell" | "otherRuntime" | "proofFailed" | null {
   const verdict = n.identityVerdict;
   const command = verdict?.evidence?.observedCommand?.trim().toLowerCase();
-  if (verdict?.verdict !== "mismatch" || verdict.reason !== "process_identity_mismatch" || !command) return null;
+  if (verdict?.verdict !== "mismatch" || (verdict.reason !== "process_identity_mismatch" && verdict.reason !== "agent_exited_to_shell") || !command) return null;
   if (IDENTITY_SHELLS.has(command)) return "shell";
   // The identity check's own order: the seat's runtime matches first, then the other runtime contradicts it.
   if (n.runtime === "claude-code" && !command.includes("claude") && command.includes("codex")) return "otherRuntime";
@@ -1287,7 +1354,10 @@ Exit codes:
         return;
       }
       if (opts.nodes) {
-        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork);
+        // Run over SSH for `rig ps --nodes --host <id>` on another machine, it names that caller's id for this one, an SSH entry.
+        const viaHost = readOpenRigEnv(VIA_HOST_ENV);
+        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork,
+          viaHost ? { id: viaHost, transport: "ssh" } : undefined);
         return;
       }
 
@@ -1535,8 +1605,9 @@ async function handleNodes(
   requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
-  /** The registered host these nodes come from, when it isn't this machine's daemon. */
-  remoteHost?: string,
+  /** The registered host these nodes come from, when it isn't this machine's daemon; run over SSH for `rig ps --nodes --host
+   *  <id>` on another machine, that caller's id for this one (VIA_HOST_ENV), an SSH entry. */
+  remoteHost?: NodesHost,
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
   if (classifyHttpFailedStep(rigRes.status) !== "none") {
@@ -1595,8 +1666,9 @@ async function handleNodes(
   // #5275: a kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed shows that failure and its fresh
   // launch, not a recorded startup error that says to continue it, in every view below (--json included).
   const { withKernelSignInRecovery } = await import("../seat-attention.js");
-  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost);
-  let narrowed = signIn.nodes;
+  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost?.id);
+  // A remote seat's restart step, made right for this machine before any view below, --json included.
+  let narrowed = withSeatRigHost(signIn.nodes, remoteHost);
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
 
@@ -1804,7 +1876,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (terminalNotAnswering(n)) console.log(notAnsweringLine(n.canonicalSessionName ?? n.logicalId, n));
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
-    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost?.id));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
@@ -1817,6 +1889,7 @@ async function handleNodes(
       }
     }
   }
+  for (const line of seatRigLines(humanList as NodeEntry[], remoteHost?.id)) console.log(line);
   if (humanTruncated) {
     const remaining = filtered.length - HUMAN_NODE_BUDGET;
     console.log(`... and ${remaining} more node${remaining === 1 ? "" : "s"} (truncated at ${HUMAN_NODE_BUDGET}).`);
@@ -1961,7 +2034,9 @@ async function runCrossHostPs(
   if (opts.includeArchived) argv.push("--include-archived");
   if (opts.json) argv.push("--json");
 
-  const result = await runner(host, argv);
+  // The remote rig ps prints the listing there: it's told this caller's id for that host, an SSH entry, so a restart step it
+  // gives (its lines and its JSON) ends in --host <id>, which runs it there from here.
+  const result = await runner(host, argv, { viaHost: host.id });
   // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
   // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
   // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
@@ -2023,7 +2098,7 @@ async function runHttpPs(
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, host.id);
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, { id: host.id, transport: host.transport });
       return;
     }
 
@@ -2207,9 +2282,10 @@ async function runFanOutPs(
           })));
         }
         // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status, and
-        // its recovery says to run it on that host.
+        // its recovery says to run it on that host. So does a stale or broken seat's restart step.
         const { withKernelSignInRecovery } = await import("../seat-attention.js");
-        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes };
+        const signedIn = (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes;
+        return { host: id, ok: true, failedStep: "none", data: withSeatRigHost(signedIn, { id, transport: httpHost.transport }) };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

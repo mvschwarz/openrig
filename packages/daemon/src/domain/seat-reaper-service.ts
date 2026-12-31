@@ -241,11 +241,11 @@ export class SeatReaperService {
         if ("code" in precondition || precondition.expected.nodeId !== seat.nodeId || precondition.expected.sessionId !== proof.session.id) {
           this.store.reset(seat.nodeId); this.failed = true; return;
         }
-        // A draft keeps an on_demand seat awake: read the input box before paying for the capture (and again just before
-        // the stop, below).
-        // The quiet clock isn't reset for a draft: the box is read again each pass (a cheap read), so the seat sleeps once
-        // it's empty, and the reason shown stays the draft rather than a fresh quiet window.
-        if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+        // A person may be writing to the seat: on a runtime whose input box the guard can read (Claude, Codex), the box
+        // must read positively empty, whatever its typing protection, before the stop ends its agent and the draft with
+        // it. Text, or a box that can't be read, keeps it up (unknown isn't empty); it's read again on the next pass, and an on_demand seat's quiet window isn't started again for it. Read
+        // before the capture, so a draft costs none. Other runtimes have no input-box condition yet (inputBoxMustReadEmpty).
+        if (inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
         const captured = await this.deps.capture(current);
@@ -276,31 +276,38 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", common); return;
         }
         this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType }, reason);
-        // An on_demand seat sleeps minutes after its turn, when a person may be writing to it: its input box must read
-        // positively empty, whatever its typing protection. Text, or a box that can't be read, keeps it awake (unknown
-        // isn't empty). As at the check before the capture, the quiet window isn't started again: the box is read on the
-        // next pass, and the seat sleeps then if it's empty. It's read first, so the last activity and queue check below
-        // runs after it, with no await between that check and the stop (a prompt submitted while the box was read shows
-        // there as moved activity).
-        if (onDemand && inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
+        // Read again just before the stop: a draft started during the capture keeps it up too. It's read first, so the
+        // shutdown check and the last activity check below run after it, with no await between them and the stop (a
+        // prompt submitted while the box was read shows there as moved activity).
+        if (inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
+        if (this.shuttingDown) { this.store.reset(seat.nodeId); return; }
         const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
         if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         attempted = true;
-        // The checked stop reruns this at its last step before each effect: the seat must still be eligible with its
-        // activity unmoved since the check above, and the daemon not shutting down. A refusal there is the seat waking up
-        // (or the daemon going down), not a failed stop.
+        // The checked stop reruns this at its last step before each effect (after its liveness probe): the seat must
+        // still be eligible with its activity unmoved, and the daemon not shutting down. A refusal there leaves the seat
+        // running and comes back as selection_changed with no effect: the seat started working again (or the daemon is
+        // going down), not a failed stop.
         let recheckRefused = false;
-        const recheck = () => {
+        const recheck = (phase?: "before_signal" | "signalled") => {
+          // Once the stop has signalled the pane, its KILL finishes that effect: the stop's own identity checks still run,
+          // but neither moved activity (the agent exiting can move it) nor a shutdown, which waits for this pass, cancels it.
+          if (phase === "signalled") return null;
           const now = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName!), { onDemand });
           if (now.eligible && now.activitySeq === proof.activitySeq && !this.shuttingDown) return null;
           recheckRefused = true;
           return { ok: false as const, code: "selection_changed" as const,
-            message: this.shuttingDown ? "The daemon is shutting down." : "The seat's activity moved or it isn't eligible any more: it stays awake." };
+            message: this.shuttingDown ? "The daemon is shutting down." : "The seat's activity moved or it isn't eligible any more: it stays up." };
         };
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
           reason, operator: "daemon:seat-reaper", recheck });
+        // Refused before any signal (the seat waking, or the daemon going down), but the pane's remain-on-exit couldn't be
+        // confirmed as put back: this stop sent no signal, and that is said, not passed off as a clean refusal.
+        if (!result.ok && result.code === "pane_option_unrestored") {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "pane-option-unrestored", { ...common, message: result.message }); return;
+        }
         if (!result.ok && recheckRefused && !result.partialEffect) {
           this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "activity-moved", common); return;
         }

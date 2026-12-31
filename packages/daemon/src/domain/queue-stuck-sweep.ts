@@ -1,3 +1,4 @@
+import { wakingNormally } from "./standby-send.js";
 import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consumer.js";
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, isUntouchedGeneratedTitle, recoveryTag } from "./queue-recovery.js";
@@ -50,6 +51,7 @@ import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { stagedPullGroups } from "./queue-pull.js";
 import { describeCheckIn, readWakeOutcome, type MemberCheckIn } from "./connection-contract.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
+import { workflowHumanDestination, type WorkflowHumanDestination } from "./workflow-human-destination.js";
 import type { SeatEvidence } from "./seat-evidence.js";
 
 export const STUCK_SWEEP_INTERVAL_KEY = "queue.stuck_sweep_interval_seconds";
@@ -478,6 +480,9 @@ export interface StuckSweepDeps {
   /** The agent a confirmed-missing session's finding goes to first. Injectable for tests;
    *  default reads agents.operator_session. */
   resolveRecoveryAgentSeat?: () => string | null;
+  /** The registered person a finding goes to when nobody in a seat's own line can take it (workflowHumanDestination, as a
+   *  compaction recovery notice's fallback uses). Injectable for tests; default reads the workspace's person. */
+  resolvePerson?: WorkflowHumanDestination;
   /** Where that finding goes next, before the stuck row's creator: the wake ladder's own
    *  floor. Injectable for tests; default reads workspace.operator_seat_name. */
   resolveOperatorSeat?: () => string | null;
@@ -1578,6 +1583,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
       // checked again on a later pass.
       if (!humanNotice && listeningNow(row.destinationSession)) return null;
+      // A seat the reaper put to sleep that's waking inside its wake window, or that woke after this row's wake
+      // attempt, is a normal wake, not an owner that couldn't be woken. A failed or overrun wake is still reported.
+      if (!humanNotice && wakingNormally(deps.db, row, now)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.
@@ -1904,6 +1912,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         seatSummary(dest),
         seatSummary(source),
         seatSummary(recAgent),
+        // The person fallback (personFor) a group with no live recovery seat is routed by: who, and whether this queue takes
+        // them. A group cached while the person couldn't be resolved is reconsidered once they can be.
+        (() => {
+          try {
+            const person = workflowHumanDestination(deps.resolvePerson);
+            return [person, deps.queueRepo.acceptsDestination(person)];
+          } catch (error) { return ["unresolved", error instanceof Error ? error.message : String(error)]; }
+        })(),
         seatSummary(opSeat),
       ]);
     }
@@ -2133,6 +2149,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return deps.sessionConfirmedMissing ? deps.sessionConfirmedMissing(session) : stoppedReason(session) !== null;
     }
     const signedOutNow = (session: string): boolean => { try { return deps.seatSignedOut?.(session) === true; } catch { return false; } };
+    /** When nobody in a seat's own line can take its finding, its person can, as a compaction recovery notice falls through to
+     *  the registered person (#5110), by the same resolution (workflowHumanDestination). The person, or why it can't be. */
+    const personFor = (c: Candidate): { person: string } | { why: string } => {
+      let person: string | null = null;
+      let unresolved = "";
+      try { person = workflowHumanDestination(deps.resolvePerson); }
+      catch (error) { unresolved = error instanceof Error ? error.message : String(error); }
+      if (person && person !== c.route && deps.queueRepo.acceptsDestination(person)) return { person };
+      return { why: `the registered person ${person ? `(${person}) isn't an address this queue takes` : `couldn't be resolved${unresolved ? ` (${unresolved})` : ""}`}` };
+    };
     const routeAroundMissing = (c: Candidate): void => {
       const missing = sessionMissing(c.route);
       // #331: a claim's owner that can't take its finding (confirmed missing, or a seat stopped on purpose, which only
@@ -2163,7 +2189,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !sessionMissing(seat) && !signedOutNow(seat));
       const floor = chosen < 0 ? null : choices[chosen]!;
       if (!floor) {
-        c.why += `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset), so this finding stays addressed to it`;
+        const nobody = `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset)`;
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
+          return;
+        }
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       // Name the rule that chose it, so whoever receives the finding knows why, and which setting to change.
@@ -2341,7 +2374,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !isMachinerySession(seat)
         && !sessionMissing(seat) && deps.queueRepo.acceptsDestination(seat) && !isBoundTerminalSeat(deps.db, seat));
       if (chosen < 0) {
-        c.why += `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes, so this finding stays addressed to it`;
+        const nobody = `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes`;
+        // Nobody in the seat's own line can act on it, so its person can (personFor). Only when the person can't be resolved
+        // does it stay with the seat.
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
+          return;
+        }
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       c.why += `; ${c.route} declares no delegation parent or escalates_to, so this finding goes to ${choices[chosen]}, ${FAILED_WAKE_ROUTE_RULES[chosen]}`;

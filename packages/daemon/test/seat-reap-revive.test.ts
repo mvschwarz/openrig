@@ -23,6 +23,7 @@ function wiring(f: ReturnType<typeof fixture>, processState: "gone" | "unknown" 
     if (command.includes("kill-session")) return "";
     if (command.includes("detach-client")) return "";
     if (command.includes("set-option")) return "";
+    if (command.includes("show-options")) return "";   // the pane sets no remain-on-exit of its own
     if (command === "kill -TERM -4300") return "";
     if (backgrounded && command === "kill -TERM -4242") { dead = true; return ""; }
     if (command === "kill -TERM 4242") { dead = true; return ""; }
@@ -44,7 +45,8 @@ function wiring(f: ReturnType<typeof fixture>, processState: "gone" | "unknown" 
     ] };
   };
   const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name));
-  tmux.deliveryGuard = guard;
+  tmux.deliveryGuard = guard; // the adapter attaches its own input reader; the test reads an empty composer instead
+  guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
   const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db),
     sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux,
     inPlaceRestartTiming: { timeoutMs: 100, sleep: async () => {} } });
@@ -92,6 +94,18 @@ it.each([
   expect(capture).toHaveBeenCalledTimes(1);
   expect(f.events()).toContainEqual(expect.objectContaining({ phase: "effect", result: expect.objectContaining({ ok: true }) }));
   expect(f.db.prepare("SELECT status FROM sessions WHERE id='s'").get()).toEqual({ status: "exited" });
+});
+
+it("an idle Claude seat with text in its composer isn't reaped, through the real guard reading", async () => {
+  const f = fixture();
+  f.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = 'a'").run();
+  const { guard, lifecycle, paneExited } = wiring(f);
+  guard.attachInputInspection(async () => ({ state: "text" }) as never, async () => false);
+  let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
+  for (let i = 0; i <= 62; i++) { at += 60_000; await service.tick(); }
+  expect(paneExited()).toBe(false);
+  expect(f.bus.replayAll(0)).not.toContainEqual(expect.objectContaining({ type: "session.stopped" }));
 });
 
 it("a reaper stop is recorded generation-exactly and classifies as revivable", async () => {
@@ -178,6 +192,7 @@ it("does not record standby when a runner first appears in the second observatio
     if (command.includes("kill-session")) return "";
     if (command.includes("detach-client")) return "";
     if (command.includes("set-option")) return "";
+    if (command.includes("show-options")) return "";   // the pane sets no remain-on-exit of its own
     if (command === "kill -TERM -4300") { dead = true; return ""; }
     if (command.includes("#{session_windows}")) return `$7|4242|1700000000|%1|${Number(dead)}|worker@test|1|1`;
     if (command.includes("#{pane_pid}")) return "4242";
@@ -200,7 +215,8 @@ it("does not record standby when a runner first appears in the second observatio
     return { permissionHiddenPids: [], rows: [{ ...common, pid: 4500, ppid: 1, pgid: 4500 }] };
   };
   const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name));
-  tmux.deliveryGuard = guard;
+  tmux.deliveryGuard = guard; // the adapter attaches its own input reader; the test reads an empty composer instead
+  guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
   const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db),
     sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux,
     inPlaceRestartTiming: { timeoutMs: 100, sleep: async () => {} } });
