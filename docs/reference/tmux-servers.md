@@ -373,7 +373,9 @@ home's transcripts leave that home's sessions out. `rig capture` and input by th
 names still reach the other home's sessions; restart the daemon from inside the seats'
 own tmux server, or with `TMUX` set to it. While any of this home's seats still run on
 the daemon's current server, that restart keeps the current server, as above, so stop
-those seats first.
+those seats first. That restart follows `TMUX` only for a home on `inherit`: a home on a
+server of its own (`isolated`, whether set or chosen at its first kernel boot) keeps that
+server whatever `TMUX` says, so run `rig config set terminal.tmux_server inherit` first.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the
