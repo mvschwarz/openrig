@@ -118,8 +118,30 @@ export function getActivityStateWithSource(
   return { state: "unknown", source: "none" };
 }
 
-export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null): string {
-  if (state === "unknown" && isCurrentUsageLimit(activity)) return "usage limit";
+/** The held usage limit the daemon serves on a seat (activityState.usageLimit): when it was seen, its stated reset and where
+ *  that reset stands (absent from an older daemon). */
+export interface UsageLimitSummary {
+  observedAt: string;
+  resetsAt: string | null;
+  reset?: "pending" | "passed" | "unknown";
+}
+
+const minuteUtc = (iso: string): string => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z" : iso;
+};
+
+/** Where a held limit's reset stands, in the CLI's words: the daemon's own reading, else the stated time against the
+ *  clock. A passed reset is recovery unconfirmed, never working. */
+export function usageLimitResetLabel(limit: UsageLimitSummary, now: Date = new Date()): string {
+  const at = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+  const reset = limit.reset ?? (!Number.isFinite(at) ? "unknown" : at > now.getTime() ? "pending" : "passed");
+  if (reset === "unknown" || !limit.resetsAt) return "reset not stated";
+  return reset === "passed" ? `reset ${minuteUtc(limit.resetsAt)} passed; not seen working since` : `resets ${minuteUtc(limit.resetsAt)}`;
+}
+
+export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null, usageLimit?: UsageLimitSummary | null): string {
+  if (state === "unknown" && isCurrentUsageLimit(activity)) return usageLimit ? `usage limit · ${usageLimitResetLabel(usageLimit)}` : "usage limit";
   return ACTIVITY_LABELS[state];
 }
 

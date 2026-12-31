@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
-import { usageLimitWords, type UsageLimitFields } from "../lib/seat-activity.js";
+import { usageLimitResetWords, usageLimitWords, type UsageLimitFields } from "../lib/seat-activity.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -412,10 +412,14 @@ function printHuman(status: SeatStatusResponse): void {
   }
   if (status.activityState) {
     const reason = status.activityState.needsInput.count > 0 ? status.activityState.needsInput.reason : null;
-    const limit = !reason ? status.activityState.usageLimit : null;
-    // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is.
-    console.log(limit ? `Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`
-      : `Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+    const limit = status.activityState.usageLimit;
+    // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is. A question the oracle
+    // counts is the activity; the limit it doesn't clear prints on its own line.
+    if (limit && !reason) console.log(`Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`);
+    else {
+      console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+      if (limit) console.log(`Usage limit: ${usageLimitResetWords(limit)}; seen ${limit.observedAt}`);
+    }
   }
   const stop = status.permission_stop;
   if (stop && stop.state !== "unavailable") {

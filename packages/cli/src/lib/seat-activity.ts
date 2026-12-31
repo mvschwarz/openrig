@@ -20,18 +20,33 @@ function minuteUtc(iso: string): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z" : iso;
 }
 
+/** Where a held usage limit's reset stands: the daemon's own reading, or, from a daemon that serves none, the stated time
+ *  read against the clock (ahead, passed, or unknown when there's none or it can't be read). Never assumed ahead. */
+export function usageLimitResetState(limit: UsageLimitFields, now: Date = new Date()): "pending" | "passed" | "unknown" {
+  if (limit.reset) return limit.reset;
+  const at = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+  return !Number.isFinite(at) ? "unknown" : at > now.getTime() ? "pending" : "passed";
+}
+
 /** Where a held usage limit's reset stands, in words. A reset that has passed with no newer turn is said as that, never
  *  as working or as still exhausted; a reset the provider didn't state is said as not stated. */
-export function usageLimitResetWords(limit: UsageLimitFields): string {
-  const reset = limit.reset ?? (limit.resetsAt ? "pending" : "unknown");
+export function usageLimitResetWords(limit: UsageLimitFields, now: Date = new Date()): string {
+  const reset = usageLimitResetState(limit, now);
   if (reset === "unknown" || !limit.resetsAt) return "reset not stated";
   if (reset === "passed") return `reset ${minuteUtc(limit.resetsAt)} passed; not seen working since`;
   return `resets ${minuteUtc(limit.resetsAt)}`;
 }
 
 /** A held usage limit in words: held, and where its reset stands. */
-export function usageLimitWords(limit: UsageLimitFields): string {
-  return `usage limit (${usageLimitResetWords(limit)})`;
+export function usageLimitWords(limit: UsageLimitFields, now: Date = new Date()): string {
+  return `usage limit (${usageLimitResetWords(limit, now)})`;
+}
+
+/** A row's reason with a held limit's reset beside it: a provider failure, a question or another diagnostic keeps its own
+ *  words first; the reset follows. With no other reason, the reset alone. */
+export function withUsageLimitReset(reason: string | null | undefined, limit: UsageLimitFields, now: Date = new Date()): string {
+  const words = usageLimitResetWords(limit, now);
+  return !reason || reason === "—" || reason === "usage_limit" || reason === words ? words : `${reason}; ${words}`;
 }
 
 /** The activity word for a seat, shared by rig ps and the MCP team read. A seat the daemon knows nothing about is

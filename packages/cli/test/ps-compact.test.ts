@@ -489,6 +489,30 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // An older daemon serves the limit without its reset state: the compact JSON reads the stated time against the clock.
+  // A sign-in failure the daemon keeps beside a held limit keeps its own reason in REASON, with the reset after it.
+  it("reads an unstated reset state from the clock, and keeps a provider failure's reason beside the reset", async () => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2020-01-01T00:00:00.000Z", resetsAt: "2020-01-01T09:00:00.000Z" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: "lifecycle-hooks", usageLimit },
+      agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: usageLimit.observedAt, evidence: null, stale: false },
+      needsAttention: true, latestError: null,
+    });
+    try {
+      const json = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--json"]).then(() => {}));
+      expect(JSON.parse(json.logs.join(""))[0].usageLimit.reset).toBe("passed");
+      const text = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms"]).then(() => {}));
+      expect(text.logs.find((l) => l.includes(node.canonicalSessionName!))).toContain("provider_auth_error; reset 2020-01-01 09:00Z passed");
+      const full = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--full"]).then(() => {}));
+      expect(full.logs.join("\n")).toContain("provider_auth_error; reset 2020-01-01 09:00Z passed");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+    }
+  });
+
   // -- AC-5: --rig and --session filters compose --
   it("AC-5: --rig narrows to nodes of that rig", async () => {
     const { logs } = await captureLogs(async () => {

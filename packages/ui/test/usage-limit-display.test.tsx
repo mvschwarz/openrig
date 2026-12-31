@@ -70,4 +70,17 @@ describe("current usage-limit display", () => {
     const { container } = render(<ReactFlowProvider><RigGroupNode {...({ id: "r1", data } as never)} /></ReactFlowProvider>);
     expect(container.textContent).toContain("2 active (1 at limit)");
   });
+
+  // Studio shows the held limit's reset beside the label, from the daemon's authoritative reading: ahead, or passed with
+  // recovery unconfirmed. Without that reading it says only "usage limit", as before.
+  it.each([
+    ["pending", "2099-01-01T09:00:00.000Z", "usage limit · resets 2099-01-01 09:00Z"],
+    ["passed", "2020-01-01T09:00:00.000Z", "usage limit · reset 2020-01-01 09:00Z passed; not seen working since"],
+    ["unknown", null, "usage limit · reset not stated"],
+  ] as const)("shows a Claude limit's reset (%s) in the seat overview", (reset, resetsAt, label) => {
+    const claude = { ...limit, rawEvent: "StopFailure", rawSubtype: "rate_limit" };
+    render(<SeatOverviewTable data={{ agentActivity: claude, terminalActive: false,
+      activityState: { usageLimit: { observedAt: "2020-01-01T00:00:00.000Z", resetsAt, reset } } } as never} />);
+    expect(screen.getByTestId("seat-overview-activity-state").textContent).toContain(label);
+  });
 });

@@ -8,6 +8,7 @@ import { attachTerminalActivityAndWork, getNodeInventory } from "../src/domain/n
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { heldUsageLimitOf, activityUnderUsageLimit } from "../src/domain/held-usage-limit.js";
 import type { AgentActivity } from "../src/domain/types.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 
 const NOW = new Date("2026-12-30T18:00:00.000Z");
 const LIMIT = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2026-12-30T19:00:00.000Z" };
@@ -136,5 +137,18 @@ describe("a seat held at its usage limit (#99)", () => {
     const [rig] = new PsProjectionService({ db, seatActivity: base as never, agentActivity: agentActivity as never,
       structuralActivity: { getStructuralActivity: () => null } as never }).getEntries();
     expect(rig!.attentionCount).toBe(1);
+  });
+
+  // An agent that exited to its shell isn't at its limit any more: the row shows no limit for it, and the rig totals agree.
+  it("rig ps doesn't count an agent that exited to its shell as held at its limit", () => {
+    const base = seatWith(db, "r10", LIMIT, true);
+    new SeatIdentityStore(db).upsert({ nodeId: "n-r10", sessionName: "dev@r10", verdict: "mismatch", reason: "agent_exited_to_shell",
+      evidenceSource: "tmux_session", evidence: { registeredPane: null, observedPid: null, observedCommand: "zsh", matchedLayer: null },
+      observedAt: "2026-12-30T17:30:00.000Z" } as never);
+    const inventory = getNodeInventory(db, "r10");
+    const exited = inventory[0]!.agentLiveness?.state === "exited";
+    const [rig] = new PsProjectionService({ db, seatActivity: base as never }).getEntries();
+    if (exited) expect(rig).toMatchObject({ usageLimitCount: 0, activeAtUsageLimitCount: 0 });
+    expect(exited).toBe(true);
   });
 });

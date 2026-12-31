@@ -1,5 +1,5 @@
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
-import { heldUsageLimitOf, activityUnderUsageLimit } from "./held-usage-limit.js";
+import { heldUsageLimitOf, activityUnderUsageLimit, type HeldUsageLimit } from "./held-usage-limit.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { configuredAccount } from "./configured-account.js";
@@ -1954,6 +1954,24 @@ export function providerFailureSinceLimit(served: AgentActivity | null | undefin
   return !Number.isFinite(limitAt) || !Number.isFinite(at) || at >= limitAt;
 }
 
+/** #99: what a seat's row serves while the oracle holds a usage limit (the rig's attention total reads it the same way):
+ *  - a question the oracle counts: the reading that shows it;
+ *  - a current sign-in or billing failure since the limit: that failure, with its reason and attention, whether it is the
+ *    served reading or the one the store retains behind a later reading (the limit's menu captured after it);
+ *  - anything else (a stale hook, the idle prompt, a redraw, the limit's own menu): the limit (activityUnderUsageLimit).
+ *  Undefined (not attached on this read) stays undefined. */
+export function servedUnderUsageLimit(served: AgentActivity | null | undefined, held: HeldUsageLimit, seat: {
+  store?: Partial<Pick<AgentActivityStore, "latestUnsupersededProviderFailure">> | null; nodeId?: string | null; sessionName: string | null | undefined;
+  runtime: string | null | undefined; now: Date; questionCounted: boolean;
+}): AgentActivity | undefined {
+  if (served === undefined) return undefined;
+  if (served && seat.questionCounted && served.state === "needs_input") return served;
+  if (served && providerFailureSinceLimit(served, held, seat.runtime)) return served;
+  const retained = retainedProviderFailure(seat.store, { nodeId: seat.nodeId, sessionName: seat.sessionName, runtime: seat.runtime, now: seat.now }, null);
+  if (retained && providerFailureSinceLimit(retained, held, seat.runtime)) return retained;
+  return activityUnderUsageLimit(served, held, seat.runtime, seat.questionCounted);
+}
+
 /** #3571: the current occupant's last Claude authentication or billing failure that no newer turn has superseded, for
  *  a Claude seat whose newest hook isn't a turn. A store that can't read it (a partial double) gives the newest hook,
  *  which providerFailureActivity still judges as before. */
@@ -2063,8 +2081,8 @@ export function attachTerminalActivityAndWork(
     const held = heldUsageLimitOf(arb, now);
     // While the oracle holds a limit, the older reading (agentActivity) serves it too: a stale hook, the idle prompt or a
     // redraw isn't a newer turn, so `--active`, the activity column and attention don't present the seat as busy or resting.
-    const agentActivity = held && !providerFailureSinceLimit(entry.agentActivity, held, entry.runtime)
-      ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime, (arb?.needsInput.count ?? 0) > 0) : entry.agentActivity;
+    const agentActivity = held ? servedUnderUsageLimit(entry.agentActivity, held, { store: deps.agentActivity, nodeId: entry.nodeId,
+      sessionName: entry.canonicalSessionName, runtime: entry.runtime, now, questionCounted: (arb?.needsInput.count ?? 0) > 0 }) : entry.agentActivity;
     if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {

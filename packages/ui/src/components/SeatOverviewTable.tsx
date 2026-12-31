@@ -43,6 +43,7 @@ import {
   getActivityStateWithSource,
   getTimeInState,
   type ActivityState,
+  type UsageLimitSummary,
 } from "../lib/activity-visuals.js";
 import type { TopologyActivityVisual } from "../lib/topology-activity.js";
 import "./topology/topology-table-shimmer.css";
@@ -65,9 +66,9 @@ function placeholderOrValue(value: ReactNode | null | undefined): ReactNode {
   return value;
 }
 
-function activityLabelFromState(state: ActivityState, activity: NodeDetailData["agentActivity"]): string {
+function activityLabelFromState(state: ActivityState, activity: NodeDetailData["agentActivity"], usageLimit?: UsageLimitSummary | null): string {
   if (state === "running") return "active";
-  return getActivityLabel(state, activity);
+  return getActivityLabel(state, activity, usageLimit);
 }
 
 function activityLabelFromVisualState(state: TopologyActivityVisual["state"]): string {
@@ -83,7 +84,7 @@ export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOv
   const activityState = activityVisual?.state ?? fallbackActivityState;
   const activityLabel = activityVisual
     ? activityLabelFromVisualState(activityVisual.state)
-    : activityLabelFromState(fallbackActivityState, data.agentActivity);
+    : activityLabelFromState(fallbackActivityState, data.agentActivity, data.activityState?.usageLimit);
   const activityIsActive = activityVisual
     ? activityVisual.state === "active"
     : fallbackActivityState === "running";

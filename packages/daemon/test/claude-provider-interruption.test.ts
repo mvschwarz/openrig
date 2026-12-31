@@ -517,6 +517,25 @@ describe("Claude provider interruptions (#99)", () => {
       }
     });
 
+    // The same failure, then Claude's limit menu captured after it: the row's served reading is the menu (a selection prompt
+    // read from the pane), and the oracle counts no question. The failure is still the seat's state: the row and the rig
+    // total read it from the store, never from the menu reading. A question the oracle counts keeps the pane's reading.
+    it.each([[false], [true]])("a sign-in failure after the limit, with the limit's menu captured after it (oracle counts a question: %s)", async (questionCounted) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error: "authentication_failed" });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown",
+        needsInput: { count: questionCounted ? 1 : 0, reason: questionCounted ? "permission_prompt" : null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const menu = { state: "needs_input", reason: "selection_prompt", evidenceSource: "pane_heuristic", sampledAt: new Date().toISOString(), evidence: "❯ 1. Stop and wait for limit to reset" };
+      const [entry] = attachTerminalActivityAndWork([{ ...seat, agentActivity: menu } as never], { db, seatActivity: oracle as never, agentActivity: store, now: new Date() });
+      expect(entry!.agentActivity).toMatchObject(questionCounted ? { state: "needs_input", reason: "selection_prompt" } : { reason: "provider_auth_error" });
+      expect(entry!.needsAttention).toBe(true);
+    });
+
     it("keeps rate_limit the usage limit, and another runtime's claim on the seat unmapped", () => {
       reportLimit();
       expect(latest()).toMatchObject({ reason: "usage_limit" });

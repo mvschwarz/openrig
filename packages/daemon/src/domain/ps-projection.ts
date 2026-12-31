@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { heldUsageLimitOf, activityUnderUsageLimit } from "./held-usage-limit.js";
+import { heldUsageLimitOf } from "./held-usage-limit.js";
 import type { NodeInventoryEntry, NodeLifecycleState, RigLifecycleState } from "./types.js";
 import { identityVerdictConfirmsExecutorStopped, identityVerdictNotAnswering } from "./types.js";
 import {
@@ -9,7 +9,7 @@ import {
   arbitratedNeedsInputSignal,
   hookOrPaneActivity,
   providerFailureActivity,
-  providerFailureSinceLimit,
+  servedUnderUsageLimit,
   retainedProviderFailure,
   getNodeInventoryForAllRigs,
   getNodeInventoryForRigs,
@@ -312,7 +312,8 @@ export class PsProjectionService {
           if (!isEffectivelyRunning(node)) continue;
           if (!node.canonicalSessionName) continue;
           const obs = this.seatActivity.getSeatActivity(node.canonicalSessionName);
-          const held = typeof this.seatActivity.getSeatStateBySession === "function"
+          // An agent proven exited to its shell isn't at its limit any more: its row shows none (node-inventory), nor do these.
+          const held = node.agentLiveness?.state !== "exited" && typeof this.seatActivity.getSeatStateBySession === "function"
             && heldUsageLimitOf(this.seatActivity.getSeatStateBySession(node.canonicalSessionName), limitNow) !== null;
           if (held) usageLimitCount++;
           if (obs?.isActiveWithinWindow === true) { activeCount++; if (held) activeAtUsageLimitCount++; }
@@ -363,8 +364,8 @@ export class PsProjectionService {
         // #99: while the oracle holds a usage limit, the row serves the limit (activityUnderUsageLimit), so the total reads
         // the same: the limit's own menu isn't a person's question unless the oracle counts one.
         const heldLimit = heldUsageLimitOf(arbitrated, nowDate);
-        const served = heldLimit && !providerFailureSinceLimit(activity, heldLimit, node.runtime)
-          ? activityUnderUsageLimit(activity, heldLimit, node.runtime, (arbitrated?.needsInput.count ?? 0) > 0) ?? activity : activity;
+        const served = heldLimit ? servedUnderUsageLimit(activity, heldLimit, { store: this.agentActivity, nodeId: node.nodeId, sessionName: session,
+          runtime: node.runtime, now: nowDate, questionCounted: (arbitrated?.needsInput.count ?? 0) > 0 }) ?? activity : activity;
         if (seatNeedsAttention(node, served, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
       }
 

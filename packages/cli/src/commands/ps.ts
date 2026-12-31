@@ -16,7 +16,7 @@ import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDa
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
-import { formatSeatActivity as formatActivity, usageLimitResetWords, type UsageLimitFields } from "../lib/seat-activity.js";
+import { formatSeatActivity as formatActivity, usageLimitResetState, withUsageLimitReset, type UsageLimitFields } from "../lib/seat-activity.js";
 import type { AggregatedPayload, PerHostStatus } from "../lib/hosts/fanout-contract.js";
 
 interface PsEntry {
@@ -902,7 +902,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       ...(n.activityState?.usageLimit ? { usageLimit: {
         observedAt: n.activityState.usageLimit.observedAt,
         resetsAt: n.activityState.usageLimit.resetsAt,
-        reset: n.activityState.usageLimit.reset ?? (n.activityState.usageLimit.resetsAt ? "pending" : "unknown"),
+        reset: usageLimitResetState(n.activityState.usageLimit),
       } } : {}),
       // Work counts. Compact keeps the base pending-only key plus the active
       // total needed for honest rendering; exact state siblings remain on
@@ -1728,7 +1728,7 @@ async function handleNodes(
       const reason = missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.needsAttention !== false || hasCurrentUsageLimit(n)
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
-          : n.activityState?.usageLimit ? usageLimitResetWords(n.activityState.usageLimit) : n.agentActivity?.reason ?? "—")
+          : n.agentActivity?.reason ?? "—")
         : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
@@ -1736,7 +1736,8 @@ async function handleNodes(
         abbrevNodeLifecycle(n.lifecycleState),
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
-        reason,
+        // #99: a held limit's reset beside whatever reason the row gives (a provider failure, a question), or alone.
+        n.activityState?.usageLimit ? withUsageLimitReset(reason, n.activityState.usageLimit) : reason,
         n.needsAttention === undefined ? "?" : n.needsAttention ? "yes" : "no",
       ));
     }
@@ -1766,8 +1767,10 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
+          : n.activityState?.usageLimit ? withUsageLimitReset(n.inputHolds ? truncate(n.inputHolds, 30)
+            : n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error" ? n.agentActivity.reason : null,
+            n.activityState.usageLimit)
           : n.inputHolds ? truncate(n.inputHolds, 30)
-          : n.activityState?.usageLimit ? usageLimitResetWords(n.activityState.usageLimit)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));

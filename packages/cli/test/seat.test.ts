@@ -175,6 +175,15 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).activityState.usageLimit).toEqual(usageLimit);
   });
+  // A question the oracle counts shows as the activity; the held limit stays recorded and prints on its own line.
+  it("keeps a held usage limit on its own line beside a counted question in human seat status", async () => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, usageLimit };
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, activityState } }, []))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain("Activity: needs-input (permission_prompt)");
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);

@@ -3,6 +3,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { withHostParam } from "../lib/host-param.js";
 import { useSelectedHostId } from "./useHosts.js";
 import type { AgentActivitySummary, CurrentQitemSummary } from "./useNodeInventory.js";
+import type { UsageLimitSummary } from "../lib/activity-visuals.js";
 
 export interface NodeDetailPeer {
   logicalId: string;
@@ -72,6 +73,8 @@ export interface NodeDetailData {
   transcript: NodeDetailTranscript;
   compactSpec: NodeDetailCompactSpec;
   agentActivity?: AgentActivitySummary | null;
+  /** #99: the held usage limit the daemon's activity oracle serves, with its reset. */
+  activityState?: { usageLimit?: UsageLimitSummary | null } | null;
   currentQitems?: CurrentQitemSummary[];
   terminalActive?: boolean | null;
   hasAssignedWork?: boolean;

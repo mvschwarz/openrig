@@ -104,8 +104,11 @@ What the views show of a held limit. The node inventory serves `activityState.us
 stated reset is ahead), `passed` (it has passed and no newer turn has started, so recovery is unconfirmed, neither
 working nor still exhausted), or `unknown` (no reset was stated). While the limit holds, the legacy `agentActivity` serves
 it as well (`state: unknown`, `reason: usage_limit`), so a hook gone stale after five minutes, an idle prompt or a
-redraw never turns the seat into `running` or `idle`, and `rig ps --nodes --active` leaves it out. A pending question
-still shows. `terminalActive` and `lastActivityAt` stay the raw terminal facts. `rig ps --nodes` shows `usage limit` with
+redraw never turns the seat into `running` or `idle`, and `rig ps --nodes --active` leaves it out. Two readings are kept
+instead of the limit: a pending question, when the arbitrated state counts one (the limit's own menu, which it doesn't
+count, reads as the limit); and a current sign-in or billing failure (`provider_auth_error`, `provider_billing_error`)
+recorded at or after the limit, with its own reason and attention, since waiting for the reset doesn't fix it. The limit
+and its reset stay on `activityState.usageLimit` beside either. `terminalActive` and `lastActivityAt` stay the raw terminal facts. `rig ps --nodes` shows `usage limit` with
 the reset in its reason column, its compact JSON carries `usageLimit`, and `rig seat status` prints the limit, its reset
 and when it was seen. The rig's `activeCount` still counts terminal output; `usageLimitCount` counts running seats held
 at their limit, and `activeAtUsageLimitCount` how many of the active ones are, shown as `(N at limit)` in the ACTIVE column.
