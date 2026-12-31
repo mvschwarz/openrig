@@ -238,6 +238,7 @@ export interface SeatRefusal {
     | "guard_unavailable"
     | "guard_target_changed"
     | "selection_changed"
+    | "pane_option_unrestored"
     | "stop_uncertain"
     | "scope_stop_failed"
     | "missing_permissions_to"
@@ -3245,6 +3246,11 @@ export class SeatLifecycleService {
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
     if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      // Refused before any signal, but its pane option couldn't be put back: no stop, the seat running, said as such.
+      if (kill.code === "pane_option_unrestored" && !partialEffect) {
+        const kept = !undoRequest();
+        return { ok: false, code: "pane_option_unrestored", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
+      }
       if (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown") {
         const kept = !partialEffect && !undoRequest();
         return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
@@ -3332,19 +3338,33 @@ export class SeatLifecycleService {
 
   private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
     beforeEffect?: (phase?: StopEffectPhase) => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
-    // Whether a signal was sent: only that makes this stop's effect partial. Passing a check before it (or setting the
-    // pane's remain-on-exit) isn't one.
+    // Whether a signal was attempted (the adapter's onAttempt, past its own last check): only that makes this stop's effect
+    // partial. Passing a check before it, a signal the adapter refused, or setting the pane's remain-on-exit isn't one.
     let signalled = false;
-    // The pane's own remain-on-exit before this stop sets it (undefined: tmux couldn't read it, so it can't be put back).
-    const priorRemain = await this.tmuxAdapter.getPaneLocalOption?.(target.pane, "remain-on-exit");
-    // A stop refused before any signal leaves the pane as it found it: its remain-on-exit goes back, only while the pane
-    // is still the one this stop read.
-    const undoBeforeSignal = async (): Promise<void> => {
-      if (signalled || priorRemain === undefined || await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return;
-      if (await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") !== priorRemain) {
-        await this.tmuxAdapter.restorePaneOption(target.pane, "remain-on-exit", priorRemain);
+    // The pane's own remain-on-exit before this stop sets it. A stop that can't read it changes nothing: it couldn't put
+    // it back. (An adapter with no such read, a test's stand-in, has nothing to put back.)
+    const canRestore = typeof this.tmuxAdapter.getPaneLocalOption === "function";
+    const priorRemain = canRestore ? await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") : null;
+    if (priorRemain === undefined) {
+      return { ok: false, code: "standby_unconfirmed", message: "The pane's remain-on-exit couldn't be read, so nothing was changed or signalled.", stopPhase: "none" };
+    }
+    // A stop refused before any signal attempt puts the pane's remain-on-exit back, only while the pane is still the one
+    // this stop read, and checks it's back. Null: the pane is as it was; otherwise why it isn't.
+    const undoBeforeSignal = async (): Promise<string | null> => {
+      if (signalled || !canRestore) return null;
+      try {
+        if (await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") === priorRemain) return null;
+        if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return "the pane changed, so it was left as this stop set it";
+        const restored = await this.tmuxAdapter.restorePaneOption(target.pane, "remain-on-exit", priorRemain);
+        if (!restored.ok) return `putting it back failed: ${restored.message}`;
+        return await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") === priorRemain ? null : "it couldn't be read back as restored";
+      } catch (error) {
+        return `putting it back failed: ${(error as Error).message}`;
       }
     };
+    // Nothing was signalled, but the pane isn't as the stop found it: said as its own outcome, the seat left running.
+    const unrestored = (message: string, why: string): import("../adapters/tmux.js").TmuxResult => ({ ok: false, code: "pane_option_unrestored",
+      message: `${message} Nothing was signalled and the seat is still running, but the pane's remain-on-exit wasn't put back: ${why}.`, stopPhase: "none" });
     try {
       const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
       if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
@@ -3366,12 +3386,14 @@ export class SeatLifecycleService {
           await beforeEffect?.(signalled ? "signalled" : "before_signal");
         } });
       if (result.ok && await this.tmuxAdapter.standbyPaneIdentity(target, true) === identity) return { ok: true };
-      if (!result.ok) await undoBeforeSignal().catch(() => {});
+      const why = result.ok ? null : await undoBeforeSignal();
+      if (!result.ok && why) return unrestored(result.message, why);
       return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message,
         stopPhase: signalled ? "kill_attempted" : "none" };
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      await undoBeforeSignal().catch(() => {});
+      const why = await undoBeforeSignal();
+      if (why) return unrestored(error.message, why);
       return { ok: false, code: "code" in error && typeof error.code === "string" ? error.code : "standby_unconfirmed",
         message: error.message, stopPhase: signalled ? "kill_attempted" : "none" };
     }

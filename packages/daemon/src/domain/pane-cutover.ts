@@ -60,7 +60,8 @@ export async function terminatePaneInPlace(
   inputTarget = paneId,
   occupant?: PaneOccupant,
   standby?: { beforeEffect: () => Promise<void>; witness: StandbySignalWitness; processesGone: () => Promise<boolean>;
-    /** Told just before a signal is sent, once every check before it has passed. */
+    /** Told when a signal is attempted: the adapter's own onAttempt, past its last check (a failure after it may still have
+     *  reached the process). A signal the adapter refuses before that isn't an attempt. */
     onSignal?: () => void },
 ): Promise<PaneTerminationResult> {
   const failures: string[] = [];
@@ -72,8 +73,7 @@ export async function terminatePaneInPlace(
       return { ok: false as const, code: "standby_process_unconfirmed", message: "The pane exited but its runner's exit is unconfirmed." };
     }
     await standby.beforeEffect();
-    standby.onSignal?.();
-    return tmux.signalPaneProcess(inputTarget, signal, standby.witness);
+    return tmux.signalPaneProcess(inputTarget, signal, standby.witness, standby.onSignal);
   } : paneSignal(tmux, inputTarget, pin);
   const dead = standby ? { isPaneDead: async (pane: string) => await tmux.isPaneDead(pane) && await standby.processesGone() } : tmux;
   await standby?.beforeEffect();
