@@ -161,4 +161,17 @@ describe("a login that belongs to somebody else, on Windows", () => {
     expect(fs.readFileSync(path.join(root, "auth-profiles", "work.json"), "utf8")).toBe('{"login":"new"}');
     expect(fs.existsSync(first.attemptDir!)).toBe(false);
   });
+
+  it("a refused owner doesn't matter once another run has saved the same login", async () => {
+    acl.copyError = Object.defineProperty(notOwned(), "stderr", { get() { // that run's save lands while this one is refused
+      fs.mkdirSync(path.join(root, "auth-profiles"), { recursive: true });
+      fs.writeFileSync(path.join(root, "auth-profiles", "work.json"), '{"login":"new"}', { mode: 0o600 });
+      return notOwned().stderr;
+    } });
+    const result = await signIn();
+    expect(result.outcome).toBe("saved");
+    expect(result.reason).toBeUndefined();
+    expect(result.detail).toBeUndefined();
+    expect(result.attemptDir).toBeUndefined();
+  });
 });
