@@ -369,7 +369,7 @@ export const needsClock = {
   wait: (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }),
   schedule: (fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return () => clearInterval(t); },
 };
-const kept = new Map();   // key -> { good: { at, w, ms } | null, failedAt, inflight, gen, viewedAt, stop, last: { c, daemon } | null }
+const kept = new Map();   // key -> { good: { at, w, ms } | null, lastFailed, inflight, gen, viewedAt, stop, last: { c, daemon } | null }
 const keyOf = (c, cfg) => [cfg?.dataDir, cfg?.daemon, c.daemonId].map((x) => x ?? "").join("\n");   // one Studio and daemon: the team's list
 export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); kept.clear(); noted.clear(); followed.clear(); convOpened.clear(); convRows.clear(); decidedKnown.clear(); }
 // Most of a person's answer rows answer their OWN asks, and on a busy Core those sit outside Decided's
@@ -378,7 +378,7 @@ export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); 
 const followed = new Map();   // `${dataDir}\n${daemon}\n${daemonId}\n${askId}` -> { at, row }
 const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20;   // tests: as after a restart
 /** After a write that changes what waits (an answer, Later, Withdraw): nothing read before it is served, and no warm read runs on the old context. */
-function forgetWaiting(c, cfg) { const e = kept.get(keyOf(c, cfg)); if (e) { e.good = null; e.failedAt = 0; e.inflight = null; e.last = null; e.gen++; } }
+function forgetWaiting(c, cfg) { const e = kept.get(keyOf(c, cfg)); if (e) { e.good = null; e.lastFailed = false; e.inflight = null; e.last = null; e.gen++; } }
 /** Dropping the served read after EVERY write made the next view read Core cold, 4-9 s of "Reading
  *  what's waiting on you…", even for an Acknowledge that changes nothing waiting. A write Studio knows the effect of PATCHES the served read
  *  instead (an answered item leaves; a Later/Withdraw/Bring back changes that item's layer). Any read already running started before the
@@ -395,9 +395,10 @@ function readBehind(e) {
   const p = waiting(c, daemon).catch(() => ({ known: false, failed: true, why: "What's waiting on you couldn't be read.", items: [] })).then((w) => {
     const ms = needsClock.now() - t0;
     if (gen === e.gen) {
-      if (w.known) { e.good = { at: t0, w, ms }; e.failedAt = 0; }   // as read when the read began: never newer than it is
-      else if (w.failed) e.failedAt = needsClock.now();
-      else e.good = null;   // a definite answer (no person here, an older OpenRig): the old items no longer apply
+      // There is one read at a time in this generation. Two completions can have the same clock time.
+      e.lastFailed = !w.known && !!w.failed;
+      if (w.known) e.good = { at: t0, w, ms };   // as read when the read began: never newer than it is
+      else if (!w.failed) e.good = null;   // a definite answer (no person here, an older OpenRig): the old items no longer apply
     }
     return { ...w, readMs: ms };
   }).finally(() => { if (e.inflight === p) e.inflight = null; });
@@ -449,7 +450,7 @@ export async function servedWaiting(c, daemon, cfg, { note = true } = {}) {
   if (note) noteViewer(c, cfg);
   const k = keyOf(c, cfg);
   let e = kept.get(k);
-  if (!e) { e = { good: null, failedAt: 0, inflight: null, gen: 0, viewedAt: 0, stop: null, last: null }; kept.set(k, e); }
+  if (!e) { e = { good: null, lastFailed: false, inflight: null, gen: 0, viewedAt: 0, stop: null, last: null }; kept.set(k, e); }
   // Only a real view renews the idle window. A startup warm (note:false) keeps the person's saved visit time, so a
   // restart 23 h after the last visit doesn't buy another day of warming. With no saved time, it warms this once and the timer stops.
   if (note) e.viewedAt = needsClock.now();
@@ -466,7 +467,7 @@ export async function servedWaiting(c, daemon, cfg, { note = true } = {}) {
   if (!g) return p;   // dropped by a write meanwhile
   // 'failed' still says the newest finished read failed, but a live read running behind it is a recovery
   // the page should watch (refreshing), so the mounted view picks it up when it lands.
-  return { ...g.w, readMs: g.ms, servedFrom: new Date(g.at).toISOString(), refresh: (live && live.failed) || e.failedAt > g.at ? "failed" : "running", refreshing: !!e.inflight };
+  return { ...g.w, readMs: g.ms, servedFrom: new Date(g.at).toISOString(), refresh: e.lastFailed ? "failed" : "running", refreshing: !!e.inflight };
 }
 // "The path on the card": how a question reached the person, from the
 // queue's own record. Core has no lineage read yet (the quiet ask is GET /api/queue/:id/lineage), so the walk is ours, bounded:
