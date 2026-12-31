@@ -978,9 +978,10 @@ function clearRecordedSeatSkillFolder(paths: Pick<SeatSkillPaths, "root">, dir: 
  * Discussion #5420: remove OpenRig's own copies of skills a seat's spec no longer declares (`rig skill loadout --seat <seat>
  * --apply`), each only while every file there is one OpenRig recorded writing and still as it wrote it, judged again here
  * (`seatSkillCopyNotOurs`); any other copy is kept and named. `ids` are folder names under the seat's skills, from
- * `seatSkillStates`, which leaves out the managed loadout's own copies. Nothing else calls this: a launch never removes
- * these copies. (A launch's loadout reconcile still removes OpenRig's unchanged copy of a loadout skill no longer
- * selected, as it always has.)
+ * `seatSkillStates`, which leaves out the managed loadout's own copies. Only an explicit apply calls this; a fresh launch
+ * keeps these copies. Two existing removals are separate and unchanged: the managed loadout's reconcile removes OpenRig's
+ * unchanged copy of a loadout skill no longer selected, and a restore of a skill set to `on_restore: follow_source`
+ * (`followSeatSkills`) removes OpenRig's unchanged copy of one no longer selected.
  */
 export function removeSeatSkillCopies(paths: SeatSkillPaths, ids: readonly string[]): { removed: string[]; kept: Array<{ id: string; why: string }> } {
   const out: { removed: string[]; kept: Array<{ id: string; why: string }> } = { removed: [], kept: [] };

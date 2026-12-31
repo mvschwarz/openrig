@@ -91,8 +91,8 @@ export type SeatRunning = "running" | "stopped" | "unknown";
 
 /**
  * Whether a seat's agent runs, by its newest session's recorded status, newest by insertion order (the registry's own rule,
- * whatever the clock did): `stopped` once that session is recorded exited or superseded, `running` while it reads running or
- * idle, and `unknown` for any other status (detached is written for a seat whose process OpenRig doesn't own too) or a
+ * whatever the clock did): `stopped` once that session is recorded exited or superseded, or when no session was ever recorded
+ * for the seat, `running` while it reads running or idle, and `unknown` for any other status (detached is written for a seat whose process OpenRig doesn't own too) or a
  * status that can't be read. Its occupant's generation says nothing here: a tenure outlives its session.
  */
 export function seatRunning(db: Db, nodeId: string): SeatRunning {
