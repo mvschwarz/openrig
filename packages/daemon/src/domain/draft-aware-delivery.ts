@@ -340,12 +340,18 @@ export class DraftAwareDelivery {
     // asks the sender to send it differently: typing it later would only meet the same refusal, so it's held as before.
     // A refusal of this message's own paste: it can't be typed as it is, so a held one stops being owed to the draft.
     const ownPasteRefused = noWrite && !!result.inputReadFailure?.reason.startsWith("paste_");
-    const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && DRAFT_HELD_REASONS.has(result.reason ?? "")
+    // A plain message its hook bridge handed back for typing, whose tmux server didn't answer before anything was typed: its
+    // sender already has the bridge's receipt, so it's held as for a draft and typed once tmux answers and the input is
+    // clear. Without draft-aware delivery, the bridge's sweep keeps it with the bridge instead (#5722).
+    const unanswered = noWrite && !!opts.hookBridgeFallback?.plain && result.reason === "tmux_unavailable";
+    const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && (DRAFT_HELD_REASONS.has(result.reason ?? "") || unanswered)
       && !result.inputReadFailure?.reason.startsWith("paste_")
       && !!target.nodeId && this.outbox.fitsWithoutCoalescing(target.nodeId, text);
     if (noWrite) result = { ...result, ok: true, sent: false, verified: false, outcome: "retained",
       warning: ownPasteRefused
         ? "Held, not delivered: this message can't be typed as it is (the error says why). Send it again changed; this one won't be typed later."
+        : draftHeld && unanswered
+        ? "Held, not delivered yet: the seat's tmux server didn't answer, so nothing was typed. It's typed once tmux answers and the input is clear, while draft-aware delivery stays on, after any earlier held message; nothing else is replayed."
         : draftHeld && result.reason === DRAFT_HELD_BEHIND_EARLIER
         ? "Held, not delivered yet: an earlier message of yours is held for this seat's draft. This one is typed right after it once the input is clear, while draft-aware delivery stays on; nothing else is replayed."
         : draftHeld

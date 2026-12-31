@@ -2423,6 +2423,9 @@ export interface SendOpts {
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
   hookBridgeFallback?: { nodeId: string; reason: string; admission: AdmissionInput | null;
+    /** A plain message: not a queue wake (its ladder sends it again) nor a watchdog duty (its own receipt retries it). Its
+     *  sender already has the bridge's receipt, so one that wrote nothing is kept to be delivered once. */
+    plain?: boolean;
     /** Told the attempt's result while the seat's lease is still held: the fallback puts its row back there, so nothing
      *  queued behind it is claimed first. */
     whileLeased?: (result: SendResult) => void };
@@ -3821,17 +3824,17 @@ export class SessionTransport {
         // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
         // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
+        const plain = !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX);
         const keepForBridge = (attempt: SendResult) => {
           const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
             : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
-          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
-            && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached" && plain) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
               || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
-          hookBridgeFallback: { nodeId, reason, admission: row.admission, whileLeased: keepForBridge }, actorSession: entry.senderSession,
+          hookBridgeFallback: { nodeId, reason, admission: row.admission, plain, whileLeased: keepForBridge }, actorSession: entry.senderSession,
           wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
