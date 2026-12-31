@@ -975,6 +975,18 @@ describe("SuccessorSessionLauncher", () => {
       expect(launchHarness).toHaveBeenCalledTimes(1);
     });
 
+    // The profile wait is bounded by elapsed time (the readiness timeout, 50 ms here), reads included: a pane whose every read is slow and
+    // never shows the shell is refused within that budget, not after a count of polls each paying its own read.
+    it("the profile wait ends at the readiness timeout even when each pane read is slow", async () => {
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve("nix-shell"), 20)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      const elapsed = Date.now() - started;
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(elapsed).toBeLessThan(400);
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
     it("r2 B1 regression: a configured NON-listed default shell (tcsh) is a VALID blank — never a false successor_pane_not_blank after the retiree is gone", async () => {
       // r2's behavioral proof (tmux 3.6a): default-shell /bin/tcsh → pane_current_command "tcsh".
       // The verifier must accept the basename of the shell the launcher ITSELF selected — a

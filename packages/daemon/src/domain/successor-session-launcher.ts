@@ -431,9 +431,8 @@ export class SuccessorSessionLauncher {
     const warningsNotice = warnings.length ? { warnings } : {};
     // #5222: a login shell runs the seat's profile first, which can hold the foreground for a while (an initializer). That is the selected
     // shell still starting, not another occupant, so the check waits for it, bounded by the seat's readiness timeout.
-    const startupPolls = this.tmuxAdapter.isNativeWindows ? 0
-      : Math.max(1, Math.ceil(resolveReadinessTimeoutMs(this.readinessTimeoutMs, this.readinessSettings) / Math.max(1, this.exitPollMs)));
-    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false, startupPolls);
+    const startupBudgetMs = this.tmuxAdapter.isNativeWindows ? 0 : resolveReadinessTimeoutMs(this.readinessTimeoutMs, this.readinessSettings);
+    const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell, false, startupBudgetMs);
     if (!blank.ok) {
       return {
         ok: false,
@@ -817,8 +816,10 @@ export class SuccessorSessionLauncher {
    *  (r2-B1: a configured tcsh/csh — or any configured default shell — is a valid blank; a
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
-  /** `startupPolls`: more reads, one each `exitPollMs`, while a login shell's profile still holds the foreground (#5222). */
-  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean, startupPolls = 0): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+  /** `startupBudgetMs`: while a login shell's profile still holds the foreground (#5222), more reads until that much time has passed since
+   *  the check began, reads and waits both counted; a read still pending when it runs out is cut off there. */
+  private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean, startupBudgetMs = 0): Promise<{ ok: true } | { ok: false; observed: string | null }> {
+    const deadline = Date.now() + startupBudgetMs;
     // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
     // Only a fresh pane's processes can show its shell idle: a respawn runs it under `<shell> -Command <shell>`.
     const processRead = fresh && this.tmuxAdapter.isNativeWindows;
@@ -829,9 +830,17 @@ export class SuccessorSessionLauncher {
     await this.sleep(this.exitPollMs);
     observed = await this.tmuxAdapter.getPaneCommand(paneId);
     if (named(observed)) return { ok: true };
-    for (let poll = 0; poll < startupPolls; poll++) {
-      await this.sleep(this.exitPollMs);
-      observed = await this.tmuxAdapter.getPaneCommand(paneId);
+    while (startupBudgetMs > 0) {
+      let left = deadline - Date.now();
+      if (left <= 0) break;
+      await this.sleep(Math.min(this.exitPollMs, left));
+      left = deadline - Date.now();
+      if (left <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const read = await Promise.race([this.tmuxAdapter.getPaneCommand(paneId),
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), left); })]).finally(() => clearTimeout(timer));
+      if (read === undefined) break;   // the budget ran out during this read: the last answer stands
+      observed = read;
       if (named(observed)) return { ok: true };
     }
     if (processRead) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
