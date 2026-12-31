@@ -273,6 +273,9 @@ function makeBinding(): NodeBinding {
 }
 
 describe("ClaudeCodeAdapter.launchHarness fork branch", () => {
+  beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("builds claude --resume <parent> --fork-session --session-id <new> for forkSource.kind=native_id and returns the NEW id", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockClaudeFs(), sessionIdFactory: () => "33333333-3333-4333-8333-333333333333" });

@@ -10,6 +10,7 @@ import nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The OS's by-pid path read is faked too, so a row without a path never reads this machine's processes: it answers only
 // the paths a test puts here.
@@ -18,6 +19,18 @@ vi.mock("../src/domain/native-process-executable.js", () => ({
   readNativeExecutablePaths: async (pids: number[]) => new Map(pids.filter((pid) => osPaths.has(pid)).map((pid) => [pid, osPaths.get(pid)!] as const)),
 }));
 afterEach(() => osPaths.clear());
+// The shared process table and a census begun now, as the restart reads them when it's given no lister of its own (as the
+// daemon builds it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => NativeProcessRow[]), now: null as null | (() => NativeProcessRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+afterEach(() => { processTable.shared = null; processTable.now = null; });
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { StatusLineDecision } from "../src/domain/types.js";
@@ -26,6 +39,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
@@ -33,6 +47,8 @@ import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/clau
 import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
+import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
+import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
@@ -57,6 +73,12 @@ interface WorldOptions {
   shape?: Shape;
   /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
   onSignal?: () => Promise<void>;
+  /** Awaited as the relaunch starts on its way to the pane (the shell-backed send, or the direct respawn), before the
+   *  pane has it: where the production adapter awaits its pane and staging reads. */
+  onDispatch?: () => Promise<void>;
+  /** The daemon's delivery guard on the tmux adapter, as production has it: the restart then runs under the seat's
+   *  lifecycle lease. */
+  guarded?: boolean;
   /** The running Claude's options after the binary (its --resume is added from `runningToken`). */
   runningOptions?: string[];
   /** The conversation the running Claude's command line names (default: the stored one). */
@@ -122,6 +144,12 @@ interface WorldOptions {
   versionUnreadable?: boolean;
   /** The running Claude's environment as the OS reads it; null: unreadable. Default: readable, empty. */
   seatEnv?: Record<string, string> | null;
+  /** Once the replacement's (pid 300's) environment is read, pid 300's row has another start time: a pid reused. */
+  replacementPidReusedAtEnvRead?: boolean;
+  /** No lister of its own, as the daemon builds the restart: process reads go to the shared table and to a census begun now
+   *  (processTable). Once pid 300 is reused at its environment read, the shared table keeps listing the processes as they
+   *  were before it (a read under way since then), while a census begun now shows the reuse. */
+  defaultLister?: boolean;
   /** What a file answers to --version when asked in the seat's environment, where that differs from `versions`. */
   versionsInSeatEnv?: Record<string, string>;
   /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
@@ -173,7 +201,8 @@ function claudeRow(pid: number, ppid: number, args: string[], startedAt = LSTART
 
 function world(options: WorldOptions = {}) {
   const shape = options.shape ?? "shell_backed";
-  const db = createFullTestDb();
+  // The delivery guard's tables come with every migration.
+  const db = options.guarded ? cloneAllMigrationsTestDb() : createFullTestDb();
   dbs.push(db);
   const seatName = options.names?.seat ?? SEAT;
   const rigRepo = new RigRepository(db);
@@ -373,6 +402,7 @@ function world(options: WorldOptions = {}) {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
     respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
+      await options.onDispatch?.();
       calls.push(`respawn ${command}`);
       runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
@@ -380,6 +410,7 @@ function world(options: WorldOptions = {}) {
       return { ok: true };
     },
   } as unknown as TmuxAdapter;
+  if (options.guarded) tmux.deliveryGuard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
 
   const claude = {
     runtime: "claude-code",
@@ -402,6 +433,7 @@ function world(options: WorldOptions = {}) {
         ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
+      await options.onDispatch?.();
       calls.push(`send ${built.command}`);
       launchGenerations.push(["send", binding.launchGeneration]);
       runningAtDispatch.push(claudePids());
@@ -418,6 +450,11 @@ function world(options: WorldOptions = {}) {
 
   let versionReads = 0;
   let replacementSwapped = false;
+  let sharedBeforeReuse: NativeProcessRow[] | undefined;
+  if (options.defaultLister) {
+    processTable.shared = () => sharedBeforeReuse ?? rows;
+    processTable.now = () => rows;
+  }
   const versionAsks: Array<{ executable: string; env: boolean; cwd: string | null }> = [];
   const realTarget = (path: string | null) => { const target = path ? launcherTarget(path) : null; return target ? { target, customScript: isCustomLauncherScript(target) } : null; };
   const launcherInputs: Array<{ typed?: string | null; lookedUpBy?: string }> = [];
@@ -440,7 +477,13 @@ function world(options: WorldOptions = {}) {
     readVersion: async (executable, env, cwd) => (versionReads++, (options.replacementChangedDuringRead && relaunched && executable === CLAUDE ? replacementSwapped = true : false), versionAsks.push({ executable, env: !!env, cwd: cwd ?? null }), options.versionUnreadable ? null
       : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
       : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
-    readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
+    readEnvironment: async (pid) => {
+      if (options.replacementPidReusedAtEnvRead && pid === 300) {
+        sharedBeforeReuse ??= rows;
+        rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+      }
+      return options.seatEnv === null ? null : options.seatEnv ?? {};
+    },
     statFile: (path) => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: replacementSwapped && path === CLAUDE ? 9
         : (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
@@ -450,7 +493,7 @@ function world(options: WorldOptions = {}) {
   const service = new SeatLifecycleService({
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
-    listProcesses: () => {
+    ...(options.defaultLister ? {} : { listProcesses: () => {
       if (pid300Swapped && options.pid300After) {
         const after = options.pid300After;
         if ("executablePath" in after) {
@@ -463,7 +506,7 @@ function world(options: WorldOptions = {}) {
         }
       }
       return tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows);
-    },
+    } }),
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep },
@@ -477,7 +520,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, rig, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
@@ -561,9 +604,85 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
   it("names a saved model that differs from the running one, and doesn't apply it", async () => {
     const w = world({ savedModel: "sonnet" });
     const result = await planThenRun(w);
-    expect(result).toMatchObject({ outcome: "restarted" });
-    expect(result.savedNotApplied).toContainEqual(expect.stringContaining("saved model sonnet isn't applied"));
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: "opus", modelSource: "captured",
+      modelNote: "The running --model opus is kept; the saved model sonnet isn't applied." } });
+    expect(result.savedNotApplied).toContainEqual("The running --model opus is kept; the saved model sonnet isn't applied.");
     expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+  });
+
+  it("carries the saved model when the running launch had no --model, and says so", async () => {
+    const w = world({ savedModel: "sonnet", runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: "sonnet", modelSource: "saved",
+      modelNote: "Carries the saved model sonnet (the running launch had no --model).", options: ["--permission-mode", "--model"] } });
+    expect(result.savedNotApplied.join(" ")).not.toMatch(/saved model/);
+    expect(w.builds[0]!.args).toEqual(["--permission-mode", "auto", "--model", "sonnet"]);
+  });
+
+  it("sends no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const w = world({ runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", launch: { model: null, modelSource: "none",
+      modelNote: "No --model is carried: no model is saved, so Claude's own resume choice applies." } });
+    expect(w.builds[0]!.args).toEqual(["--permission-mode", "auto"]);
+    expect(JSON.stringify(result)).not.toMatch(/no --model flag/);
+  });
+
+  // A restart reads the saved model under the seat's lifecycle lease and holds the lease until its command has been sent;
+  // setModel waits for it. So a set or clear asked during a restart is saved after the restart's command went out, and
+  // the restart launches with the model it read. Each setModel comes from the test body, outside the restart's own lease,
+  // as a separate request does.
+  for (const shape of ["shell_backed", "direct_native"] as const) {
+    /** A guarded restart paused at the stop's TERM or at its dispatch, and a setModel asked while it's paused. */
+    const changedDuring = async (at: "stop" | "dispatch", model: string | null, options: WorldOptions) => {
+      let reached!: () => void;
+      const paused = new Promise<void>((resolve) => { reached = resolve; });
+      let go!: () => void;
+      const resume = new Promise<void>((resolve) => { go = resolve; });
+      const pause = async () => { reached(); await resume; };
+      const w = world({ shape, guarded: true, ...options, ...(at === "stop" ? { onSignal: pause } : { onDispatch: pause }) });
+      const restart = planThenRun(w);
+      const ended = { result: undefined as unknown };
+      await Promise.race([paused, restart.then((result) => { ended.result = result; })]);
+      if (ended.result !== undefined) throw new Error(`the restart ended before it paused: ${JSON.stringify(ended.result).slice(0, 400)}`);
+      const done = { at: -1 };
+      const set = w.service.setModel({ nodeId: w.node.id, model, reason: "changed during the restart" })
+        .then((saved) => { done.at = w.calls.length; return saved; });
+      await new Promise((resolve) => setImmediate(resolve));   // a setModel that didn't wait has completed by now
+      const doneWhilePaused = done.at >= 0;
+      go();
+      const result = await restart;
+      const saved = await set;
+      const isLaunch = (call: string) => call.startsWith("send ") || call.startsWith("respawn ");
+      return { result, saved, doneWhilePaused, launched: w.calls.filter(isLaunch), savedAfterLaunch: done.at > w.calls.findIndex(isLaunch) };
+    };
+
+    it(`${shape}: a model set while the restart stops the old Claude is saved after the restart's command went out`, async () => {
+      const r = await changedDuring("stop", "haiku", { runningOptions: ["--permission-mode", "auto"] });
+      expect({ doneWhilePaused: r.doneWhilePaused, savedAfterLaunch: r.savedAfterLaunch }).toEqual({ doneWhilePaused: false, savedAfterLaunch: true });
+      expect(r.launched).toHaveLength(1);
+      expect(r.launched[0]).not.toMatch(/--model/);
+      expect(r.result).toMatchObject({ outcome: "restarted", launch: { model: null, modelSource: "none" } });
+      expect(r.saved).toMatchObject({ ok: true, from: null, to: "haiku", changed: true });
+    });
+
+    it(`${shape}: a model cleared while the restart's command is on its way to the pane isn't done before the pane has it`, async () => {
+      const r = await changedDuring("dispatch", null, { savedModel: "sonnet", runningOptions: ["--permission-mode", "auto"] });
+      // Done before the pane had the command, the clear would have to be in it. It waits for the restart instead.
+      expect({ doneWhilePaused: r.doneWhilePaused, launched: r.launched }).toEqual({ doneWhilePaused: false, launched: [expect.stringMatching(/--model sonnet/)] });
+      expect(r.savedAfterLaunch).toBe(true);
+      expect(r.result).toMatchObject({ outcome: "restarted", launch: { model: "sonnet", modelSource: "saved" } });
+      expect(r.saved).toMatchObject({ ok: true, from: "sonnet", to: null, changed: true });
+    });
+  }
+
+  it("carrying the saved model isn't a reason to restart on its own", async () => {
+    const w = world({ launchRecord: {}, savedModel: "sonnet", runningOptions: ["--permission-mode", "auto"] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ ok: true, outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] },
+      launch: { model: "sonnet", modelSource: "saved" } });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.builds).toEqual([]);
   });
 
   it("names a saved permission selection that differs from the launch-time mode, and doesn't apply it", async () => {
@@ -572,6 +691,68 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
     const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(same).toMatchObject({ savedNotApplied: [] });
+  });
+
+  it.each([
+    { rig: "full_bypass", member: null, mode: "bypassPermissions" },
+    { rig: "floor", member: "full_bypass", mode: "bypassPermissions" },
+    { rig: "full_bypass", member: "floor", mode: "acceptEdits" },
+    { rig: "full_bypass", member: "auto", mode: "auto" },
+  ] as const)("uses policy posture for the next-launch comparison: $rig rig, $member member", async ({ rig, member, mode }) => {
+    const flag = mode === "bypassPermissions" ? ["--dangerously-skip-permissions"] : ["--permission-mode", mode];
+    const w = world({ runningOptions: ["--model", "opus", ...flag] });
+    const repo = new RigRepository(w.db);
+    const refs = { full_bypass: "builtin:yolo", floor: "builtin:locked", auto: "builtin:auto" };
+    repo.setRigPermissionPolicy(w.rig.id, refs[rig]);
+    repo.setRigPolicyProvenance(w.rig.id, { origin: "builtin", resolvedTarget: null, declaringDir: null, launchPosture: rig });
+    if (member) {
+      repo.setNodePermissionPolicy(w.node.id, refs[member]);
+      repo.setNodePolicyProvenance(w.node.id, { origin: "builtin", resolvedTarget: null, declaringDir: null, launchPosture: member });
+    }
+    const permissions = new NativePermissionStore(w.db);
+    expect(permissions.read(w.node.id)).toBeNull();
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, savedNotApplied: [], launch: { permissionMode: expect.stringContaining(mode) } });
+    expect(effects(w.calls)).toEqual([]);
+    // An actual seat choice still takes precedence over the policy at the next managed launch.
+    permissions.write(w.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit seat choice");
+    const explicit = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(explicit.savedNotApplied).toContainEqual(expect.stringContaining("saved permission selection (plan)"));
+  });
+
+  it.each(["getNodePolicyProvenance", "getRigPolicyProvenance"] as const)("reports an unreadable saved permission selection (%s) without changing the restart", async method => {
+    const w = world();
+    const before = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    const fault = vi.spyOn(RigRepository.prototype, method).mockImplementation(() => { throw new Error("injected policy read failure"); });
+    try {
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan).toMatchObject({ ok: true, fingerprint: before.fingerprint, change: before.change, launch: before.launch });
+      expect(plan.couldNotSee).toEqual([
+        "the saved permission selection for the next managed launch (it could not be resolved)", ...before.couldNotSee]);
+      expect(plan.savedNotApplied).toEqual([]);
+      expect(effects(w.calls)).toEqual([]);
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+    } finally { fault.mockRestore(); }
+  });
+
+  it.each(["getNodePolicyProvenance", "getRigPolicyProvenance"] as const)("keeps an explicit saved mode known without reading unused policy (%s)", async method => {
+    const w = world();
+    new NativePermissionStore(w.db).write(w.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit seat choice");
+    const fault = vi.spyOn(RigRepository.prototype, method).mockImplementation(() => { throw new Error("injected unused policy read failure"); });
+    try {
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan.savedNotApplied).toContainEqual(expect.stringContaining("saved permission selection (plan)"));
+      expect(plan.couldNotSee).not.toContainEqual(expect.stringContaining("saved permission selection"));
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+      const same = world({ runningOptions: ["--model", "opus", "--permission-mode", "plan"] });
+      new NativePermissionStore(same.db).write(same.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit matching choice");
+      const matching = await same.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(matching.savedNotApplied).toEqual([]);
+      expect(matching.couldNotSee).not.toContainEqual(expect.stringContaining("saved permission selection"));
+      expect(fault).not.toHaveBeenCalled();
+    } finally { fault.mockRestore(); }
   });
 
   it("names what it couldn't read", async () => {
@@ -824,6 +1005,90 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, launcher: CLAUDE, executable: CLI, version: "2.1.301", by: "restart_in_place" });
     const verify = await w.service.verifyRestartInPlace({ seatRef: SEAT }) as Record<string, any>;
     expect(verify).toMatchObject({ versions: { target: "2.1.301", observedAfter: { value: "2.1.301" } } });
+  });
+
+  // The relaunch's own environment, read through readEnvironment, names the rig its PATH leads to first: here the seat link
+  // its launch put there, into a temp OpenRig home. The environment is read by pid: once pid 300 is another process after
+  // that read, the record names no rig from it.
+  it.skipIf(process.platform === "win32").each([
+    ["the replacement's record names the rig its own PATH leads to: the seat link its launch put first", false],
+    ["the replacement's record names no rig when its pid is another process's after its environment was read", true],
+  ] as const)("%s", async (_name, reusedAtEnvRead) => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
+    try {
+      const home = nodePath.join(root, "home");
+      const pkg = nodePath.join(root, "openrig", "cli");
+      const cli = nodePath.join(pkg, "dist", "index.js");
+      fs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+      fs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+      fs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+      const link = seatRigLinkPath(home, cli);
+      fs.mkdirSync(nodePath.dirname(link), { recursive: true });
+      fs.symlinkSync(cli, link);
+      setDaemonRigCliForTest({ cli, openrigHome: home });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) }, replacementPidReusedAtEnvRead: reusedAtEnvRead });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
+      if (!reusedAtEnvRead) expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place", rigCli: cli, rigVia: "seat-link" });
+      else {
+        expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
+        expect(w.launchRecord()).not.toHaveProperty("rigCli");
+      }
+    } finally {
+      setDaemonRigCliForTest();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The daemon gives the restart no lister of its own. A shared read of the process table already under way may have listed
+  // the processes before the replacement's pid was reused, so its rig is confirmed by a census begun after the environment
+  // read: here the shared read still lists the replacement, while the census shows the pid reused.
+  it.skipIf(process.platform === "win32").each([
+    ["names no rig when the census begun after its environment read shows the replacement's pid with another start time", true],
+    ["names the rig when that census shows the replacement", false],
+  ] as const)("with no lister of its own, the replacement's record %s, whatever a shared read under way lists", async (_name, reused) => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-rig-")));
+    try {
+      const home = nodePath.join(root, "home");
+      const pkg = nodePath.join(root, "openrig", "cli");
+      const cli = nodePath.join(pkg, "dist", "index.js");
+      fs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+      fs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+      fs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+      const link = seatRigLinkPath(home, cli);
+      fs.mkdirSync(nodePath.dirname(link), { recursive: true });
+      fs.symlinkSync(cli, link);
+      setDaemonRigCliForTest({ cli, openrigHome: home });
+      const w = world({ seatEnv: { PATH: nodePath.dirname(link) }, replacementPidReusedAtEnvRead: reused, defaultLister: true });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 } });
+      expect(w.launchRecord()).toMatchObject({ pid: 300, by: "restart_in_place" });
+      if (reused) expect(w.launchRecord()).not.toHaveProperty("rigCli");
+      else expect(w.launchRecord()).toMatchObject({ rigCli: cli, rigVia: "seat-link" });
+    } finally {
+      setDaemonRigCliForTest();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // rig doctor's live read adds a rig to a launch record that names none. When that lands while the restart is still reading
+  // a custom launcher's replacement's version, the restart's next write of that same process's record keeps it.
+  it("a rig added to the replacement's record between the restart's writes is kept by its next write", async () => {
+    const WRAPPER = "/home/u/bin/claude", SELECTED = "/opt/claude/current/claude", RIG = "/opt/openrig/cli/dist/index.js";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [SELECTED]: "2.1.301" }, replacementExecutable: SELECTED });
+    // The replacement's own environment (the default, empty) names no rig, so the restart's first record of it has none;
+    // right after that write, rig doctor adds the rig it read, as it does to a record naming that process and no rig.
+    const record = w.sessionRegistry.recordClaudeLaunch.bind(w.sessionRegistry);
+    let added: boolean | null = null;
+    w.sessionRegistry.recordClaudeLaunch = ((...args: Parameters<typeof record>) => {
+      record(...args);
+      if (args[1].by === "restart_in_place" && added === null) {
+        added = w.sessionRegistry.recordClaudeLaunchRigCli(w.node.id, { pid: args[1].pid, startedAt: args[1].startedAt }, { rigCli: RIG, rigVia: "seat-link" });
+      }
+    }) as typeof record;
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 }, versions: { observedAfter: { value: "2.1.301" } } });
+    expect(added).toBe(true);
+    // The version write came after the rig was added, and kept it.
+    expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, by: "restart_in_place", version: "2.1.301", rigCli: RIG, rigVia: "seat-link" });
   });
 
   it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {

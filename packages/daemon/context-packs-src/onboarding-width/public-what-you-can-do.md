@@ -753,8 +753,12 @@ you that is still running.
   the parked-owner check reminds the same owner at most once an hour by default; its job's
   `owner_min_interval_s` context sets the interval. Since 0.8.0 those reminders close by themselves
   once every task they name has ended.
+- **`rig watchdog pause <jobId>` / `resume`** (`--until <when>`, or `--rig` / `--session` for every plain
+  reminder that wakes those seats) — park a job without losing it; on resume it next fires one interval
+  later and missed runs aren't replayed, except that a wake already marked on it wakes its owner once at the next
+  pass. `--rig` doesn't match a recipient on another host (`member@rig@host`); use `--session` or the id.
 - **`rig watchdog list` / `show` / `status` / `stop`** — did it fire, is it still live, did someone
-  stop it. `list` defaults to active, compact, and 100; `--all --full` is the complete history.
+  stop it (`stop` is permanent; `pause` is not). `list` defaults to active, compact, and 100; `--all --full` is the complete history.
   **Quiet skips are not recorded**, so a healthy idle job and a job that never ran look identical
   in `status` — INDETERMINATE is the honest read until `show` says otherwise. Since 0.7.27 a job
   OpenRig can't use is logged once, with its repair, not on every pass. Since 0.7.32 a token or
@@ -1513,6 +1517,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   Since 0.7.30 `rig daemon status` also shows the addresses the daemon listens on, warns when a listener
   is on a public address (or on `0.0.0.0` or `::` on a machine with a public address) and gives the fix,
   and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check.
+  Its `Version:` line says which OpenRig the running daemon is, beside the installed one (`rig --version`); when
+  the daemon is older it says how to finish the upgrade, and a daemon that reports no version reads unknown.
+  `rig status --json` carries both as `version`.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`

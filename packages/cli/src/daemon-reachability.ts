@@ -9,6 +9,16 @@ import type { DaemonStatus } from "./daemon-lifecycle.js";
 
 const BLOCKED_CONNECTION_CODES = new Set(["EPERM", "EACCES"]);
 
+/** The shared daemon guard's refusal, thrown from a command's own client helper: its message is the guard's fact and
+ *  action on one line, as before, and the CLI's renderers print it the guard's way (the envelope under --json, else the
+ *  guard's three lines). Here, beside the guard's other shared pieces, so neither renderer imports the other. */
+export class DaemonGuardError extends Error {
+  constructor(readonly guard: { fact: string; consequence: string; action: string; causeCode?: string }, readonly code: string) {
+    super(`${guard.fact} ${guard.action}`);
+    this.name = "DaemonGuardError";
+  }
+}
+
 /** True when THIS machine refused to make the connection (a sandbox or security policy), as
  *  opposed to a daemon that refused it. The daemon may still be running. */
 export function isBlockedConnectionCode(code: string | undefined): code is string {
