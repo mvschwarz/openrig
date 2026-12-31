@@ -79,18 +79,37 @@ describe("a wake committed before its seat had a pane (#2789)", () => {
     expect(f.intentOf(item.qitemId).deliveryState).toBe("delivered");
   });
 
-  it("control: a wake bound to an earlier occupant's pane is still refused when the seat is relaunched", async () => {
+  // A queue wake that was never sent follows its durable seat to the current
+  // occupant after a relaunch, fresh launch or handover, on the same node and session. The row is the seat's work.
+  it("a wake never sent, bound to an earlier occupant's pane, reaches the relaunched occupant once", async () => {
     const f = unboundSeat();
     f.relaunch("occupant-1", 1, "%1"); // bound from the start
     const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
     f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
-    const bound = f.intentOf(item.qitemId).guardBinding;
-    expect(bound).toMatchObject({ occupant: "occupant-1", pane: "%1" });
+    expect(f.intentOf(item.qitemId).guardBinding).toMatchObject({ occupant: "occupant-1", pane: "%1" });
     f.relaunch("occupant-2", 2, "%2");
 
     await f.repo.drainPendingWakeIntents();
-    expect(f.intentOf(item.qitemId).deliveryState).toBe("failed");
-    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toContain("identity changed");
+    expect(f.intentOf(item.qitemId).deliveryState).toBe("delivered");
+    expect(f.intentOf(item.qitemId).guardBinding).toEqual({ nodeId: "a", session: "worker@test", occupant: "occupant-2", pane: "%2" });
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).not.toMatch(/identity changed/);
+    expect(f.sendsFor(item.qitemId)).toBe(1);
+    await f.repo.drainPendingWakeIntents();
+    expect(f.sendsFor(item.qitemId)).toBe(1);
+  });
+
+  // A does not replay a delivery already attempted, or one whose outcome isn't known: those keep the earlier occupant's binding.
+  for (const state of ["failed", "indeterminate"] as const) it(`control: a ${state} wake bound to an earlier occupant's pane stays with it when the seat is relaunched`, async () => {
+    const f = unboundSeat();
+    f.relaunch("occupant-1", 1, "%1");
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    const bound = f.intentOf(item.qitemId).guardBinding;
+    f.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ?").run(state, `wake-intent-${item.qitemId}`);
+    f.relaunch("occupant-2", 2, "%2");
+
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    await f.repo.drainPendingWakeIntents();
     expect(f.intentOf(item.qitemId).guardBinding).toEqual(bound);
     expect(f.sendsFor(item.qitemId)).toBe(0);
   });
@@ -549,5 +568,80 @@ describe("a failed queue wake when its seat returns", () => {
     expect(f.intentOf(f.row.qitemId).tags).not.toContain(proof);
     await reachable(f);
     expect(f.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+// A returned result and its resume go as one send (a correlated group). A never-sent wake in the group takes the seat's
+// current occupant at its claim; a member already attempted keeps the earlier one. Those two can't go in one send (the
+// transport refuses a send whose members' bindings differ), so a member whose binding after its claim isn't the leader's
+// goes in its own send, left as it was: the never-sent wake still reaches the seat once.
+describe("a correlated group whose members' bindings differ after the claim", () => {
+  it.each([
+    ["the leader was attempted, the peer never sent", 0],
+    ["the leader never sent, the peer was attempted", 1],
+  ] as const)("%s: the never-sent wake goes once to the current occupant; the attempted one stays with its own", async (_name, failedIndex) => {
+    const f = unboundSeat();
+    f.relaunch("occupant-1", 1, "%1");
+    const items = [];
+    for (let i = 0; i < 2; i++) {
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: `work${i}`, nudge: false });
+      f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      f.db.prepare("UPDATE outbox_entries SET tags = ? WHERE outbox_id = ?").run(JSON.stringify(["queue:return:common"]), `wake-intent-${item.qitemId}`);
+      items.push(item);
+    }
+    const attempted = items[failedIndex]!, fresh = items[1 - failedIndex]!;
+    f.db.prepare("UPDATE outbox_entries SET delivery_state = 'failed' WHERE outbox_id = ?").run(`wake-intent-${attempted.qitemId}`);
+    f.relaunch("occupant-2", 2, "%2");
+
+    await f.repo.drainPendingWakeIntents();
+    expect(f.intentOf(fresh.qitemId)).toMatchObject({ deliveryState: "delivered",
+      guardBinding: { nodeId: "a", session: "worker@test", occupant: "occupant-2", pane: "%2" } });
+    expect(f.intentOf(attempted.qitemId)).toMatchObject({ deliveryState: "failed", guardBinding: { occupant: "occupant-1", pane: "%1" } });
+    expect(f.writes.filter((w) => w.includes("paste-buffer")).length).toBe(1);
+    await f.repo.drainPendingWakeIntents();
+    expect(f.writes.filter((w) => w.includes("paste-buffer")).length).toBe(1);
+  });
+});
+
+// The reachable seat's drain checks restore custody before it starts. A wake's send waits for the seat's lease, and a
+// compaction's restore can begin meanwhile: each later pending wake checks custody again, as a failed one does, so it
+// waits for the restore and goes after it, never ahead of it. With no custody evidence it goes as before.
+describe("restore custody that begins while the reachable seat's drain is sending", () => {
+  it("holds the next pending wake until the restore ends, then sends it once", async () => {
+    let custody = (_session: string) => false;
+    const f = unboundSeat((session) => custody(session));
+    f.relaunch("occupant-1", 1, "%1");
+    const items = [];
+    for (let i = 0; i < 2; i++) {
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: `work${i}`, nudge: false });
+      f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      items.push(item);
+    }
+    // The restore begins once the first wake has been written.
+    custody = () => f.writes.some((w) => w.includes("paste-buffer"));
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    expect(f.intentOf(items[0]!.qitemId).deliveryState).toBe("delivered");
+    expect(f.intentOf(items[1]!.qitemId).deliveryState).toBe("pending");
+    expect(f.writes.filter((w) => w.includes("paste-buffer")).length).toBe(1);
+
+    custody = () => false;
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    // Sent (this fixture's pane can confirm only the first paste it shows, so the second may read unconfirmed).
+    expect(f.intentOf(items[1]!.qitemId).deliveryState).not.toBe("pending");
+    expect(f.writes.filter((w) => w.includes("paste-buffer")).length).toBe(2);
+  });
+
+  it("control: with no custody check wired, both pending wakes go in the one pass", async () => {
+    const f = unboundSeat();
+    f.relaunch("occupant-1", 1, "%1");
+    const items = [];
+    for (let i = 0; i < 2; i++) {
+      const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: `work${i}`, nudge: false });
+      f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+      items.push(item);
+    }
+    await f.repo.retryUnroutableWakesOnReachable("worker@test", "idle");
+    for (const item of items) expect(f.intentOf(item.qitemId).deliveryState).not.toBe("pending");
+    expect(f.writes.filter((w) => w.includes("paste-buffer")).length).toBe(2);
   });
 });

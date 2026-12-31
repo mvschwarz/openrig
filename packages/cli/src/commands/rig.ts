@@ -6,6 +6,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-life
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { printCommandError } from "../cli-error.js";
 
 export interface RigDeps extends StatusDeps {
   readFile: (path: string) => string;
@@ -107,8 +108,7 @@ export function rigCommand(depsOverride?: RigDeps): Command {
       try {
         source = deps.readFile(filePath);
       } catch {
-        console.error(`Cannot read file: ${filePath}`);
-        process.exitCode = 1;
+        printCommandError(`Cannot read file: ${filePath}`, "file_unreadable", opts.json);
         return;
       }
 
@@ -224,8 +224,7 @@ export function rigCommand(depsOverride?: RigDeps): Command {
       try {
         yaml = deps.readFile(filePath);
       } catch {
-        console.error(`Cannot read file: ${filePath}`);
-        process.exitCode = 1;
+        printCommandError(`Cannot read file: ${filePath}`, "file_unreadable", opts.json);
         return;
       }
 
@@ -278,8 +277,7 @@ export function rigCommand(depsOverride?: RigDeps): Command {
       try {
         yaml = deps.readFile(filePath);
       } catch {
-        console.error(`Cannot read file: ${filePath}`);
-        process.exitCode = 1;
+        printCommandError(`Cannot read file: ${filePath}`, "file_unreadable", opts.json);
         return;
       }
 

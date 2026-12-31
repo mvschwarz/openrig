@@ -3890,6 +3890,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
     });
     expect("launchShell" in (commandCalls[0]!.target as Record<string, unknown>)).toBe(false);
@@ -3924,6 +3925,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
       launchShell: "/bin/bash",
     });
