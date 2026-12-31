@@ -59,7 +59,7 @@ test("the page decides by the door and the host's flags; the shell says whether 
   assert.match(src, /netPeople: readNetworkPeople\(\{ behindDoor: !!ctx\.behindDoor, networkPeople: typeof ctx\.has === "function" && ctx\.has\("networkPeople"\) \}\)/);
   assert.match(src, /if \(route\.notes\) return bringMain\(el, route, ctx, signal\);/);
   const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
-  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.door \|\| !!S\.info\.signOut; \}/);
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/);
 });
 
 test("the signed-in owner is one card: their own, with the owner's agents and Owner; a member by their name isn't listed again", () => {
@@ -140,7 +140,7 @@ test("'Only this computer' only where the host answers on this computer alone; o
   assert.equal(localOnly({ port: 7433, origins: ["https://studio.example.ts.net"] }), false, "a tailnet address: other devices open it");
   assert.equal(localOnly({ port: 7433, origins: ["http://192.168.1.20:7433"] }), false, "a local network address too");
   const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /\? \(ctx\.has\?\.\("localOnly"\) \? true : "reach"\) : false,/);
+  assert.match(src, /\? \(ctx\.ownDoor \? "door" : ctx\.has\?\.\("localOnly"\) \? true : "reach"\) : false,/);
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(host, /\.\.\.\(localOnly\(cfg\) && !exposed\(\)\.length \? \{ localOnly: true \} : \{\}\)/);
 });

@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml } from "./browser/tpl-string.mjs";
-import { withNetworkPeople, canOpenRows, canOpenList, inviteFormTpl, PWORDS as PEOPLE_WORDS } from "../web/places/people/index.mjs";
+import { withNetworkPeople, canOpenRows, canOpenList, inviteFormTpl, inviteHere, inviteThroughDoor, INVITE_WORDS, PWORDS as PEOPLE_WORDS } from "../web/places/people/index.mjs";
 import { bringMain } from "../web/places/people/notes.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
 
@@ -42,9 +42,21 @@ test("the invite's network box shows the person's choice, not a fresh check, whe
   assert.match(src, /alsoNetwork: here\.alsoNetwork/, "and drawn from what was kept");
 });
 
-test("a door the host has itself counts as a door, whether or not it offers a Sign out", () => {
+test("a door of the host's own never reads as \"anyone can open it\", and never brings the sign-in door's invite form or list", () => {
   const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
-  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.door \|\| !!S\.info\.signOut; \}/);
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/, "only the sign-in door (it serves /.openrig/signin/*) invites and lists");
+  assert.match(app, /get ownDoor\(\) \{ return !!S\.info\.door; \}/);
+  assert.equal(inviteHere({ ownDoor: true, behindDoor: false }), false, "no in-place form: the invite link stays");
+  const h = toHtml(canOpenList([], { here: "door" })).replace(/&#39;/g, "'");
+  assert.ok(h.includes(PEOPLE_WORDS.canOpenDoor));
+  assert.ok(!h.includes(PEOPLE_WORDS.canOpenReach) && !h.includes(PEOPLE_WORDS.canOpenHere));
+  const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /canOpenHere: !ctx\.behindDoor && [^\n]*\(ctx\.ownDoor \? "door" :/);
+});
+
+test("an invite answered by a page, not the door's JSON, says it didn't go, never that it may have", async () => {
+  const out = await inviteThroughDoor({ email: "a@b.invalid", name: "", network: false }, async () => new Response("<!doctype html><title>Studio</title>", { status: 200, headers: { "content-type": "text/html" } }));
+  assert.deepEqual(out, { ok: false, line: INVITE_WORDS.failed });
 });
 
 test("a person whose id is \"you\" is read as that person, never as the viewer; links to others' notes use their card's key", async () => {

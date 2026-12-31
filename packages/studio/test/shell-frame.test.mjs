@@ -121,7 +121,7 @@ test("the shell reads no per-viewer network list and keeps no copy of one: the c
     assert.ok(!app.includes(gone) && !frame.includes(gone), gone);
   }
   // Whether a door stands in front (People invites in place there) is the host's info too, its Sign out, never a list the shell reads.
-  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.door \|\| !!S\.info\.signOut; \}/);
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/);
   assert.equal((app.match(/behindDoor/g) ?? []).length, 1, "only that getter");
   assert.match(app, /chooserOf\(\{ hasNetwork: S\.info\.network === true \|\| S\.info\.networkUnknown === true, read: true,/);
   assert.equal(WORDS.places, "Your networks");

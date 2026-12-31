@@ -98,6 +98,8 @@ export const PWORDS = Object.freeze({
   // a person (another account on the same computer reaches it too).
   canOpenHere: "Only this computer. Studio opens here and nowhere else, so anyone using this computer can open it.",
   // Core also answers at an address other devices reach (a tailnet or a local network address), with no sign-in in front of it.
+  // A door of the host's own (Core configured with one) that isn't the sign-in door: it decides who opens Studio, and doesn't say here.
+  canOpenDoor: "Whoever this Studio's door lets in. The door decides who can open it, and its list isn't shown here.",
   canOpenReach: "Anyone who can reach this Studio's address. It has no sign-in in front of it, so this computer and the devices that reach it on your network can open it.",
   // The network's members with a role (the network sends it): the owner's is said beside their name, plain attribution.
   // The network names an agent's owner "the network owner" when it has no name for them: People says whose they are in words, never as
@@ -314,10 +316,10 @@ export function canOpenRows({ everyone, bound, viewer = null, access = "" }) {
 }
 /** The rows for those people: their e-mail (marked "(you)"), Owner where it is, and where they stand. With `unread` (the door was asked and
  *  the list didn't come) the heading says the full list couldn't be read, never "Everyone…", and any row shown is only what's known.
- * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean | "reach", hereUnread?: boolean }} [o] */
+ * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean | "reach" | "door", hereUnread?: boolean }} [o] */
 export function canOpenList(rows, { unread = false, here = false, hereUnread = false } = {}) {
   // No door in front of this Studio (Core on its own): it opens on this computer only, said as the computer, never a person.
-  if (here) return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" data-can-open-here>${here === "reach" ? PWORDS.canOpenReach : PWORDS.canOpenHere}</p>`;
+  if (here) return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" data-can-open-here>${here === "reach" ? PWORDS.canOpenReach : here === "door" ? PWORDS.canOpenDoor : PWORDS.canOpenHere}</p>`;
   if (!rows.length && !unread) return nothing;
   return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" role=${unread ? "note" : nothing}>${unread ? PWORDS.canOpenUnread : PWORDS.canOpenWhat}</p>${
     hereUnread ? html`<p class="v2-sub" role="note" data-can-open-here-unread>${PWORDS.canOpenHereUnread}</p>` : nothing}${rows.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${
@@ -330,7 +332,7 @@ export function canOpenList(rows, { unread = false, here = false, hereUnread = f
  *   help?: string, viewing?: string | null, only?: string, ctx?: any,
  *   netLink?: string, addMe?: { adding: boolean, line: string }, added?: string, someone?: boolean, unnamed?: boolean,
  *   remove?: { asking: string | null, busy: string | null, line: string, bad: boolean } | null,
- *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHereUnread?: boolean, canOpenHere?: boolean | "reach",
+ *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHereUnread?: boolean, canOpenHere?: boolean | "reach" | "door",
  *   here?: { open: boolean, machine: string, sending: boolean, line: string, bad: boolean, alsoNetwork?: boolean } | null, onNetwork?: boolean }} o */
 // onNetwork: a Studio that is the network itself (the host says it answers the members, with no door): the members ARE the people,
 // and there's no machine, so no "On this machine" panel.
@@ -437,8 +439,10 @@ export async function inviteThroughDoor({ email, name, network }, fetchImpl = gl
     const j = await r.json().catch(() => null);
     if (r.status === 401 || (r.status === 403 && j?.why === "ended")) return { ok: false, line: INVITE_WORDS.signIn };
     if (r.status === 200 && j && typeof j.line === "string" && j.line) return { ok: j.ok === true, line: j.line };
-    // The door's own refusal (a 4xx it answered): nothing left this Studio. Anything else may have gone.
+    // The door's own refusal (a 4xx it answered): nothing left this Studio. Nor did it when a 200 isn't the door's JSON (a page answered:
+    // nothing here serves the invite). Anything else may have gone.
     if (r.status >= 400 && r.status < 500) return { ok: false, line: INVITE_WORDS.failed };
+    if (r.status === 200 && !j) return { ok: false, line: INVITE_WORDS.failed };
     return { ok: false, line: INVITE_WORDS.unknown };
   } catch { return { ok: false, line: INVITE_WORDS.unknown }; }
 }
@@ -542,7 +546,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         canOpenUnread: read && !!ctx.behindDoor && everyone?.failed === true,
         canOpenHereUnread: read && !!ctx.behindDoor && !Array.isArray(people?.bound),
         // "Only this computer" only where the host says it answers on this computer alone (info.localOnly); else who can reach it.
-        canOpenHere: !ctx.behindDoor && !(typeof ctx.has === "function" && ctx.has("networkPeople")) ? (ctx.has?.("localOnly") ? true : "reach") : false,
+        canOpenHere: !ctx.behindDoor && !(typeof ctx.has === "function" && ctx.has("networkPeople")) ? (ctx.ownDoor ? "door" : ctx.has?.("localOnly") ? true : "reach") : false,
         onNetwork: onNetworkOf(ctx),
         here: inviteHere(ctx) ? { ...inv, machine: hereName(ctx) || "this machine" } : null,
         netLink: ctx.cloud?.site && ctx.cloud?.net ? `${ctx.cloud.site}/account?n=${encodeURIComponent(ctx.cloud.net)}&view=people` : "", addMe: me, added: me.added, someone: me.someone, remove: rm }), root);
