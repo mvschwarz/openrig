@@ -212,8 +212,10 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     hookEvent,
     subtype,
     // Claude's main session omits agent_id; subagents and in-process teammates carry it.
-    // Keep that distinction for permission completion, without forwarding tool inputs/results.
-    ...(runtime === "claude-code" && (hookEvent === "Notification" || hookEvent === "PostToolBatch")
+    // Keep that distinction for permission completion, without forwarding tool inputs/results, and for a SessionStart: a
+    // sub-agent's compaction runs the seat's hooks too, and it isn't the seat's compaction (the daemon's count and its
+    // "compacted on its own" check skip it; #5694 does the same for PreCompact).
+    ...(runtime === "claude-code" && (hookEvent === "Notification" || hookEvent === "PostToolBatch" || hookEvent === "SessionStart")
       && (providerPayload.agent_id == null || firstString(providerPayload.agent_id))
       ? { hookAgentId: firstString(providerPayload.agent_id) } : {}),
     turnId: firstString(providerPayload.turn_id, providerPayload.turnId),
