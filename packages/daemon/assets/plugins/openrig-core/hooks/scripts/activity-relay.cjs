@@ -249,7 +249,8 @@ const RESET_EPOCH_RE = /usage limit reached\|(\d{10})\b/i;
 const RESET_IN_LEAD_RE = /\bresets?\s+in\b/i;
 const RESET_IN_RE = /\bresets?\s+in\s+(?:(\d+)\s*(?:d|days?)\b\s*)?(?:(\d+)\s*(?:h|hrs?|hours?)\b\s*)?(?:(\d+)\s*(?:m|mins?|minutes?)\b)?/i;
 // A zone, when the text opens one, must be closed: "4pm (Not/AZone" is truncated, not local time.
-const RESET_AT_RE = /\bresets?\s+(?:at\s+|on\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*(\()([^)\n]{0,64})(\))?)?/i;
+// A date may name its year ("resets Jan 4, 2027, 9am (UTC)"): the stated year is the one read.
+const RESET_AT_RE = /\bresets?\s+(?:at\s+|on\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*(\()([^)\n]{0,64})(\))?)?/i;
 
 /** The reset instant a Claude usage-limit message states, as an ISO string, or null when it states none
  *  this can read. A wall-clock time without a zone is the seat's local time, which is what Claude renders. */
@@ -276,7 +277,7 @@ function claudeLimitResetAt(text, nowDate) {
 }
 
 function wallClockReset(match, nowMs) {
-  const [, monthName, day, hourText, minuteText, meridiem, zoneOpen, zoneText, zoneClose] = match;
+  const [, monthName, day, yearText, hourText, minuteText, meridiem, zoneOpen, zoneText, zoneClose] = match;
   if (zoneOpen && (!zoneClose || !zoneText.trim())) return null; // a truncated or empty zone: no reset
   const hour12 = Number(hourText);
   const minute = Number(minuteText || 0);
@@ -293,7 +294,7 @@ function wallClockReset(match, nowMs) {
   if (monthName) {
     const month = MONTHS.indexOf(monthName.toLowerCase());
     if (month < 0) return null;
-    for (const year of [today.year, today.year + 1]) {
+    for (const year of yearText ? [Number(yearText)] : [today.year, today.year + 1]) {
       if (!isCalendarDay(year, month, Number(day))) continue; // "Feb 30" names no day; never roll it into March
       const at = toUtc.instant(year, month, Number(day), hour, minute);
       if (Number.isNaN(at)) return null;

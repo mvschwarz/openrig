@@ -178,6 +178,12 @@ describe("Claude provider interruptions (#99)", () => {
       ["2025-03-09T06:00:00.000Z", "resets 2:30am (America/New_York)", null], // 2:30 never happens that night
       ["2025-03-09T06:00:00.000Z", "resets 3:30am (America/New_York)", "2025-03-09T07:30:00.000Z"],
       ["2025-11-02T05:00:00.000Z", "resets 3am (America/New_York)", "2025-11-02T08:00:00.000Z"],
+      // Claude names the year too (#99, seen natively on 30 Dec 2026): the stated year is the one read, never another.
+      ["2026-12-31T00:23:47.000Z", "You've hit your weekly limit · resets Jan 4, 2027, 9am (UTC)", "2027-01-04T09:00:00.000Z"],
+      ["2026-12-30T12:00:00.000Z", "resets Dec 31, 2026, 4pm (UTC)", "2026-12-31T16:00:00.000Z"],
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2026, 9am (UTC)", null], // a stated year already past: no reset
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2029, 9am (UTC)", null], // more than a week away
+      ["2027-02-27T12:00:00.000Z", "resets Feb 29, 2027, 4pm (UTC)", null], // 2027 has no Feb 29
     ])("at %s reads %j as %j", (now, text, expected) => {
       expect(relay.claudeLimitResetAt(text, new Date(now))).toBe(expected);
     });
