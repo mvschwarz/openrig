@@ -13,10 +13,19 @@ const ctx = {
   href: (r) => `#${new URLSearchParams(Object.entries(r).filter(([, v]) => typeof v === "string")).toString()}`,
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
+    if (path.endsWith("/held")) {
+      // requestRefused: let go, but the row was refused (the words come back to the box).
+      if (opts.body?.as === "request") { (H.requested ??= []).push({ heldId: opts.body.heldId, text: opts.body.text }); if (H.requestDelayMs) await new Promise((r) => setTimeout(r, H.requestDelayMs)); const answer = H.requestAnswer; H.requestAnswer = null; if (answer) return answer; return H.requestUnknown ? { ok: false, status: 502, retired: true, unknown: true, why: "x" } : H.requestRefused ? { ok: false, status: 502, retired: true, why: "It wasn't put in the queue." } : { ok: true, request: "qitem-h" }; }
+      // cancelAnswer: what the held route answers this once (a Cancel after a conversion, a 409 that isn't a delivery, a host's why).
+      (H.cancelled ??= []).push(opts.body?.heldId); const once = H.cancelAnswer; H.cancelAnswer = null; return once ?? { ok: true };
+    }
     if (path.endsWith("/send")) {
       // sendHold: the send hasn't answered yet; noEcho: the record doesn't have the message yet; sendFail: refused.
       const hold = H.sendHold; H.sendHold = null; if (hold) await hold;
       if (H.sendFail) return { ok: false, why: "It's busy" };
+      // sendHeld: the agent's typing guard holds it for the agent's own unsent text; Core types it by itself once that clears.
+      (H.sentAbout ??= []).push(opts.body.about ?? null);
+      if (H.sendHeld) return { ok: false, status: 409, held: true, waits: true, heldId: "guard-send-0b1c2d3e-aaaa", code: H.heldCode ?? "draft_input_busy", why: "OpenRig is holding it.", ...(H.heldAbout ? { about: H.heldAbout } : {}) };
       H.sent.push(opts.body.text);
       if (!H.noEcho) H.messages = [...H.messages, { from: "me", by: "you", text: opts.body.text, at: new Date().toISOString() }];
       // sendUnknown: the send answered without saying whether it was delivered.
@@ -38,7 +47,7 @@ const agent = { id: "lead@team", name: "lead", capabilities: {} };
 let ctrl = null;
 window.harness = {
   H, msg,
-  async open(extra = {}) { ctrl?.abort(); ctrl = new AbortController(); await conversation(document.getElementById("host"), agent, {}, ctx, ctrl.signal, { canSend: H.canSend, echoLateMs: 5000, ...extra }); },
+  async open(extra = {}, route = {}) { ctrl?.abort(); ctrl = new AbortController(); await conversation(document.getElementById("host"), agent, route, ctx, ctrl.signal, { canSend: H.canSend, echoLateMs: 5000, ...extra }); },
   leave() { ctrl?.abort(); document.getElementById("host").replaceChildren(); },
   reload() { this.leave(); _forgetConversations(); return this.open(); },
   rows: () => [...document.querySelectorAll("#cv .msg:not([data-working])")],   // the messages; "<agent> is working…" is a sign, not a message
@@ -145,9 +154,134 @@ window.harness.run = async () => {
   check("refused: after a reload it's still there, Not sent, with Retry", !!pending()?.matches("[data-failed]") && pending()?.textContent.includes("not now") && !!pending()?.querySelector("[data-resend]"), pending()?.textContent);
   H.sendFail = false; H.noEcho = false;
   const sentBeforeRetry = H.sent.length;
-  pending().querySelector("[data-resend]").click(); await h.wait(300); await tick();
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(300); await tick();
   check("refused: Retry sends it once, and the record's copy replaces it", H.sent.length === sentBeforeRetry + 1 && H.sent.at(-1) === "not now" && !pending(), `${JSON.stringify(H.sent.slice(sentBeforeRetry))} ${!!pending()}`);
   check("refused: nothing is kept once it's sent", !Object.keys(localStorage).some((k) => k.includes("unconfirmed:")), Object.keys(localStorage).join(","));
+  // 7b. Held by the agent's typing guard (it has unsent text in its own input): the bubble says why and that it goes by itself, with
+  // Cancel and never Retry (Core still has it); it survives a reload; Cancel retires it; and once Core types it, the record's copy replaces it.
+  H.sendHeld = true; H.noEcho = true; sendText("held words"); await h.wait(300);
+  check("held: the bubble says why and that it goes by itself, with Cancel, never Retry; the box is clear",
+    !!pending()?.matches("[data-held]") && /Waiting/.test(pending()?.textContent ?? "") && /has a half-typed message in its terminal, so this is waiting\. It goes once that's sent or cleared\./.test(pending()?.textContent ?? "")
+      && !!pending()?.querySelector("[data-cancel-held]") && !pending()?.querySelector("[data-resend]") && h.ta().value === "", pending()?.textContent);
+  await h.reload();
+  check("held: after a reload it's still waiting, with Cancel", !!pending()?.matches("[data-held]") && !!pending()?.querySelector("[data-cancel-held]"), pending()?.textContent);
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: Cancel retires that held message, and its bubble goes", (H.cancelled ?? []).at(-1) === "guard-send-0b1c2d3e-aaaa" && !pending(), JSON.stringify(H.cancelled));
+  sendText("goes later"); await h.wait(300);
+  check("held again: waiting", !!pending()?.matches("[data-held]"), pending()?.textContent);
+  H.messages = [...H.messages, { from: "me", by: "you", text: "goes later", at: new Date().toISOString() }]; await tick();
+  check("held: once Core types it, the record's copy replaces the bubble", !pending(), pending()?.textContent ?? "");
+  // Put it in the agent's queue instead: the same words, by that held id; the bubble goes and the line says where it went.
+  sendText("as a request"); await h.wait(300);
+  check("held: it offers to put it in the agent's queue instead", !!pending()?.querySelector("[data-request-held]") && /Send as a queue request instead/.test(pending()?.textContent ?? ""), pending()?.textContent);
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  const sentLine = () => document.getElementById("sent").textContent;
+  check("held: to the queue, the same words go by that held id; the bubble goes; the line says it's in the queue",
+    JSON.stringify((H.requested ?? []).at(-1)) === JSON.stringify({ heldId: "guard-send-0b1c2d3e-aaaa", text: "as a request" }) && !pending() && /Added to lead's queue\. It picks it up from there/.test(sentLine()), `${JSON.stringify(H.requested)} | ${sentLine()}`);
+  // Let go but the queue refused it: it won't be typed, so the bubble keeps its words as Not sent, with Retry, whatever is in the box.
+  H.requestRefused = true; sendText("comes back"); await h.wait(300);
+  h.ta().value = "the next message, half written"; h.ta().dispatchEvent(new Event("input"));
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  check("held: refused by the queue, the bubble keeps its words as Not sent with Retry; the box keeps what was typed since",
+    !!pending()?.matches("[data-failed]") && /comes back/.test(pending()?.textContent ?? "") && /wasn't put in the queue, and it won't be typed/.test(pending()?.textContent ?? "")
+      && !!pending()?.querySelector("[data-resend]") && h.ta().value === "the next message, half written", `${pending()?.outerHTML} | ${h.ta().value}`);
+  h.ta().value = ""; h.ta().dispatchEvent(new Event("input"));
+  // Its Retry files that same request again (one request per held message, so another tab's or Studio's filing can't be doubled), never an
+  // ordinary send; after a reload too. Refused again: Not sent, with Retry, still.
+  const sentBeforeHeldRetry = H.sent.length, asked = () => (H.requested ?? []).filter((x) => x.heldId === "guard-send-0b1c2d3e-aaaa" && x.text === "comes back").length;
+  const askedBefore = asked();
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  check("held: Retry on a refused request files the same request again, never an ordinary send", asked() === askedBefore + 1 && H.sent.length === sentBeforeHeldRetry
+    && !!pending()?.matches("[data-failed]") && !!pending()?.querySelector("[data-resend]"), `${JSON.stringify((H.requested ?? []).slice(-2))} | sent ${H.sent.length - sentBeforeHeldRetry}`);
+  // Two quick taps while the first Retry's request is still on its way: one request, never an ordinary send.
+  H.requestDelayMs = 300;
+  // Every send the page makes is counted (sentAbout records each call, held or not): an ordinary send here would be the duplicate.
+  const askedTwice = asked(), sendsBefore = (H.sentAbout ?? []).length;
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(20); pending()?.querySelector("[data-resend]")?.click();
+  await h.wait(700); H.requestDelayMs = 0;
+  check("held: two quick Retry taps file one request and send nothing", asked() === askedTwice + 1 && (H.sentAbout ?? []).length === sendsBefore,
+    `${asked() - askedTwice} requests | ${(H.sentAbout ?? []).length - sendsBefore} sends`);
+  await h.reload();
+  H.requestRefused = false;
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  check("held: after a reload, its Retry still files that request; filed, the bubble goes and the line says it's in the queue", asked() === askedTwice + 2 && H.sent.length === sentBeforeHeldRetry
+    && !pending() && /Added to lead's queue/.test(sentLine()), `${asked() - askedTwice} | sent ${H.sent.length - sentBeforeHeldRetry} | ${sentLine()} | ${pending()?.outerHTML ?? ""}`);
+  H.sendHeld = true; H.noEcho = true;
+  // Maybe filed (the answer didn't come back): the words stay, with no button to send them again; after a reload too.
+  H.requestUnknown = true; H.heldAbout = "About (qitem-20261227000000-abcd): The plan\n\n"; sendText("maybe filed"); await h.wait(300);
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  check("held: the request carries the line it was about, then the words", (H.requested ?? []).at(-1)?.text === "About (qitem-20261227000000-abcd): The plan\n\nmaybe filed", JSON.stringify((H.requested ?? []).at(-1)));
+  const unknownBubble = () => h.cv().querySelector("[data-queue-unknown]");
+  check("held: maybe filed, the words stay and say so, with no way to send them again", /maybe filed/.test(unknownBubble()?.textContent ?? "") && /couldn't confirm it went in the queue/.test(unknownBubble()?.textContent ?? "") && !unknownBubble()?.querySelector("button"), unknownBubble()?.outerHTML);
+  await h.reload();
+  check("held: maybe filed, still there after a reload, still with no button", !!unknownBubble() && !unknownBubble()?.querySelector("button"), h.cv().innerHTML.slice(-400));
+  H.requestUnknown = false; H.heldAbout = null;
+  // It goes once its copy is in the record (here, as if the agent had written it back), so later sections start clean.
+  H.messages = [...H.messages, { from: "me", by: "you", text: "maybe filed", at: new Date().toISOString() }]; await tick();
+  check("held: maybe filed, gone once the record has it", !unknownBubble(), h.cv().innerHTML.slice(-300));
+  // The host's answer to an older conversion whose refusal came after a newer one started (which may have filed it): couldn't confirm.
+  // That tab keeps the words with no way to send them again, never Not sent with a Retry.
+  sendText("older tab"); await h.wait(300);
+  H.requestAnswer = { ok: false, status: 502, retired: true, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." };
+  [...h.cv().querySelectorAll("[data-held]")].find((x) => /older tab/.test(x.textContent ?? ""))?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  const olderTab = () => [...h.cv().querySelectorAll("[data-queue-unknown]")].find((x) => /older tab/.test(x.textContent ?? ""));
+  check("held: an older conversion's late refusal reads couldn't confirm in its own tab, with no Retry and no Not sent",
+    !!olderTab() && /couldn't confirm it went in the queue/.test(olderTab()?.textContent ?? "") && !olderTab()?.querySelector("button")
+      && ![...h.cv().querySelectorAll("[data-failed]")].some((x) => /older tab/.test(x.textContent ?? "")), olderTab()?.outerHTML ?? h.cv().innerHTML.slice(-400));
+  H.messages = [...H.messages, { from: "me", by: "you", text: "older tab", at: new Date().toISOString() }]; await tick();
+  const statusLine = () => document.getElementById("sent")?.textContent ?? "";   // the status line under the box
+  // Held because OpenRig couldn't read its input (draft_input_unknown): never "a half-typed message"; the reason survives a reload.
+  H.heldCode = "draft_input_unknown"; sendText("input unknown"); await h.wait(300);
+  const unknownWords = (t) => /OpenRig couldn't confirm lead's input is free, so this is waiting\. It goes once it is\./.test(t) && !/half-typed/.test(t);
+  check("held, input unknown: the bubble says OpenRig couldn't confirm its input is free, not a half-typed message", unknownWords(pending()?.textContent ?? ""), pending()?.textContent);
+  await h.reload();
+  check("held, input unknown: the same after a reload", unknownWords(pending()?.textContent ?? ""), pending()?.textContent);
+  H.heldCode = null;
+  // Cancel after another tab sent it as a queue request: never "Cancelled: it won't be sent".
+  H.cancelAnswer = { ok: true, converted: true, request: "qitem-held-0b1c2d3e-aaaa" };
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: Cancel after it was sent as a queue request says so, never that it won't be sent",
+    /already sent to lead's queue as a request, so it wasn't cancelled/.test(statusLine()) && !/won't be sent/.test(statusLine()) && !pending(), statusLine());
+  // A refused Cancel, by what the message's record shows: on its way (the bubble goes), not sent (Not sent with Retry), not readable (it stays).
+  sendText("refused retire"); await h.wait(300);
+  H.cancelAnswer = { ok: false, status: 409, onWay: true };
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: a refused Cancel whose record says it's on its way says so, never 'already went' or Core's words",
+    /It may be on its way to lead now\. Check the conversation in a moment\./.test(statusLine()) && !/already went|retained/.test(statusLine()) && !pending(), statusLine());
+  sendText("record unreadable"); await h.wait(300);
+  H.cancelAnswer = { ok: false, status: 409, unknown: true };
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: a refused Cancel whose record can't be read keeps the bubble, still Waiting, and says it couldn't confirm",
+    !!pending()?.matches("[data-held]") && /couldn't confirm whether it's still waiting/.test(statusLine()), `${statusLine()} | ${pending()?.outerHTML ?? ""}`);
+  // A record that reads sending (or pending, or failed) isn't final either: Core's retry may still type it, so the bubble stays, with no Retry.
+  H.cancelAnswer = { ok: false, status: 409, unknown: true };
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: a refused Cancel whose record reads sending keeps the bubble Waiting, with no Retry (a retry would type it twice)",
+    !!pending()?.matches("[data-held]") && !pending()?.querySelector("[data-resend]") && /couldn't confirm whether it's still waiting/.test(statusLine()), pending()?.outerHTML);
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  // A home without the retire route: its own why, not the page's fixed words.
+  sendText("old home"); await h.wait(300);
+  H.cancelAnswer = { ok: false, status: 502, why: "This computer's OpenRig can't do that for a held message yet." };
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  check("held: a home that can't retire says its own why", /can't do that for a held message yet/.test(statusLine()) && !!pending()?.matches("[data-held]"), statusLine());
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(300);
+  // Retry after a refused conversion files the same request with what it was about when first sent, even when the page is reopened
+  // without that item's title.
+  const route = { about: "qitem-20261227000000-abcd", ref: "OPS-1", title: "The plan" };
+  await h.open({}, route);
+  // The host answers a held send with its About line, as it does for one sent about an item.
+  H.requestRefused = true; H.heldAbout = "About (qitem-20261227000000-abcd): The plan\n\n"; sendText("about the plan"); await h.wait(300);
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  h.leave(); _forgetConversations(); await h.open({}, { about: "qitem-20261227000000-abcd" });
+  H.requestRefused = false; H.sendHeld = false; H.noEcho = false;
+  const sentBeforeAbout = H.sent.length;
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  check("held: Retry after a refused conversion files the request with its original About line, never an ordinary send",
+    (H.requested ?? []).at(-1)?.text === `${H.heldAbout ?? ""}about the plan` && /^About \(qitem-20261227000000-abcd\)/.test((H.requested ?? []).at(-1)?.text ?? "") && H.sent.length === sentBeforeAbout,
+    JSON.stringify((H.requested ?? []).slice(-1)));
+  H.heldAbout = null;
+  await h.open();
+  H.requestRefused = false; H.sendHeld = false; H.noEcho = false;
   // 8. An unconfirmed send (the words stayed in the box under 'Sent.', and the next message was typed
   // after them). The box clears; the bubble says 'Not confirmed yet', then the late line with Send again, which sends the same words once.
   H.sendUnknown = true; H.noEcho = true; const sentBefore = H.sent.length;
@@ -173,7 +307,7 @@ window.harness.run = async () => {
   await h.wait(5200); await tick();
   check("unconfirmed: each has its own Send again", bubbles().filter((b) => b.querySelector("[data-resend]")).length === 2, "");
   const sentAt = H.sent.length; H.sendUnknown = false;
-  bubbles()[1].querySelector("[data-resend]").click(); await h.wait(300);
+  bubbles()[1]?.querySelector("[data-resend]")?.click(); await h.wait(300);
   check("unconfirmed: Send again sends that one's words", H.sent.length === sentAt + 1 && H.sent.at(-1) === two, JSON.stringify(H.sent.slice(sentAt)));
   check("unconfirmed: the other is still waiting, with its Send again", bubbles().some((b) => b.textContent.includes(one) && b.querySelector("[data-resend]")), bubbles().map((b) => b.textContent).join(" | "));
   H.messages = [...H.messages, ...[one, two].map((t) => ({ from: "me", by: "you", text: t, at: new Date().toISOString() }))]; await tick();

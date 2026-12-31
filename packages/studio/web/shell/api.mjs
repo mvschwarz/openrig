@@ -34,6 +34,19 @@ export async function api(path, init = {}) {
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".
     ...(isObj(body?.item) ? { item: body.item } : {}), ...(isObj(body?.already) ? { already: body.already } : {}), ...(isObj(body?.next) ? { next: body.next } : {}),
     ...(body?.partlySent === true ? { partlySent: true } : {}),
+    // A send the agent's typing guard holds (the host's 409 held): whether Core types it by itself once the agent's input clears, and the
+    // held message's id for Cancel. The held route's answers: it already went, it was let go, a request that may have been filed. Dropped
+    // here, the page never showed the held bubble.
+    ...(body?.held === true ? { held: true } : {}), ...(body?.waits === true ? { waits: true } : {}),
+    ...(typeof body?.heldId === "string" && /^guard-send-[A-Za-z0-9-]{8,80}$/.test(body.heldId) ? { heldId: body.heldId } : {}),
+    ...(body?.went === true ? { went: true } : {}), ...(body?.retired === true ? { retired: true } : {}), ...(body?.unknown === true ? { unknown: true } : {}),
+    // Why it's held (Core's reason code: a half-typed message, an input OpenRig couldn't read, behind an earlier one), and a Cancel that found
+    // it already sent as a queue request (converted) or already taken off (taken).
+    ...(body?.held === true && typeof body?.code === "string" && /^[a-z_]{1,60}$/.test(body.code) ? { code: body.code } : {}),
+    ...(body?.converted === true ? { converted: true } : {}), ...(body?.taken === true ? { taken: true } : {}),
+    ...(body?.onWay === true ? { onWay: true } : {}),
+    // The line a held message carried before its words (an item, file or proposal it's about), so a queue request keeps it.
+    ...(body?.held === true && typeof body?.about === "string" && body.about.length <= 600 ? { about: body.about } : {}),
     // A retry that finds its answer already in (Needs you's 409 for a closed item holding it) carries the first send's receipt: where the answer
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),

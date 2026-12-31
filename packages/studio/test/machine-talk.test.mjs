@@ -100,6 +100,23 @@ test("Core's answer, read honestly: unconfirmed or lost is 'unknown' (one send, 
     assert.equal(talkOutcome(reply), want, name);
   }
   const unc = await world({ post: async () => ({ status: 202, body: { ok: false, outcome: "unconfirmed", sentLine: SHORT } }) }).call("/box2/lead%40team/talk");
+  void unc;
+});
+
+test("a send the agent's typing guard holds on its machine is held, never delivered: whether Core types it by itself there is said", async () => {
+  // Core's relay passes the other machine's answer on: 200 and ok, but outcome retained (sent: false), with the guard's reason.
+  const held = (reason, outer = true) => ({ status: 200, body: { ok: true, host: "box2", ...(outer ? { outcome: "retained", reason } : { outcome: "retained" }),
+    remote: { ok: true, sent: false, outcome: "retained", reason, outboxIds: ["guard-send-0b1c2d3e-aaaa"] } } });
+  assert.equal(talkOutcome(held("draft_input_busy")), "held");
+  assert.equal(talkOutcome(held("draft_input_busy", false)), "held", "the remote's own outcome alone");
+  for (const [reason, waits] of [["draft_input_busy", true], ["draft_input_changed", true], ["draft_input_unknown", true], ["draft_held_behind_earlier", true], ["typing_guard_enabled", false], ["target_needs_input", false]]) {
+    const r = await world({ post: async () => held(reason) }).call("/box2/lead%40team/talk");
+    assert.deepEqual([r.body.ok, r.body.outcome, r.body.waits], [false, "held", waits], reason);
+  }
+});
+
+test("Core's answer (unconfirmed): the maybe still carries what finds its reply", async () => {
+  const unc = await world({ post: async () => ({ status: 202, body: { ok: false, outcome: "unconfirmed", sentLine: SHORT } }) }).call("/box2/lead%40team/talk");
   assert.deepEqual([unc.body.sentLine, unc.body.match], [SHORT, echoKey(sentText(ASK))], "a maybe still carries what finds its reply");
 });
 

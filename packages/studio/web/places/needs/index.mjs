@@ -7,6 +7,7 @@
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
 import { liveClient } from "../../live.mjs";
+import { DRAFT_CODES } from "../agents/machine-seat.mjs";   // the held reasons that mean a half-typed message
 import { kernelRole } from "../agents/names.mjs";
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { qs } from "../../shell/html.mjs";
@@ -56,6 +57,12 @@ export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 
 // page's timers, and nothing is sent.
 /** @type {Map<string, { until: number, timer: any, tick: any }>} */
 const holds = new Map();
+/** A question held by the agent's typing guard, by Core's reason (agents/index.mjs HELD_WORDS, for a question): a half-typed message only when
+ *  Core says so. @param {string | undefined} code @param {string} name */
+const heldQuestion = (code, name) => (DRAFT_CODES.has(String(code))
+  ? `${name} has a half-typed message in its terminal, so your question is waiting. It goes once that's sent or cleared.`
+  : code === "draft_held_behind_earlier" ? `An earlier message to ${name} is still waiting, so your question waits too. It goes after that one.`
+  : `OpenRig couldn't confirm ${name}'s input is free, so your question is waiting. It goes once it is.`);
 /** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
 let liveDraw = /** @type {null | (() => void)} */ (null);
 /** Cancel a held answer; true when there was one. @param {string} k */
@@ -2317,6 +2324,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
           ? { status: `Sent. ${capFirst(agentName(o))} hasn't confirmed it got your question yet.`, warn: false }
           : s.ok === false && s.waiting ? { status: `Not sent. ${capFirst(agentName(o))} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
+          // A replayed held question is already waiting there; asking again would type a duplicate.
+          : s.ok === false && s.held && s.waits ? { status: heldQuestion(s.code, capFirst(agentName(o))), warn: false, sent: true }
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");

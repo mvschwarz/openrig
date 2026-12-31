@@ -213,6 +213,219 @@ test("an unconfirmed send is reported as unknown (it may have arrived), a refusa
   }
 });
 
+test("a send the agent's typing guard holds says why and whether it waits, and can be cancelled before it's typed", async (t) => {
+  let answer = [409, { result: "held", code: "draft_input_busy", heldId: "guard-send-0b1c2d3e-aaaa", waits: true, reason: "OpenRig is holding it because it has unsent text in its input." }];
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname; calls.push({ p, method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify(p.endsWith("gone0000") ? { error: "not held" } : { ok: true }), { status: p.endsWith("gone0000") ? 404 : 200 });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat([], () => answer), fetchImpl });
+  const send = () => post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hi" }) });
+  const r = await send(); assert.equal(r.status, 409);
+  assert.deepEqual(await r.json(), { ok: false, held: true, waits: true, code: "draft_input_busy", heldId: "guard-send-0b1c2d3e-aaaa", why: "OpenRig is holding it because it has unsent text in its input." });
+  // Not Core's held-id shape: never passed on. Not waiting (nothing replays it): waits false.
+  answer = [409, { result: "held", heldId: "../../x", waits: false, reason: "OpenRig held it because it's waiting on a question." }];
+  const nw = await (await send()).json(); assert.equal(nw.held, true); assert.equal(nw.waits, false); assert.equal(nw.heldId, undefined);
+  // A message about an item carries its reference line; a held one hands the line back, so a queue request keeps what "this" is.
+  answer = [409, { result: "held", code: "draft_input_busy", heldId: "guard-send-0b1c2d3e-bbbb", waits: true, reason: "held" }];
+  const about = await (await post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "is this right?", about: { item: "qitem-20261227000000-abcd", title: "The plan" } }) })).json();
+  assert.match(about.about ?? "", /^About \(qitem-20261227000000-abcd\): The plan\n\n$/);
+  // Cancel: Core's retire of exactly that held message, with a reason and nothing else.
+  const cancel = (heldId) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId }) });
+  const c = await cancel("guard-send-0b1c2d3e-aaaa"); assert.equal(c.status, 200); assert.deepEqual(await c.json(), { ok: true });
+  const retire = calls.at(-1);
+  assert.equal(retire.p, "/api/seat/retire-held-message/lead%40team/guard-send-0b1c2d3e-aaaa"); assert.equal(retire.method, "POST");
+  assert.deepEqual(Object.keys(retire.body), ["reason"]);
+  assert.equal((await cancel("../../etc/passwd")).status, 400, "only a held message's id");
+  const gone = await cancel("guard-send-gone0000"); assert.equal(gone.status, 404); assert.equal((await gone.json()).ok, false);
+});
+
+test("a held send can go as a queue request instead: Core lets the held one go first, then one studio-ask row to this seat", async (t) => {
+  const calls = []; let retireStatus = 200, createStatus = 201, heldState = "delivered";
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname; calls.push({ p, method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (p.startsWith("/api/seat/retire-held-message/")) return retireStatus === 4040 ? new Response("404 Not Found", { status: 404 })
+      : new Response(JSON.stringify(retireStatus === 200 ? { ok: true } : { error: "no" }), { status: retireStatus });
+    if (p.startsWith("/api/seat/held-messages/")) return new Response(JSON.stringify({ entry: { deliveryState: heldState } }), { status: 200 });
+    if (p === "/api/queue/create") return new Response(JSON.stringify(createStatus < 300 ? { qitemId: JSON.parse(init.body).qitemId } : createStatus === 4090 ? { error: "qitem_id_reuse" } : { error: "no" }), { status: createStatus === 4090 ? 409 : createStatus });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const ask = (body) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-0b1c2d3e-aaaa", as: "request", ...body }) });
+  const r = await ask({ text: "  Look at the failing test.\nThen tell me.  " }); assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, request: "qitem-held-0b1c2d3e-aaaa" });
+  const [retire, create] = calls.slice(-2);
+  assert.equal(retire.p, "/api/seat/retire-held-message/lead%40team/guard-send-0b1c2d3e-aaaa", "the held one goes first, so it can't also be typed");
+  assert.match(retire.body.reason, /queue request instead, from Studio, by maya@team\./, "the retire names who did it");
+  assert.equal(create.p, "/api/queue/create");
+  assert.deepEqual(Object.keys(create.body).sort(), ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"]);
+  assert.equal(create.body.sourceSession, "maya@team", "filed as the person acting here (the places' rule), never human@host");
+  assert.equal(create.body.qitemId, "qitem-held-0b1c2d3e-aaaa", "its id comes from the held message's, so a second press gets the same row");
+  assert.equal(create.body.destinationSession, "lead@team"); assert.deepEqual(create.body.tags, ["studio-ask"]); assert.equal(create.body.nudge, true);
+  assert.equal(create.body.body, "Look at the failing test.\nThen tell me."); assert.equal(create.body.summary, "Look at the failing test.");
+  // No words, or too many: nothing is let go.
+  const before = calls.length;
+  assert.equal((await ask({ text: "  " })).status, 400); assert.equal((await ask({ text: "x".repeat(4001) })).status, 400);
+  assert.equal(calls.length, before, "a refused request lets nothing go");
+  // Already typed (Core's 409) or not held here (404): no row.
+  retireStatus = 409; heldState = "delivered"; const went = await ask({ text: "x" }); assert.equal(went.status, 409); assert.equal((await went.json()).went, true);
+  retireStatus = 404; assert.equal((await ask({ text: "x" })).status, 404);
+  assert.ok(!calls.slice(before).some((c) => c.p === "/api/queue/create"), "no request for a message that isn't held");
+  // Let go, but the row refused: retired, so the page gives the words back; a 5xx may have filed it: unknown, no words back.
+  retireStatus = 200; createStatus = 400; const back = await (await ask({ text: "x" })).json(); assert.equal(back.retired, true); assert.equal(back.unknown, undefined);
+  createStatus = 503; const unk = await (await ask({ text: "x" })).json(); assert.equal(unk.retired, true); assert.equal(unk.unknown, true);
+  // Another tab already filed it (the same id, another sender): it's in the queue.
+  createStatus = 4090; assert.deepEqual(await (await ask({ text: "x" })).json(), { ok: true, request: "qitem-held-0b1c2d3e-aaaa" });
+  // A Core without the retire route answers a bare 404: not "no longer waiting".
+  retireStatus = 4040; const old = await ask({ text: "x" }); assert.equal(old.status, 502); assert.match((await old.json()).why, /can't do that for a held message yet/);
+});
+
+test("a held message's Cancel reads Core's real retirement answer: one already sent as a queue request isn't 'cancelled', and a 409 is 'already went' only when it did", async (t) => {
+  // Core's own shapes: POST retire-held-message answers { entry, effect }, the entry as it now is (an already-retired one unchanged, with its
+  // earlier reason); any refusal is a 409 with Core's error; GET held-messages?id= answers { entry } with its deliveryState.
+  let retired = null, refuse = null, state = "retained", stateRead = 200, queueRead = 0;
+  const filed = new Set();
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url)), p = u.pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) {
+      if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 409 });
+      const reason = JSON.parse(init.body).reason; retired ??= reason;
+      return new Response(JSON.stringify({ entry: { outboxId: p.split("/").pop(), deliveryState: "retired", retiredBy: "studio", retirementReason: retired }, effect: "Retired from active quota; evidence preserved." }), { status: 200 });
+    }
+    if (p.startsWith("/api/seat/held-messages/")) return stateRead !== 200 ? new Response(JSON.stringify({ error: "x" }), { status: stateRead })
+      : new Response(JSON.stringify({ entry: { outboxId: u.searchParams.get("id"), deliveryState: state } }), { status: 200 });
+    if (p === "/api/queue/create") { const id = JSON.parse(init.body).qitemId; filed.add(id); return new Response(JSON.stringify({ qitemId: id }), { status: 201 }); }
+    // Core's GET /api/queue/:qitemId: 200 for a filed request, 404 qitem_not_found otherwise; queueRead forces an unreadable answer.
+    if (p.startsWith("/api/queue/qitem-")) { const id = p.split("/").pop(); return queueRead ? new Response("{}", { status: queueRead })
+      : filed.has(id) ? new Response(JSON.stringify({ qitemId: id }), { status: 200 }) : new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 }); }
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = (body) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-0b1c2d3e-aaaa", ...body }) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  // Cancelled here, now: cancelled.
+  assert.deepEqual(await held({}), { status: 200, ok: true });
+  // Another tab sent it as a queue request first (or this one did and its answer was lost); then Cancel: it says it was filed, never cancelled.
+  retired = null; assert.deepEqual(await held({ as: "request", text: "look" }), { status: 200, ok: true, request: "qitem-held-0b1c2d3e-aaaa" });
+  assert.deepEqual(await held({}), { status: 200, ok: true, converted: true, request: "qitem-held-0b1c2d3e-aaaa" });
+  // The conversion's retire reason is written before its request is filed: without the request (refused, never filed) it's retired and
+  // not in the queue; when the request can't be read, not known.
+  filed.clear(); assert.deepEqual(await held({}), { status: 502, ok: false, retired: true, unknown: true }, "the reason says converted, no request yet, and no refusal seen: it may still be being filed");
+  queueRead = 503; assert.deepEqual(await held({}), { status: 502, ok: false, retired: true, unknown: true }, "the request can't be read"); queueRead = 0;
+  // Taken off some other way (the CLI): said as taken off, not cancelled here.
+  retired = "Retired by hand."; assert.deepEqual(await held({}), { status: 200, ok: true, taken: true });
+});
+
+test("a held message's Cancel that Core refused says what the message's own record shows: only delivered is final", async (t) => {
+  let state = "retained", stateRead = 200;
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url)), p = u.pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify({ error: "Only retained messages can be retired." }), { status: 409 });
+    if (p.startsWith("/api/seat/held-messages/")) return stateRead !== 200 ? new Response(JSON.stringify({ error: "x" }), { status: stateRead })
+      : new Response(JSON.stringify({ entry: { outboxId: u.searchParams.get("id"), deliveryState: state } }), { status: 200 });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = () => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-0b1c2d3e-aaaa" }) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  // Core's error text goes to the host's log, never the page. Core's held retry goes retained -> pending -> sending (-> failed) -> retained,
+  // so only delivered is final; indeterminate may be on its way; the rest keep the bubble.
+  for (const [s, out] of [["delivered", { went: true }], ["indeterminate", { onWay: true }], ["failed", { unknown: true }], ["sending", { unknown: true }], ["pending", { unknown: true }], ["retained", { unknown: true }]]) {
+    state = s; assert.deepEqual(await held(), { status: 409, ok: false, ...out }, s);
+  }
+  stateRead = 500; assert.deepEqual(await held(), { status: 409, ok: false, unknown: true }, "a record that can't be read keeps the bubble");
+});
+
+test("a held message's Cancel offers the words back for a missing request only when this Studio saw that request refused", async (t) => {
+  let createStatus = 400;
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify({ entry: { deliveryState: "retired", retirementReason: "Sent as a queue request instead, from Studio, by maya@team." } }), { status: 200 });
+    if (p === "/api/queue/create") return new Response(JSON.stringify({ error: "no" }), { status: createStatus });
+    if (p.startsWith("/api/queue/qitem-")) return new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = (heldId, body = {}) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId, ...body }) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  // Another tab converted it and its request is still on its way (none filed yet, no refusal): not confirmed, never a second send.
+  assert.deepEqual(await held("guard-send-0b1c2d3e-pend"), { status: 502, ok: false, retired: true, unknown: true });
+  // This Studio saw the conversion refused: the words come back (Not sent, with Retry).
+  const refused = await held("guard-send-0b1c2d3e-refu", { as: "request", text: "x" }); assert.equal(refused.retired, true); assert.equal(refused.unknown, undefined);
+  assert.deepEqual(await held("guard-send-0b1c2d3e-refu"), { status: 502, ok: false, retired: true });
+});
+
+test("a refusal settles a Cancel only until the next conversion: one still being filed, or one that may have filed, reads not confirmed", async (t) => {
+  // Core files one request per held message (qitem_id_reuse for a second); the queue read finds it once filed.
+  const filed = new Set();
+  /** @type {Array<(status: number) => void>} */ const pendingCreates = [];
+  let createMode = "refuse";
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify({ entry: { deliveryState: "retired", retirementReason: "Sent as a queue request instead, from Studio, by maya@team." } }), { status: 200 });
+    if (p === "/api/queue/create") {
+      const id = JSON.parse(init.body).qitemId;
+      if (createMode === "refuse") return new Response(JSON.stringify({ error: "no" }), { status: 400 });
+      if (createMode === "down") return new Response(JSON.stringify({ error: "x" }), { status: 503 });
+      // Held open until the test settles it, as a slow filing from another tab.
+      const status = await new Promise((ok) => pendingCreates.push(ok));
+      if (status === 201) { if (filed.has(id)) return new Response(JSON.stringify({ error: "qitem_id_reuse" }), { status: 409 }); filed.add(id); }
+      return new Response(JSON.stringify(status === 201 ? { qitemId: id } : { error: "no" }), { status });
+    }
+    if (p.startsWith("/api/queue/qitem-")) { const id = p.split("/").pop(); return filed.has(id) ? new Response(JSON.stringify({ qitemId: id }), { status: 200 }) : new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 }); }
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = (heldId, body = {}) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId, ...body }) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  const H = "guard-send-0b1c2d3e-twice";
+  // Tab A's conversion is refused: settled, so a Cancel says it wasn't queued.
+  const a = await held(H, { as: "request", text: "x" }); assert.equal(a.retired, true); assert.equal(a.unknown, undefined);
+  assert.deepEqual(await held(H), { status: 502, ok: false, retired: true });
+  // Tab B converts the same message again; while its filing is still on its way, tab C's Cancel can't say it wasn't queued.
+  createMode = "slow";
+  const b = held(H, { as: "request", text: "x" });
+  while (!pendingCreates.length) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(await held(H), { status: 502, ok: false, retired: true, unknown: true }, "a conversion on its way: not confirmed, so no Retry and no second send");
+  // B's filing lands after that Cancel: it's in the queue, and a Cancel now says so.
+  pendingCreates.shift()(201);
+  assert.deepEqual(await b, { status: 200, ok: true, request: "qitem-held-0b1c2d3e-twice" });
+  assert.deepEqual(await held(H), { status: 200, ok: true, converted: true, request: "qitem-held-0b1c2d3e-twice" });
+  // A refusal, then a retry whose answer didn't come back (it may have filed): the old refusal settles nothing.
+  const K = "guard-send-0b1c2d3e-maybe";
+  createMode = "refuse"; await held(K, { as: "request", text: "x" });
+  createMode = "down"; const d = await held(K, { as: "request", text: "x" }); assert.equal(d.unknown, true);
+  assert.deepEqual(await held(K), { status: 502, ok: false, retired: true, unknown: true });
+  // The Retry on a refused one files that same request again: Core keeps one request per held message, so it can't be doubled.
+  createMode = "slow";
+  const r1 = held(K, { as: "request", text: "x" }), r2 = held(K, { as: "request", text: "x" });
+  while (pendingCreates.length < 2) await new Promise((r) => setTimeout(r, 5));
+  pendingCreates.shift()(201); pendingCreates.shift()(201);
+  assert.deepEqual([await r1, await r2], [{ status: 200, ok: true, request: "qitem-held-0b1c2d3e-maybe" }, { status: 200, ok: true, request: "qitem-held-0b1c2d3e-maybe" }]);
+  assert.equal([...filed].filter((x) => x === "qitem-held-0b1c2d3e-maybe").length, 1);
+});
+
+test("an older conversion's refusal that arrives after a newer one's never overwrites the newer state", async (t) => {
+  /** @type {Array<(status: number) => void>} */ const pendingCreates = [];
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify({ entry: { deliveryState: "retired", retirementReason: "Sent as a queue request instead, from Studio, by maya@team." } }), { status: 200 });
+    if (p === "/api/queue/create") { const status = await new Promise((ok) => pendingCreates.push(ok)); return new Response(JSON.stringify({ error: "x" }), { status }); }
+    if (p.startsWith("/api/queue/qitem-")) return new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = (body = {}) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-0b1c2d3e-late", ...body }) }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  const until = async (n) => { while (pendingCreates.length < n) await new Promise((r) => setTimeout(r, 5)); };
+  // A (older) and B (newer) convert the same held message at once.
+  const a = held({ as: "request", text: "x" }); await until(1);
+  const b = held({ as: "request", text: "x" }); await until(2);
+  // B times out (it may have filed it), then A's refusal arrives late.
+  pendingCreates[1](503); assert.equal((await b).unknown, true);
+  // A's own tab reads "couldn't confirm" (B may have filed it): never "not queued", which the page shows as Not sent with a Retry.
+  pendingCreates[0](400);
+  assert.deepEqual(await a, { status: 502, ok: false, retired: true, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+  assert.deepEqual(await held(), { status: 502, ok: false, retired: true, unknown: true }, "B may have filed it: couldn't confirm, never 'not queued'");
+});
+
 test("the app is served for every place path; assets only from web/; nothing outside it", async (t) => {
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   for (const p of ["/", "/agents/lead%40team?tab=term", "/needs?open=qitem-x", "/files/work/a/b.md"]) {

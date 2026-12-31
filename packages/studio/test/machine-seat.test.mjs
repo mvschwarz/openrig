@@ -111,6 +111,13 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
   assert.equal(talkWords({ ok: false, outcome: "older" }, w).words, "Talk needs a newer OpenRig on this machine. Open Build box's own Studio to talk to lead.", "never ask the seat Talk can't reach");
   assert.equal(talkWords({ ok: false, outcome: "unavailable" }, w).words, "Build box couldn't be reached just now. Nothing was sent.");
   assert.equal(talkWords({ ok: false, outcome: "refused" }, w).words, SWORDS.failed);
+  // Held by the agent's typing guard there: never "Delivered", never "failed". Waiting for its own input: it goes by itself, the box clears.
+  assert.deepEqual(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" }, w), { words: "lead has a half-typed message in its terminal on Build box, so this is waiting. It goes once that's sent or cleared.", keepText: false, poll: false });
+  // Not known to be a half-typed message: OpenRig couldn't read its input (or Core named no reason), or it waits behind an earlier one.
+  for (const code of ["draft_input_unknown", undefined]) assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code }, w).words, "OpenRig couldn't confirm lead's input on Build box is free, so this is waiting. It goes once it is.", String(code));
+  assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_held_behind_earlier" }, w).words, "An earlier message to lead on Build box is still waiting, so this one waits too. It goes after that one.");
+  const kept = talkWords({ ok: false, outcome: "held", waits: false }, w);
+  assert.deepEqual([kept.keepText, kept.poll], [true, false]); assert.match(kept.words, /won't type it by itself/);
 });
 
 test("Resolve only where Core settles it; a closed row takes no action; each refusal says what's true", () => {
@@ -431,6 +438,18 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("a Talk send held on that machine for the agent's half-typed message is the held bubble, never Not sent with Retry (a retry would be typed too)", async () => {
+  const sendWith = async (a) => pairedConversationApi(pairedCtx([[/\/talk$/, a]]), pairedWho).send({ text: "hi", about: null });
+  const waits = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" });
+  assert.deepEqual([waits.ok, waits.held, waits.waits, waits.heldId, waits.code], [false, true, true, undefined, "draft_input_busy"], "no held id: another machine's held message can't be cancelled from here");
+  assert.match(waits.why, /half-typed message in its terminal on /);
+  assert.match(waits.heldLine, /half-typed message in its terminal on /, "the held bubble's line names the machine");
+  const unknown = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_unknown" });
+  assert.equal(unknown.code, "draft_input_unknown", "the reason reaches the held bubble"); assert.doesNotMatch(unknown.why, /half-typed/);
+  const notReplayed = await sendWith({ ok: false, outcome: "held", waits: false });
+  assert.deepEqual([notReplayed.ok, notReplayed.held], [false, undefined], "held for anything else: nothing replays it, so it's Not sent, with Retry");
 });
 
 test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {
