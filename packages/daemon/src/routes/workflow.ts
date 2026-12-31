@@ -67,7 +67,9 @@ export function workflowRoutes(): Hono {
         err.code === "spec_file_missing" || err.code === "lifecycle_manifest_missing" || err.code === "lifecycle_member_missing" ? 404
         : err.code === "spec_yaml_invalid" || err.code === "spec_shape_invalid" || err.code === "spec_field_missing" ? 400
         : err.code === "spec_unknown_key" || err.code === "spec_field_invalid" ? 400
+        : err.code === "spec_gates_removed" || err.code === "spec_prefer_mode_removed" || err.code === "spec_branch_key_invalid" || err.code === "spec_harness_invalid" ? 400
         : err.code.startsWith("lifecycle_") ? 400
+        : err.code === "generated_spec_identity_collision" ? 409
         : err.code === "spec_not_found" ? 404
         : 500;
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, status as 200);
@@ -78,7 +80,7 @@ export function workflowRoutes(): Hono {
       // expectedVersion/actualVersion in the body — never a 500.
       const status =
         err.code === "instance_not_found" ? 404
-        : err.code === "instance_version_conflict" || err.code === "lifecycle_revision_conflict" ? 409
+        : err.code === "instance_version_conflict" || err.code === "lifecycle_revision_conflict" || err.code === "failure_occurrence_not_unresolved" ? 409
         : 500;
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, status as 200);
     }

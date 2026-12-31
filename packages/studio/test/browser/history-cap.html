@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Conversation: about 2,000 loaded messages</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>#host { height: 480px; display: flex; flex-direction: column; } #host .conv-b { flex: 1; overflow: auto; }</style></head>
+<body><div id="host"></div>
+<!-- Loaded history kept near HISTORY_CAP, Show later messages and the reader's place, driven by test/browser/history-cap.mjs's window.harness.
+     Nothing here talks to a daemon: the ctx and the conversation provider's answers are invented. -->
+<script type="module" src="./history-cap.mjs"></script>
+</body></html>

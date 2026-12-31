@@ -25,6 +25,7 @@ import { addHumanFragment, loadHumanRegistry } from "../../daemon/src/domain/gat
 import { setDefaultPerson } from "../../daemon/src/domain/gateway/participants.js";
 import { makeQueuePorts } from "../../daemon/src/domain/gateway/slack/queue-access.js";
 import { buildOutboundMessage } from "../../daemon/src/domain/gateway/slack/message.js";
+import { outsideWait, outsideWaitOver } from "../../daemon/src/domain/network/network-requests.js";
 import { createHash, randomBytes } from "node:crypto";
 import { addGrant, McpHttpConfigError, readGrantServiceHeader, startMcpHttpServer } from "../src/mcp-http.js";
 import { mcpCommand } from "../src/commands/mcp.js";
@@ -1729,6 +1730,47 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
     const shown = await asExternal("rig_queue_show", { qitemId: id });
     expect(shown.structured.item).toMatchObject({ networkWait: wait });
+  });
+
+  it("projects an outside contact's wait as that wait, without the contact or the hub's words", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, observedAt: "2026-01-01T00:00:00.000Z",
+      message: "The hub can't reach the outside contact outside:lnkSECRET just now, so nothing was sent. This request waits and is tried again under the same id (SECRET words)." };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    // Red before: it read as a wait on another request, which isn't what it waits on.
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null,
+      message: "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.", observedAt: wait.observedAt } });
+    expect(shown.text).not.toContain("SECRET");
+    expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
+  });
+
+  it("shows an outside contact's wait notes in history as their facts, without the contact or the hub's words (CodeRabbit)", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    const peer = "outside:lnkSECRETcontact";
+    const waits = outsideWait({ peer }, { message: "SECRET words" });
+    const over = outsideWaitOver({ peer, hub_qitem_id: "qitem-SECRET-hub" });
+    const team = `Asked ${peer} for the draft.`;
+    repo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: waits });
+    repo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: over });
+    repo.update({ qitemId: id, actorSession: "lead@team-a", transitionNote: team });
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    const notes = shown.structured.transitions.map((t: { transitionNote?: string | null }) => t.transitionNote).filter(Boolean);
+    // Red before: the history carried the contact's address and the hub's own words.
+    expect(notes).toEqual(expect.arrayContaining([
+      "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.",
+      "The wait for this request's outside contact is over: the hub has the request now, and its answer comes back here.",
+      "Asked (an outside contact) for the draft.",
+    ]));
+    expect(shown.text).not.toContain("SECRET");
+    expect(shown.text).not.toContain("outside:lnk");
+    // The local history keeps each note whole.
+    const stored = db.prepare("SELECT transition_note AS note FROM queue_transitions WHERE qitem_id = ? AND transition_note IS NOT NULL").all(id) as { note: string }[];
+    expect(stored.map((s) => s.note)).toEqual(expect.arrayContaining([waits, over, team]));
   });
 
   it("shows only note counts and times to an external caller and keeps the owner's previews", async () => {

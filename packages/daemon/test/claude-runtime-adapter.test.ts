@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -19,10 +19,40 @@ import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
+
+// Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.
+beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
   capture: { lines: expect.any(Number), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/), columns: null, rows: null },
+});
+
+describe("Claude directory trust is never ready or auto-driven", () => {
+  const dialog = fs.readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+    .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+
+  it("checkReady reports the native dialog as attention, not a ready process", async () => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts: true });
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false, code: "claude_additional_directory_gate" });
+    expect(isAttentionRequiredReadinessCode("claude_additional_directory_gate")).toBe(true);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("resume reports attention without choosing an option (autoDrive: %s)", async autoDriveProviderPrompts => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts, sleep: async () => {} });
+    expect(await adapter.launchHarness(makeBinding(), { name: "dev-builder@demo", resumeToken: "same" }))
+      .toMatchObject({ ok: false, recovery: "attention_required" });
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
+  });
 });
 
 // The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
@@ -223,8 +253,9 @@ describe("automatic new-team Auto availability", () => {
       expect(sent.args.slice(-2)).toEqual(["--resume", token]);
       const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
       expect(settings.custom).toBe("kept");
-      expect(sent.packetRoot).toEqual(expect.any(String));
-      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(sent.packetRoot).toBeUndefined();
+      // Both an explicit runner root and the ordinary home default keep their grant without a launch override.
+      expect(settings.permissions.allow).toContain(`Read(/${compactionPacketRoot(stateDir)}/${token}-*/restore-instructions.md)`);
       expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
       expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
       expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
@@ -427,6 +458,68 @@ it("the pod-aware managed continuation retains custom options and the current re
   await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude", claudeLaunch: launch }, { name: "seat", resumeToken: "same" });
   expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ continuationConfigDir: launch.configDir }), "auto");
   expect(command).toHaveBeenCalledWith([...launch.args, "--permission-mode", "auto", "--resume", "same"], { OPENRIG_RESUME_LAUNCH: "same" });
+});
+
+// The pod-aware resume of captured arguments carries the model the one continuation rule picks (resolveContinuationModel),
+// and its notes say which evidence decided it, only when those arguments were what it sent.
+describe("a pod-aware continuation of captured arguments carries the model the continuation rule picks", () => {
+  async function continueWith(running: string[], extra: Partial<NodeBinding> = {}, opts: { resumeToken?: string } = { resumeToken: "same" }) {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "private-launch");
+    const prepare = vi.fn(async () => ({ command, assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude",
+      claudeLaunch: { args: running, configDir: null, warnings: [] }, ...extra }, { name: "seat", ...opts });
+    return { sent: command.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+  }
+
+  it("keeps the running --model over a differing saved model, and says the saved one isn't applied", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json", "--model", "opus"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "opus", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+  });
+
+  it("carries the saved model when the running launch had no --model", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+  });
+
+  it("carries no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"]);
+    expect(sent).not.toContain("--model");
+    expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    expect(warnings.join(" ")).not.toMatch(/--model\S* is kept|no --model flag/);
+  });
+
+  it("a model kept for this launch replaces the running --model", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus", "--settings", "/custom rules.json"],
+      { model: "fable", claudeLaunch: { args: ["--model", "opus", "--settings", "/custom rules.json"], configDir: null, warnings: [], keepModel: "fable" } });
+    expect(sent).toEqual(["--model", "fable", "--settings", "/custom rules.json", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+  });
+
+  it("a fresh launch is unchanged: it sends the saved model and no continuation notes", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus"], { model: "sonnet" }, {});
+    expect(sent).not.toContain("opus");
+    expect(sent[sent.indexOf("--model") + 1]).toBe("sonnet");
+    expect(warnings.join(" ")).not.toMatch(/is kept|replaces the running|Carries|No --model is carried/);
+  });
+
+  it("a resume that sends its ordinary arguments carries the saved model and no notes about the captured ones", async () => {
+    // A classic resume without the running Claude's executable sends the seat's ordinary command, not the captured one.
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), launchPosture: "floor", model: "sonnet",
+      claudeLaunch: { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] } }, { name: "seat", resumeToken: "same" });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
+  });
 });
 
 it.each([
@@ -1656,6 +1749,18 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude is waiting for project MCP server approval before the session can become interactive." });
     });
 
+    // A known gate waits on the person; it's attention, not a resume OpenRig couldn't prove.
+    it.each([
+      ["workspace trust", "Accessing workspace:\nYes, I trust this folder"],
+      ["a project MCP server's approval", "new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm"],
+    ])("isn't marked an unproven resume when Claude waits at %s", async (_gate, screen) => {
+      for (const paneCommand of [undefined, "node", "claude"]) {
+        const { result } = await run({ ...(paneCommand ? { paneCommand } : {}), screen: (read) => (read < 2 ? "" : screen) });
+        expect(result, String(paneCommand)).toMatchObject({ ok: false, recovery: "attention_required" });
+        expect(result, String(paneCommand)).not.toHaveProperty("resumeUnproven");
+      }
+    });
+
     it("marks the seat resumed when Claude draws its screen after the first window", async () => {
       const { result, reads } = await run({ screen: (read) => (read < 24 ? "" : tui) });
       expect(result).toMatchObject({ ok: true, resumeToken: "abc-123" });
@@ -1675,6 +1780,7 @@ describe("Claude Code runtime adapter", () => {
         probe: probeEvidence,
         error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
         recovery: "attention_required",
+        resumeUnproven: true,
         evidence: "something Claude draws that no probe knows",
         appliedLaunch: keptAppliedLaunch,
       });
@@ -1766,7 +1872,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       // An earlier launch's "No conversation found" can still be on screen in a reused pane. While the staged launch is
@@ -1776,7 +1882,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly, screen: () => earlierNotFound });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       it("resumes when the shell then reads the launch past an earlier launch's \"No conversation found\"", async () => {
@@ -1845,7 +1951,7 @@ describe("Claude Code runtime adapter", () => {
           const { result } = await run({ launchScript: { readAt: 0 }, rows: () => [{ ...pane, tpgid: 11 }, launchScript],
             screen: () => `${earlierNotFound}${typed}\n` });
           expect(result, JSON.stringify(result)).toMatchObject({ ok: false, recovery: "attention_required",
-            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
         });
 
         // The reviewer's cells (review50-r2, reviewer-count-edges.patch), with the typed line the pane shows once the
@@ -1923,6 +2029,7 @@ describe("Claude Code runtime adapter", () => {
             probe: probeEvidence,
             error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
             recovery: "attention_required",
+            resumeUnproven: true,
             evidence: "No conversation found with session ID: abc-123\n",
             appliedLaunch: keptAppliedLaunch,
           });
@@ -2158,10 +2265,11 @@ describe("Claude Code runtime adapter", () => {
 
         // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
         // finds no Claude, so the resume goes on. The pane then shows only the launch script until the prompt is drawn (read
-        // 20), so the check before the key is the first to see the Claude at the prompt. The pinned Claude is answered. A
-        // replacement with the same executable and conversation is not, and the longer wait ends at once.
-        // Red (an Enter for the replacement) when that check takes the conversation alone as this launch's.
-        it.each([["the Claude this launch pinned is answered", 12, true], ["a replacement of it is not: no Enter, and the longer wait ends", 13, false]] as const)(
+        // 20), so the check before the key is the first to see the Claude at the prompt. A Claude naming this launch's
+        // conversation is this launch's occupant, the pinned process or a changed one (the treatment before #5577): both are
+        // answered. A different conversation's Claude and a Codex still aren't (the test above).
+        // Red (no Enter, a timeout) when a changed process with the same conversation is taken as another.
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a changed process naming the same conversation is answered too", 13, true]] as const)(
           "%s", async (_label, atPrompt, answered) => {
             const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
             let listings = 0;

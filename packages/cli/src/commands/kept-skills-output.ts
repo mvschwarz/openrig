@@ -1,0 +1,13 @@
+/** The skill files a stop, remove or shrink kept in a seat's own storage, said one way for every command that reports
+ *  them (`rig down`, `rig remove`, `rig shrink`). Each entry is a path. */
+export function printKeptSkills(files: readonly string[], log: (line: string) => void = (line) => console.log(line)): void {
+  if (files.length === 0) return;
+  log(`Kept ${files.length} team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):`);
+  for (const file of files) log(`  ${file}`);
+}
+
+/** Why a removed seat's skill storage was kept whole, or why its cleanup failed: printed as `rig down` prints its
+ *  warnings. */
+export function printSkillWarnings(warnings: readonly string[], error: (line: string) => void = (line) => console.error(line)): void {
+  for (const warning of warnings) error(`  warning: ${warning}`);
+}
