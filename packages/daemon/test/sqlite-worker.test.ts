@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDb } from "../src/db/connection.js";
@@ -32,6 +33,21 @@ function slowStarter(readyAfterMs: number, spawned: Worker[]) {
       `const { parentPort } = require("node:worker_threads");
        setTimeout(() => parentPort.postMessage({ type: "ready" }), ${readyAfterMs});
        parentPort.on("message", (m) => { if (m === "stop") { parentPort.postMessage({ type: "stopped" }); parentPort.close(); } });`,
+      { ...options, eval: true },
+    );
+    spawned.push(worker);
+    return worker;
+  };
+}
+
+/** A stand-in that says ready after `readyAfterMs` and then never answers "stop", like a worker stuck in a write. */
+function readyButSilent(readyAfterMs: number, spawned: Worker[]) {
+  return (_source: URL, options: ConstructorParameters<typeof Worker>[1]) => {
+    const worker = new Worker(
+      `const { parentPort } = require("node:worker_threads");
+       setTimeout(() => parentPort.postMessage({ type: "ready" }), ${readyAfterMs});
+       parentPort.on("message", () => {});
+       setInterval(() => {}, 1000);`,
       { ...options, eval: true },
     );
     spawned.push(worker);
@@ -152,6 +168,63 @@ describe("startSqliteWorker: stop() while the worker is still starting", () => {
     expect(await worker.ready).toBe(false);
     expect(worker.active).toBe(false);
     expect(s.onReady).not.toHaveBeenCalled();
+  });
+});
+
+describe("startSqliteWorker: a stop during the start keeps one bound, whatever the system clock does", () => {
+  // The wait for the start and the wait for the worker to end share stopTimeoutMs. Elapsed time is read from
+  // performance.now(), which a system clock change doesn't move.
+  it.each([
+    ["back", -3_000],
+    ["forward", 3_000],
+  ])("a system clock set %s while the stop waits for the start neither stretches nor cuts the bound", async (_direction, stepMs) => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    const s = spec(file, { spawn: readyButSilent(150, spawned), stopTimeoutMs: 600 });
+    const worker = startSqliteWorker(db, s)!;
+    const terminated = vi.spyOn(spawned[0]!, "terminate");
+    const posted = vi.spyOn(spawned[0]!, "postMessage");
+    await sleep(30);
+    const wallClock = Date.now.bind(Date);
+    let restoreClock = () => {};
+    cleanups.push(() => restoreClock());
+    // The system clock moves once, after the stop began and before the worker says ready.
+    setTimeout(() => {
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => wallClock() + stepMs);
+      restoreClock = () => clock.mockRestore();
+    }, 60);
+    const t0 = performance.now();
+    await worker.stop();
+    const took = performance.now() - t0;
+    restoreClock();
+    // The worker came up inside the bound and was asked to stop; it never answered, so it was ended when the one
+    // 600 ms bound ran out: not 3 s later (clock set back), and not as soon as it came up (clock set forward).
+    expect(posted).toHaveBeenCalledWith("stop");
+    expect(took).toBeGreaterThanOrEqual(500);
+    expect(took).toBeLessThan(1_000);
+    expect(terminated).toHaveBeenCalledTimes(1);
+    expect(worker.active).toBe(false);
+    expect(s.onReady).not.toHaveBeenCalled();
+    expect(s.onStopped).toHaveBeenCalledTimes(1);
+  });
+
+  it("a start that ends late leaves the stop only the rest of the bound, not a fresh one", async () => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    const s = spec(file, { spawn: readyButSilent(500, spawned), stopTimeoutMs: 1_000 });
+    const worker = startSqliteWorker(db, s)!;
+    const terminated = vi.spyOn(spawned[0]!, "terminate");
+    const posted = vi.spyOn(spawned[0]!, "postMessage");
+    await sleep(30);
+    const t0 = performance.now();
+    await worker.stop();
+    const took = performance.now() - t0;
+    // Ready came about halfway through the bound; a fresh bound for the stop would have taken about 1,500 ms.
+    expect(posted).toHaveBeenCalledWith("stop");
+    expect(took).toBeGreaterThanOrEqual(900);
+    expect(took).toBeLessThan(1_400);
+    expect(terminated).toHaveBeenCalledTimes(1);
+    expect(s.onStopped).toHaveBeenCalledTimes(1);
   });
 });
 

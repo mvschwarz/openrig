@@ -16,11 +16,11 @@ import type Database from "better-sqlite3";
  *
  * Stopping is the same whatever state the worker is in:
  * - Ready: the worker is asked to stop and given `stopTimeoutMs` to close its connection.
- * - Still starting: stop() waits up to `stopTimeoutMs` for the start to end, because terminating a thread while it loads
- *   the native SQLite module can abort the whole process (better-sqlite3's init has no way back from a failure there). A
- *   worker that comes up is then asked to stop the normal way, one that fails or ends is left to end, and only a start
- *   still running when the wait runs out (a file open on a stalled disk) is terminated. A "ready" that arrives after stop()
- *   began never makes the worker active.
+ * - Still starting: stop() waits for the start to end, because terminating a thread while it loads the native SQLite
+ *   module can abort the whole process (better-sqlite3's init has no way back from a failure there). A worker that comes
+ *   up is then asked to stop the normal way, one that fails or ends is left to end, and only a start still running when
+ *   the wait runs out (a file open on a stalled disk) is terminated. The wait for the start and the stop after it share
+ *   the one `stopTimeoutMs`. A "ready" that arrives after stop() began never makes the worker active.
  * - Failed or lost: nothing is left to stop.
  * Every stop() call shares the one bounded wait, so a second call made after the wait ran out does not wait again on a
  * thread that is still inside a synchronous SQLite call.
@@ -74,13 +74,13 @@ type Phase = "starting" | "active" | "ended";
 
 const BOUND = Symbol("bound");
 
-/** `work`'s value, or BOUND when `ms` runs out first. */
-function withinBound<T>(work: Promise<T>, ms: number): Promise<T | typeof BOUND> {
+/** One bound for several waits in a row: each races `over`, which settles BOUND `ms` after this was called, so a later
+ *  wait gets only what the earlier ones left. Node's timers run on libuv's monotonic clock, so a change to the system
+ *  clock between the waits neither stretches the bound nor cuts it short. */
+function sharedBound(ms: number): { over: Promise<typeof BOUND>; clear(): void } {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    work,
-    new Promise<typeof BOUND>((resolve) => { timer = setTimeout(() => resolve(BOUND), ms); }),
-  ]).finally(() => clearTimeout(timer));
+  const over = new Promise<typeof BOUND>((resolve) => { timer = setTimeout(() => resolve(BOUND), ms); });
+  return { over, clear: () => clearTimeout(timer) };
 }
 
 function boundedWait(work: Promise<unknown>, ms: number): Promise<void> {
@@ -195,17 +195,21 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
       // active: the phase is already "ended".
       clearTimeout(startTimer);
       worker.unref();
-      const deadline = Date.now() + stopTimeoutMs;
-      const left = () => Math.max(0, deadline - Date.now());
-      const how = await withinBound(startOverPromise, stopTimeoutMs);
-      if (how === "ready") {
-        worker.postMessage("stop");
-        await boundedWait(endedPromise, left());
-        void worker.terminate().catch(() => undefined);
-      } else if (how === "ended") {
-        if (await withinBound(endedPromise, left()) === BOUND) void worker.terminate().catch(() => undefined);
-      } else {
-        void worker.terminate().catch(() => undefined);
+      // The wait for the start and the wait for the worker to end share one timer, so the second gets the remainder.
+      const bound = sharedBound(stopTimeoutMs);
+      try {
+        const how = await Promise.race([startOverPromise, bound.over]);
+        if (how === "ready") {
+          worker.postMessage("stop");
+          await Promise.race([endedPromise, bound.over]);
+          void worker.terminate().catch(() => undefined);
+        } else if (how === "ended") {
+          if (await Promise.race([endedPromise, bound.over]) === BOUND) void worker.terminate().catch(() => undefined);
+        } else {
+          void worker.terminate().catch(() => undefined);
+        }
+      } finally {
+        bound.clear();
       }
       resolveReady(false);
     } else if (startFailing) {
