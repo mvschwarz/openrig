@@ -65,17 +65,29 @@ describe("a seat held at its usage limit (#99)", () => {
     expect(entry!.agentActivity).toMatchObject({ state: "unknown", reason: "usage_limit", resetsAt: LIMIT.resetsAt });
   });
 
-  it("a pending question stays shown over the limit; a seat with no held limit is served as before", () => {
+  it("a pending question the oracle counts stays shown over the limit; a seat with no held limit is served as before", () => {
     const question: AgentActivity = { state: "needs_input", reason: "permission_prompt", evidenceSource: "runtime_hook",
       sampledAt: NOW.toISOString(), evidence: null };
     const held = heldUsageLimitOf({ usageLimit: LIMIT }, NOW)!;
-    expect(activityUnderUsageLimit(question, held)).toBe(question);
+    expect(activityUnderUsageLimit(question, held, "claude-code", true)).toBe(question);
     expect(activityUnderUsageLimit(undefined, held)).toBeUndefined();
     const seat = seatWith(db, "r3", null);
     const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r3").map((e) => ({ ...e, agentActivity: motion })),
       { db, seatActivity: seat as never, now: NOW });
     expect(entry!.agentActivity).toBe(motion);
     expect(entry!.activityState!.usageLimit).toBeUndefined();
+  });
+
+  // Seen natively after a daemon restart: Claude's own limit menu ("What do you want to do? 1. Stop and wait…") reads from
+  // the pane as a selection prompt. The oracle, holding the limit, counts no question there, so the menu is the limit's,
+  // not a person's: the seat reads as the limit and needs no one. A question the oracle does count stays shown.
+  it("the limit's own menu, read from the pane as a selection prompt, is the limit, not a question for a person", () => {
+    const seat = seatWith(db, "r7", LIMIT, false);
+    const menu = { state: "needs_input", reason: "selection_prompt", evidenceSource: "pane_heuristic", sampledAt: NOW.toISOString(), evidence: null } as AgentActivity;
+    const [entry] = attachTerminalActivityAndWork(getNodeInventory(db, "r7").map((e) => ({ ...e, agentActivity: menu })),
+      { db, seatActivity: seat as never, now: NOW });
+    expect(entry!.agentActivity).toMatchObject({ state: "unknown", reason: "usage_limit" });
+    expect(entry!.needsAttention).toBe(false);
   });
 
   it("a stated reset that passed with no newer turn reads passed, never working", () => {

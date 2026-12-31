@@ -2054,7 +2054,7 @@ export function attachTerminalActivityAndWork(
     const held = heldUsageLimitOf(arb, now);
     // While the oracle holds a limit, the older reading (agentActivity) serves it too: a stale hook, the idle prompt or a
     // redraw isn't a newer turn, so `--active`, the activity column and attention don't present the seat as busy or resting.
-    const agentActivity = held ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime) : entry.agentActivity;
+    const agentActivity = held ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime, (arb?.needsInput.count ?? 0) > 0) : entry.agentActivity;
     if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {

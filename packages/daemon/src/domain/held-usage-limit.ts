@@ -30,11 +30,14 @@ export function heldUsageLimitOf(state: { usageLimit?: UsageLimitEvidence | null
 
 /** The seat's served agent activity while the oracle holds a usage limit. A reading that would present the seat as
  *  working or at rest (a hook gone stale after five minutes, the pane's idle prompt, a redraw lifted by terminal motion)
- *  is not newer evidence of a turn, so it gives way to the limit. A pending question (needs input) stays: a person's
- *  prompt is still shown. The raw terminal facts (terminalActive, lastActivityAt) are served beside it unchanged. */
-export function activityUnderUsageLimit(served: AgentActivity | null | undefined, held: HeldUsageLimit, runtime?: string | null): AgentActivity | undefined {
+ *  is not newer evidence of a turn, so it gives way to the limit. A pending question stays shown when the oracle counts
+ *  one too (a permission prompt, from the hooks or the pane's chrome): a person's prompt is never hidden. One it doesn't
+ *  count is the limit's own menu, which the pane reads as a selection prompt: that is the limit, not a question.
+ *  The raw terminal facts (terminalActive, lastActivityAt) are served beside it unchanged. */
+export function activityUnderUsageLimit(served: AgentActivity | null | undefined, held: HeldUsageLimit, runtime?: string | null,
+  questionCounted = false): AgentActivity | undefined {
   if (served === undefined) return undefined; // not attached on this read: leave the row's shape as it was
-  if (served?.state === "needs_input") return served;
+  if (served?.state === "needs_input" && questionCounted) return served;
   if (served?.state === "unknown" && served.reason === "usage_limit" && served.stale !== true && !served.fallback) {
     return { ...served, resetsAt: served.resetsAt ?? held.resetsAt };
   }
