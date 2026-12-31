@@ -165,11 +165,11 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-// The quick one-read count covers closed local items; only an opened History read counts its actual cards.
-// Keep the scope beside the number so a closed item without an answer is never labelled as a History card.
+// Quick counts cover closed local items or mirrored local decision cards; only an opened History read counts all its cards.
+// Keep the scope beside the number so a partial local count is never labelled as the assembled History count.
 const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history", key: "" };
 const historyKey = (viewKey, days = 14) => `${viewKey ?? ""}\n${days}`;
-export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : ""}`);
+export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : scope === "local-cards" ? " local cards" : ""}`);
 const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
 /** Takes History's count from a read of that view; a late quick read cannot replace a full read. @param {any} x @param {string | null} [quickKey] */
 const noteHistory = (x, quickKey = null) => {
@@ -180,7 +180,7 @@ const noteHistory = (x, quickKey = null) => {
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
-  historyCount.scope = x.countScope === "closed-items" ? "closed-items" : "history";
+  historyCount.scope = x.countScope === "closed-items" || x.countScope === "local-cards" ? x.countScope : "history";
   historyCount.key = key;
   if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
   return historyCountWords() !== was;
@@ -1800,10 +1800,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (closed) { chosen.delete(keyOf(i)); notes.delete(`own:${keyOf(i)}`); clearDraft(i); sessionDecided(ctx, keyOf(i)); }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        // The quick count reads local closed rows addressed to the viewed person, not every card this team view can answer.
+        // Both quick scopes count local cards for the viewed person, not every card this team view can answer.
         const person = d.viewAddress ?? `${d.viewKey}@external`;
         const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
-        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope !== "closed-items" || countedHere)) historyCount.since++;
+        if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope === "history" || countedHere)) historyCount.since++;
         ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);

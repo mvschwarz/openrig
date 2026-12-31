@@ -914,7 +914,7 @@ export async function handle(req, res, args) {
         const mirrored = cfg?.needsMirror === true;
         const count = mirrored ? (await ownDecided(c, daemon, cfg, rows, true)).count : counted;
         return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, window: extra.window,
-          count, countScope: mirrored ? "history" : "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
+          count, countScope: mirrored ? "local-cards" : "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
       }
       // The full list keeps main's ownDecided rule, including answered network copies and bounded reads.
       const decidedOwn = await ownDecided(c, daemon, cfg, rows, false);
