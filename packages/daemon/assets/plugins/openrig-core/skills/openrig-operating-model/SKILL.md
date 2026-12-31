@@ -170,8 +170,7 @@ learned; the handover packet carries the current transition.
 
 Before saving a lesson that changes how you work, compare it with your role, the
 relevant skill and standing decisions. Keep only what's new and leave one-off
-events with the task. A useful spot check can reveal a gap, but a standing duty to
-repeat another role's checks needs its own reason beyond this case.
+events with the task.
 
 Sections, in order — see `templates/LEARNED.md`:
 
