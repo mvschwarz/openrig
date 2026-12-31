@@ -550,7 +550,10 @@ not be complete. Check the queue and the slice, not only what the agent remember
   `rig queue transitions` shows the latest five, and `rig whoami --json` bounds its peer list; `--full` (or `--all-peers`) prints
   everything. Since 0.7.18 `rig queue tag <id> --add <tag>` adds tags to a row that already
   exists, in any state, without changing its state, claim or closure; an added `project:`,
-  `mission:` or `slice:` tag reaches the scope views like a create-time tag.
+  `mission:` or `slice:` tag reaches the scope views like a create-time tag. `--remove <filing tag>` with `--add`
+  corrects where the row is filed on that same row, in one write; only `project:`, `mission:` and `slice:` tags can be removed.
+  A correction that also passes `--expect-filing <id>` (the `filingTransitionId` from the `rig queue show` you decided on) writes
+  nothing after any filing change since, even one back to the same tags; without it, only a removed tag that's already gone is caught.
   Since 0.7.28 `rig queue create --blocked-on <blocker> --wake-after <duration>` creates a row
   already parked on a named blocker, with a timer that wakes it. Not for a host that receives rows
   by pull: such a create is refused (`pull_park_unsupported`) and nothing is staged, so create it

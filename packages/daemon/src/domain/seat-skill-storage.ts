@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import { createHash, randomUUID } from "node:crypto";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "./resource-directory-name.js";
 import { isGitMetadataPath } from "./resource-file-path.js";
@@ -33,6 +34,7 @@ import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
 export const SEAT_SKILL_PLUGIN_NAME = "openrig";
 
 export interface SeatSkillKey {
+  storageKey?: string;
   rigId: string;
   logicalId: string;
   runtime: string;
@@ -52,7 +54,7 @@ export interface SeatSkillPaths {
 const segment = (value: string): string => value.replace(/[^A-Za-z0-9@._-]/g, "_");
 
 export function seatSkillPaths(key: SeatSkillKey, openrigHome: string = getOpenRigHome()): SeatSkillPaths {
-  const root = nodePath.join(nodePath.resolve(openrigHome), "state", "seats", segment(key.rigId), segment(key.logicalId), segment(key.runtime));
+  const root = nodePath.join(nodePath.resolve(openrigHome), "state", "seats", segment(key.rigId), segment(key.storageKey ?? key.logicalId), segment(key.runtime));
   const pluginDir = nodePath.join(root, "plugin");
   return {
     root,
@@ -243,11 +245,11 @@ export function seatPluginSkillsLossNote(pluginId: string, skippedFiles: number,
  * skills for it. Derived from the node record alone, so every launch and continuation path finds the same storage.
  */
 export function seatSkillPluginDir(
-  node: { rig_id: string; logical_id: string; runtime: string | null },
+  node: { rig_id: string; logical_id: string; runtime: string | null; seat_storage_key?: string | null },
   openrigHome?: string,
 ): string | undefined {
   if (node.runtime !== "claude-code") return undefined;
-  const paths = seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime }, openrigHome);
+  const paths = seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime, storageKey: node.seat_storage_key ?? undefined }, openrigHome);
   return fs.existsSync(paths.pluginManifestPath) ? paths.pluginDir : undefined;
 }
 
@@ -260,7 +262,7 @@ export function seatSkillPluginDirForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    return row ? seatSkillPluginDir(row) : undefined;
+    return row ? seatSkillPluginDir({ ...row, seat_storage_key: seatStorageKey(db, nodeId) }) : undefined;
   } catch {
     return undefined;
   }
@@ -332,7 +334,7 @@ export function seatSkillPathsForNode(
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
     if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
-    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime, storageKey: seatStorageKey(db, nodeId) });
     if (row.runtime === "omp-tui") return paths;
     // A Claude seat uses its storage once its plugin exists; a Codex seat once its catalog does.
     return fs.existsSync(row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath) ? paths : undefined;
@@ -356,7 +358,7 @@ export function refusedSeatSkillsRootForNode(
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
     if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
-    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime, storageKey: seatStorageKey(db, nodeId) });
     if (row.runtime === "omp-tui") {
       const reason = seatSkillLocation(paths, "omp-tui").refuseMutation?.();
       return reason ? { skillsRoot: paths.skillsRoot, reason } : undefined;

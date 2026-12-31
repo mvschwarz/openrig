@@ -1,5 +1,5 @@
 // Work › Decisions as a person meets it. The kit's list (newest first, "Decided by
-// <name> · <day>", day first), the selected decision (chips, its id, why, where it came from; no "Cited in" in v2), the filter, Change and
+// <name> · <day>", day first), the selected decision (chips, its id, why, where it came from, and Cited in), the filter, Change and
 // Retire, and what must never show (markup as markup). Through the Work place itself, so its routes and the Views entry are tested too.
 import work from "/web/places/work/index.mjs";
 import { WORDS } from "/web/places/work/decisions.mjs";
@@ -66,7 +66,7 @@ window.harness.run = async () => {
   check("the newest is selected", rows[0].getAttribute("aria-current") === "page");
   check("each row links to its own page", rows[0].getAttribute("href") === "/decision/decision-20261123-0441-importer-database");
 
-  // 3. The detail: chip, title, the decision, the origin line, why (the decider's reason); no "Cited in" in v2.
+  // 3. The detail: chip, title, the decision, the origin line, why (the decider's reason), and Cited in.
   const det = $("#main .dec-detail");
   check("a standing decision's chip is just DECIDED", $$(".dec-top .or-chip", det).map(text).join("|") === "DECIDED", $$(".dec-top .or-chip", det).map(text).join("|"));
   // Never the raw decision id on the page.
@@ -74,7 +74,11 @@ window.harness.run = async () => {
   // Each on its own line: a person's Change is often one word ("Postgres"), which ran into the reason ("Postgres Tests must…").
   check("the decision, and its reason under Why", text($(".dec-body", det)) === "SQLite for the importer." && text($(".dec-why p", det)) === "Maya: “People trying it locally need no setup. Production keeps Postgres.”", text($(".dec-why", det)));
   check("where it came from, day first", /^Asked by dev-review · came up through dev-review → dev-build · decided by Maya · .+, \d{1,2}:\d{2} [AP]M$/.test(text($(".dec-origin", det))), text($(".dec-origin", det)));
-  check("no Cited in (v2: it isn't built)", !/cited in/i.test(text(det)) && !$(".dec-cites", det));
+  // Cited in: newest first, each the agent's sentence, then who and when, and a link to the work's own page.
+  const cites = $$(".dec-cited .dec-cite", det);
+  check("Cited in: each citation, newest first, its sentence then who", cites.map((c) => text($(".dec-cite-said", c))).join("|") === "README now says no database setup is needed, per Importer database: SQLite.|Switched the importer tests to SQLite, per Importer database: SQLite."
+    && /^dev-review · .+ · Open the work$/.test(text($(".dec-origin", cites[0]))), cites.map(text).join(" | "));
+  check("Cited in: each links to the work it was cited on", $("a", cites[0])?.getAttribute("href") === work.href({ item: "qitem-20261123045500-cccccccc" }), $("a", cites[0])?.getAttribute("href"));
   check("Change and Retire are offered on an active one", $$(".dec-actions button", det).map(text).join("|") === "Change this decision|Retire it");
 
   // 4. A one-time decision's chip; a retired one offers nothing and says who retired it.

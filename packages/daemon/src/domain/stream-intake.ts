@@ -7,8 +7,10 @@ import { detectTable, type QueueRepository } from "./queue-repository.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { RUNNER_PERMIT_TAG } from "./runner-permissions.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 export const STREAM_INTAKE_TAG = "stream-subscription";
+export { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 /**
  * Derives a deterministic idempotent qitemId from the first stream item in an intake batch.
@@ -462,10 +464,10 @@ export class StreamIntakeCoordinator {
         const row = this.db
           .prepare(
             `SELECT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-             WHERE r.name = 'kernel' AND n.logical_id = 'queue.worker'
+             WHERE r.name = ? AND n.logical_id = ?
              ORDER BY s.id DESC LIMIT 1`
           )
-          .get() as { session_name: string } | undefined;
+          .get(STREAM_INTAKE_KERNEL_SEAT.rig, STREAM_INTAKE_KERNEL_SEAT.logicalId) as { session_name: string } | undefined;
         if (row?.session_name && this.queueRepo.acceptsDestination(row.session_name)) {
           return row.session_name;
         }

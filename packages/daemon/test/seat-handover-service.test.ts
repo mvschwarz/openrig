@@ -191,6 +191,36 @@ describe("SeatHandoverService", () => {
     return discovered;
   }
 
+  it.each(["fresh", "discovered"])("refuses a pending rename before the %s handover starts or commits", async source => {
+    const { node } = seedSeat();
+    const discovered = seedDiscovery();
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-handover',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace", source: source === "fresh" ? "fresh" : `discovered:${discovered.id}` });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringMatching(/rename-handover.*rig seat rename/s) });
+    expect(respawnPane).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(sessionRegistry.getSessionsForRig(node.rigId)).toHaveLength(1);
+  });
+
+  it("refuses a pending rename introduced after handover preflight at the binding commit", async () => {
+    const { node } = seedSeat();
+    const discovered = seedDiscovery();
+    const before = sessionRegistry.getBindingForNode(node.id);
+    hasSession.mockImplementationOnce(async () => {
+      db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+        VALUES ('rename-at-commit',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+        .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+      return true;
+    });
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace", source: `discovered:${discovered.id}` });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("rename-at-commit") });
+    expect(sessionRegistry.getBindingForNode(node.id)).toEqual(before);
+    expect(sessionRegistry.getSessionsForRig(node.rigId)).toHaveLength(1);
+    expect(discoveryRepo.getDiscoveredSession(discovered.id)?.status).toBe("active");
+  });
+
   function durableRows(): string {
     const tables = ["nodes", "sessions", "bindings", "discovered_sessions", "events"] as const;
     return JSON.stringify(Object.fromEntries(tables.map((table) => [

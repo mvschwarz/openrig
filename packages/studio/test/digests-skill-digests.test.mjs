@@ -112,6 +112,9 @@ test("a team's draft has a line only where a record shows the work, with who, wh
   assert.equal(calls.filter((c) => c.startsWith("stream show")).length, 1, "one stream read per decision id seen");
   const empty = draftTeam(fakeRig({}), { pod: "app-team", date: DAY, seats: ["builder@demo"], author: "builder@demo" });
   assert.equal(empty.lines.length, 0); assert.match(empty.empty, /no digest to write/);
+  // The same work drafted for a team on another machine marks its change as elsewhere.
+  const remote = draftTeam(run, { pod: "app-team", date: DAY, seats: ["builder@demo", "checker@demo"], author: "builder@demo", remote: true });
+  assert.equal(remote.lines[0].links[0].elsewhere, true);
 });
 
 test("a request that came through the network is the team's work, though its rig's daemon relayed it; the daemon's own notices aren't", () => {
@@ -256,6 +259,9 @@ test("link labels name the kind of work; a code result becomes <repo>@<base>..<r
   assert.equal(urlLink("https://ci.example.com/x/actions/runs/1").text, "Test run");
   assert.equal(urlLink("https://numbers.example.com/q3.").target, "https://numbers.example.com/q3");
   assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).target, `app@${BASE}..${REV}`);
+  // A team on another machine: the link says so, so its page is the forge's (or none), never this Studio's Change page.
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).elsewhere, undefined);
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }, { remote: true }).elsewhere, true);
   // A hosted repo keeps its host, so Studio can open the change there.
   for (const repo of ["https://github.com/demo/app.git", "git@github.com:demo/app.git", "ssh://git@GitHub.com/demo/app", "https://github.com/demo/app/"])
     assert.equal(changeLink({ repo, base: BASE, revision: REV }).target, `github.com/demo/app@${BASE}..${REV}`, repo);
@@ -469,6 +475,6 @@ test("Needs you is read on the Studio's own local socket when its config names o
     fs.writeFileSync(cfg, JSON.stringify({ port: 9440 }));
     assert.equal(configOf(cfg, "/home/x").localSocket, undefined, "none named: the default socket, then the port, as before");
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
-    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
+    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\), alone: studioHostsRunning\(\) === 1 \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

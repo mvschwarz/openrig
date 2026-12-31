@@ -504,6 +504,9 @@ export const RWORDS = {
   restarting: "Restarting…",
   sameConversation: (/** @type {string} */ a) => `${a} is back in the same conversation.`,
   newSession: (/** @type {string} */ a) => `${a} started a new session.`,
+  // Core couldn't check everything a fresh start needs (a startup file it couldn't read, say) and started it anyway, as the CLI does:
+  // said plainly, with Core's own warnings, so the person knows what to look at if it misbehaves.
+  unchecked: (/** @type {string[]} */ w) => `Some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // Core called it resumed, but it came back in a different conversation than the one it was in (no button:
   // none would bring the newer one back).
   otherConversation: (/** @type {string} */ a) => `${a} restarted in an older conversation, not the one it was just in.`,
@@ -544,7 +547,11 @@ export function readBackSaid(name, cur, before) {
 }
 export const noAnswerTo = (r) => !r || r.unreached === true || r.status === 0 || r.status === 502 || r.status === 504;
 export function restartSaid(name, r) {
-  if (r?.ok === true) return r.resumed === true ? RWORDS.sameConversation(name) : r.resumedOther === true ? RWORDS.otherConversation(name) : RWORDS.newSession(name);
+  if (r?.ok === true) {
+    const base = r.resumed === true ? RWORDS.sameConversation(name) : r.resumedOther === true ? RWORDS.otherConversation(name) : RWORDS.newSession(name);
+    const w = Array.isArray(r.warnings) ? r.warnings.filter((/** @type {unknown} */ x) => typeof x === "string" && x) : [];
+    return w.length ? `${base} ${RWORDS.unchecked(w)}` : base;
+  }
   if (noAnswerTo(r)) return RWORDS.noAnswer(name);
   if (r.stopped) return /unresumable/i.test(String(r.why ?? "")) ? RWORDS.unresumable(name) : RWORDS.stoppedOnly(name);
   if (r.kind === "busy") return RWORDS.busyElsewhere(name);

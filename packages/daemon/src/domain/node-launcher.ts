@@ -1,4 +1,6 @@
 import { isAbsolute } from "node:path";
+import { finishPendingSeatRenamePaths } from "./seat-rename-paths.js";
+import type { SeatRenameConfigMove } from "./seat-rename-config.js";
 import { listNamedSessionPanes } from "../adapters/session-pane-lookup.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -85,6 +87,9 @@ interface LaunchOpts {
 }
 
 interface NodeLauncherDeps {
+  onSeatRenameBeforeMove?: (from: string) => void;
+  onSeatRenameComplete?: (from: string, to: string) => void;
+  onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -121,7 +126,7 @@ interface NodeLauncherDeps {
 /** For a kept pane: the failures that come before its takeover sent any signal, so this attempt stopped nothing. Every
  *  later failure comes after TERM, and a death probe that fails reads as "not ended", so those stay unknown. */
 export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
-  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
+  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict", "rename_committed_moves_pending",
   "pane_not_found",
   // #888: the empty-shell recheck refused before any signal.
   "pane_not_empty",
@@ -130,7 +135,7 @@ export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
 /** For a new terminal: the failures that leave none, the refusals before its creation and tmux reporting that none was
  *  created. An unconfirmed creation, a failed write and every later failure stay unknown. */
 export const NO_TERMINAL_LAUNCH_CODES: ReadonlySet<string> = new Set([
-  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict",
+  "node_not_found", "selection_changed", "already_bound", "invalid_session_name", "address_conflict", "rename_committed_moves_pending",
   "session_not_created",
   // #3253: refused by the scope check before tmux is asked for a session. `process_limits_unverified` is not here: it
   // can also come after the session was made, when its scope start isn't confirmed, and that session's removal is
@@ -153,6 +158,9 @@ export class NodeLauncher {
   private createFolder: ((path: string) => void) | null;
   private paneExit: PaneCutoverTiming;
   private listProcesses?: NativeProcessLister;
+  private onSeatRenameComplete?: (from: string, to: string) => void;
+  private onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
+  private onSeatRenameBeforeMove?: (from: string) => void;
 
   constructor(deps: NodeLauncherDeps) {
     // Hard runtime invariant: all domain services must share the same db handle.
@@ -173,6 +181,9 @@ export class NodeLauncher {
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.listProcesses = deps.listProcesses;
+    this.onSeatRenameComplete = deps.onSeatRenameComplete;
+    this.onSeatRenameConfigMove = deps.onSeatRenameConfigMove;
+    this.onSeatRenameBeforeMove = deps.onSeatRenameBeforeMove;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.sessionEnv = compactEnv(deps.sessionEnv ?? {});
     this.runtimeSessionEnv = deps.runtimeSessionEnv ?? {};
@@ -181,6 +192,13 @@ export class NodeLauncher {
     this.tmuxOptionDefaults = deps.tmuxOptionDefaults ?? null;
     this.createFolder = deps.createFolder ?? null;
     this.paneExit = deps.paneExit ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
+  }
+
+  /** Called under the seat's lifecycle lease, before any restore/launch writer uses its new paths. */
+  finishPendingSeatRename(nodeId: string): void {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsLifecycle(nodeId)) throw new Error("Seat rename recovery requires its lifecycle lease");
+    finishPendingSeatRenamePaths(this.db, nodeId, undefined, this.onSeatRenameComplete, this.onSeatRenameBeforeMove, this.onSeatRenameConfigMove);
   }
 
   async launchNode(
@@ -210,6 +228,8 @@ export class NodeLauncher {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.launchNode(rigId, logicalId, opts));
     }
+    try { this.finishPendingSeatRename(node.id); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     if (!selectedRegistrationAllowed()) {
       return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
     }
@@ -235,7 +255,7 @@ export class NodeLauncher {
     try { this.sessionRegistry.assertAddressAvailable(node.id, sessionName); }
     catch (error) {
       if (!(error instanceof SessionAddressConflict)) throw error;
-      return { ok: false, code: "address_conflict", message: error.message };
+      return { ok: false, code: error.code, message: error.message };
     }
 
     // 3. Reserve the source-bound occupant generation before the process starts. Reservation is

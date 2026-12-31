@@ -98,6 +98,8 @@ openrig-shell[narrow] .wk-desk{display:none}
 .wk-iprog{display:flex;flex-direction:column;gap:2px}
 .wk-iprog .or-steps{max-width:320px}
 .wk-isec{display:flex;flex-direction:column;gap:6px}
+.wk-files{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px}
+.wk-files li{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}
 .wk-isec > h2{margin:0;color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
 .wk-hist{display:flex;flex-direction:column;gap:2px;color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 /* A phone: the find sits in the page (the sidebar is behind the menu); the table stacks (the kit's .stack; its 38px row height freed). */
