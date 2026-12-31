@@ -1522,6 +1522,85 @@ const PROMPT_RETIRED_NOTE = "prompt escalation retired: the seat's prompt read c
  * A transition, not the resolution: a fallback route may already hold that field's text. */
 const PROMPT_CLEARED_NOTE = "prompt escalation: the seat's prompt read clear";
 const PROMPT_NEW_NOTE = "prompt escalation: a new permission prompt joined this alert";
+
+/** The permission prompts a prompt alert carries, read from its permission-hook episode tags: each one's seat occupant
+ *  (hook generation) and, when it was read, when the prompt started. None for any other row. */
+function permissionPromptsOf(tags: readonly unknown[] | null | undefined): Array<{ occupant: string; start?: string }> {
+  if (!Array.isArray(tags) || !tags.includes(PROMPT_ALERT_TAG)) return [];
+  const dest = promptAlertDestination(tags);
+  if (!dest) return [];
+  const prefix = `${PROMPT_EPISODE_TAG}${dest}|permission-hook:`;
+  const prompts: Array<{ occupant: string; start?: string }> = [];
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag.startsWith(prefix)) continue;
+    // `<occupant>[|prompt:<start>]|after:<alert id or start>`: the occupant is what's left once the end is cut off.
+    let rest = tag.slice(prefix.length);
+    const after = rest.lastIndexOf("|after:");
+    if (after >= 0) rest = rest.slice(0, after);
+    const prompt = rest.lastIndexOf("|prompt:");
+    const start = prompt >= 0 ? rest.slice(prompt + "|prompt:".length) : undefined;
+    if (prompt >= 0) rest = rest.slice(0, prompt);
+    if (rest) prompts.push({ occupant: rest, ...(start ? { start } : {}) });
+  }
+  return prompts;
+}
+
+/** The seat occupants (hook generations) whose permission prompts a prompt alert carries, read from its permission-hook
+ *  episode tags; none for any other row. A person's permission-alert delay (#5234) applies only to an alert with some. */
+export function permissionPromptOccupants(tags: readonly unknown[] | null | undefined): string[] {
+  return [...new Set(permissionPromptsOf(tags).map(p => p.occupant))];
+}
+
+/** Where a person's delay before a permission-prompt alert posts (#5234) stands, from what this ladder recorded on the
+ *  alert after the delay began, and the seat as it reads now:
+ *  - "answered": the ladder read the seat's prompt clear (its clear marker or its retirement), no new prompt joined the
+ *    alert after that (by a new-prompt note, or by a prompt start the alert records from after the clear), the alert is
+ *    closed, and every prompt it carries is one of the occupants the delay began for.
+ *  - "confirming": the delay has ended, the seat reads clear now for one of those occupants, and the ladder's next pass
+ *    can still record it: the alert is open and no owner holds it (the ladder retires it), or it's closed and carries no
+ *    clear marker yet (an agent answered the prompt and closed the alert first; the ladder marks a closed alert once, so
+ *    one that has a marker gets no other). The deferral waits for that record, for at most `confirmMs` past the end.
+ *  - "owed": anything else, including a different occupant, a prompt still waiting, and a row or seat that can't be read.
+ *    Once the delay ends, the post goes out.
+ *  Claims, wakes and other notes on the alert change none of this, and nothing here moves the delay's end. */
+export function permissionAlertDelayState(
+  queueRepo: Pick<QueueRepository, "getById" | "transitionLog" | "readPermissionPrompts">,
+  check: { qitemId: string; jobId: string; occupants: readonly string[]; overdueMs: number },
+  confirmMs: number,
+): "answered" | "confirming" | "owed" {
+  try {
+    const row = queueRepo.getById(check.qitemId);
+    if (!row) return "owed";
+    const transitions = queueRepo.transitionLog.listForQitem(check.qitemId);
+    const armed = transitions.findIndex(t => (t.transitionNote ?? "").startsWith(`delivery-deferral-armed job_id=${check.jobId} `));
+    if (armed < 0) return "owed";
+    const prompts = permissionPromptsOf(row.tags);
+    // A prompt of another occupant joined the alert: a clear the ladder read for it says nothing of this delay's prompts.
+    if (prompts.some(prompt => !check.occupants.includes(prompt.occupant))) return "owed";
+    let cleared = false;
+    let clearedAt = Number.NaN;
+    for (const t of transitions.slice(armed + 1)) {
+      const note = t.transitionNote ?? "";
+      if ((t.actorSession === LADDER_ACTOR && note === PROMPT_CLEARED_NOTE)
+        || (t.actorSession === row.sourceSession && note === PROMPT_RETIRED_NOTE)) { cleared = true; clearedAt = Date.parse(t.ts); }
+      else if (t.actorSession === LADDER_ACTOR && note.startsWith(PROMPT_NEW_NOTE)) cleared = false;
+    }
+    // A prompt that started after that clear isn't the one the ladder read clear. An owner-held alert first keyed by its
+    // occupant alone takes its first readable prompt start with no new-prompt note (runWakeLadderTick), so the start the
+    // alert records is the only sign of a later prompt there. A start that can't be read as a time isn't shown covered.
+    if (cleared && prompts.some(prompt => prompt.start !== undefined && !(Date.parse(prompt.start) <= clearedAt))) cleared = false;
+    const closed = !["pending", "in-progress", "blocked"].includes(row.state);
+    if (cleared && closed) return "answered";
+    if (check.overdueMs < 0 || check.overdueMs >= confirmMs || row.state === "blocked"
+      || (closed && transitions.some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === PROMPT_CLEARED_NOTE))) return "owed";
+    const dest = promptAlertDestination(row.tags);
+    if (!dest) return "owed";
+    const current = queueRepo.readPermissionPrompts(dest).find(o => o.destination === dest);
+    return current?.state === "clear" && check.occupants.includes(current.episode) ? "confirming" : "owed";
+  } catch {
+    return "owed";
+  }
+}
 /** Rows whose tag text could hold the prompt alert tag: valid JSON stores a string verbatim or with backslash
  * escapes, so this superset (LIKE also ignores case) loses no row the exact json_each test below accepts. It only
  * spares JSON parsing of the rows that cannot match. The alert tag holds no LIKE wildcard. */

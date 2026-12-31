@@ -109,6 +109,22 @@ describe("a retained Slack post replayed after its row closed", () => {
     expect(notes(item.qitemId).some((n) => n.startsWith("slack-owner-notification-dropped "))).toBe(false);
   });
 
+  it("still drops a replayed away-deferral fire for a row that closed: only a person's permission-alert delay goes on", async () => {
+    const item = await repo.create(request);
+    repo.update({ qitemId: item.qitemId, actorSession: "human-founder@external", state: "done", closureReason: "no-follow-on", transitionNote: "answered" });
+    retain("d-away-fire", {
+      qitemId: item.qitemId, notificationKey: `${item.qitemId}:away`, destinationSession: request.destinationSession, summary: "S", body: "B",
+      ownerNotificationLevel: "ALERT", ownerNotificationKind: "human-required", deliveryDeferralFire: true,
+    });
+    let posts = 0;
+    wire(async (url) => { if (isPost(url)) posts += 1; return isPost(url) ? reply({ ok: true, ts: "away.1" }) : reply({ ok: true, messages: [] }); }).startServices?.();
+    await vi.waitFor(() => expect(new DispatchBuffer(home).pending()).toHaveLength(0));
+    expect(posts).toBe(0);
+    expect(notes(item.qitemId).filter((n) => n.startsWith("slack-owner-notification-dropped "))).toEqual([
+      expect.stringMatching(/reason=row-not-active state=done$/),
+    ]);
+  });
+
   it("drains a replayed episode that already has its posted receipt without calling it dropped", async () => {
     const item = await repo.create(request);
     const key = `${item.qitemId}:posted-before`;
