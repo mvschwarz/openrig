@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
-import { createHost, pageSec } from "../server/host.mjs";
+import { createHost, pageSec, loadConfig } from "../server/host.mjs";
 import { previewService, PREVIEW_API_WORDS } from "../server/preview-service.mjs";
 
 function world(t) {
@@ -101,24 +101,30 @@ test("mounted: a desk Studio serves the list, and its page admits exactly the fo
   assert.match(pageSec({ ...cfg, frontDoor: null })["content-security-policy"], /frame-src 'self';/, "no slots, nothing widens");
 });
 
-test("another device: from a tailnet name with previews not yet shared, the list and open say so and give the commands; shared, it opens there", async (t) => {
+test("another device: sharing is per preview, so an unshared one never blocks a shared one", async (t) => {
   const w = world(t);
   const base = { port: 9440, frontDoor: "desk", roots: { work: w.root }, dataDir: w.data, origins: ["https://machine.example.ts.net"] };
   const svc = previewService(base, { listeners: w.listeners, git: w.git, everyMs: 0, key: crypto.randomBytes(32) });
   const at = (svc, p, host) => svc.route({ method: "GET", url: p, headers: { host } }, new URL(p, "http://x"));
-  const list = await at(svc, "/api/studio/previews", "machine.example.ts.net");
-  assert.equal(list.body.here.reachable, false);
-  assert.deepEqual(list.body.here.share, [9481, 9482, 9483, 9484].map((p) => `tailscale serve --bg --https=${p} http://127.0.0.1:${p}`));
   const o = await at(svc, "/api/studio/previews/shed-site/main/open", "machine.example.ts.net");
-  assert.equal(o.status, 409); assert.equal(o.body.why, PREVIEW_API_WORDS.not_here); assert.equal(o.body.here.share.length, 4);
-  assert.deepEqual((await at(svc, "/api/studio/previews", "127.0.0.1:9440")).body.here, { reachable: true }, "on the machine itself, nothing to share");
-  assert.equal((await at(svc, "/api/studio/previews", "studio.example.com")).body.here.share, undefined, "commands only for a tailnet name");
-  // Shared (Core wrote the Serve origins): it opens on the tailnet address.
-  const shared = previewService({ ...base, previews: { slots: [9481, 9482, 9483, 9484].map((p) => ({ port: p, origin: `http://127.0.0.1:${p}`, origins: [`http://127.0.0.1:${p}`, `https://machine.example.ts.net:${p}`] })) } },
+  assert.equal(o.status, 409);
+  assert.equal(o.body.why, PREVIEW_API_WORDS.not_here);
+  assert.deepEqual(o.body.here.share, ["tailscale serve --bg --https=9481 http://127.0.0.1:9481"], "only this preview needs sharing");
+  const other = await at(svc, "/api/studio/previews/shed-site/feature-quote/open", "machine.example.ts.net");
+  assert.deepEqual(other.body.here.share, ["tailscale serve --bg --https=9482 http://127.0.0.1:9482"]);
+  const shared = previewService({ ...base, previews: { slots: [{ port: 9481, origin: "http://127.0.0.1:9481", origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }] } },
     { listeners: w.listeners, git: w.git, everyMs: 0, key: crypto.randomBytes(32) });
   const s2 = await at(shared, "/api/studio/previews/shed-site/main/open", "machine.example.ts.net");
   assert.equal(s2.status, 200); assert.equal(s2.body.origin, "https://machine.example.ts.net:9481");
-  assert.deepEqual((await at(shared, "/api/studio/previews", "machine.example.ts.net")).body.here, { reachable: true });
+  assert.equal((await at(shared, "/api/studio/previews/shed-site/feature-quote/open", "machine.example.ts.net")).status, 409);
+  const cards = (await at(shared, "/api/studio/previews", "machine.example.ts.net")).body.previews;
+  assert.equal(cards.find(p => p.id === "shed-site/main").here.reachable, true);
+  assert.equal(cards.find(p => p.id === "shed-site/feature-quote").here.reachable, false);
+  const envelope = await at(shared, "/api/studio/previews/shed-site/main/frame", "127.0.0.1:9440");
+  assert.equal(envelope.status, 200);
+  assert.match(envelope.headers["content-security-policy"], /frame-src http:\/\/127\.0\.0\.1:9481;/);
+  assert.match(envelope.html, /<iframe /);
+  assert.doesNotMatch(envelope.headers["content-security-policy"], /\*/);
 });
 
 test("another device: the page's frame-src admits every slot origin, the tailnet ones included", () => {
@@ -147,4 +153,14 @@ test("previewMeant: exactly one match or none (two worktrees that both fit are n
   assert.equal(previewMeant([a, { ...a, id: "other/tidy" }], "shed-app-tidy/tidy"), null, "two fit: none");
   assert.equal(previewMeant([a, b], "shed-app-tidy/tidy"), a, "-2 is a different branch segment");
   for (const bad of ["", "x", "/tidy", "shed-app-tidy/", undefined]) assert.equal(previewMeant([a], bad), null, String(bad));
+});
+
+test("a standalone config keeps preview ownership after a restart even without an explicit data folder", async (t) => {
+  const w = world(t), file = path.join(w.root, "studio.json");
+  fs.writeFileSync(file, JSON.stringify({ port: 9440, frontDoor: "desk", roots: { work: w.root } }));
+  const make = () => previewService(loadConfig(file, {}, { log() {} }), { listeners: w.listeners, git: w.git, everyMs: 0 });
+  const first = make(), a = await route(first, "/api/studio/previews/shed-site/main/open");
+  const next = make(), b = await route(next, "/api/studio/previews/shed-site/feature-quote/open");
+  assert.notEqual(a.body.origin, b.body.origin, "the restarted Studio must not give A's old origin to B");
+  assert.equal((await route(next, "/api/studio/previews/shed-site/main/open")).body.origin, a.body.origin);
 });

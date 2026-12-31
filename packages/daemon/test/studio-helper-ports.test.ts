@@ -84,3 +84,10 @@ describe("Studio's helper ports", () => {
     expect(ports).toEqual({ ui: 25000, sdk: 26000 });
   });
 });
+
+
+it("a fixed Studio port that belongs to a preview stays off rather than taking its origin", async () => {
+  const m = machine(new Set());
+  await expect(helperPorts(undefined, m.open, picks(26000), 25000, [25000])).rejects.toThrow(/belongs to a preview origin/);
+  expect(m.asked).not.toContain(25000);
+});

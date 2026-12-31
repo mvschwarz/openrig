@@ -93,6 +93,8 @@ test("behind a door: the slot's cookie ends when the sign-in that opened the pre
 
 test("a slot refuses a request without a valid ticket or cookie, and one marked as coming through Funnel; none reaches the app", async (t) => {
   const w = await world(t);
+  // The listener is created on first open; no preview ticket is used for the unauthenticated requests below.
+  await w.get("/api/studio/previews/shed-site/main/open", SIGNED_IN);
   const bare = await fetch(`${w.slot}/page`);
   assert.equal(bare.status, 403); assert.match((await bare.text()).replace(/&#39;/g, "'"), new RegExp(PREVIEW_WORDS.enter.replace(/[.']/g, (c) => `\\${c}`)));
   const forged = await fetch(`${w.slot}/_openrig/preview-enter?t=eyJzIjowLCJpZCI6InNoZWQtc2l0ZS9tYWluIiwiZXhwIjo5OTk5OTk5OTk5OTk5fQ.bad`, { redirect: "manual" });

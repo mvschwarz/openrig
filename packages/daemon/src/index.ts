@@ -9,7 +9,7 @@ import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js"
 import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
-import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
+import { NO_SERVED_ORIGINS, serveWatch, previewOriginPorts, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
 import { checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
@@ -533,7 +533,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let studioServeTimer: ReturnType<typeof setInterval> | undefined;
   // The owner's serve config, read through their tailscale CLI (looked for again at each read, so one installed later is
   // found), and the Serve addresses the running Studio was composed with, so a change restarts it with the new list.
-  const studioServe = serveWatch({ findTailscale: () => tailscaleCli(() => {
+  const studioServe = serveWatch({ previewPorts: () => previewOriginPorts(path.join(process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio"), "data", "studio-ui", "preview-origins.json")), findTailscale: () => tailscaleCli(() => {
     try { return launchExecutable("tailscale", process.env.PATH ?? "", process.cwd()); } catch { return ""; }
   }) });
   deps.studioServeConfig = () => studioServe.serveConfig();

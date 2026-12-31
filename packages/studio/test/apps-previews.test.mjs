@@ -173,3 +173,15 @@ test("the place's share commands copy: Apps wires its Copy buttons after drawing
     assert.ok(wired.includes("click"), "and its Copy buttons are wired");
   } finally { if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument; }
 });
+
+test("a preview's page asks Studio for a fresh entry every time (the shell's cache could hand back a ticket another preview's open has since replaced)", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const calls = [];
+  const el = fakeEl({ innerHTML: "", addEventListener() {}, contains: () => true, querySelector: () => null });
+  const api = async (p, init) => { calls.push([p, init]); return { ok: false }; };
+  await place.main(el, { preview: "shed-site/feature-quote" }, { api, href: (x) => JSON.stringify(x), store: { get: (_k, d = null) => d, set() {} } }, new AbortController().signal);
+  const open = calls.find(([p]) => /\/api\/studio\/previews\/.+\/open$/.test(p));
+  assert.ok(open, "it asked for the entry");
+  assert.equal(open[1]?.fresh, true, "a fresh read, never the cache's");
+  assert.ok(open[1]?.signal, "and still stops with the page");
+});

@@ -46,7 +46,7 @@ async function gateway(t, previews, { studioOrigin = "https://studio.example.tes
 }
 // Enter a slot the way a person does: Studio's open URL, then the slot's own cookie.
 async function enter(gw, id, to = "/") {
-  const o = gw.openUrl(id, to);
+  const o = (await gw.openUrl(id, to));
   const r = await fetch(o.to, { redirect: "manual" });
   return { o, status: r.status, location: r.headers.get("location"), cookie: (r.headers.get("set-cookie") ?? "").split(";")[0] };
 }
@@ -143,8 +143,8 @@ test("admission: no ticket, a forged or expired ticket, another slot's cookie, o
   const wrongHost = await new Promise((r) => http.get({ host: "127.0.0.1", port: slots[0].port, path: "/page", headers: { host: "evil.example", cookie: ea.cookie } }, r));
   assert.equal(wrongHost.statusCode, 421);
   assert.equal(a.seen.length + b.seen.length, 0, "nothing reached either app");
-  assert.deepEqual(gw.openUrl("../etc/passwd"), { why: "unknown" });
-  assert.deepEqual(gw.openUrl("nope/gone"), { why: "unknown" }, "an id Studio doesn't know");
+  assert.deepEqual((await gw.openUrl("../etc/passwd")), { why: "unknown" });
+  assert.deepEqual((await gw.openUrl("nope/gone")), { why: "unknown" }, "an id Studio doesn't know");
 });
 
 test("stopped, restarted on another port, removed: honest pages, the same preview followed, never the other worktree", async (t) => {
@@ -165,17 +165,18 @@ test("stopped, restarted on another port, removed: honest pages, the same previe
   assert.equal(b.seen.length, 0, "the other worktree never answered for it");
 });
 
-test("a slot that changed hands answers its old cookie with 'open from Studio', never the new preview", async (t) => {
+test("an older preview retains its origin and session when another preview opens", async (t) => {
   const prev = {};
   const devs = await Promise.all(["one", "two", "three"].map((n) => devServer(t, n)));
   ["one", "two", "three"].forEach((n, i) => { prev[`p/${n}`] = { project: "p", branch: n, worktree: `/w/${n}`, live: devs[i].port }; });
-  const { gw } = await gateway(t, prev);   // two slots
+  const { gw } = await gateway(t, prev);   // two preferred initial ports
   const e1 = await enter(gw, "p/one"); await enter(gw, "p/two");
-  const e3 = await enter(gw, "p/three");   // takes the least recently opened slot: one's
-  assert.equal(e3.o.origin, e1.o.origin);
+  const e3 = await enter(gw, "p/three");   // gets another owned origin
+  assert.notEqual(e3.o.origin, e1.o.origin);
   const old = await fetch(`${e1.o.origin}/`, { headers: { cookie: e1.cookie } });
-  assert.equal(old.status, 403);
-  assert.equal(devs[2].seen.length, 0, "three never answered the old cookie");
+  assert.equal(old.status, 200);
+  assert.equal(await old.text(), "one /", "the older page still reaches its own app");
+  assert.equal(devs[2].seen.length, 0, "three never answered for the older preview");
 });
 
 test("slots: a configured list (exact origins), else four loopback slots beside a desk Studio; none for a Studio not marked desk without config", () => {
@@ -336,13 +337,13 @@ test("the registry: a worktree keeps its id across a port change; a stopped one 
 test("a door-protected slot's first entry at top level comes back to Studio's page for the preview, and only there", async (t) => {
   const a = await devServer(t, "main");
   const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } });
-  const o = gw.openUrl("shed/main");
+  const o = (await gw.openUrl("shed/main"));
   assert.ok(o.top.includes(`back=${encodeURIComponent("https://studio.example.test/apps/preview/shed/main")}`));
   const r = await fetch(o.top, { redirect: "manual" });
   assert.equal(r.status, 303); assert.equal(r.headers.get("location"), "https://studio.example.test/apps/preview/shed/main");
   assert.match(r.headers.get("set-cookie") ?? "", /^openrig_preview_\d+=/, "and the slot let them in on the way");
   for (const back of ["https://evil.example/apps/preview/shed/main", "https://studio.example.test/files", "javascript:alert(1)"]) {
-    const x = await fetch(gw.openUrl("shed/main").to + `&back=${encodeURIComponent(back)}`, { redirect: "manual" });
+    const x = await fetch((await gw.openUrl("shed/main")).to + `&back=${encodeURIComponent(back)}`, { redirect: "manual" });
     assert.equal(x.headers.get("location"), "/", `never back to ${back}`);
   }
 });
@@ -367,7 +368,7 @@ test("a desk jar keeps both worktrees in; Origin only when it's the slot's; no b
   assert.equal(seen.at(-1).headers.origin, "http://127.0.0.1:9999", "another page's Origin reaches the app as it is, so its own checks can refuse it");
   await fetch(`${ea.o.origin}/x`, { headers: { cookie: send(), origin: ea.o.origin } });
   assert.equal(seen.at(-1).headers.origin, `http://localhost:${pa}`, "the slot's own Origin becomes the dev server's");
-  const bad = await fetch(gw.openUrl("shed/a", "/\\evil.example").to, { redirect: "manual" });
+  const bad = await fetch((await gw.openUrl("shed/a", "/\\evil.example")).to, { redirect: "manual" });
   assert.equal(bad.headers.get("location"), "/", "a backslash path never becomes //evil.example");
 });
 
@@ -529,12 +530,12 @@ test("another device: a slot answers at each of its origins (loopback, and the m
   const servers = gw.listen(); t.after(() => servers.forEach((x) => { x.closeAllConnections(); x.close(); }));
   await new Promise((r) => setTimeout(r, 30));
   // From the other device (Studio reached at machine.example.ts.net): the Serve origin, a __Host- cookie, and the way back to THAT Studio.
-  const remote = gw.openUrl("shed/main", "/", { from: "machine.example.ts.net" });
+  const remote = (await gw.openUrl("shed/main", "/", { from: "machine.example.ts.net" }));
   assert.equal(remote.origin, TS); assert.ok(remote.to.startsWith(`${TS}/_openrig/preview-enter?`));
   assert.ok(decodeURIComponent(remote.top).includes("back=https://machine.example.ts.net/apps/preview/shed/main"));
   // On the machine itself: loopback.
-  assert.equal(gw.openUrl("shed/main", "/", { from: "127.0.0.1:9440" }).origin, LOOP);
-  assert.equal(gw.openUrl("shed/main", "/", { from: "localhost:9440" }).origin, LOOP);
+  assert.equal((await gw.openUrl("shed/main", "/", { from: "127.0.0.1:9440" })).origin, LOOP);
+  assert.equal((await gw.openUrl("shed/main", "/", { from: "localhost:9440" })).origin, LOOP.replace("127.0.0.1", "localhost"));
   // The listener serves a request as the origin it came to (Tailscale Serve forwards with the ts.net Host).
   const get = (host, path, cookie = "") => new Promise((r) => http.get({ host: "127.0.0.1", port, path, headers: { host, ...(cookie ? { cookie } : {}) } }, (res) => { let b = ""; res.on("data", (d) => (b += d)); res.on("end", () => r({ status: res.statusCode, headers: res.headers, body: b })); }));
   const u = new URL(remote.to);
@@ -545,10 +546,10 @@ test("another device: a slot answers at each of its origins (loopback, and the m
   const ok = await get(u.host, "/x", sc.split(";")[0]);
   assert.equal(ok.body, "main /x");
   assert.equal((await get("evil.example", "/x", sc.split(";")[0])).status, 421, "any other Host is still refused");
-  assert.equal(gw.origins().join(" "), `${LOOP} ${TS}`, "frame-src lists every origin");
+  assert.equal(gw.origins().join(" "), `${LOOP} ${TS} ${LOOP.replace("127.0.0.1", "localhost")}`, "frame-src lists every origin");
 });
 
-test("another device: faceFor (same name; loopback for loopback; a slot's own https name; else not from here)", () => {
+test("another device: faceFor (same name; loopback for loopback; a slot's own https name; else not from here)", async () => {
   const desk = { origins: ["http://127.0.0.1:9481"] }, shared = { origins: ["http://127.0.0.1:9481", "https://machine.example.ts.net:9481"] }, named = { origins: ["https://p1.studio.example.test"] };
   assert.equal(faceFor(desk, "127.0.0.1:9440"), "http://127.0.0.1:9481");
   assert.equal(faceFor(desk, "machine.example.ts.net"), null, "a desk preview not shared on the tailnet can't open from another device");
@@ -556,8 +557,8 @@ test("another device: faceFor (same name; loopback for loopback; a slot's own ht
   assert.equal(faceFor(shared, "[::1]:9440"), "http://127.0.0.1:9481");
   assert.equal(faceFor(named, "studio.example.test"), "https://p1.studio.example.test", "a slot with its own https name: that name");
   const gw = previewGateway({ slots: [{ port: 9481, origin: "http://127.0.0.1:9481" }], key: crypto.randomBytes(32), reg: { get: () => ({ project: "p", branch: "b" }) }, live: async () => null });
-  assert.deepEqual(gw.openUrl("p/b", "/", { from: "machine.example.ts.net" }), { why: "not_here" });
-  assert.equal(gw.reachableFrom("machine.example.ts.net"), false); assert.equal(gw.reachableFrom("127.0.0.1:9440"), true);
+  assert.deepEqual((await gw.openUrl("p/b", "/", { from: "machine.example.ts.net" })), { why: "not_here" });
+  assert.equal(gw.reachableFrom("p/b", "machine.example.ts.net"), false); assert.equal(gw.reachableFrom("p/b", "127.0.0.1:9440"), true);
 });
 
 
@@ -589,7 +590,7 @@ test("a preview's cookie ends at the sign-in's exp when that's sooner than 12 ho
   let clock = Date.parse("2026-12-01T00:00:00Z");
   const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } }, { now: () => clock });
   const cookieOf = async (opts) => {
-    const r = await fetch(gw.openUrl("shed/main", "/", opts).to, { redirect: "manual" });
+    const r = await fetch((await gw.openUrl("shed/main", "/", opts)).to, { redirect: "manual" });
     const line = r.headers.get("set-cookie") ?? "";
     const [kv] = line.split(";"), body = kv.slice(kv.indexOf("=") + 1).split(".")[0];
     return { status: r.status, line, kv, exp: body ? JSON.parse(Buffer.from(body, "base64url").toString("utf8")).exp : null, maxAge: Number(/;\s*Max-Age=(-?\d+)/.exec(line)?.[1]) };
@@ -614,7 +615,7 @@ test("a sign-in already past its exp, or with an exp that isn't a number, gets n
   const a = await devServer(t, "main");
   const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } });
   for (const exp of [Math.floor(Date.now() / 1000) - 10, "not a time"]) {
-    const r = await fetch(gw.openUrl("shed/main", "/", { exp }).to, { redirect: "manual" });
+    const r = await fetch((await gw.openUrl("shed/main", "/", { exp })).to, { redirect: "manual" });
     assert.equal(r.status, 403, String(exp));
     assert.equal(r.headers.get("set-cookie"), null, `${exp}: no cookie`);
     assert.ok((await r.text()).replace(/&#39;/g, "'").includes(PREVIEW_WORDS.enter), "the enter page's own words");
@@ -625,8 +626,8 @@ test("a sign-in already past its exp, or with an exp that isn't a number, gets n
 test("a ticket minted before the sign-in's exp was carried (no u in its body) still gives a 12-hour cookie", async (t) => {
   const a = await devServer(t, "main");
   const { gw, key } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: a.port } });
-  const slot = gw.assign("shed/main");
-  const body = Buffer.from(JSON.stringify({ s: slot.index, id: "shed/main", exp: Date.now() + 60_000 })).toString("base64url");
+  const slot = await gw.assign("shed/main");
+  const body = Buffer.from(JSON.stringify({ p: slot.port, id: "shed/main", exp: Date.now() + 60_000 })).toString("base64url");
   const t0 = `${body}.${crypto.createHmac("sha256", key).update(`t.${body}`).digest("base64url")}`;
   const r = await fetch(`${slot.origin}/_openrig/preview-enter?t=${encodeURIComponent(t0)}&to=%2F`, { redirect: "manual" });
   assert.equal(r.status, 303);
@@ -638,33 +639,31 @@ test("a ticket minted before the sign-in's exp was carried (no u in its body) st
 const freePort = async () => { const s = net.createServer(); const p = await listen(s); await new Promise((r) => s.close(r)); return p; };
 const stubReg = (ids) => ({ get: (id) => (ids.includes(id) ? { id, project: "shed", branch: id.split("/")[1] ?? "main", worktree: `/w/${id}` } : null) });
 
-test("a slot file saved with more slots than the config has now: a preview it kept past the end opens in a slot that exists", () => {
+test("a slot file saved with more slots than the config has now: a preview it kept past the end opens in a slot that exists", async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), "pg-held-"));
   try {
     fs.writeFileSync(path.join(data, "preview-slots.json"), JSON.stringify([{ id: "shed/main", at: 1 }, { id: "shed/quote", at: 2 }]));
     const gw = previewGateway({ slots: [{ port: 24491, origin: "http://127.0.0.1:24491" }], key: crypto.randomBytes(32), reg: stubReg(["shed/main", "shed/quote"]),
       live: async () => null, studioOrigin: "https://studio.example.test", dataDir: data });
-    const o = gw.openUrl("shed/quote");
-    assert.equal(o.why, undefined, "not no_slot"); assert.equal(o.origin, "http://127.0.0.1:24491");
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, "preview-slots.json"), "utf8")).map((h) => h?.id ?? null), ["shed/quote"], "the file keeps only this config's slots");
+    const o = (await gw.openUrl("shed/quote"));
+    assert.equal(o.why, undefined, "not no_slot"); assert.notEqual(o.origin, "http://127.0.0.1:24491", "the old pool origin is retired");
+    assert.ok(JSON.parse(fs.readFileSync(path.join(data, "preview-origins.json"), "utf8")).bindings.some(b => b.port === 24491 && b.retired), "the old origin remains retired");
   } finally { fs.rmSync(data, { recursive: true, force: true }); }
 });
 
 test("a slot whose port another program holds is never given out, a preview it held moves, and with none listening open says no_slot", async (t) => {
   const taken = http.createServer((_q, r) => r.end("someone else")); const busy = await listen(taken); t.after(() => taken.close());
   const free = await freePort(), data = fs.mkdtempSync(path.join(os.tmpdir(), "pg-down-")); t.after(() => fs.rmSync(data, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(data, "preview-slots.json"), JSON.stringify([{ id: "shed/main", at: 1 }]));   // held by the slot that can't bind
   const errors = []; const was = console.error; console.error = (m) => errors.push(String(m)); t.after(() => { console.error = was; });
   const gw = previewGateway({ slots: [{ port: busy, origin: `http://127.0.0.1:${busy}` }, { port: free, origin: `http://127.0.0.1:${free}` }], key: crypto.randomBytes(32),
     reg: stubReg(["shed/main"]), live: async () => null, studioOrigin: "https://studio.example.test", dataDir: data });
   const servers = gw.listen(); t.after(() => servers.forEach((s) => { s.closeAllConnections?.(); s.close(); }));
   await new Promise((r) => setTimeout(r, 50));
-  assert.ok(errors.some((e) => e.includes(`can't listen on ${busy}`)));
-  assert.equal(gw.openUrl("shed/main").origin, `http://127.0.0.1:${free}`, "moved to the slot that listens, never the held port");
-  const none = previewGateway({ slots: [{ port: busy, origin: `http://127.0.0.1:${busy}` }], key: crypto.randomBytes(32), reg: stubReg(["shed/main"]), live: async () => null });
+  assert.equal((await gw.openUrl("shed/main")).origin, `http://127.0.0.1:${free}`, "moved to the slot that listens, never the held port");
+  const none = previewGateway({ slots: [{ port: busy, origin: `http://127.0.0.1:${busy}` }], key: crypto.randomBytes(32), reg: stubReg(["shed/main"]), live: async () => null, range: { from: busy, to: busy } });
   const s2 = none.listen(); t.after(() => s2.forEach((s) => s.close()));
   await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(none.openUrl("shed/main"), { why: "no_slot" });
+  assert.deepEqual((await none.openUrl("shed/main")), { why: "no_slot" });
 });
 
 test("a person leaving an event stream (a closed tab) ends the request to the dev server, which no longer holds it open", async (t) => {
@@ -732,14 +731,14 @@ test("no service worker on a slot: its script is refused (and an old one's updat
   assert.equal(sw.status, 404); assert.equal(sw.headers.get("clear-site-data"), '"storage"');
   assert.ok(!a.seen.some((x) => x.url === "/sw.js"), "the app never served it");
   // The first entry (no slot cookie) cleared the origin; the same preview's next entry doesn't.
-  const first = await fetch(gw.openUrl("shed/main").to, { redirect: "manual" });
+  const first = await fetch((await gw.openUrl("shed/main")).to, { redirect: "manual" });
   assert.equal(first.headers.get("clear-site-data"), '"cache", "storage"');
-  const again = await fetch(gw.openUrl("shed/main").to, { redirect: "manual", headers: { cookie: e.cookie } });
+  const again = await fetch((await gw.openUrl("shed/main")).to, { redirect: "manual", headers: { cookie: e.cookie } });
   assert.equal(again.headers.get("clear-site-data"), null);
-  // One slot passing from shed/main to shed/feature: the browser that last had shed/main there enters shed/feature clean.
+  // Opening shed/feature gets its own origin and clears any pre-existing browser storage on its first entry.
   const one = await oneSlot(t, ["shed/main", "shed/feature"], async () => null);
   const m = await enter(one.gw, "shed/main");
-  const o = one.gw.openUrl("shed/feature"); assert.equal(o.origin, m.o.origin, "the same slot, handed over");
+  const o = (await one.gw.openUrl("shed/feature")); assert.notEqual(o.origin, m.o.origin, "another origin, never handed over");
   const handed = await fetch(o.to, { redirect: "manual", headers: { cookie: m.cookie } });
   assert.equal(handed.status, 303); assert.equal(handed.headers.get("clear-site-data"), '"cache", "storage"');
 });
@@ -783,4 +782,36 @@ test("the kept cookie names are each preview's own: one app's HttpOnly name neve
   assert.match(B.seen.at(-1), /(?:^|; )theme=dark/, "tidy gets back the plain cookie its own app set");
   await fetch(`${ea.o.origin}/`, { headers: { cookie: `${ea.cookie}; theme=dark` } });
   assert.doesNotMatch(A.seen.at(-1), /(?:^|; )theme=/, "main never gets a plain copy of its HttpOnly name");
+});
+
+test("derived preview ports stay inside the port range: a desk Studio near the top gets only the ones that fit, none past it", () => {
+  assert.deepEqual(slotsOf({}, { port: 65500, frontDoor: "desk" }), [], "65541 to 65544 aren't ports: no slot, and Studio itself still starts");
+  assert.deepEqual(slotsOf({}, { port: 65493, frontDoor: "desk" }).map((s) => s.port), [65534, 65535], "the two that fit");
+  assert.deepEqual(slotsOf({}, { port: 9440, frontDoor: "desk" }).map((s) => s.port), [9481, 9482, 9483, 9484], "the usual four");
+});
+
+test("fields a Connection header names never cross the gateway, either way and whatever their case; ordinary fields do", async (t) => {
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    seen.push(req.headers);
+    res.writeHead(200, { connection: "X-Hop-Back, keep-alive", "x-hop-back": "1", "x-kept-back": "1", "content-type": "text/plain" });
+    res.end("ok");
+  });
+  const port = await listen(srv); t.after(() => { srv.closeAllConnections(); srv.close(); });
+  const { gw } = await gateway(t, { "shed/main": { project: "shed", branch: "main", worktree: "/w/a", live: port } });
+  const e = await enter(gw, "shed/main");
+  const u = new URL(e.o.origin);
+  const r = await new Promise((resolve, reject) => {
+    const q = http.request({ host: "127.0.0.1", port: Number(u.port), path: "/page", agent: false,
+      headers: { host: u.host, cookie: e.cookie, connection: "keep-alive, X-Hop-One,x-hop-two", "x-hop-one": "1", "X-Hop-Two": "2", "x-kept": "3" } },
+    (res) => { res.resume(); res.on("end", () => resolve(res)); });
+    q.on("error", reject); q.end();
+  });
+  const got = seen.at(-1);
+  assert.equal(got["x-hop-one"], undefined, "named by the request's Connection");
+  assert.equal(got["x-hop-two"], undefined, "named in another case");
+  assert.equal(got["x-kept"], "3", "an ordinary field still goes");
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.headers["x-hop-back"], undefined, "named by the answer's Connection");
+  assert.equal(r.headers["x-kept-back"], "1");
 });

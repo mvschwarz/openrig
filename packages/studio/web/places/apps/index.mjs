@@ -109,7 +109,7 @@ export function shareTpl(here) {
  * @param {any[]} previews */
 export function previewsTpl(previews, here = null) {
   if (!previews?.length) return nothing;
-  const card = (p) => { const st = previewState(p); return html`<article class="or-card link ap-card ap-pcard" data-preview=${p.id} data-state=${p.state}><div class="or-card-thumb ap-thumb"><span class="gl ap-initial" aria-hidden="true">${[...String(p.project ?? "").trim()][0]?.toUpperCase() ?? ""}</span></div><div class="or-card-body"><div class="ap-cardhead"><h2 class="ap-name"><a class="or-card-link" href=${previewHref(p.id)}><span class="or-cover-text">${p.label}</span></a></h2></div><p class="ap-desc"><span class="or-status"><span class=${`or-dot ${st.dot}`} aria-hidden="true"></span>${st.word}</span>${p.open ? html` · <span data-preview-public title=${PWORDS.openLine}>${PWORDS.open}</span>` : nothing}</p><div class="ap-foot"><span class="ap-kept" data-preview-folder>${p.folder}</span><span class="ap-go" aria-hidden="true">${AWORDS.open} →</span></div></div></article>`; };
+  const card = (p) => { const st = previewState(p); return html`<article class="or-card link ap-card ap-pcard" data-preview=${p.id} data-state=${p.state}><div class="or-card-thumb ap-thumb"><span class="gl ap-initial" aria-hidden="true">${[...String(p.project ?? "").trim()][0]?.toUpperCase() ?? ""}</span></div><div class="or-card-body"><div class="ap-cardhead"><h2 class="ap-name"><a class="or-card-link" href=${previewHref(p.id)}><span class="or-cover-text">${p.label}</span></a></h2></div><p class="ap-desc"><span class="or-status"><span class=${`or-dot ${st.dot}`} aria-hidden="true"></span>${st.word}</span>${p.open ? html` · <span data-preview-public title=${PWORDS.openLine}>${PWORDS.open}</span>` : nothing}</p><div class="ap-foot"><span class="ap-kept" data-preview-folder>${p.folder}</span><span class="ap-go" aria-hidden="true">${AWORDS.open} →</span></div>${shareTpl(p.here)}</div></article>`; };
   return html`<section class="v2-section ap-section ap-previews" data-previews><div class="v2-sec"><h2 class="v2-sech"><b>${PWORDS.group}</b></h2><span class="v2-secmeta">${PWORDS.lede}</span></div>${shareTpl(here)}<div class="ap-grid">${repeat(previews, (p) => p.id, card)}</div></section>`;
 }
 
@@ -472,7 +472,8 @@ export function placeTpl({ apps, href, aboutHref, previews = [], here = null }) 
  *  (previewHeld): the line, the fix and Preview anyway in place of the frame, until the person chooses it for this tab. */
 async function previewMain(el, route, ctx, signal) {
   const id = String(route.preview ?? "");
-  const r = await ctx.api(`/api/studio/previews/${encodeURIComponent(id)}/open`, { signal }); if (signal.aborted) return;
+  // A fresh read every time: an entry is a one-time ticket for a slot another preview's open may have taken since, so a cached answer is stale.
+  const r = await ctx.api(`/api/studio/previews/${encodeURIComponent(id)}/open`, { signal, fresh: true }); if (signal.aborted) return;
   const crumbs = html`<nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${PWORDS.group}</span></li></ol></nav>`;
   const p = r?.preview;
   // Opened by another name for it (a link by the worktree's folder): the address bar shows the preview's own, so a copied link is right.
@@ -498,7 +499,7 @@ async function previewMain(el, route, ctx, signal) {
     line || (!to && !held && r.why) ? html`<p class="ap-note" role="status" data-preview-line>${line || r.why}</p>` : nothing}${
     held ? heldTpl() : p.open ? html`<p class="ap-note" data-preview-public>${PWORDS.open}. ${PWORDS.openLine}</p>` : nothing}${
     held ? nothing : html`<div class="ap-frame">${
-    to ? html`<iframe title=${p.label} src=${to} allow="clipboard-read; clipboard-write" style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>` : html`<p class="v2-sub ap-empty">${r.why || line}</p>`}</div>`}</div>`);
+    to ? html`<iframe title=${p.label} src=${r.frame || to} allow="clipboard-read; clipboard-write" style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>` : html`<p class="v2-sub ap-empty">${r.why || line}</p>`}</div>`}</div>`);
   el.querySelector("[data-preview-anyway]")?.addEventListener("click", () => { chooseAnyway(p.id); ctx.go(location.pathname + location.search, { replace: true }); });
   const frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe"));
   frame?.addEventListener("load", () => { frame.style.colorScheme = ""; });
@@ -510,7 +511,7 @@ async function previewMain(el, route, ctx, signal) {
     if (Date.now() - at < 90_000) return;
     e.preventDefault();
     const w = window.open("about:blank", "_blank");
-    ctx.api(`/api/studio/previews/${encodeURIComponent(p.id)}/open`, { signal }).then((n) => {
+    ctx.api(`/api/studio/previews/${encodeURIComponent(p.id)}/open`, { signal, fresh: true }).then((n) => {
       if (typeof n?.to !== "string") { w?.close(); return; }
       to = n.to; at = Date.now(); tab.href = to;
       if (w) { w.opener = null; w.location.href = to; }

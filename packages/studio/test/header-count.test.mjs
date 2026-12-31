@@ -64,10 +64,11 @@ for (const chunked of [false, true]) {
     assert.match(health, /^HTTP\/1\.1 200/, health.slice(0, 200));
     // A preview slot with the local Studio's guard: the marker refuses (403) before anything reaches the app.
     const slotPort = await new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-    const gw = previewGateway({ slots: [{ port: slotPort, origin: `http://127.0.0.1:${slotPort}` }], key: crypto.randomBytes(32), reg: { get: () => null }, live: async () => null, studioOrigin: "https://studio.example.test" });
+    const gw = previewGateway({ slots: [{ port: slotPort, origin: `http://127.0.0.1:${slotPort}` }], key: crypto.randomBytes(32),
+      reg: { get: (id) => id === "app/main" ? { id, project: "app", branch: "main", worktree: "/work/app" } : null }, live: async () => null, studioOrigin: "https://studio.example.test" });
     const servers = gw.listen((req) => (req.headers["tailscale-funnel-request"] !== undefined ? PUBLIC_WORDS.api : null));
     t.after(() => servers.forEach((s) => { s.closeAllConnections(); s.close(); }));
-    await sleep(30);
+    await gw.assign("app/main");   // allocate the on-demand listener before sending the padded request
     const slot = await send(slotPort, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${slotPort}\r\n`, `${MARKER}Connection: close\r\n\r\n`, chunked);
     assert.match(slot, /^HTTP\/1\.1 403/, slot.slice(0, 200));
     assert.ok(slot.includes(PUBLIC_WORDS.api));

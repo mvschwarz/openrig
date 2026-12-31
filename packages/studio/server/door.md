@@ -162,8 +162,19 @@ A browser sends one host name's cookies to every port on it, so when a slot shar
 Serve name, say), your sign-in cookie reaches the slot too. List its names in `cookies` (up to 32): a preview's app is never
 sent a cookie of those names, and its own cookie of one of them never reaches the browser, so it can't take, overwrite or clear
 yours. Cloudflare Access's and oauth2-proxy's cookies are kept back the same way without being listed. A slot also refuses
-service workers, and a browser that last opened another preview in a slot gets that slot's storage cleared on the way in, so
-nothing one preview left behind runs for the next.
+service workers. Each preview's listener and browser origin stay bound to its worktree across reopen, restart and settings changes.
+An origin is never reassigned to another preview. Removed worktrees retire their origins; their ports remain reserved in the
+preview data folder's `preview-origins.json` (`data/studio-ui` for a managed Studio). Clearing storage on a first entry does not stop an already live document; separation comes
+from the durable origin binding, not from clearing storage.
+
+Each worktree is shared once with the shown command and reopens on that configured route. Core only reads the owner's configured
+Serve routes. Apps shows the command for the particular preview that needs sharing; an unshared preview does not stop an
+already-shared preview from opening.
+
+The standalone UI's `previews.range` may select `{ "from": 1024, "to": 65535 }` (the default machine port range). The existing
+`previews.slots` are preferred initial ports and configured remote faces, not a limit on the number of previews. Only free ports
+inside the range are allocated; exhaustion says that no free port is available. A port already owned by a preview is retained
+when the range changes; it is never silently given to another worktree.
 
 ### No shell Terminal behind a door
 

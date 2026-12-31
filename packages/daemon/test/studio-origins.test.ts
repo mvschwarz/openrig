@@ -363,3 +363,23 @@ describe("serveWatch and Funnel", () => {
     expect((await watch.check(next!, 9440))?.funnel?.tailscaleVersion).toBe("1.78.0");
   });
 });
+
+
+describe("owned preview origins beyond the initial ports", () => {
+  it("discovers a configured route only after its listener belongs to the Studio, including later allocations", async () => {
+    let ports: number[] = [];
+    const config = { TCP: { 12001: { HTTPS: true }, 12002: { HTTPS: true } }, Web: {
+      [`${HOST}:12001`]: { Handlers: { "/": { Proxy: "http://127.0.0.1:12001" } } },
+      [`${HOST}:12002`]: { Handlers: { "/": { Proxy: "http://127.0.0.1:12002" } } },
+    } };
+    const watch = serveWatch({ findTailscale: () => "/usr/bin/tailscale", run: async () => JSON.stringify(config),
+      previewPorts: () => ports, log: () => {} });
+    const initial = await watch.start(9440);
+    expect(initial.slots).toBeUndefined();
+    ports = [12001];
+    const next = await watch.check(initial, 9440);
+    expect(next?.slots).toEqual({ 12001: { origins: [`https://${HOST}:12001`], publicOrigins: [] } });
+    expect(next?.slots?.[12002]).toBeUndefined();
+    expect(await watch.check(next!, 9440)).toBeNull();
+  });
+});

@@ -319,6 +319,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     studioDir: c.studioDir ? abs(c.studioDir) : null,
     // The place servers: their data folder, the install's stable id, the Briefing editions folder; the person.
     dataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null,
+    // A standalone config also has a durable preview journal, even when its other optional UI state is transient.
+    previewDataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : path.join(path.dirname(path.resolve(file)), ".runtime", `previews-${path.basename(file)}`),
     daemonId: typeof c.daemonId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(c.daemonId) ? c.daemonId : null,
     home: { editions: c.home?.editions && typeof c.home.editions.root === "string" ? { root: String(c.home.editions.root), path: String(c.home.editions.path ?? "") } : { root: "", path: "project/briefings/" } },
     person: typeof c.person === "string" && c.person ? c.person : null,
@@ -3786,7 +3788,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // The team's previews (preview-service.mjs): past the door like every route here, so only an admitted person lists them or gets a
       // ticket into one (the slot listeners themselves are guarded by that ticket; see handler.previewGuard).
-      if (p.startsWith("/api/studio/previews")) { const r = await previews.route(req, url); if (r) return json(res, r.status, r.body); }
+      if (p.startsWith("/api/studio/previews")) { const r = await previews.route(req, url); if (r) { if (r.html !== undefined) { res.writeHead(r.status, r.headers); return res.end(r.html); } return json(res, r.status, r.body); } }
       if (p === "/api/studio/apps" && req.method === "GET") {
         // Registered apps keep same-origin frames. Only the project preview may frame its exact own https URL.
         const reg = registeredApps(cfg);
@@ -5157,7 +5159,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     agents.listen(cfg.agentPort, "127.0.0.1", () => console.log(`studio-ui: agent listener on http://127.0.0.1:${cfg.agentPort}/`));
   }
   // Preview slots: each its own loopback listener and origin (preview-gateway.mjs); none unless configured or a desk.
-  if (handler.previews.slots.length) { handler.previews.listen(handler.previewGuard); console.log(`studio-ui: previews on ${handler.previews.origins().join(" ")}`); }
+  if (handler.previews.enabled ?? handler.previews.slots.length) { handler.previews.listen(handler.previewGuard); console.log(`studio-ui: previews on ${handler.previews.origins().join(" ")}`); }
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;

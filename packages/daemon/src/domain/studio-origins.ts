@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpathSync, readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 
@@ -41,7 +41,16 @@ const record = (value: unknown): Json | null => (value && typeof value === "obje
 
 /** Studio UI's preview slots: the loopback listeners it serves each running preview on, the UI port +41..44. They
  *  move with the UI port, so a Serve entry for an old slot port is simply not found after a move. */
-export const previewSlotPorts = (uiPort: number): number[] => [41, 42, 43, 44].map(n => uiPort + n);
+export const previewSlotPorts = (uiPort: number): number[] => [41, 42, 43, 44].map(n => uiPort + n).filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535);
+
+/** Only the Studio's own persisted preview listeners, never arbitrary ports from the owner's Serve config. */
+export function previewOriginPorts(file: string, includeRetired = false): number[] {
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8")) as { version?: number; bindings?: Array<{ port?: number; retired?: boolean }> };
+    if (j.version !== 1 || !Array.isArray(j.bindings)) return [];
+    return [...new Set(j.bindings.filter(b => (includeRetired || b.retired === false) && Number.isInteger(b.port) && b.port! >= 1024 && b.port! <= 65535).map(b => b.port!))];
+  } catch { return []; }
+}
 
 /** Whether a Serve handler's proxy target is the UI's own loopback port (`http://127.0.0.1:<port>`, as `tailscale serve
  *  <port>` writes it, or `localhost`, or a bare `host:port`). */
@@ -70,8 +79,8 @@ export function serveSlotOrigins(config: unknown, slotPorts: readonly number[]):
 }
 
 /** The UI's Serve addresses and, when any slot has one, its preview slots', and what's funneled, when anything is. */
-function servedFor(config: unknown, uiPort: number, tailscaleVersion: string | null = null): ServedOrigins {
-  const slots = serveSlotOrigins(config, previewSlotPorts(uiPort));
+function servedFor(config: unknown, uiPort: number, tailscaleVersion: string | null = null, previewPorts: readonly number[] = []): ServedOrigins {
+  const slots = serveSlotOrigins(config, [...new Set([...previewSlotPorts(uiPort), ...previewPorts])]);
   const ports = funnelPorts(config);
   return { ...serveOrigins(config, uiPort), ...(Object.keys(slots).length ? { slots } : {}),
     ...(ports.length ? { funnel: { tailscaleVersion, ports } } : {}) };
@@ -189,9 +198,9 @@ function servedAt(config: unknown, uiPort: number): ServedOrigins {
  *  to restart it with, when they differ from the ones it runs with (added, changed or removed), or null to keep it as it is: nothing changed, or
  *  the config couldn't be read, which is unknown and never read as "Serve removed". */
 export function servedChange(running: ServedOrigins, config: unknown | null, uiPort: number,
-  tailscaleVersion: string | null = null): ServedOrigins | null {
+  tailscaleVersion: string | null = null, previewPorts: readonly number[] = []): ServedOrigins | null {
   if (config === null) return null;
-  const next = servedFor(config, uiPort, tailscaleVersion);
+  const next = servedFor(config, uiPort, tailscaleVersion, previewPorts);
   return isDeepStrictEqual(next, running) ? null : next;
 }
 
@@ -272,7 +281,7 @@ export interface ServeWatch {
  *  after Core started is found at the next check. A config that can't be read keeps what Studio runs with and is
  *  reported as unread (logged once per reason, cleared and logged when it reads again), never as "no Serve". */
 export function serveWatch(options: { findTailscale: () => string; run?: RunServeStatus; runVersion?: RunServeStatus;
-  platform?: NodeJS.Platform; log?: (line: string) => void; now?: () => Date }): ServeWatch {
+  platform?: NodeJS.Platform; log?: (line: string) => void; now?: () => Date; previewPorts?: () => readonly number[] }): ServeWatch {
   const log = options.log ?? (line => console.log(line));
   const now = options.now ?? (() => new Date());
   let state: ServeConfigState | undefined;
@@ -295,12 +304,12 @@ export function serveWatch(options: { findTailscale: () => string; run?: RunServ
   return {
     async start(uiPort) {
       const seen = await read();
-      return seen === null ? NO_SERVED_ORIGINS : servedFor(seen.config, uiPort, seen.version);
+      return seen === null ? NO_SERVED_ORIGINS : servedFor(seen.config, uiPort, seen.version, options.previewPorts?.() ?? []);
     },
     async check(running, uiPort) {
       const seen = await read();
       // A version that can't be read now keeps the one Studio runs with: unknown isn't a change, and isn't a reason to restart.
-      return servedChange(running, seen?.config ?? null, uiPort, seen?.version ?? running.funnel?.tailscaleVersion ?? null);
+      return servedChange(running, seen?.config ?? null, uiPort, seen?.version ?? running.funnel?.tailscaleVersion ?? null, options.previewPorts?.() ?? []);
     },
     serveConfig: () => state,
   };
