@@ -1796,7 +1796,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         tmd.set(m.text, await bodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
       }
       notes.set(k, { ...notes.get(k), msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: tmd.get(m.text) } : m)), key, why: null, canSend,
-        ...(arrived ? { heldQuestion: null, ...(cur.status === question.status ? { status: null, warn: false } : {}) } : {}),
+        ...(arrived && notes.get(k)?.heldQuestion === question ? { heldQuestion: null, ...(notes.get(k)?.status === question.status ? { status: null, warn: false } : {}) } : {}),
         ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
       return true;
     };
@@ -2322,6 +2322,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const id = ds.tsend, i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`; if (!o) return;
         const text = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value.trim() ?? "";
         if (!text) { notes.set(k, { ...notes.get(k), status: "Write your question first.", warn: true }); draw(); return; }
+        const before = (notes.get(k)?.msgs ?? []).filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === text).length;
         notes.set(k, { ...notes.get(k), pending: true, status: null }); draw();
         const s = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/send`,
           { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
@@ -2335,8 +2336,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
         notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}),
-          heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status,
-            before: (notes.get(k)?.msgs ?? []).filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === text).length } : null });
+          heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status, before } : null });
         if (signal.aborted) return;
         await threadGo(id); return;
       }
