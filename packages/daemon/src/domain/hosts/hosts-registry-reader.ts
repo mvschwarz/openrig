@@ -143,10 +143,10 @@ const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
 const REMOTE_INSTALLATION_FIELDS = ["remote_home", "remote_cli", "remote_url"] as const;
 
 /** #5755: whether `url` is a daemon origin the CLI there reaches unchanged: an http origin with a port other than 80, or an
- *  https origin with or without a port, with at most one root slash; never a path, query, fragment, credentials or port 0.
- *  MIRRORS the CLI twin (host-registry.ts), which says why. */
+ *  https origin with or without a port, with at most one root slash; never a path, query, fragment, credentials, port 0 or
+ *  backslash. MIRRORS the CLI twin (host-registry.ts), which says why. */
 function isReachableDaemonOrigin(url: unknown): url is string {
-  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\\\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
   let parsed: URL;
   try {
     parsed = new URL(url);

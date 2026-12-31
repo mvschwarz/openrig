@@ -677,10 +677,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     "  --remote-home and --remote-url  that home and that daemon",
     "A home or a daemon URL first unsets the daemon address the login shell sets (OPENRIG_URL, OPENRIG_PORT, OPENRIG_HOST,",
     "their RIGGED_ names and OPENRIG_HEADERS_FILE) and sets OPENRIG_HOST_SELECTED=local, so neither another installation's",
-    "address nor a host selection saved on that machine sends the command elsewhere. --remote-url is the daemon's origin as",
-    "rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and",
-    "at most one slash after it. A path, query, fragment, credentials or port 0 are refused. rig file copies and commands",
-    "over http don't use these settings.",
+    "address nor a host selection saved on that machine sends the command elsewhere. A home also unsets the credentials and",
+    "database the login shell names in place of a home's own (OPENRIG_TERMINAL_BEARER_TOKEN, OPENRIG_AUTH_BEARER_TOKEN,",
+    "OPENRIG_DB and RIGGED_DB), so that home's own are used; with a daemon URL alone they are kept. --remote-url is the",
+    "daemon's origin as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an",
+    "optional port, and at most one slash after it. A path, query, fragment, credentials, a backslash or port 0 are refused.",
+    "rig file copies and commands over http don't use these settings.",
   ].join("\n");
 
   cmd

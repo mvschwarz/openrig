@@ -49,28 +49,35 @@ describe("a selected remote installation reaches a real shell as data", () => {
   // its daemon's address in every form the remote CLI reads, and that address's headers file) and puts its rig on PATH.
   // A home or an address on the entry replaces that installation's address as a whole: nothing of it is left for the
   // remote CLI to fall back on, so a home alone gets the address that home records, and the host selection is set to this
-  // machine so no saved selection sends the command elsewhere first. A CLI alone changes only the program.
-  const LOGIN = {
-    OPENRIG_HOME: "/login/openrig", OPENRIG_URL: "http://127.0.0.1:7433", RIGGED_URL: "http://127.0.0.1:7434",
-    OPENRIG_PORT: "7433", RIGGED_PORT: "7434", OPENRIG_HOST: "127.0.0.1", RIGGED_HOST: "127.0.0.2", OPENRIG_HEADERS_FILE: "/login/headers.yaml",
-    OPENRIG_HOST_SELECTED: "other-host",
+  // machine so no saved selection sends the command elsewhere first. A home also replaces that installation's own state
+  // the login shell names: its terminal and operator credentials and its database, so the selected home's own are read.
+  // An address alone keeps those (the home is still the login shell's), and a CLI alone changes only the program.
+  const LOGIN_ADDRESS = {
+    OPENRIG_URL: "http://127.0.0.1:7433", RIGGED_URL: "http://127.0.0.1:7434", OPENRIG_PORT: "7433", RIGGED_PORT: "7434",
+    OPENRIG_HOST: "127.0.0.1", RIGGED_HOST: "127.0.0.2", OPENRIG_HEADERS_FILE: "/login/headers.yaml",
   };
+  const LOGIN_HOME_STATE = {
+    OPENRIG_TERMINAL_BEARER_TOKEN: "terminal-token-of-login-shell", OPENRIG_AUTH_BEARER_TOKEN: "operator-token-of-login-shell",
+    OPENRIG_DB: "/login/openrig/openrig.sqlite", RIGGED_DB: "/login/rigged/openrig.sqlite",
+  };
+  const LOGIN = { OPENRIG_HOME: "/login/openrig", ...LOGIN_ADDRESS, OPENRIG_HOST_SELECTED: "other-host", ...LOGIN_HOME_STATE };
   const NAMES = Object.keys(LOGIN) as (keyof typeof LOGIN)[];
-  const ADDRESS_CLEARED = { ...Object.fromEntries(NAMES.filter((k) => k !== "OPENRIG_HOME").map((k) => [k, "unset"])), OPENRIG_HOST_SELECTED: "local" };
+  const ADDRESS_CLEARED = { ...Object.fromEntries(Object.keys(LOGIN_ADDRESS).map((k) => [k, "unset"])), OPENRIG_HOST_SELECTED: "local" };
+  const HOME_STATE_CLEARED = Object.fromEntries(Object.keys(LOGIN_HOME_STATE).map((k) => [k, "unset"]));
   type PartialCase = { label: string; entry: { remote_home?: string; remote_cli?: "named"; remote_url?: string }; expected: { program: string } & Record<string, string> };
   it.skipIf(process.platform === "win32").each<PartialCase>([
     { label: "no settings: the login shell's rig, home and address, as before", entry: {}, expected: { program: "path", ...LOGIN } },
     { label: "a CLI alone: that CLI, with the login shell's home and address", entry: { remote_cli: "named" }, expected: { program: "named", ...LOGIN } },
-    { label: "a home alone: that home, and no address inherited from the login shell", entry: { remote_home: "/srv/openrig-2/state" },
-      expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state" } },
+    { label: "a home alone: that home, and no address, credential or database inherited from the login shell", entry: { remote_home: "/srv/openrig-2/state" },
+      expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, ...HOME_STATE_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state" } },
     { label: "an address alone: that address, with the login shell's home", entry: { remote_url: "http://127.0.0.1:7533" },
       expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, OPENRIG_URL: "http://127.0.0.1:7533" } },
     { label: "an address with its one root slash: the address without it, so the probe has one slash", entry: { remote_url: "https://b.example:8443/" },
       expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, OPENRIG_URL: "https://b.example:8443" } },
-    { label: "a home and an address: both, and nothing else of the login shell's address", entry: { remote_home: "/srv/openrig-2/state", remote_url: "http://127.0.0.1:7533" },
-      expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state", OPENRIG_URL: "http://127.0.0.1:7533" } },
+    { label: "a home and an address: both, and nothing else of the login shell's address, credentials or database", entry: { remote_home: "/srv/openrig-2/state", remote_url: "http://127.0.0.1:7533" },
+      expected: { program: "path", ...LOGIN, ...ADDRESS_CLEARED, ...HOME_STATE_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state", OPENRIG_URL: "http://127.0.0.1:7533" } },
     { label: "all three", entry: { remote_home: "/srv/openrig-2/state", remote_cli: "named", remote_url: "http://127.0.0.1:7533" },
-      expected: { program: "named", ...LOGIN, ...ADDRESS_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state", OPENRIG_URL: "http://127.0.0.1:7533" } },
+      expected: { program: "named", ...LOGIN, ...ADDRESS_CLEARED, ...HOME_STATE_CLEARED, OPENRIG_HOME: "/srv/openrig-2/state", OPENRIG_URL: "http://127.0.0.1:7533" } },
   ])("partial settings: $label", async ({ entry, expected }) => {
     const report = (program: string) => `#!/bin/sh\nprintf '%s\\n' program=${program} ${NAMES.map((k) => `"${k}=\${${k}-unset}"`).join(" ")} "$@"\n`;
     const bin = path.join(dir, "login bin");
@@ -89,6 +96,32 @@ describe("a selected remote installation reaches a real shell as data", () => {
     expect(result).toMatchObject({ ok: true, failedStep: "none" });
     const { program, ...variables } = expected;
     expect(result.ok && result.stdout).toBe([`program=${program}`, ...NAMES.map((k) => `${k}=${variables[k]}`), "queue", "staged", "--json", ""].join("\n"));
+  });
+
+  // The operator credential on its own: the login profile exports only OPENRIG_AUTH_BEARER_TOKEN, which the remote CLI's
+  // operator helper prefers to the home's terminal token. A selected home must not receive it; every other row keeps it.
+  // This checks what the remote CLI receives, not a request: no command run over ssh asks for an operator credential.
+  it.skipIf(process.platform === "win32").each([
+    { label: "a home alone", entry: { remote_home: "/srv/openrig-2/state" }, expected: "unset" },
+    { label: "a home and an address", entry: { remote_home: "/srv/openrig-2/state", remote_url: "http://127.0.0.1:7533" }, expected: "unset" },
+    { label: "an address alone", entry: { remote_url: "http://127.0.0.1:7533" }, expected: "operator-token-of-login-shell" },
+    { label: "a CLI alone", entry: { remote_cli: "/srv/openrig-2/bin/rig" }, expected: "operator-token-of-login-shell" },
+    { label: "no settings", entry: {}, expected: "operator-token-of-login-shell" },
+  ])("operator credential: $label gives the remote CLI OPENRIG_AUTH_BEARER_TOKEN=$expected", async ({ entry, expected }) => {
+    const bin = path.join(dir, "login bin");
+    fs.mkdirSync(bin);
+    const report = "#!/bin/sh\nprintf '%s\\n' \"OPENRIG_AUTH_BEARER_TOKEN=${OPENRIG_AUTH_BEARER_TOKEN-unset}\"\n";
+    fs.writeFileSync(path.join(bin, "rig"), report, { mode: 0o755 });
+    const named = path.join(dir, "rig-2");
+    fs.writeFileSync(named, report, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, ".profile"), `PATH="${bin}:$PATH"\nOPENRIG_AUTH_BEARER_TOKEN='operator-token-of-login-shell'\nexport PATH OPENRIG_AUTH_BEARER_TOKEN\n`);
+    const loaded = validateHostRegistry({ hosts: [{ id: "b2", transport: "ssh", target: "b", ...entry, ...("remote_cli" in entry ? { remote_cli: named } : {}) }] }, "/fixture/hosts.yaml");
+    if (!loaded.ok) throw new Error(loaded.error);
+    const loginShell = ((_command: string, args: readonly string[]) =>
+      spawnChild("sh", ["-c", String(args[args.length - 1])], { cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin" } })) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(loaded.registry.hosts[0]!, ["rig", "whoami", "--json"], { spawn: loginShell });
+    expect(result).toMatchObject({ ok: true, failedStep: "none" });
+    expect(result.ok && result.stdout).toBe(`OPENRIG_AUTH_BEARER_TOKEN=${expected}\n`);
   });
 });
 
@@ -224,8 +257,11 @@ describe("rig host add / edit with a remote installation", () => {
     for (const line of [
       "A home or a daemon URL first unsets the daemon address the login shell sets (OPENRIG_URL, OPENRIG_PORT, OPENRIG_HOST,",
       "their RIGGED_ names and OPENRIG_HEADERS_FILE) and sets OPENRIG_HOST_SELECTED=local, so neither another installation's",
-      "rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and",
-      "at most one slash after it. A path, query, fragment, credentials or port 0 are refused. rig file copies and commands",
+      "address nor a host selection saved on that machine sends the command elsewhere. A home also unsets the credentials and",
+      "database the login shell names in place of a home's own (OPENRIG_TERMINAL_BEARER_TOKEN, OPENRIG_AUTH_BEARER_TOKEN,",
+      "OPENRIG_DB and RIGGED_DB), so that home's own are used; with a daemon URL alone they are kept. --remote-url is the",
+      "daemon's origin as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an",
+      "optional port, and at most one slash after it. A path, query, fragment, credentials, a backslash or port 0 are refused.",
     ]) expect(text).toContain(line);
   });
 

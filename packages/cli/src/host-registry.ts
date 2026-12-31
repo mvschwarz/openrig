@@ -214,9 +214,10 @@ const REMOTE_INSTALLATION_FIELDS = ["remote_home", "remote_cli", "remote_url"] a
  *  address to its host and port (7433 when it names none, and :80 reads as none) and those of an https address to its origin,
  *  so only an http origin with a port other than 80, or an https origin with or without a port, is taken, with at most one
  *  root slash (which the executor leaves out). A path, query, fragment, credentials or port 0 are never taken, so no part of
- *  what the operator wrote is dropped later. Mirrored in the daemon reader twin. */
+ *  what the operator wrote is dropped later. Nor is a backslash: the URL reader turns it into a slash, so after the port it
+ *  would give the health probe a doubled slash. Mirrored in the daemon reader twin. */
 function isReachableDaemonOrigin(url: unknown): url is string {
-  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\\\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
   let parsed: URL;
   try {
     parsed = new URL(url);

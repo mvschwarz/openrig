@@ -224,21 +224,23 @@ describe("runCrossHostCommand", () => {
   // A home or an address also sets OPENRIG_HOST_SELECTED=local after them, so a host selection saved on that machine (its
   // login shell's or the selected home's) can't send the command to another host before the selected daemon is used.
   const CLEARED = "unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE; ";
+  // A home also unsets the credentials and database the login shell names in place of the home's own.
+  const HOME_CLEARED = "unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE OPENRIG_TERMINAL_BEARER_TOKEN OPENRIG_AUTH_BEARER_TOKEN OPENRIG_DB RIGGED_DB; ";
   const LOCAL = "OPENRIG_HOST_SELECTED=local ";
   it.each([
     { label: "all three settings, with an origin, a relayed send and a via host", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" },
       opts: { originTriple: "dev50@v-rig@origin-host", fromAnotherHost: true, viaHost: "vm-a" },
-      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} OPENRIG_SEND_FROM_ANOTHER_HOST=1 OPENRIG_VIA_HOST=${q("vm-a")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} OPENRIG_SEND_FROM_ANOTHER_HOST=1 OPENRIG_VIA_HOST=${q("vm-a")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
     { label: "only a CLI path (the login shell's home, address and host selection)", host: { remote_cli: "/srv/openrig-2/bin/rig" }, opts: {},
       inner: (q: typeof shellQuote) => ["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ") },
     { label: "only a home (that home's own address)", host: { remote_home: "/srv/openrig-2/state" }, opts: {},
-      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
     { label: "only an address (the login shell's home)", host: { remote_url: "http://127.0.0.1:7533" }, opts: {},
       inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
     { label: "an address with its one root slash, which the command leaves out", host: { remote_url: "https://b.example/" }, opts: {},
       inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("https://b.example")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
     { label: "a home and a CLI, with an origin", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig" }, opts: { originTriple: "dev50@v-rig@origin-host" },
-      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
   ])("names the remote installation as data: $label", async ({ host, opts, inner }) => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, capture });

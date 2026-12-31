@@ -187,6 +187,8 @@ describe("hosts-registry readers: the remote_url shapes both twins accept (#5755
     // A path the CLI would drop, a doubled slash, a query, a fragment.
     "http://b.example:7533/base", "http://b.example:7533/base/", "https://b.example/open%20rig/base", "https://b.example//", "https://b.example/.",
     "http://b.example:7533/?", "https://b.example#", "https://b.example/?x=1",
+    // A backslash, which the URL reader turns into a slash: after the port it would give the probe a doubled slash.
+    "http://127.0.0.1:7533\\", "https://b.example\\", "https://b.example:8443\\", "http://b.example:7533\\base",
     // Credentials, spaces and addresses that aren't one.
     "https://ops:secret@b.example", "https://ops@b.example", "http://b.example:7533 ", "http://:7533", "b.example:7533", "ftp://b.example:21", "http://b.example:99999",
   ];
