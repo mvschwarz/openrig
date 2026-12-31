@@ -25,7 +25,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -61,6 +61,15 @@ const list = (v, ...keys) => (Array.isArray(v) ? v : keys.map((k) => v?.[k]).fin
 const LIST_LIMIT = 200;   // rows read per seat per draft: closed history included, newest first
 /** The most rows one read of a window across every rig takes (a full page falls back to the reads per seat). */
 export const BATCH_LIMIT = 5000;
+/** The words a network machine's front-page reminder gets instead of a draft. */
+export const NETWORK_FRONT_PAGE = "This machine's Advisor is its network's default Advisor, so today's front page is the network's: it's written from the network's daily check, which your Advisor closes with the page. Nothing to write here: no local front page.";
+/** Whether one of this machine's seats is its network's default Advisor (an active binding whose hub team read says you.defaultAdvisor):
+ *  that network's front page is written from its daily check, so this machine writes no competing front page of its own. Bound but not the Advisor, or anything unreadable: no (the local page, as before). */
+export const networkBound = (status = () => rigRun(["network", "status", "--json"]), peers = (id) => rigRun(["network", "peers", id, "--json"])) => {
+  let bindings = [];
+  try { const d = status(); bindings = Array.isArray(d?.bindings) ? d.bindings.filter((b) => b?.state === "active" && typeof b.id === "string") : []; } catch { return false; }
+  return bindings.some((b) => { try { return peers(b.id)?.team?.you?.defaultAdvisor === true; } catch { return false; } });
+};
 
 // The words a person reads. The agent writes every sentence; the draft only gathers what the records say.
 export const RULES = [
@@ -87,6 +96,17 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
+/** A Studio UI host in `ps -o pid=,args=`: its pid, its folder (before server/host.mjs) and its --config. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/;
+/** Any Studio host process, whatever its flags: one started with no --config (npm start's `node server/host.mjs`) reads studio-ui.json. */
+const STUDIO_HOST_ANY = /^\s*\d+\s+(?:\S*\/)?node\S*\s+(?:.*\s)?\S*?server\/host\.mjs(?:\s|$)/;
+/** How many Studio hosts this user runs, every one whatever its flags (findStudio's pattern reads only those naming a config, for their
+ *  paths; this counts them all, and is counted even when flags or the environment name the Studio). Exactly one
+ *  means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
+export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
+  return out.split("\n").filter((l) => STUDIO_HOST_ANY.test(l)).length;
+}
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
   ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
   // A setting from the environment that names a folder or file that's gone is stale, not a choice: a seat started before an update keeps
@@ -104,7 +124,7 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   const found = [];
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
-    const m = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/.exec(line);
+    const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
     const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
@@ -340,13 +360,16 @@ const firstLine = (v, max) => { const t = String(v ?? "").split("\n").map((x) =>
 // the team's work. A request that reached a seat through the network is relayed by its rig's daemon too (daemon@<rig>), but it's real
 // work, asked by a person or another agent: it carries the network's tags, and is kept.
 const viaNetwork = (r) => (r.tags ?? []).some((t) => /^network-(hub-item|binding):/.test(String(t)));
-const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
-  || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
+// Setup and housekeeping notices are OpenRig's too, whatever network tag they carry: the network's standing instructions
+// (openrig-notice:*), a seat's compaction and restore notices, and the watchdog's reminders (this skill's own included). Counted, they made
+// "things finished" a number no one could check.
+const noticeRow = (r) => (r.tags ?? []).some((t) => /^openrig-notice:/.test(String(t)) || t === "compaction" || t === "restore-delivery")
+  || String(r.sourceSession ?? "") === "watchdog@system";
+export const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
+  || noticeRow(r) || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
 // A network row's summary names its far end ("From <who> via network hub: <ask>", "To <who> via network hub: <words>"): the far end is
 // kept apart (from, to), so the summary is the ask or the words. A reply goes back to "requester of <its row>": that's the asker, and a
 // row id never goes on a page.
-const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
-  return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
 // A check the network schedules (an hourly look at a piece of work, say), not a person's or an agent's ask.
 const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-check-/.test(String(t)));
 
@@ -996,7 +1019,7 @@ export function workstreamBody(id, flags, by = null) {
 }
 export async function workstreamVerb(what, id, { flags, cfg, say, post = studioPost, get = studioGet, me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null }) {
   if (!cfg?.port) { console.error("digests: Studio's port isn't known (pass --config <studio-ui.json>)."); process.exit(1); }
-  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) };
+  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 };
   // Studio's list: { streams, retiredCodes } (retired codes are never reused, so a code made from a name skips them too).
   const read = async () => { try { return (await get("/api/places/needs/workstreams", at)) ?? {}; } catch (e) { console.error(`digests: Studio couldn't be reached (${String(e.message).slice(0, 80)}).`); process.exit(75); } };
   if (what === "list") {
@@ -1059,11 +1082,23 @@ async function main(argv) {
     const records = dailyRecordsOf(folders.data);
     // Open Needs you items from the running Studio; an unreadable Studio is a note, never a stop.
     const openNeeds = async () => { if (!press || !cfg.port) return { needs: [], why: "Studio's port isn't known, so what's waiting on people wasn't read." };
-      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
+      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
     const me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null;
     const say1 = (got) => { if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); } say(`Written: ${got.file} (checked with Studio's Press rules). Its link: ${got.link}`);
       if (got.cards?.unchecked) say("This Studio can't read story marks yet, so they weren't checked; the page shows as written.");
       else if (got.cards) say(got.cards.stories ? `Cards: ${got.cards.stories} stor${got.cards.stories === 1 ? "y" : "ies"}${got.cards.lead ? ", one the lead" : ""}, ${got.cards.briefs} in brief.` : "No story is marked, so this page opens as Page only (no Cards)."); };
+    // A machine whose Advisor is its network's default Advisor writes no front page of its own: the network's one Press has it, written
+    // from the network's daily check (the Advisor closes that check with the page). Connecting a machine creates no competing local Press.
+    // Other seats' posts and journals stay here, as the edition's sources. Anything unreadable: the page is written here, as before.
+    // The network's daily check carries its project, changed work, notes and answers, not this machine's band: so the stand-down answer
+    // carries this machine's draft (its figures, Needs you, the work since each team's last post, its journals and posts) for the Advisor
+    // to write the network's page from. With no Press here to draft from, the stand-down alone.
+    const standDown = what === "front-page" && verb === "draft" && networkBound() ? NETWORK_FRONT_PAGE : null;
+    if (standDown && !(press && pf.dir)) {
+      if (flags.out) fs.writeFileSync(String(flags.out), `${JSON.stringify({ schema: SCHEMA, kind: "front-page", standDown: true, why: standDown }, null, 2)}\n`);
+      say(standDown);
+      return;
+    }
     if (what === "post" && verb === "draft") {
       need();
       // Another rig's team (--rig <name>), on this machine or another (--host <id>, a machine `rig ps --host` reaches): one writer posts for
@@ -1196,11 +1231,16 @@ async function main(argv) {
     const figures = (() => { try {
       const from = Date.parse(b.from), to = Math.min(nowMs, Date.parse(b.to));
       const rows = list(rigRun(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows");
-      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow });
+      // A network answer's closing note (who answered it) isn't on a list row: the list's own shown answers are read one by one.
+      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow,
+        closingOf: (r) => rigRun(["queue", "show", r.qitemId, "--full", "--json"])?.closingTransition ?? null });
     } catch { return null; } })();
     const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
-    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
+    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop. A network's Advisor keeps it
+    // too: each morning it brings this machine's draft for the network's page.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
+    // The network's page: this machine's draft, for the Advisor; nothing is written here.
+    if (standDown) return say({ ...fp, standDown: true, why: standDown, ...(waiting.why ? { notes: [waiting.why] } : {}) });
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);
   }
   if (verb === "draft" && what === "team") {

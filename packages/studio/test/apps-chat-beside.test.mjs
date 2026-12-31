@@ -70,35 +70,28 @@ test("the place draws the app-agent peek: the choice in the drawer, or the agent
 test("Talk to <keeper> (the row and the phone's menu) opens the conversation beside the app, not the Agents page", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board");
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false">Talk to keeper<\/button>/);
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "keeper@team" }], "the row's button opens it beside the app");
   assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/board\?peek=app-agent:keeper@team" data-app-talk-menu>Talk to keeper<\/a>/);
   assert.doesNotMatch(p.el.innerHTML, /href="\/agents\/keeper@team"/);
 });
 
-test("an app with no keeper (Core's registered apps carry none) still offers Talk to, beside the app: this Studio's lead, not a keeper line", async (t) => {
+test("an app with no agent picked offers Talk to that picks one first (no pick, no skill): never this Studio's lead by default", async (t) => {
   const p = page([LOOSE]); t.after(() => p.done());
   await p.open("loose");
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false">Talk to lead<\/button>/);
-  assert.doesNotMatch(p.el.innerHTML, /Kept by/, "the lead isn't named as the app's keeper");
-  p.part("[data-app-talk]").onclick();
-  assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "lead@team" }], "the same agent an app's own open-agent opens");
-  assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/loose\?peek=app-agent:lead@team" data-app-talk-menu>Talk to lead<\/a>/);
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk-choose>Talk to<\/button>/);
+  assert.doesNotMatch(p.el.innerHTML, /data-app-talk aria-pressed|Kept by|Talk to lead/, "the lead isn't the app's agent unless someone picks it");
+  assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name">none<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Choose<\/button>/);
 });
 
-test("Talk to names a kernel agent as the person knows it: Talk to Operator, not Talk to operator-agent", async (t) => {
-  const p = page([LOOSE], { lead: "operator-agent@kernel" }); t.after(() => p.done());
+test("Talk to names a kernel agent as the person knows it: Talk to Operator, not Talk to operator-agent, and Agent: Operator", async (t) => {
+  const p = page([{ ...LOOSE, by: "operator-agent@kernel" }]); t.after(() => p.done());
   await p.open("loose");
-  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false">Talk to Operator<\/button>/);
+  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false" aria-label="Talk to Operator" title="Talk to Operator">Talk to<\/button>/);
+  assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name" title="Operator">Operator<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Change<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "operator-agent@kernel" }], "it still opens the seat itself");
-});
-
-test("no keeper and no lead: no Talk to (there's no one to name)", async (t) => {
-  const p = page([LOOSE], { lead: null }); t.after(() => p.done());
-  await p.open("loose");
-  assert.doesNotMatch(p.el.innerHTML, /data-app-talk/);
 });
 
 test("open-agent from the app on screen: its keeper, the seat it names, or the lead; already open on that agent, nothing happens", async (t) => {
@@ -127,7 +120,7 @@ test("at desktop width the app gives the drawer its room (a split, not an overla
 test("Talk to <keeper> is pressed while that conversation is open, and pressing it again closes it", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board", { peek: "app-agent:keeper@team" });
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true">Talk to keeper<\/button>/, "opened at its address: pressed");
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/, "opened at its address: pressed");
   const talk = p.part("[data-app-talk]");
   talk.onclick();
   assert.deepEqual(p.went.at(-1), ["/apps/board", true], "pressed again: the app alone, as the drawer's ✕ leaves it");
@@ -186,3 +179,22 @@ test("an agent's name in Talk to is the one the person knows: a kernel member by
   assert.equal(seatName("advisor-lead@kernel"), "Advisor");
   assert.equal(seatName("dev-build@starter"), "dev-build");
 });
+
+test("the pick step opened from a closed phone menu gives the keyboard back to that menu's button, not to its hidden item", () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/agent-pick.mjs", import.meta.url), "utf8");
+  assert.match(src, /opener\.offsetParent !== null && !opener\.closest\("details:not\(\[open\]\)"\) \? opener/);
+  assert.match(src, /opener\?\.closest\?\.\("details"\)\?\.querySelector\("summary"\)/, "the menu's own button otherwise");
+});
+
+test("a pick or an archive draws the app again from Core's record, with the drawer open too (not only closing the drawer)", () => {
+  const went = [], go = (u, o) => went.push([u, o.replace]);
+  A.drawAgain(go, "/apps/board", "https://studio.example/apps/board?peek=app-agent:keeper@team");
+  assert.deepEqual(went, [["/apps/board", true], ["/apps/board", true]], "the drawer closes, then the same address draws the page");
+  went.length = 0;
+  A.drawAgain(go, "/apps/board", "https://studio.example/apps/board");
+  assert.deepEqual(went, [["/apps/board", true]], "no drawer: the same address once");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(talk && seat\) TALK_AFTER\.set\(a\.id, seat\);\n\s+redrawApp\(\);/, "the pick's done redraws");
+  assert.match(src, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
+});
+

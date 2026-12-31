@@ -106,3 +106,11 @@ test("a place's front is what its tab opens; an agent, a card or a filter is a p
   assert.equal(R.atFront("http://studio.local/agents?in=loc%3Aharbor-box", "agents"), false);
   assert.equal(R.atFront("http://studio.local/agents", "needs"), false, "another place's front isn't this one's");
 });
+
+test("People links round-trip, What I bring you with them", () => {
+  assert.equal(R.href({ people: {} }), "/people");
+  assert.equal(R.href({ people: { who: "you", notes: true } }), "/people/you/notes");
+  assert.equal(R.href({ people: { who: "maya", notes: true } }), "/people/maya/notes");
+  const r = rt({ people: { who: "maya", notes: true } });
+  assert.equal(r.place.id, "people"); assert.equal(r.route.who, "maya"); assert.equal(r.route.notes, true);
+});

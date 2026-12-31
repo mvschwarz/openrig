@@ -2423,8 +2423,9 @@ export class TmuxAdapter {
    * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
    * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
    * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
-   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
-   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer or the original server's
+   * explicit zero session count. A missing server or socket is `transport_unavailable`, which proves nothing
+   * either way. Anything else rethrows.
    * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
    * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
    */
@@ -2432,16 +2433,21 @@ export class TmuxAdapter {
     if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
     const startedIn = this.readServerEpoch();
     const changed = "openrig-probe-server-changed";
+    const empty = "openrig-probe-server-empty";
+    // With exit-empty off, the last session can leave list-panes with "no current target". Ask the
+    // same server about its count first. An unavailable format still takes the ordinary pane read.
+    const probe = `if-shell -F '#{==:#{server_sessions},0}' 'display-message -p ${empty}' 'list-panes -t ${target}'`;
     try {
       const out = await this.run(server
         ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
-          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+          probe, `display-message -p ${changed}`]
         : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
         server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
       this.noteServer({ reachable: true }, startedIn);
       if (server && out.includes(changed)) {
         return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
       }
+      if (server && out.trim() === empty) return { state: "absent" };
       return { state: "present" };
     } catch (err) {
       const error = tmuxReportedError(err);

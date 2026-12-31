@@ -99,6 +99,13 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get me() { return S.info.me; },
     // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no sign-in): People's "(you)" card.
     get viewer() { return S.info.viewer ?? null; },
+    // The sign-in door in front of this Studio (its info carries a Sign out): it serves the sign-in routes, so People invites in place and
+    // lists who can open it. Core on its own has none (local only). access: the viewer's role at the door ("owner", "collaborator", ...).
+    get behindDoor() { return !!S.info.signOut; },
+    // A door of the host's own (info.door: Core configured with a door's server hooks): it decides who is admitted, but serves none of
+    // the sign-in door's routes, so People neither lists nor invites through it; it only never says "anyone can open it".
+    get ownDoor() { return !!S.info.door; },
+    get access() { return typeof S.info.access === "string" ? S.info.access : ""; },
     // The chosen person's id (the You menu; null until one is chosen). Anything kept per person keys on this, never on the owner's name.
     get person() { return S.info.person?.id ?? null; },
     get lead() { return S.info.lead; },
