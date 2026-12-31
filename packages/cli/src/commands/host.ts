@@ -664,6 +664,24 @@ function printHostNextSteps(host: HostEntry, opts: { verified?: boolean } = {}):
 export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
   const cmd = new Command("host").description("Manage the multi-host registry (~/.openrig/hosts.yaml)");
   const rewritesRegistry = "\nIt rewrites ~/.openrig/hosts.yaml from the fields it knows, so comments, formatting, unknown entry keys and other top-level keys aren't kept.";
+  // #5755: how an ssh entry's installation settings combine (cross-host-executor.ts applies them to each rig command there).
+  const remoteInstallation = [
+    "",
+    "On an ssh entry, --remote-home, --remote-cli and --remote-url select the installation that rig commands run over SSH",
+    "use on that machine (rig ps, send, capture, whoami, host doctor and the other --host commands, and both calls of",
+    "rig queue pull). Each is optional:",
+    "  none of them                    the login shell's rig, home and daemon, as before",
+    "  --remote-cli alone              that CLI, with the login shell's home and daemon",
+    "  --remote-home alone             that home, and the daemon that home records (its daemon.json, else its config)",
+    "  --remote-url alone              that daemon, with the login shell's home",
+    "  --remote-home and --remote-url  that home and that daemon",
+    "A home or a daemon URL first unsets the daemon address the login shell sets (OPENRIG_URL, OPENRIG_PORT, OPENRIG_HOST,",
+    "their RIGGED_ names and OPENRIG_HEADERS_FILE) and sets OPENRIG_HOST_SELECTED=local, so neither another installation's",
+    "address nor a host selection saved on that machine sends the command elsewhere. --remote-url is the daemon's origin as",
+    "rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and",
+    "at most one slash after it. A path, query, fragment, credentials or port 0 are refused. rig file copies and commands",
+    "over http don't use these settings.",
+  ].join("\n");
 
   cmd
     .command("add")
@@ -680,10 +698,13 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
     .option("--queue-pull", "ssh or http transport: rig queue pull on this machine pulls the queue rows that host staged for it (over http, with the entry's bearer: that host's operator token, which pairing gives)")
     .option("--queue-pull-as <name>", "ssh or http transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
+    .option("--remote-home <path>", "ssh transport: absolute path of the OpenRig home on that machine, set as its OPENRIG_HOME (default: the login shell's)")
+    .option("--remote-cli <path>", "ssh transport: absolute path of the rig CLI to run on that machine (default: the rig on the login PATH)")
+    .option("--remote-url <url>", "ssh transport: origin of the daemon on that machine, http://<host>:<port> (not 80) or https://<host>[:<port>], set as its OPENRIG_URL (default: the login shell's, or with --remote-home the one that home records)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
-    .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .addHelpText("after", `${remoteInstallation}\n${rewritesRegistry}`)
+    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; remoteHome?: string; remoteCli?: string; remoteUrl?: string; notes?: string; json?: boolean }) => {
       // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
       if (opts.transport === undefined && opts.queueDelivery !== "pull") {
         console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
@@ -707,6 +728,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (opts.queueDelivery !== undefined) rawEntry["queue_delivery"] = opts.queueDelivery;
       if (opts.queuePull) rawEntry["queue_pull"] = true;
       if (opts.queuePullAs !== undefined) rawEntry["queue_pull_as"] = opts.queuePullAs;
+      if (opts.remoteHome !== undefined) rawEntry["remote_home"] = opts.remoteHome;
+      if (opts.remoteCli !== undefined) rawEntry["remote_cli"] = opts.remoteCli;
+      if (opts.remoteUrl !== undefined) rawEntry["remote_url"] = opts.remoteUrl;
       if (opts.notes !== undefined) rawEntry["notes"] = opts.notes;
 
       const res = addHostEntry(rawEntry);
@@ -839,11 +863,14 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport, or http with that host's operator token as the bearer)")
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
     .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
+    .option("--remote-home <path>", "ssh transport: absolute path of the OpenRig home on that machine, set as its OPENRIG_HOME (empty string clears the value)")
+    .option("--remote-cli <path>", "ssh transport: absolute path of the rig CLI to run on that machine (empty string clears the value)")
+    .option("--remote-url <url>", "ssh transport: origin of the daemon on that machine, http://<host>:<port> (not 80) or https://<host>[:<port>], set as its OPENRIG_URL (empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value). It covers what goes through this daemon's relay: typing and sends from Studio, and every --host verb to a machine that dials in. A rig send --host (or rig_send with a host) from here to an http entry goes from the CLI straight to that machine's daemon, outside the relay, so this list doesn't stop it; nor does it stop that machine's own users")
     .option("--json", "JSON output")
-    .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; typingOff?: string; json?: boolean }) => {
+    .addHelpText("after", `${remoteInstallation}\n${rewritesRegistry}`)
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; remoteHome?: string; remoteCli?: string; remoteUrl?: string; notes?: string; typingOff?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
       if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
@@ -854,6 +881,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // --no-queue-pull clears the key, the way an empty string clears a text field.
       if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";
       if (opts.queuePullAs !== undefined) changes["queue_pull_as"] = opts.queuePullAs;
+      if (opts.remoteHome !== undefined) changes["remote_home"] = opts.remoteHome;
+      if (opts.remoteCli !== undefined) changes["remote_cli"] = opts.remoteCli;
+      if (opts.remoteUrl !== undefined) changes["remote_url"] = opts.remoteUrl;
       if (opts.notes !== undefined) changes["notes"] = opts.notes;
       // typing_off: a list in the registry; an empty string clears it, as for the text fields.
       if (opts.typingOff !== undefined) changes["typing_off"] = opts.typingOff.trim() === "" ? "" : opts.typingOff.split(",").map((s) => s.trim()).filter(Boolean);

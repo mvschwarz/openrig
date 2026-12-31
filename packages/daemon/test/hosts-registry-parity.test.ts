@@ -112,6 +112,30 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "invalid: no transport and no queue_delivery", parsed: { hosts: [{ id: "x", target: "x" }] }, ok: false },
   { label: "invalid: id shared by a transport entry and a pull receiver", parsed: { hosts: [{ id: "laptop", transport: "ssh", target: "a" }, { id: "laptop", queue_delivery: "pull" }] }, ok: false },
   { label: "invalid: reserved pull receiver id", parsed: { hosts: [{ id: "host", queue_delivery: "pull" }] }, ok: false },
+  // #5755: an ssh entry may name the installation its commands use on that machine. The settings are data: absolute paths
+  // and an http or https URL. Shell characters are kept as they are (the executor quotes each value); control characters,
+  // relative paths, other schemes, credentials and the settings on any other kind of entry are refused.
+  { label: "valid: ssh entry naming a remote home, CLI and daemon URL", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" }] }, ok: true },
+  { label: "valid: ssh entry with only a remote https URL", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "https://b.example" }] }, ok: true },
+  { label: "valid: remote paths with spaces, quotes and $() stay data", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_home: "/srv/it's here/$(id)", remote_cli: "/srv/a b/`rig`" }] }, ok: true },
+  { label: "invalid: relative remote_home", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_home: "srv/openrig-2" }] }, ok: false },
+  { label: "invalid: empty remote_cli", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_cli: "" }] }, ok: false },
+  { label: "invalid: non-string remote_home", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_home: 42 }] }, ok: false },
+  { label: "invalid: remote_cli with a newline", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_cli: "/srv/rig\n/bin/sh" }] }, ok: false },
+  { label: "invalid: remote_url with another scheme", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "file:///srv/openrig.sock" }] }, ok: false },
+  { label: "invalid: remote_url with credentials", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://ops:secret@127.0.0.1:7533" }] }, ok: false },
+  { label: "invalid: remote_url with a space", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://127.0.0.1:7533/ x" }] }, ok: false },
+  { label: "invalid: remote_url that isn't a URL", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "127.0.0.1:7533" }] }, ok: false },
+  // The remote CLI keeps only the origin of a daemon address it reaches (a base path is dropped, and an http address
+  // without a port is reached on 7433), so an address it can't keep as written is refused rather than changed.
+  { label: "invalid: remote_url with a base path", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "https://b.example/open%20rig/base" }] }, ok: false },
+  { label: "invalid: remote_url with a query", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://127.0.0.1:7533/base?x=1" }] }, ok: false },
+  { label: "invalid: remote_url with an empty query", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://127.0.0.1:7533/base?" }] }, ok: false },
+  { label: "invalid: remote_url with a fragment", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://127.0.0.1:7533/base#section" }] }, ok: false },
+  { label: "invalid: remote_url with an empty fragment", parsed: { hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url: "http://127.0.0.1:7533#" }] }, ok: false },
+  { label: "invalid: remote_home on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", remote_home: "/srv/x" }] }, ok: false },
+  { label: "invalid: remote_cli on a reverse entry", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", remote_cli: "/srv/rig" }] }, ok: false },
+  { label: "invalid: remote_url on a pull receiver", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", remote_url: "http://laptop:7433" }] }, ok: false },
 ];
 
 describe("hosts-registry reader — CLI/daemon validator parity (shared fixtures)", () => {
@@ -145,6 +169,45 @@ describe("hosts-registry reader — CLI/daemon validator parity (shared fixtures
     }
     expect(daemonResolvePullReceiver(d.registry, "host-llll")?.id).toBe("laptop");
     expect(daemonResolvePullReceiver(d.registry, "host-aaaa")).toBeNull();
+  });
+});
+
+// #5755: the daemon address shapes an ssh entry's remote_url takes. The remote CLI probes the address as written but sends its
+// API requests to an http address's host and port (7433 when it names none, and :80 reads as none) or to an https address's
+// origin, so only an address it reaches unchanged is accepted: an http origin with a port other than 80, or an https origin
+// with or without a port, and at most one root slash after it. Anything else is refused, never stored to be changed later.
+describe("hosts-registry readers: the remote_url shapes both twins accept (#5755)", () => {
+  const ACCEPTED = [
+    "http://127.0.0.1:7533", "http://127.0.0.1:7533/", "http://b.example:8080", "http://[::1]:7533", "http://b.example:65535",
+    "https://b.example", "https://b.example/", "https://b.example:443", "https://b.example:8443", "https://b.example:8443/",
+  ];
+  const REFUSED = [
+    // An http address the CLI would reach on 7433, or on no port at all.
+    "http://b.example", "http://b.example/", "http://b.example:80", "http://b.example:0", "https://b.example:0",
+    // A path the CLI would drop, a doubled slash, a query, a fragment.
+    "http://b.example:7533/base", "http://b.example:7533/base/", "https://b.example/open%20rig/base", "https://b.example//", "https://b.example/.",
+    "http://b.example:7533/?", "https://b.example#", "https://b.example/?x=1",
+    // Credentials, spaces and addresses that aren't one.
+    "https://ops:secret@b.example", "https://ops@b.example", "http://b.example:7533 ", "http://:7533", "b.example:7533", "ftp://b.example:21", "http://b.example:99999",
+  ];
+  const entry = (remote_url: string) => ({ hosts: [{ id: "b2", transport: "ssh", target: "b", remote_url }] });
+
+  it.each(ACCEPTED)("both readers accept %s, as written", (url) => {
+    const d = daemonValidate(entry(url), SRC);
+    const c = cliValidate(entry(url), SRC);
+    expect(d.ok && d.registry.hosts[0]).toMatchObject({ remote_url: url });
+    expect(c.ok && c.registry.hosts[0]).toMatchObject({ remote_url: url });
+  });
+
+  it.each(REFUSED)("both readers refuse %s with the same words", (url) => {
+    const d = daemonValidate(entry(url), SRC);
+    const c = cliValidate(entry(url), SRC);
+    expect(d.ok).toBe(false);
+    expect(c.ok).toBe(false);
+    if (!d.ok && !c.ok) {
+      expect(d.error).toBe(c.error);
+      expect(c.error).toBe(`host registry at ${SRC}: hosts[0].remote_url: optional, but if present must be the origin of that machine's daemon, as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and at most one slash after it (no path, query, fragment, credentials or spaces)`);
+    }
   });
 });
 
@@ -251,6 +314,61 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       expect(update("laptop", { typing_off: "" }, path).ok).toBe(true);
     }
     expect(readFileSync(pathA, "utf8")).not.toContain("typing_off");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+  });
+
+  it("#5755: remote installation settings are set, kept through an unrelated edit, refused when invalid and cleared the same way by both writers", () => {
+    const pathA = join(dirA, "hosts.yaml");
+    const pathB = join(dirB, "hosts.yaml");
+    seedBoth(pathA, pathB);
+    const installation = { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" };
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("vm-a", installation, path).ok).toBe(true);
+      expect(update("vm-a", { notes: "an unrelated edit" }, path).ok).toBe(true);
+    }
+    const loaded = cliLoadHostRegistry(pathA);
+    expect(loaded.ok && loaded.registry.hosts.find((h) => h.id === "vm-a")).toMatchObject(installation);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    const refusedA = cliUpdateHostEntry("vm-a", { remote_home: "relative/home" }, pathA);
+    const refusedB = daemonUpdateHostEntry("vm-a", { remote_home: "relative/home" }, pathB);
+    expect(refusedA.ok).toBe(false);
+    expect(refusedB.ok).toBe(false);
+    const text = (r: object, dir: string) => ((r as { error?: string }).error ?? "").split(dir).join("<dir>");
+    expect(text(refusedB, dirB)).toBe(text(refusedA, dirA));
+    expect(text(refusedA, dirA)).toContain("remote_home: optional, but if present must be an absolute path on that machine");
+    // An address rig would not reach as written (a base path, a query, http on port 80 or with no port) is refused by both
+    // writers before anything is written.
+    const before = readFileSync(pathA, "utf8");
+    for (const url of ["http://127.0.0.1:7533/base?x=1", "https://b.example/open/base", "http://b.example:80", "http://b.example"]) {
+      const refusedUrlA = cliUpdateHostEntry("vm-a", { remote_url: url }, pathA);
+      const refusedUrlB = daemonUpdateHostEntry("vm-a", { remote_url: url }, pathB);
+      expect(refusedUrlA.ok, url).toBe(false);
+      expect(refusedUrlB.ok, url).toBe(false);
+      expect(text(refusedUrlB, dirB), url).toBe(text(refusedUrlA, dirA));
+      expect(text(refusedUrlA, dirA), url).toContain("remote_url: optional, but if present must be the origin of that machine's daemon, as rig reaches it unchanged");
+      expect(readFileSync(pathA, "utf8"), url).toBe(before);
+      expect(readFileSync(pathB, "utf8"), url).toBe(before);
+    }
+    // One root slash is accepted and kept as written; the executor leaves it out of the command.
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("vm-a", { remote_url: "https://b.example:8443/" }, path).ok).toBe(true);
+    }
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(readFileSync(pathA, "utf8")).toContain("remote_url: https://b.example:8443/");
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("vm-a", { remote_url: installation.remote_url }, path).ok).toBe(true);
+    }
+    const onHttpA = cliUpdateHostEntry("h1", { remote_cli: "/srv/rig" }, pathA);
+    const onHttpB = daemonUpdateHostEntry("h1", { remote_cli: "/srv/rig" }, pathB);
+    expect(onHttpA.ok).toBe(false);
+    expect(text(onHttpB, dirB)).toBe(text(onHttpA, dirA));
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("vm-a", { remote_home: "", remote_cli: "", remote_url: "" }, path).ok).toBe(true);
+    }
+    expect(readFileSync(pathA, "utf8")).not.toContain("remote_");
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 

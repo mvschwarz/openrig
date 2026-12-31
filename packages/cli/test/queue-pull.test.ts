@@ -11,7 +11,9 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
-import type { CrossHostResult, RunCrossHostCommandOpts } from "../src/cross-host-executor.js";
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
+import { runCrossHostCommand, shellQuote, type CrossHostResult, type RunCrossHostCommandOpts, type SpawnFn } from "../src/cross-host-executor.js";
 import type { HostEntry, HostRegistryLoadResult, HttpHostEntry, SshHostEntry } from "../src/host-registry.js";
 import {
   filePullCursorStore,
@@ -1633,5 +1635,57 @@ describe("rig queue pull over an http entry", () => {
     const w = world([httpEntry("home", { queue_pull: undefined }), sshEntry("vm-a")], { "vm-a": new FakeSender("host-a") });
     const refused = await runQueuePull(w.deps, { hosts: ["home"] });
     expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("not an ssh or http entry with queue_pull: true: home") });
+  });
+});
+
+describe("rig queue pull: an ssh entry's remote installation", () => {
+  // #5755: both calls the pull runs over ssh go through the executor, so the entry's installation selects the CLI, home and
+  // daemon on the sender for the listing and the acknowledgement alike. Here the real executor builds each line, and a stand-in
+  // for ssh records it and answers with the fake sender, so the pull itself runs as it does over a connection.
+  function throughExecutor(sender: FakeSender, lines: Array<{ line: string; stdin: string }>): QueuePullDeps["crossHostRun"] {
+    return async (host, argv, runOpts) => {
+      const answer = await sender.run(argv, runOpts);
+      const spawn = ((_command: string, args: readonly string[]) => {
+        const child = new EventEmitter() as ChildProcess;
+        const record = { line: String(args[args.length - 1]), stdin: "" };
+        lines.push(record);
+        (child as unknown as { stdin: unknown }).stdin = { write: (text: string) => { record.stdin += text; }, end() {}, on() {} };
+        const out = new EventEmitter(); const err = new EventEmitter();
+        (child as unknown as { stdout: EventEmitter }).stdout = out;
+        (child as unknown as { stderr: EventEmitter }).stderr = err;
+        setImmediate(() => {
+          if (answer.ok || answer.failedStep === "remote-command-failed") out.emit("data", answer.stdout);
+          child.emit("close", answer.ok ? 0 : 1);
+        });
+        return child;
+      }) as unknown as SpawnFn;
+      return runCrossHostCommand(host, argv, { ...runOpts, spawn });
+    };
+  }
+
+  it.each([
+    { label: "an entry with all three settings", installation: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" },
+      prefix: `unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE; OPENRIG_HOME=${shellQuote("/srv/openrig-2/state")} OPENRIG_URL=${shellQuote("http://127.0.0.1:7533")} OPENRIG_HOST_SELECTED=local `,
+      program: "/srv/openrig-2/bin/rig" },
+    { label: "an entry with a home alone", installation: { remote_home: "/srv/openrig-2/state" },
+      prefix: `unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE; OPENRIG_HOME=${shellQuote("/srv/openrig-2/state")} OPENRIG_HOST_SELECTED=local `,
+      program: "rig" },
+    { label: "an entry without settings (unchanged)", installation: {}, prefix: "", program: "rig" },
+  ])("the listing (staged) and the acknowledgement (staged-ack) both use it: $label", async ({ installation, prefix, program }) => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const lines: Array<{ line: string; stdin: string }> = [];
+    const w = world([sshEntry("vm-a", installation)], {});
+    const report = asReport(await runQueuePull({ ...w.deps, crossHostRun: throughExecutor(vmA, lines) }));
+
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", listed: 1, accepted: 1, acked: 1 });
+    const words = (argv: string[]) => [program, ...argv].map(shellQuote).join(" ");
+    expect(lines.map((l) => l.line)).toEqual([
+      `sh -lc ${shellQuote(`${prefix}${words(["queue", "staged", "--for", "laptop-host", "--limit", String(PULL_PAGE_LIMIT), "--json"])}`)}`,
+      `sh -lc ${shellQuote(`${prefix}${words(["queue", "staged-ack", "--for", "laptop-host", "--sender", "host-a", "--json"])}`)}`,
+    ]);
+    // The acknowledgement still travels on stdin, never in the line.
+    expect(lines[0]!.stdin).toBe("");
+    expect(JSON.parse(lines[1]!.stdin)).toEqual({ acks: [{ qitemId: "qitem-a1", digest: "sha256:qitem-a1", localQitemId: w.local.rows[0]!.localQitemId }] });
   });
 });

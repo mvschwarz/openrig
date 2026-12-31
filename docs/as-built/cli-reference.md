@@ -419,10 +419,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig host` | — | — |
-| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
+| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
+| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
 | `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--headers-file <path>`<br>`--json` |
 | `rig host dial-home [address]` | — | `--attempt <id>`<br>`--status`<br>`--remove`<br>`--headers-file <path>`<br>`--bearer <token>`<br>`--json` |

@@ -38,6 +38,10 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  /** #5755: the installation on that machine its commands use (home, CLI, daemon address). MIRRORS the CLI twin. */
+  remote_home?: string;
+  remote_cli?: string;
+  remote_url?: string;
   notes?: string;
 }
 
@@ -134,6 +138,48 @@ const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "be
 /** #3269: the pull runs over ssh, or over http with the entry's bearer (a paired machine's operator token), so only an
  *  ssh or http entry may opt into pulling from its host. MIRRORS the CLI twin (host-registry.ts). */
 const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
+/** #5755: the settings that name the installation an ssh entry's commands use. MIRRORS the CLI twin (host-registry.ts). */
+const REMOTE_INSTALLATION_FIELDS = ["remote_home", "remote_cli", "remote_url"] as const;
+
+/** #5755: whether `url` is a daemon origin the CLI there reaches unchanged: an http origin with a port other than 80, or an
+ *  https origin with or without a port, with at most one root slash; never a path, query, fragment, credentials or port 0.
+ *  MIRRORS the CLI twin (host-registry.ts), which says why. */
+function isReachableDaemonOrigin(url: unknown): url is string {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") return false;
+  if (parsed.port === "0") return false;
+  return parsed.protocol === "https:" || (parsed.protocol === "http:" && parsed.port !== "");
+}
+
+/** #5755: an ssh entry's remote installation settings, as data: absolute paths and a daemon origin, with no control
+ *  characters. MIRRORS the CLI twin (host-registry.ts), refusal text included. */
+function remoteInstallationFields(entry: Record<string, unknown>, prefix: string):
+  { ok: true; fields: { remote_home?: string; remote_cli?: string; remote_url?: string } } | { ok: false; error: string } {
+  const fields: { remote_home?: string; remote_cli?: string; remote_url?: string } = {};
+  for (const key of ["remote_home", "remote_cli"] as const) {
+    const value = entry[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.startsWith("/") || /[\x00-\x1f\x7f]/.test(value)) {
+      return { ok: false, error: `${prefix}.${key}: optional, but if present must be an absolute path on that machine, with no control characters` };
+    }
+    fields[key] = value;
+  }
+  const url = entry["remote_url"];
+  if (url !== undefined) {
+    if (!isReachableDaemonOrigin(url)) {
+      return { ok: false, error: `${prefix}.remote_url: optional, but if present must be the origin of that machine's daemon, as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and at most one slash after it (no path, query, fragment, credentials or spaces)` };
+    }
+    fields.remote_url = url;
+  }
+  return { ok: true, fields };
+}
 
 /** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike. MIRRORS the CLI twin (host-registry.ts). */
 function queuePullFields(entry: Record<string, unknown>, prefix: string):
@@ -303,6 +349,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (transport !== "ssh") {
+      for (const key of REMOTE_INSTALLATION_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: only an ssh entry runs a CLI on that machine, so only an ssh entry takes ${key}` };
+        }
+      }
+    }
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
       for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
@@ -370,6 +423,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const pull = queuePullFields(entry, prefix);
       if (!pull.ok) return pull;
+      const installation = remoteInstallationFields(entry, prefix);
+      if (!installation.ok) return installation;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -378,6 +433,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...pull.fields,
+        ...installation.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {

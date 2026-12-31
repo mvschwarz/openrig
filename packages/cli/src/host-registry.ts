@@ -100,6 +100,11 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  /** #5755: the installation on that machine its commands use: its home (OPENRIG_HOME there), its CLI in place of the `rig`
+   *  the login PATH finds, and its daemon's address (OPENRIG_URL there). Absent: the login shell's own, as before. */
+  remote_home?: string;
+  remote_cli?: string;
+  remote_url?: string;
   notes?: string;
 }
 
@@ -200,6 +205,52 @@ const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "be
 /** #3269: the pull runs over ssh, or over http with the entry's bearer (a paired machine's operator token), so only an
  *  ssh or http entry may opt into pulling from its host. */
 const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
+/** #5755: the settings that name the installation an ssh entry's commands use on that machine. Only an ssh entry runs a CLI
+ *  there, so no other entry takes them. */
+const REMOTE_INSTALLATION_FIELDS = ["remote_home", "remote_cli", "remote_url"] as const;
+
+/** #5755: whether `url` is a daemon origin the CLI there reaches unchanged. Its status step sends the API requests of an http
+ *  address to its host and port (7433 when it names none, and :80 reads as none) and those of an https address to its origin,
+ *  so only an http origin with a port other than 80, or an https origin with or without a port, is taken, with at most one
+ *  root slash (which the executor leaves out). A path, query, fragment, credentials or port 0 are never taken, so no part of
+ *  what the operator wrote is dropped later. Mirrored in the daemon reader twin. */
+function isReachableDaemonOrigin(url: unknown): url is string {
+  if (typeof url !== "string" || !/^https?:\/\/[^/?#\s\x00-\x1f\x7f]+\/?$/.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") return false;
+  if (parsed.port === "0") return false;
+  return parsed.protocol === "https:" || (parsed.protocol === "http:" && parsed.port !== "");
+}
+
+/** #5755: an ssh entry's remote installation settings. They are data, never a command: the home and the CLI are absolute
+ *  paths, the address is a daemon origin (isReachableDaemonOrigin), and none holds a control character. The executor passes
+ *  each as one quoted word (cross-host-executor.ts). Mirrored in the daemon reader twin. */
+function remoteInstallationFields(entry: Record<string, unknown>, prefix: string):
+  { ok: true; fields: { remote_home?: string; remote_cli?: string; remote_url?: string } } | { ok: false; error: string } {
+  const fields: { remote_home?: string; remote_cli?: string; remote_url?: string } = {};
+  for (const key of ["remote_home", "remote_cli"] as const) {
+    const value = entry[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.startsWith("/") || /[\x00-\x1f\x7f]/.test(value)) {
+      return { ok: false, error: `${prefix}.${key}: optional, but if present must be an absolute path on that machine, with no control characters` };
+    }
+    fields[key] = value;
+  }
+  const url = entry["remote_url"];
+  if (url !== undefined) {
+    if (!isReachableDaemonOrigin(url)) {
+      return { ok: false, error: `${prefix}.remote_url: optional, but if present must be the origin of that machine's daemon, as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an optional port, and at most one slash after it (no path, query, fragment, credentials or spaces)` };
+    }
+    fields.remote_url = url;
+  }
+  return { ok: true, fields };
+}
 
 /** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike: `queue_pull: false` says the same as no key,
  *  so it is dropped rather than written back, and queue_pull_as names this host on the sender, so it earns a host id's
@@ -386,6 +437,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (transport !== "ssh") {
+      for (const key of REMOTE_INSTALLATION_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: only an ssh entry runs a CLI on that machine, so only an ssh entry takes ${key}` };
+        }
+      }
+    }
     if (isReverse) {
       // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
       for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
@@ -453,6 +511,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const pull = queuePullFields(entry, prefix);
       if (!pull.ok) return pull;
+      const installation = remoteInstallationFields(entry, prefix);
+      if (!installation.ok) return installation;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -461,6 +521,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...pull.fields,
+        ...installation.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -699,7 +760,7 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
-  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "remote_home", "remote_cli", "remote_url"],
   http: ["url", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"],
   pull: ["hostId", "notes"],
   // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
@@ -707,7 +768,7 @@ const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly stri
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off", "remote_home", "remote_cli", "remote_url"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

@@ -218,6 +218,44 @@ describe("runCrossHostCommand", () => {
     }
   });
 
+  // #5755: an entry's remote installation settings go into the same line as data, one quoted word each: the home and the
+  // daemon address before the origin, the CLI in place of `rig` only. A home or an address first clears the daemon address
+  // the login shell has, so it can't come from another installation. The rest of the command is the one OpenRig built.
+  // A home or an address also sets OPENRIG_HOST_SELECTED=local after them, so a host selection saved on that machine (its
+  // login shell's or the selected home's) can't send the command to another host before the selected daemon is used.
+  const CLEARED = "unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE; ";
+  const LOCAL = "OPENRIG_HOST_SELECTED=local ";
+  it.each([
+    { label: "all three settings, with an origin, a relayed send and a via host", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" },
+      opts: { originTriple: "dev50@v-rig@origin-host", fromAnotherHost: true, viaHost: "vm-a" },
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} OPENRIG_SEND_FROM_ANOTHER_HOST=1 OPENRIG_VIA_HOST=${q("vm-a")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "only a CLI path (the login shell's home, address and host selection)", host: { remote_cli: "/srv/openrig-2/bin/rig" }, opts: {},
+      inner: (q: typeof shellQuote) => ["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ") },
+    { label: "only a home (that home's own address)", host: { remote_home: "/srv/openrig-2/state" }, opts: {},
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "only an address (the login shell's home)", host: { remote_url: "http://127.0.0.1:7533" }, opts: {},
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "an address with its one root slash, which the command leaves out", host: { remote_url: "https://b.example/" }, opts: {},
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("https://b.example")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "a home and a CLI, with an origin", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig" }, opts: { originTriple: "dev50@v-rig@origin-host" },
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+  ])("names the remote installation as data: $label", async ({ host, opts, inner }) => {
+    const capture: { command?: string; args?: readonly string[] } = {};
+    const spawn = mockSpawnFor({ exitCode: 0, capture });
+    await runCrossHostCommand({ ...HOST, ...host }, ["rig", "send", "dev-impl@rig", "rig"], { spawn, ...opts });
+    expect(capture.args?.slice(0, -1)).toEqual(["-o", "ConnectTimeout=10", "--", "vm-test.local"]);
+    expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner(shellQuote))}`);
+  });
+
+  it("leaves a command that isn't rig (host doctor's shell probes) byte-unchanged on an entry with an installation", async () => {
+    const host = { ...HOST, remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" };
+    for (const argv of [["true"], ["sh", "-c", "id -u openrig 2>/dev/null"]]) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      await runCrossHostCommand(host, argv, { spawn: mockSpawnFor({ exitCode: 0, capture }) });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(argv.map(shellQuote).join(" "))}`);
+    }
+  });
+
   it("A2 — NO originTriple ⇒ NO env prefix (backward-compatible; the local/no-origin path is byte-unchanged)", async () => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
@@ -390,7 +428,10 @@ describe("D13 — remote rig resolution + loud 127", () => {
     const r = d13Classify(127, "", "sh: rig: command not found");
     expect(r.ok).toBe(false);
     expect(r.failedStep).toBe("remote-command-not-found");
-    expect((r as { hint?: string }).hint).toMatch(/PATH|login|rigPath/i);
+    expect((r as { hint?: string }).hint).toMatch(/PATH|login/i);
+    // #5755: the hint names the entry setting that exists, never the hosts.yaml rigPath field, which doesn't.
+    expect((r as { hint?: string }).hint).toContain("rig host edit <id> --remote-cli <absolute path>");
+    expect((r as { hint?: string }).hint).not.toContain("rigPath");
   });
 
   it("control: non-127 remote failures keep their existing classification", () => {
