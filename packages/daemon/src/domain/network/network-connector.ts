@@ -731,7 +731,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         item.sourceSession.startsWith("outside:")
           ? `This request comes from another network, through an agent connection between networks: the requester isn't your own team. Share only what ${instructions ? "those standing instructions" : "this seat's sharing instructions"} allow. If they say nothing about a request like this, ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest; don't ask again for the same request.`
           : `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
-        `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        // A decision about a request from another network is this network's owner's to make: the requester there isn't
+        // anyone this seat answers to. The hub's reserved person:owner lands it in the owner's Needs you.
+        item.sourceSession.startsWith("outside:")
+          ? "If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>. It reaches their Needs you. Never substitute your own answer for the owner's decision."
+          : `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
@@ -1254,6 +1258,15 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // local result stays here, and status shows the hub item as closed elsewhere.
       if (shown.state !== state || !sentResolution(shown.resolution, words, resolution, file ? file.name : null) || (shown.closureReason ?? null) !== closureReason) {
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
+        // The seat that answered reads on its own item that the answer went nowhere (as for a file that didn't go, below),
+        // in the hub's own words: an ended connection between networks cancels the request on the requester's side.
+        const how = `${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}${shown.resolution ? `: ${shown.resolution.slice(0, 200)}` : ""}`;
+        try {
+          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE,
+            transitionNote: `Not delivered: the requester's hub item was already closed (${how}) before this answer reached it, so the requester didn't get this answer.` });
+        } catch (error) {
+          deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} that its answer wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
+        }
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
       }

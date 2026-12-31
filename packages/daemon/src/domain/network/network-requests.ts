@@ -1116,7 +1116,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   if (outcome.kind === "refused") {
     const why = refuse(deps, receipt, outcome.error, now);
-    return { ...reply(receipt, "refused", `The hub refused it: ${why}. ${requestId} is closed failed with that reason.`),
+    return { ...reply(receipt, "refused", `The hub refused it: ${why.replace(/\.$/, "")}. ${requestId} is closed failed with that reason.`),
       ...(outcome.error.detail ? { hubDetail: outcome.error.detail } : {}) };
   }
   if (outcome.kind === "unknown") {
@@ -1315,6 +1315,9 @@ function writeLocal(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Da
   }
 }
 
+/** Said after the hub's own words when it refuses a request because its outside connection ended. */
+export const OUTSIDE_ENDED_MEANING = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your network's owner (rig network request person:owner) whether to connect again.";
+
 /** The hub refused the request: the local item closes failed with the hub's words, and nothing more is read. A requester
  *  question's work first goes back to the state it had when the question was asked. Returns the explanation it recorded. */
 function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): string {
@@ -1322,7 +1325,10 @@ function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, 
   const restoreError = local && !LOCAL_CLOSED.has(local.state) ? restoreRequesterWait(deps, receipt, local, error) : null;
   const restoreDetail = restoreError ? `The earlier wait could not be restored: ${restoreError}`.slice(0, 200) : undefined;
   // Within 500 characters: the restore's reason, the code and complete id mappings first, then as much of the hub's words as fit.
-  const tail = restoreDetail ? `. ${restoreDetail}` : "";
+  // What the refusal means for the work, where the hub's words alone read as a passing outage: an ended connection between
+  // networks never comes back (a reconnect is a new contact), so nothing should wait to resend it.
+  const meaning = error.code === "outside_ended" ? ` ${OUTSIDE_ENDED_MEANING}` : "";
+  const tail = `${meaning}${restoreDetail ? `. ${restoreDetail}` : ""}`;
   let suffix = error.code ? ` (${error.code})` : "";
   for (const mapping of knownLocalIds(deps, receipt, error.message)) {
     if (suffix.length + mapping.length + 2 + tail.length <= 500) suffix += `; ${mapping}`;
