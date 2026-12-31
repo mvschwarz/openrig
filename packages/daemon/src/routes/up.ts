@@ -26,6 +26,22 @@ import type { HttpHostEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
 import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
+import type { SpecLibraryEntry, SpecLibraryService } from "../domain/spec-library-service.js";
+
+/** The library rig spec a bare name names, as `rig up <name>` resolves it: one entry of that name (a user's spec ahead of a
+ *  built-in of the same name), and `first-project`, the built-in starter's alias. None when the name is ambiguous. */
+function libraryRigSpec(lib: SpecLibraryService | undefined, name: string): { entry: SpecLibraryEntry; canonical: string } | undefined {
+  if (!lib) return undefined;
+  const rigs = lib.list({ kind: "rig" });
+  if (name === "first-project") {
+    const starter = rigs.find((e) => e.name === "starter" && e.sourceType === "builtin");
+    return starter ? { entry: starter, canonical: "starter" } : undefined;
+  }
+  const named = rigs.filter((e) => e.name === name);
+  const user = named.filter((e) => e.sourceType !== "builtin");
+  const pick = user.length === 1 ? user[0] : named.length === 1 ? named[0] : undefined;
+  return pick ? { entry: pick, canonical: name } : undefined;
+}
 
 export const upRoutes = new Hono();
 
@@ -232,6 +248,40 @@ upRoutes.post("/", async (c) => {
     const route = upRouter.route(sourceRef);
     sourceKind = route.sourceKind;
 
+    // A bare name with no active rig of that name that names a library rig spec launches that spec fresh, as `rig up <name>`
+    // does: someone naming a library spec expects the library, so an archived rig of that name is named in the
+    // answer, with the way to bring it back, and is not restored. With rigName the launch is under the new name.
+    let libraryNotes: string[] = [];
+    if (sourceKind === "rig_name") {
+      const { rigRepo } = getDeps(c);
+      // `existing: true` (rig up --existing) means the name is a rig's, never a library spec's.
+      const library = body["existing"] === true ? undefined
+        : libraryRigSpec(c.get("specLibraryService" as never) as SpecLibraryService | undefined, sourceRef);
+      const names = library ? [...new Set([sourceRef, library.canonical])] : [];
+      if (library && names.every((n) => rigRepo.findUnarchivedRigsByName(n).length === 0)) {
+        const archived = rigName !== undefined ? [] : names.flatMap((n) => rigRepo.findRigsByName(n).map((r) => ({ name: n, id: r.id })));
+        libraryNotes = archived.map(({ name, id }) =>
+          `Note: an archived rig named "${name}" exists (${id}); this launches the library's ${library.entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
+        // A built-in spec's seats work in the caller's directory, which rig up supplies; a client with none names one.
+        if (library.entry.sourceType === "builtin" && !cwdOverride) {
+          return c.json({
+            error: `"${sourceRef}" is the library's ${library.entry.name} spec, so it launches fresh. A built-in spec needs a working directory for its seats: pass cwd (MCP rig_up) or cwdOverride (the API), as rig up passes the directory it runs in.`,
+            code: "library_cwd_required", librarySpec: { name: library.entry.name, sourcePath: library.entry.sourcePath },
+            ...(libraryNotes.length > 0 ? { warnings: libraryNotes } : {}),
+          }, 400);
+        }
+        sourceKind = "rig_spec";
+        resolvedSourceRef = library.entry.sourcePath;
+        // Every answer from here on carries the notes, as the rig-name branch's answer wrapper does for its own note.
+        if (libraryNotes.length > 0) {
+          const json = c.json.bind(c);
+          (c as { json: typeof c.json }).json = ((data: unknown, status?: number) => json(data && typeof data === "object" && !Array.isArray(data)
+            ? { ...(data as Record<string, unknown>), warnings: [...(((data as Record<string, unknown>)["warnings"] as string[] | undefined) ?? []), ...libraryNotes] }
+            : data, status as never)) as typeof c.json;
+        }
+      }
+    }
+
     // Rig name: restore from latest auto-pre-down snapshot
     if (sourceKind === "rig_name") {
       const { rigRepo } = getDeps(c);
@@ -247,12 +297,33 @@ upRoutes.post("/", async (c) => {
       const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
         ? (body["freshLogicalIds"] as unknown[]).filter((v): v is string => typeof v === "string")
         : undefined;
+      // #513: with no active rig of that name, a sole archived one is restored. It is unarchived as it is restored, so the
+      // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
+      const sole = rigs[0]!;
+      let answer: { json: (data: unknown, status?: number) => Response } = c;
+      if (activeRigs.length === 0) {
+        const note = plan
+          ? `Rig "${sourceRef}" is archived; restoring it by name would also unarchive it, so it shows in rig ps again.`
+          : `Rig "${sourceRef}" was archived; restoring it by name unarchived it, so it shows in rig ps again. To hide it again: rig archive ${sole.id}.`;
+        if (!plan) {
+          const eventBus = c.get("eventBus" as never) as EventBus;
+          const done = eventBus.db.transaction(() => {
+            const changed = rigRepo.unarchiveRig(sole.id);
+            return changed ? eventBus.persistWithinTransaction({ type: "rig.unarchived", rigId: sole.id }) : null;
+          })();
+          if (done) eventBus.notifySubscribers(done);
+        }
+        answer = { json: (data, status) => c.json(data && typeof data === "object" && !Array.isArray(data)
+          ? { ...(data as Record<string, unknown>), unarchived: { rigId: sole.id, applied: !plan },
+              warnings: [...(((data as Record<string, unknown>)["warnings"] as string[] | undefined) ?? []), note] }
+          : data, status as never) };
+      }
       // `rig up <rig> --existing --cwd <dir>`: the launch directory for every restored seat, this run only.
-      return restoreByRigId(rigs[0]!.id, sourceRef, getDeps(c), c, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
+      return restoreByRigId(sole.id, sourceRef, getDeps(c), answer, freshLogicalIds, plan, nonInterruptive, cwdOverride) as any;
     }
 
-    // File-based: resolve path now
-    resolvedSourceRef = nodePath.resolve(sourceRef);
+    // File-based: resolve path now (a library spec named above already has its path)
+    if (resolvedSourceRef === sourceRef) resolvedSourceRef = nodePath.resolve(sourceRef);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }

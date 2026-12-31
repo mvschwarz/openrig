@@ -1,3 +1,4 @@
+import { isOpenRigSender } from "../lib/pane-envelope.js";
 import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
 import { readUsual, USUAL_DAYS } from "../domain/live-usual.js";
@@ -17,7 +18,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, handoffSuccessorTags, inheritedPlaceTags, namesPlace, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -35,11 +36,11 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
-import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds } from "../domain/queue-stuck-sweep.js";
+import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds, sinceLastReopen } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
-import { networkRequestRecordedAs, originateNetworkRequest, type NetworkRequestDeps } from "../domain/network/network-requests.js";
+import { networkRequestRecordedAs, originateNetworkRequest, retiredNetworkWords, type NetworkRequestDeps } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -171,6 +172,14 @@ function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string |
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
 }
 
+/** Where a handoff successor's place tags came from, for its scope check: the source item's (no tags, or none naming a
+ *  place), the caller's, or the caller's with the source's place tags above the named level kept. */
+function handoffScopeSource(given: string[] | null | undefined, sourceTags: string[] | null): Pick<CreateScopeAdvisoryContext, "tagSource" | "keptFromSource"> {
+  if (given == null || !namesPlace(given)) return { tagSource: "inherited" };
+  const kept = inheritedPlaceTags(given, sourceTags);
+  return kept.length > 0 ? { tagSource: "mixed", keptFromSource: kept } : { tagSource: "explicit" };
+}
+
 /** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
  *  (slice 15): the openrig plugin's hooks take every address OpenRig issued beside it as that conversation's, and an `auto`
  *  create under it reuses that address (conversationIssuedAddress). Only OpenRig writes it, through the CLI's
@@ -193,6 +202,13 @@ export function crossHostProvenanceTags(existing: string[] | undefined): string[
   const fromHost = `from-host:${osHostname()}`;
   const additions = [CROSS_HOST_TAG, fromHost].filter((t) => !base.includes(t));
   return [...base, ...additions];
+}
+
+/** Whether a row was sent by OpenRig itself: its daemon here, or another host's daemon as `daemon@kernel@<host>` (pushed, or
+ *  pulled and attributed to its entry), such as a watchdog reminder for a seat on this host. Such a row is woken as OpenRig's,
+ *  as the same row created on its own host would be: the seat's guard treats it as an OpenRig notice, not an agent's input. */
+export function sentByOpenRig(sourceSession: string): boolean {
+  return isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
 }
 
 /**
@@ -992,7 +1008,8 @@ export function queueRoutes(opts: {
     if (networkId !== null) {
       if (!own) return refuse("not_connected", `${input.sender} isn't connected to a network, so it can't send to ${address}@${networkId}: rig network connect ${input.sender}.`);
       if (own.networkId !== networkId) {
-        return refuse("crossing_networks", `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
+        return refuse("crossing_networks", retiredNetworkWords(address, networkId, input.sender, own.networkId)
+          ?? `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
       }
     }
     if (resolvesToLocalHost(input.hostId, getSelfHostId())) return { kind: "pass" };
@@ -1313,7 +1330,7 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    const effectiveTags = withRouteNotCarriedTag(handoffSuccessorTags(body.tags, source.tags) ?? undefined, routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1424,8 +1441,10 @@ export function queueRoutes(opts: {
         // A successor kept under the target's own id is confirmed by the target's answer: recorded with the close, in its
         // transaction (once), so the custody checks, which derive the successor id, don't call the close dangling.
         const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
-        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it.
-        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote);
+        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it. Once per
+        // closure: a note from before the row was last reopened confirmed an earlier close, as the relay retirement reads it.
+        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId
+          && !sinceLastReopen(repo.listTransitions(source.qitemId)).some((t) => t.transitionNote === custodyNote);
         closed = repo.closeCrossHostHandoffSource({
           ...(needsCustodyNote ? { preCloseNote: custodyNote } : {}),
           qitemId: source.qitemId,
@@ -1504,7 +1523,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      ...(hasAcceptedTags && acceptedTagsMatchRequest ? handoffScopeSource(body.tags, source.tags) : { tagSource: "unknown" as const }),
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -2082,6 +2101,7 @@ export function queueRoutes(opts: {
         const decided = decision;
         // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
         if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
+        const openRigSent = sentByOpenRig(sourceSession);
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -2105,7 +2125,9 @@ export function queueRoutes(opts: {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
-          wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
+          // A row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(openRigSent ? { wakeTrigger: "openrig" as const } : {}),
+          wakeWindow: !openRigSent, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
           ...(answerConversation ? { answerConversation } : {}),
@@ -2515,6 +2537,8 @@ export function queueRoutes(opts: {
           destinationSession: destination!,
           body: text!,
           tags,
+          // Pulled as pushed: a row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(sentByOpenRig(sourceSession) ? { wakeTrigger: "openrig" as const } : {}),
           replyTo: replyTo ?? undefined,
           chainOfRecord,
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
@@ -3086,7 +3110,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3202,7 +3226,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);

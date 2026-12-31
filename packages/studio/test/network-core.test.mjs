@@ -1124,6 +1124,63 @@ test("the module has one send, by id; Core's address codes on it keep the send's
   assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });
 
+test("no active binding: the newest ended one that knows its network is shown, never the oldest by list order", async () => {
+  const old = binding({ id: "netb-old0000000000000001", hubSeat: `ws-abcd1234-lead@n-${NET}`, networkId: null, connectionId: null, state: "revoked", updatedAt: "2026-12-03T18:28:21.176Z" });
+  const newer = binding({ id: "netb-new0000000000000002", state: "disconnected", updatedAt: "2026-12-22T09:00:00.000Z" });
+  for (const bindings of [[old, newer], [newer, old]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r.ended)); assert.equal(r.ended?.at, "2026-12-22T09:00:00.000Z");
+  }
+});
+
+test("a pinned network id still shows a binding waiting for its ids as waiting, never 'not on this machine'", async () => {
+  const waiting = binding({ id: "netb-wait000000000000003", networkId: null, connectionId: null });
+  const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps).agents();
+  assert.notEqual(r.notSetUp, true, JSON.stringify(r)); assert.ok(r.why && !/isn't on this machine/.test(r.why), r.why);
+  // A pinned id still never shows another network's binding.
+  const other = binding({ id: "netb-othr000000000000004", networkId: "netother000000000000000000" });
+  const o = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [other] }).deps).agents();
+  assert.equal(o.notSetUp, true);
+});
+
+test("a pinned network's own ended binding is shown, never displaced by another binding still waiting for its ids", async () => {
+  const ended = binding({ id: "netb-endd000000000000005", state: "disconnected", updatedAt: "2026-12-22T09:00:00.000Z" });
+  const waiting = binding({ id: "netb-wait000000000000006", networkId: null, connectionId: null });
+  for (const bindings of [[ended, waiting], [waiting, ended]]) {
+    const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r)); assert.equal(r.ended?.network?.id, NET);
+  }
+});
+
+test("ended bindings that both know their network: the newer wins in either order; a known network wins over a later unknown one", async () => {
+  const older = binding({ id: "netb-oldr000000000000007", state: "revoked", updatedAt: "2026-12-10T09:00:00.000Z" });
+  const newer = binding({ id: "netb-newr000000000000008", state: "disconnected", updatedAt: "2026-12-20T09:00:00.000Z" });
+  for (const bindings of [[older, newer], [newer, older]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r.ended));
+  }
+  const unknownLater = binding({ id: "netb-unkn000000000000009", hubSeat: `ws-abcd1234-lead@n-${NET}`, networkId: null, connectionId: null, state: "revoked", updatedAt: "2026-12-24T09:00:00.000Z" });
+  for (const bindings of [[unknownLater, older], [older, unknownLater]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.at, "2026-12-10T09:00:00.000Z", JSON.stringify(r.ended));
+  }
+});
+
+test("a pin with no binding of its own: another binding still waiting for its ids reads as unverified setup, with none of its own diagnostics", async () => {
+  const waiting = binding({ id: "netb-wait00000000000000a", networkId: null, connectionId: null, lastError: "could not read /home/ana/.openrig/network/credentials.json", held: "" });
+  const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps).agents();
+  assert.notEqual(r.notSetUp, true, JSON.stringify(r));
+  assert.doesNotMatch(JSON.stringify(r), /credentials\.json|could not read/, "that binding's own error never shows for the pin");
+  assert.match(r.why, /isn't confirmed yet whether it's this network/);
+  // It's still a machine not on the network yet: both public reads say notYet (a send waits for the join), never "not set up".
+  const n = createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps);
+  const seat = await n.ownerPersonSeat();
+  assert.equal(seat.seat, null); assert.equal(seat.notYet, true, JSON.stringify(seat)); assert.notEqual(seat.none, true);
+  const asked = await n.askPerson({ requestId: "qitem-20261230080000-0123456789abcdef", seat: "person-0123456789abcdef@kernel@host-aaaa0000", summary: "Is this the right file?", body: "The home page draft." });
+  assert.equal(asked.ok, false); assert.equal(asked.notYet, true, JSON.stringify(asked)); assert.notEqual(asked.none, true);
+  assert.doesNotMatch(JSON.stringify([seat, asked]), /credentials\.json|could not read/, "and still none of that binding's own diagnostics");
+});
+
 // A computer's Studio: its lead is the kernel's Operator, bound to the network. Another computer's kernel agents (the Advisor, the Operator, a
 // listed Queue worker) take the network's label when it's a real name; otherwise "<Name> · <place>": the name the network gives its computer
 // (runsOn.machine), unless that's only an id, else the address's location. The roster names no network's default Advisor, so none reads

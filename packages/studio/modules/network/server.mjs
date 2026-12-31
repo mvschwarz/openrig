@@ -35,6 +35,14 @@ export const onNetworkAddress = (v, id) => {
 /** A member's join-issued connection: the key that stays the same when its address changes (a rename, a location fix). Opaque: kept
  *  exactly as the hub gave it (today "con" and 26 base32 characters) and never checked against one producer's format, only bounded
  *  (printable, no spaces). null when there's none. */
+/** A network request's key, as the hub names it at the end of its ref (ref-<stamp>-<FNV-1a of the hub's item id, 64 bit, 16 hex>): so a row
+ *  this machine holds for a request can be matched to the same request in an agent's history by the request itself, never by a name or a
+ *  side. The same function as the hub's; it widens nothing (the ref already shows it). @param {string} id */
+export function hubKeyOf(id) {
+  let h = 0xcbf29ce484222325n;
+  for (const b of new TextEncoder().encode(String(id))) { h ^= BigInt(b); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+  return h.toString(16).padStart(16, "0");
+}
 export const memberConnection = (v) => (typeof v === "string" && /^[!-~]{1,256}$/.test(v) ? v : null);
 /** The hub's own opaque id for a member (rig_team's agentId: the id openrig.ai's Studio keys the same agent by), stable across a rename and
  *  safe for a browser: 22 letters and digits, or null when the hub gives none (an older hub). */
@@ -412,7 +420,7 @@ export default function createNetwork(cfg, deps = {}) {
         const answer = shortenAnswer(fullAnswer, Math.min(ANSWER_MAX, answerBudget));
         answerBudget -= answer.length;
         // q.displayText last: the hub's compact display text, so an older unread row isn't blank; no extra show call.
-        out.push({ id: opaque(key, "item", q.qitemId), ...(summaryOf(detail?.summary, q.summary, fullText.split("\n")[0], q.displayText) ?? { summary: "" }),
+        out.push({ id: opaque(key, "item", q.qitemId), hubKey: hubKeyOf(q.qitemId), ...(summaryOf(detail?.summary, q.summary, fullText.split("\n")[0], q.displayText) ?? { summary: "" }),
           ...(detail ? { text: message, textLength, textTruncated: message.length < textLength } : details.tried.has(q.qitemId) ? { textUnavailable: true } : { textNotLoaded: true }),
           state: text(q.state, 40), direction: dir, at: typeof q.tsCreated === "string" ? q.tsCreated : null, claimedAt: iso(q.claimedAt), closureReason: reasonOf(q),
           ...(byAddress(q) ? { addressOnly: true } : {}),
