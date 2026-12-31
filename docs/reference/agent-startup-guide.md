@@ -938,12 +938,58 @@ configured, currently intended, registered and active tools, including the TUI/R
 
 **Terminal seats** (`builtin:terminal`) get no agent or profile layers and no startup proof.
 
+### Private Claude compaction files
+
+Exclude `.openrig/compaction` from build contexts, folder sync and archives unless you intend
+to share its contents. By default, the launch project's folder holds restore maps under `preparation/`,
+transcript extracts under `packets/`, copied restore instructions and full saved hook messages.
+These files can contain private text or credentials. Each compaction can add tens of MB,
+and the packets stay until they're removed. Seats sharing a launch project can read that project's restore material.
+
+The folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
+folder sync or archives. OpenRig does not edit your Docker, sync or archive exclusions.
+For a project at the root or nested below the copied folder, use the appropriate tool's rules:
+
+- **Docker:** add this line to `.dockerignore` at the build-context root:
+
+  ```text
+  **/.openrig/compaction
+  ```
+
+  A Dockerfile-specific ignore file takes precedence over the root file; add the rule there
+  when you use one. Check that later negation rules do not re-include the files.
+  See [Docker's ignore-file rules](https://docs.docker.com/build/concepts/context/#dockerignore-files).
+- **rsync:** exclude the directory and its descendants at any depth:
+
+  ```sh
+  rsync -a --exclude='.openrig/compaction' project/ destination/
+  ```
+
+  See [rsync's pattern-matching rules](https://download.samba.org/pub/rsync/rsync.1#PATTERN_MATCHING_RULES).
+- **GNU tar:** exclude the directory when creating an archive:
+
+  ```sh
+  tar --exclude='.openrig/compaction' -czf project.tar.gz -C project .
+  ```
+
+  GNU tar's exclusion patterns are unanchored by default, so this also excludes nested projects.
+  Other archive and sync tools have their own syntax; verify the resulting copy or archive.
+  See [GNU tar's exclusion rules](https://www.gnu.org/software/tar/manual/html_node/exclude.html).
+
+These rules cover project-local material, not a custom output/preparation root or the OpenRig-home
+fallback. Protect those locations separately, and check existing copies and archives separately.
+`--out` and a seat's own `OPENRIG_COMPACTION_OUT_ROOT` select a final packet root. A daemon-only
+`OPENRIG_COMPACTION_OUT_ROOT` is passed separately and used after the seat's value, **except when
+it equals the home default** (`<OpenRig home>/run/compaction-restore`): that value is treated as a
+legacy default even if explicitly configured, so project/home selection applies instead.
+
 ### Claude compaction preparation directory
 
 Managed Claude compaction asks the seat to write a restore map before `/compact`. By default,
 OpenRig uses `<cwd>/.openrig/compaction/preparation/`, falling back to its instance home when
 that directory cannot be prepared. A filesystem write check cannot establish whether Claude's
 file-edit permissions allow the seat to write there.
+See [private compaction files](#private-claude-compaction-files) for contents, storage costs and exclusions.
 
 If the launch workspace is denied by Claude's permissions, select an absolute preparation root:
 

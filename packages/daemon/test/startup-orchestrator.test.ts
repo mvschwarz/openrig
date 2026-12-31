@@ -2749,6 +2749,28 @@ describe("StartupOrchestrator", () => {
     expect(tmux.sendText).not.toHaveBeenCalled();
   });
 
+  it("Claude additional-directory trust withholds startup text and stops at attention immediately", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({
+      checkReady: vi.fn(async () => ({ ready: false, code: "claude_additional_directory_gate",
+        reason: "Claude is asking whether to add a working directory." })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter, readinessTimeoutMs: 1500,
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }],
+      startupActions: [makeAction({ type: "send_text", value: "Start the assigned task" })],
+    }));
+    expect(result.ok).toBe(false);
+    expect(result.startupStatus).toBe("attention_required");
+    expect(adapter.checkReady).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files)).toEqual([]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(seed.sessionId))
+      .toMatchObject({ startup_status: "attention_required" });
+  });
+
   it("Claude MCP approval blockers become attention_required", async () => {
     const seed = seedSession();
     const adapter = mockAdapter({

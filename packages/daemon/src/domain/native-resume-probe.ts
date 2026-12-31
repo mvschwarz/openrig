@@ -525,6 +525,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is still drawing its workspace trust check for the folder's pre-approved tool permissions.",
       };
     }
+    const additionalDirectory = claudeAdditionalDirectoryPrompt(paneContent);
+    if (additionalDirectory === "live") {
+      return {
+        status: "attention_required",
+        code: "claude_additional_directory_gate",
+        detail: "Claude is asking whether to add a working directory. Review the directory and choose in the seat's terminal. OpenRig does not answer this prompt.",
+      };
+    }
+    if (additionalDirectory === "partial") {
+      return { status: "inconclusive", code: "awaiting_runtime", detail: "Claude is still drawing its additional-directory trust prompt." };
+    }
     if (looksLikeClaudeTrustPrompt(paneContent)) {
       return {
         status: "inconclusive",
@@ -755,8 +766,22 @@ const CLAUDE_GATED_GRANTS_MARK_ROW =
 const CLAUDE_TRUST_FOOTER = "Enter to confirm · Esc to cancel";
 const CLAUDE_TRUST_YES = "Yes, I trust this folder";
 const CLAUDE_TRUST_EXIT = "No, exit";
+const CLAUDE_DIRECTORY_HEADING = "Adding a new directory:";
+const CLAUDE_DIRECTORY_YES = "Yes, add it";
+const CLAUDE_DIRECTORY_NO = "No, start without it";
+const CLAUDE_DIRECTORY_FOOTER = "enter to confirm · esc to exit";
 // An option row of Claude's select: an optional cursor (❯ or ›), an optional "1." and a "Yes, …" or "No, …" label.
 const CLAUDE_TRUST_OPTION_ROW = /^\s*([❯›]\s*)?(?:\d+\.\s+)?((?:Yes|No), .*?)\s*$/;
+
+/** Claude 2.1.357's added-directory prompt is a separate review, never the auto-driven plain cwd trust prompt.
+ *  Its options can remain visible after a long directory path scrolls the heading out of the capture. */
+function claudeAdditionalDirectoryPrompt(paneContent: string): "live" | "partial" | null {
+  const rows = claudeTrustRows(paneContent).filter(row => row.trim());
+  const options = rows.map(row => CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2]);
+  const yes = options.includes(CLAUDE_DIRECTORY_YES), no = options.includes(CLAUDE_DIRECTORY_NO);
+  if (!yes && !no && !rows.some(row => row.trim() === CLAUDE_DIRECTORY_HEADING)) return null;
+  return yes && no && rows.at(-1)?.trim() === CLAUDE_DIRECTORY_FOOTER ? "live" : "partial";
+}
 
 /** The gated-grants backstop on Claude's current screen (claudeCurrentRows): "live" when it is complete ("Enter to
  *  confirm · Esc to cancel" is the last drawn row, with "Yes, I trust this folder" above it); "partial" while it is
@@ -983,7 +1008,7 @@ function isClaudeVersionHeader(line: string): boolean {
 }
 
 /** Whether row `at` sits inside the content of a trust dialog drawn on these rows (#2820): below the dialog's heading
- *  ("Accessing workspace:") or a mark of the gated-grants backstop, with no reply of Claude's or input frame between
+ *  (workspace access or an additional directory) or a mark of the gated-grants backstop, with no reply or input frame between
  *  them, and above the dialog's end. The dialog ends at its last footer ("Enter to confirm · Esc to cancel") before a
  *  reply or an input frame. A row with a footer below it is inside; a row with no footer below it is inside while the
  *  dialog is still being drawn, and outside once the footer of the dialog's options block, above the row, closed it:
@@ -994,24 +1019,25 @@ function isClaudeVersionHeader(line: string): boolean {
  *  drawn, is a known limit of a textual boundary. */
 function insideClaudeTrustDialog(rows: string[], at: number): boolean {
   const isReply = (row: string) => /^[●⏺]/.test(row);
-  const isFooter = (row: string) => row.trim() === CLAUDE_TRUST_FOOTER;
   let heading = -1;
   for (let index = at - 1; index >= 0 && heading < 0; index--) {
     const row = rows[index]!;
     if (isReply(row)) return false;
-    if (row.trim() === "Accessing workspace:" || CLAUDE_GATED_GRANTS_MARK_ROW.test(row)) heading = index;
+    if (row.trim() === "Accessing workspace:" || row.trim() === CLAUDE_DIRECTORY_HEADING || CLAUDE_GATED_GRANTS_MARK_ROW.test(row)) heading = index;
   }
   if (heading < 0 || hasClaudeInputFrame(rows.slice(heading, at))) return false;
+  const additionalDirectory = rows[heading]!.trim() === CLAUDE_DIRECTORY_HEADING;
+  const isFooter = (row: string) => row.trim() === (additionalDirectory ? CLAUDE_DIRECTORY_FOOTER : CLAUDE_TRUST_FOOTER);
   for (let index = at + 1; index < rows.length; index++) {
     const row = rows[index]!;
     if (isReply(row) || (CLAUDE_INPUT_RULE.test(row) && /^\s*❯/.test(rows[index + 1] ?? ""))) break;
     if (isFooter(row)) return true;
   }
   // No footer below: the dialog is still being drawn, unless a footer above the row closed it. Only the footer of the
-  // dialog's own options block closes it, so it counts only below one of its options ("Yes, I trust this folder", which
-  // both the plain prompt and the backstop draw); a row of the dialog's text equal to the footer, above the options,
-  // does not.
-  const option = rows.findIndex((row, index) => index > heading && index < at && CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2] === CLAUDE_TRUST_YES);
+  // dialog's own options block closes it, so it counts only below its affirmative option (workspace trust or
+  // additional-directory approval); a row of the dialog's text equal to the footer, above the options, does not.
+  const option = rows.findIndex((row, index) => index > heading && index < at
+    && CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2] === (additionalDirectory ? CLAUDE_DIRECTORY_YES : CLAUDE_TRUST_YES));
   return option < 0 || !rows.slice(option + 1, at).some(isFooter);
 }
 

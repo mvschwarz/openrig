@@ -166,7 +166,9 @@ describe("config routes (User Settings v0)", () => {
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
     // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
-    expect(Object.keys(body.settings).length).toBe(131); // + post_restore_audit_mode
+    // + 1 runtime.codex.prereview_window_seconds (opt-in pre-review window for Codex PermissionRequest hooks; default 0, off).
+    // + 1 policies.claude_compaction.post_restore_audit_mode (separate by default).
+    expect(Object.keys(body.settings).length).toBe(132);
     expect(body.settings["policies.claude_compaction.post_restore_audit_mode"]).toMatchObject({ value: "separate", source: "default", defaultValue: "separate" });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });

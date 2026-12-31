@@ -250,6 +250,9 @@ const PERMISSION_PROMPT_PATTERNS = [
 const CLAUDE_PERMISSION_FOOTER = /^(?:Esc to cancel · Tab to amend|Tab to amend · (?:[^·]+ · )*Esc to cancel)$/;
 // The divider OpenRig draws under a seat's pane, with the seat's name.
 const NAMED_SEAT_DIVIDER = /^─{3,} \S+ ─$/;
+/** Claude Code 2.1.358's key-hint row under its held-message choices ("ctrl+x a to always deliver › · esc to cancel"): a row
+ *  whose last item is exactly "esc to cancel". */
+const CLAUDE_HELD_MESSAGE_HINT = /^(?:\S.* · )?esc to cancel$/;
 
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
@@ -441,6 +444,21 @@ function findCurrentPiDialog(paneContent: string): string | null {
   return null;
 }
 
+// Claude's held message question has unnumbered answers and can keep its idle-looking mode bar (#5071).
+// Only the two final choices with one pointer count. A later input box makes a quoted menu history.
+function currentClaudeHeldMessage(lines: string[]): boolean {
+  let end = lines.length - 1;
+  if (NAMED_SEAT_DIVIDER.test(lines[end] ?? "")) end--;
+  // Below the choices: the mode bar, or (on 2.1.358, where the question replaces the input area) its key-hint row.
+  if (CLAUDE_MODE_FOOTER.test(lines[end] ?? "") || CLAUDE_HELD_MESSAGE_HINT.test(lines[end] ?? "")) end--;
+  const deny = lines[end - 1] ?? "";
+  const deliver = lines[end] ?? "";
+  return /^(?:❯ )?Deny(?: — drop it and tell the sender it was declined)?$/.test(deny)
+    && /^(?:❯ )?Deliver this message to Claude$/.test(deliver)
+    && deny.startsWith("❯") !== deliver.startsWith("❯")
+    && lines.includes("Held message from another session");
+}
+
 /** A current Claude permission dialog, as Claude Code 2.1.300, 2.1.330 and 2.1.339 draw it: its footer is the pane's last row
  *  (or the row above the named-seat divider), whole, at column 1, and its numbered answers adjoin it at that margin up to the
  *  pointer row. Text that mentions the footer (a reply, a quote, a draft in the input box) isn't one: it's elsewhere, at
@@ -510,6 +528,10 @@ export interface ClassifyPaneOptions {
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
   runtime?: string | null;
+  /** The seat's runtime when the caller knows it but classifies without one (structural polling reads most screens as an
+   *  unknown runtime's). Only Claude-only readings consult it, so a Codex, Pi or OMP seat never reads Claude's own held
+   *  message question; every other reading is as before. */
+  seatRuntime?: string | null;
   /** Only the managed compaction's post-compaction turn boundary: see SendOptions.postCompactTurnBoundary. */
   postCompactTurnBoundary?: boolean;
 }
@@ -1116,6 +1138,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
     ? currentClaudeMcpMenu(paneContent) : null;
   const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
+  const heldRuntime = options.runtime ?? options.seatRuntime;
+  if (!programSelection && (heldRuntime == null || heldRuntime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
+    return { state: "attention", reason: "permission_prompt", evidence: "Held message from another session" };
+  }
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
   // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
   // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current
@@ -2416,6 +2442,10 @@ export interface SendOpts {
    *  is chosen, so a mode change, drain or restore that took effect while it waited is seen; false writes nothing and
    *  returns HELD_RETRY_NOT_ADMITTED, so the message stays held. Never accepted from HTTP send options. */
   retryAdmission?: () => boolean;
+  /** Internal, with retryAdmission: a kept message's retry also reads, under the delivery lease, that its seat's pane is
+   *  still live (a stop can finish while the send waits for the lease). False writes nothing and returns
+   *  HELD_RETRY_NOT_ADMITTED, as retryAdmission does. Never accepted from HTTP send options. */
+  retryAdmissionAsync?: () => Promise<boolean>;
   /** Explicit internal composer-preservation request. Managed compaction instead uses ordinary draft-delivery defaults.
    *  `"typed"` (#2575) holds only a box that reads typed or typed-with-suggestion; any other reading that isn't empty is
    *  pasted over and named in `pastedOverInputBox`, never called empty. */
@@ -3187,6 +3217,22 @@ export class SessionTransport {
 
   deliveryTarget(sessionName: string) { return this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName) ?? null; }
 
+  /** Whether the seat's delivery target is a live pane: false for no target, or a pane that's dead (a stopped seat's kept
+   *  pane) or gone. One listing of every pane; where there's none (psmux lists panes per session, so it has no such
+   *  listing, or tmux didn't answer), the pane's own read, which is true for a dead or missing pane. A pane neither read
+   *  shows as dead counts as live, and the send's own guard decides, as for any send. */
+  async deliveryTargetLive(sessionName: string): Promise<boolean> {
+    const target = this.deliveryTarget(sessionName);
+    if (!target?.pane) return false;
+    const panes = await this.tmuxAdapter.readAllPaneProcesses();
+    if (panes) {
+      const pane = panes.get(target.pane);
+      if (!pane || pane.dead === true) return false;
+      if (pane.dead === false) return true;
+    }
+    return !await this.tmuxAdapter.isPaneDead(target.pane);
+  }
+
   get deliveryGuard() { return this.tmuxAdapter.deliveryGuard; }
 
   /** With an input, whether the seat's level would hold that input; without one, whether its mode holds everything. */
@@ -3945,6 +3991,11 @@ export class SessionTransport {
         if (opts?.retryAdmission) {
           let admitted = false;
           try { admitted = opts.retryAdmission(); } catch { /* a check that can't be read keeps the message held */ }
+          if (!admitted) return heldRetryNotAdmitted(sessionName);
+        }
+        if (opts?.retryAdmissionAsync) {
+          let admitted = false;
+          try { admitted = await opts.retryAdmissionAsync(); } catch { /* a check that can't be read keeps the message held */ }
           if (!admitted) return heldRetryNotAdmitted(sessionName);
         }
         const taken = this.takeFromHookBridge(sessionName, ids, opts);
