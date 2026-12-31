@@ -230,15 +230,33 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", common); return;
         }
         this.emit({ ...common, phase: "capture", sessionId: proof.session.id, resumeToken: captured.token, resumeType: captured.resumeType });
-        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
-        if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
-        // Read again just before the stop: a draft started during the capture keeps it up too.
+        // Read again just before the stop: a draft started during the capture keeps it up too. It's read first, so the
+        // shutdown check and the last activity check below run after it, with no await between them and the stop (a
+        // prompt submitted while the box was read shows there as moved activity).
         if (inputBoxMustReadEmpty(current.runtime) && await guard.inputPositivelyEmpty?.(current.canonicalSessionName) !== true) {
           this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
         }
+        if (this.shuttingDown) { this.store.reset(seat.nodeId); return; }
+        const finalProof = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
+        if (!finalProof.eligible || finalProof.activitySeq !== proof.activitySeq) { this.store.reset(seat.nodeId); return; }
         attempted = true;
+        // The checked stop reruns this at its last step before each effect (after its liveness probe): the seat must
+        // still be eligible with its activity unmoved, and the daemon not shutting down. A refusal there leaves the seat
+        // running and comes back as selection_changed with no effect: the seat started working again (or the daemon is
+        // going down), not a failed stop.
+        let recheckRefused = false;
+        const recheck = () => {
+          const now = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName!));
+          if (now.eligible && now.activitySeq === proof.activitySeq && !this.shuttingDown) return null;
+          recheckRefused = true;
+          return { ok: false as const, code: "selection_changed" as const,
+            message: this.shuttingDown ? "The daemon is shutting down." : "The seat's activity moved or it isn't eligible any more: it stays up." };
+        };
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
-          reason: "idle_reap", operator: "daemon:seat-reaper" });
+          reason: "idle_reap", operator: "daemon:seat-reaper", recheck });
+        if (!result.ok && recheckRefused && !result.partialEffect) {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "activity-moved", common); return;
+        }
         const budgetConsumed = result.ok || !!result.partialEffect;
         const attentionRequired = !result.ok && (result.code === "stop_uncertain" || !!result.partialEffect);
         this.store.reset(seat.nodeId);
