@@ -750,6 +750,9 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
       const laterProof = event.rigId === row.rig_id && event.nodeId === row.node_id && event.to === "resumed"
         && event.from === "attention_required" && evidence?.source === "later_proof" && typeof event.attemptId === "number"
         && currentAttempt === event.attemptId;
+      // A later proof that names another attempt than the node's current one is about an older launch: it doesn't replace
+      // the current reading, nor the attempt later proofs are matched against.
+      if (evidence?.source === "later_proof" && !laterProof) continue;
       map.set(key, {
         outcome: mapStatus(event.to),
         ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",

@@ -337,6 +337,27 @@ describe("an explicitly unproven resume, and its later proof", () => {
     else expect(read(db).conversationUnverified).toBeDefined();
   })());
 
+  // A proof naming an older attempt is not this node's: it neither replaces the attempt later proofs are matched against nor
+  // displaces the current reading. So stale then current clears, stale twice doesn't, and stale after current doesn't undo it.
+  it.each([
+    ["stale full, then the current subset", ["full", "subset"], false],
+    ["stale full twice", ["full", "full"], true],
+    ["the current subset, then stale full", ["subset", "full"], false],
+  ] as const)("later proofs: %s", (_name, order, labelled) => withDb((db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    const bus = new EventBus(db);
+    const olderFull = markedReceipt(bus, true);
+    unprovenFailure(db, { resumeUnproven: true });
+    const subset = bus.emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s2", result: { snapshotId: "s2",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never) as { seq: number };
+    for (const which of order) {
+      bus.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n1", attemptId: which === "subset" ? subset.seq : olderFull,
+        from: "attention_required", to: "resumed", evidence: { source: "later_proof" } } as never);
+    }
+    if (labelled) expect(read(db).conversationUnverified).toBeDefined();
+    else expect(read(db).conversationUnverified).toBeUndefined();
+  })());
+
   // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
   // unverified" at once, not only after a later-second stamp.
   // A marked unproven resume clears only by the proof bound to the launch's own process: a later `resumable` stamp alone (written
