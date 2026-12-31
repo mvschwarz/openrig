@@ -250,6 +250,9 @@ const PERMISSION_PROMPT_PATTERNS = [
 const CLAUDE_PERMISSION_FOOTER = /^(?:Esc to cancel · Tab to amend|Tab to amend · (?:[^·]+ · )*Esc to cancel)$/;
 // The divider OpenRig draws under a seat's pane, with the seat's name.
 const NAMED_SEAT_DIVIDER = /^─{3,} \S+ ─$/;
+/** Claude Code 2.1.358's key-hint row under its held-message choices ("ctrl+x a to always deliver › · esc to cancel"): a row
+ *  whose last item is exactly "esc to cancel". */
+const CLAUDE_HELD_MESSAGE_HINT = /^(?:\S.* · )?esc to cancel$/;
 
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
@@ -441,6 +444,21 @@ function findCurrentPiDialog(paneContent: string): string | null {
   return null;
 }
 
+// Claude's held message question has unnumbered answers and can keep its idle-looking mode bar (#5071).
+// Only the two final choices with one pointer count. A later input box makes a quoted menu history.
+function currentClaudeHeldMessage(lines: string[]): boolean {
+  let end = lines.length - 1;
+  if (NAMED_SEAT_DIVIDER.test(lines[end] ?? "")) end--;
+  // Below the choices: the mode bar, or (on 2.1.358, where the question replaces the input area) its key-hint row.
+  if (CLAUDE_MODE_FOOTER.test(lines[end] ?? "") || CLAUDE_HELD_MESSAGE_HINT.test(lines[end] ?? "")) end--;
+  const deny = lines[end - 1] ?? "";
+  const deliver = lines[end] ?? "";
+  return /^(?:❯ )?Deny(?: — drop it and tell the sender it was declined)?$/.test(deny)
+    && /^(?:❯ )?Deliver this message to Claude$/.test(deliver)
+    && deny.startsWith("❯") !== deliver.startsWith("❯")
+    && lines.includes("Held message from another session");
+}
+
 /** A current Claude permission dialog, as Claude Code 2.1.300, 2.1.330 and 2.1.339 draw it: its footer is the pane's last row
  *  (or the row above the named-seat divider), whole, at column 1, and its numbered answers adjoin it at that margin up to the
  *  pointer row. Text that mentions the footer (a reply, a quote, a draft in the input box) isn't one: it's elsewhere, at
@@ -510,6 +528,10 @@ export interface ClassifyPaneOptions {
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
   runtime?: string | null;
+  /** The seat's runtime when the caller knows it but classifies without one (structural polling reads most screens as an
+   *  unknown runtime's). Only Claude-only readings consult it, so a Codex, Pi or OMP seat never reads Claude's own held
+   *  message question; every other reading is as before. */
+  seatRuntime?: string | null;
   /** Only the managed compaction's post-compaction turn boundary: see SendOptions.postCompactTurnBoundary. */
   postCompactTurnBoundary?: boolean;
 }
@@ -825,13 +847,16 @@ export function inspectComposerInput(snapshot: ComposerSnapshot | null, runtime:
     const empty = atStart && rows.length === 1 && (rows[0] === "" || cursorBlank);
     const last = visible.length - 1;
     const cursorAtEnd = y === start + last && x === prefix + stringWidth(visible[last] ?? "");
+    // The cursor as an index into the text (Talk places what a frame types there): the rows before its row, then its offset in that row.
+    const before = visible.slice(0, cursorRow).reduce((n, row) => n + row.length + 1, 0);
+    const cursorIndex = cursorAtEnd ? visible.join("\n").length : cursorOffset >= 0 ? before + Math.min(cursorOffset, visible[cursorRow]!.length) : undefined;
     const label = visible.length === 1 && COMPOSER_COLLAPSED_PASTE_PATTERN.test(visible[0]!) ? visible[0]! : null;
     // Claude replaces its mode hint after our paste; that noninteractive hint is not a new composer.
     const stableFooter = prompt.glyph === "❯" && (CLAUDE_MODE_FOOTER.test(footer) || isClaudePasteHint(footer)) ? "claude-composer" : footer;
     const frame = JSON.stringify([prompt.glyph, prefix, width, stableFooter]);
     const nativeCodex = prompt.glyph !== "❯" && codexFooterSeparator(lines) === end;
     const input: ComposerInput = { state: empty ? "empty" : "text", cursor: { ...snapshot.cursor }, suggestionRows, rows: visible, columns: width - prefix - (nativeCodex ? 1 : 0), ...(prompt.glyph === "❯" ? { wrapSlack: CLAUDE_WRAP_SLACK } : {}), cursorAtEnd, collapsedPaste: label, frame,
-      ...(ghost ? { ghost } : {}) };
+      ...(cursorIndex !== undefined ? { cursorIndex } : {}), ...(ghost ? { ghost } : {}) };
     // A numbered body is allowed only as this operation's exact text in its
     // previously empty composer. A newly observed menu gains no such authority.
     if (numbered && !(owned?.frame === frame && composerContainsOwnedText(input, owned.text))) continue;
@@ -1113,6 +1138,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
     ? currentClaudeMcpMenu(paneContent) : null;
   const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
+  const heldRuntime = options.runtime ?? options.seatRuntime;
+  if (!programSelection && (heldRuntime == null || heldRuntime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
+    return { state: "attention", reason: "permission_prompt", evidence: "Held message from another session" };
+  }
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
   // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
   // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current
@@ -5239,6 +5268,8 @@ export class SessionTransport {
         ...(noInput || (waitMode && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) ? { sent: false } : {}),
       });
     }
+    // The adapter's note on a text it delivered (psmux: a Windows Codex pane whose reader it couldn't confirm).
+    if (textResult.warnings?.length) sendAdvisory = [sendAdvisory, ...textResult.warnings].filter(Boolean).join(" ");
     if (arrowKey) return observe({ ok: true, sessionName, sent: true, verified: false,
       outcome: "rendered-unconfirmed", promptInteraction: "unverified",
       warning: [sendAdvisory, `Sent the ${arrowKey} key once. Inspect the result in the OMP terminal. No Enter was sent.`].filter(Boolean).join(" ") });

@@ -43,13 +43,15 @@ interface Binding {
   instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
   /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
   held?: string | null;
+  /** An active binding whose seat was removed or archived here: what to do, carry it or end it. */
+  retired?: string | null;
 }
 
 /** Where an active binding's standing instructions stand, on their own line: given isn't read. */
 function instructionsNote(b: Binding): string {
   const i = b.instructions;
   // A held seat takes no network work until it's renamed, and its last error says why.
-  if (!i || b.state !== "active" || b.held) return "";
+  if (!i || b.state !== "active" || b.held || b.retired) return "";
   const at = i.at ? ` ${i.at}` : "";
   if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
   // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
@@ -177,7 +179,9 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
+  // A seat removed or archived here (a rename's rig down and up) works none of its requests until the binding is carried.
+  const retired = b.retired ? `\n  ${b.retired}` : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${retired}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
@@ -354,12 +358,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         if (!daemon) return;
         const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
           { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
+        // A carry the account didn't take isn't done: it moved here, but the network doesn't list it under this seat's name
+        // yet, so it says so and exits 1, in text and JSON alike.
+        const unlisted = res.status < 400 && (res.data as { carried?: Carry } | undefined)?.carried?.listed !== true;
         finish(res.status, res.data, opts.json, (raw) => {
-          type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
           const carried: Carry = b.carried ?? { from: null };
           const moved = carried.moved ?? [];
-          const lines = [`Carried ${line(b)}`];
+          const lines = [carried.listed ? `Carried ${line(b)}` : `Moved here, but not on the network under ${seat} yet: ${line(b)}`];
           if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
           else lines.push(moved.length
             ? `Its open work moved from ${carried.from}: ${moved.map((m) => `${m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`}${m.wake ? ` (${m.wake})` : ""}`).join(", ")}.`
@@ -370,9 +377,11 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
             ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
             : b.state === "active"
               ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
-              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its earlier key isn't used.${
+                carried.problem?.includes("rig network connect") ? "" : ` Run this command again once the account can answer, or restart the daemon: either lists it again.`}`);
           return lines.join("\n");
         });
+        if (unlisted) process.exitCode = 1;
         return;
       }
       if (!opts.hub !== !opts.tokenFile) {
@@ -560,7 +569,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
-    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MiB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -611,7 +620,7 @@ rig whoami names your connection.
 To send a file with the request:
   rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
 One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
-MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this
 OpenRig's shared roots (rig config get files.allowlist). A file that can't go
 stops the request, and nothing is sent. Files that come back with the answer are
 saved on this machine, and the request's resolution names each by its path.`)

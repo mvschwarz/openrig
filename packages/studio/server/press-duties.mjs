@@ -62,6 +62,7 @@ export const REGISTRAR = "openrig-studio";
 export const CHECK_EVERY_MS = 10 * 60_000;
 const PRESS_SPEC = /digests\.mjs draft (?:post|team|front-page|journal)(?![\w.-])/;
 const FRONT_SPEC = /digests\.mjs draft front-page(?![\w.-])/;
+const APP_SEAT_SPEC = /digests\.mjs draft (?:post|team|front-page)(?![\w.-])/;   // the duties a Studio app's own agent may hold from before it was left out
 const SETTLED_SPEC = /digests\.mjs draft (?:post|front-page|journal)(?![\w.-])/;   // the kinds the skill re-times to a day after each firing
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/, SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const esc = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -103,7 +104,7 @@ export async function coreRoster(daemon, cfg) {
  *  A duty for any other seat would keep its first interval and fire every few hours. The skill's pod is every node of that pod in its own
  *  rig, in Core's order (`rig ps --nodes`, the same order as the rig's nodes read here), so this applies the same rule to the same list:
  *  the pod's <pod>-lead seat, else its first node. When that seat isn't an agent seat, the pod is no team (`unled`). The config's lead
- *  never changes a post's seat. The kernel is never a team. @returns {{ teams: Team[], unled: { rigId: string, pod: string }[] }} */
+ *  never changes a post's seat. The kernel is never a team, and a Studio app's own agent is no team's seat. @returns {{ teams: Team[], unled: { rigId: string, pod: string }[] }} */
 export function podsOf(nodes) {
   /** @type {Map<string, { rigId: string, pod: string, members: any[] }>} */
   const pods = new Map();
@@ -114,17 +115,25 @@ export function podsOf(nodes) {
     if (dot < 1 || !NAME.test(pod)) continue;
     const key = `${rigId}\n${pod}`;
     if (!pods.has(key)) pods.set(key, { rigId, pod, members: [] });
-    /** @type {any} */ (pods.get(key)).members.push({ seat, agent: (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(seat) });
+    /** @type {any} */ (pods.get(key)).members.push({ seat, agent: (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(seat), app: isAppSeat(n) });
   }
   const teams = [], unled = [];
   for (const { rigId, pod, members } of pods.values()) {
+    // A Studio app's own agent (its spec's role APP_AGENT_ROLE) is no team's seat: a pod of app seats only is no team at all. The writer
+    // is picked from the whole pod, app seats included, because that's the list the digests skill picks from (`rig ps` carries no role).
+    // When its pick is an app seat, the pod has no post duty: the skill would register the post for that seat, not for another.
+    if (members.every((x) => x.app)) continue;
     const m = members.find((x) => x.seat.startsWith(`${pod}-lead@`)) ?? members[0];
     const firstSeat = !m?.seat.startsWith(`${pod}-lead@`) && members.length > 1;   // chosen by Core's order, not by name
-    if (m?.agent) teams.push({ rigId, pod, lead: m.seat, ...(firstSeat ? { firstSeat, seats: members.filter((x) => x.agent).map((x) => x.seat) } : {}) });
-    else unled.push({ rigId, pod });
+    if (m?.agent && !m.app) teams.push({ rigId, pod, lead: m.seat, ...(firstSeat ? { firstSeat, seats: members.filter((x) => x.agent && !x.app).map((x) => x.seat) } : {}) });
+    else unled.push({ rigId, pod, ...(m?.app ? { app: m.seat } : {}) });
   }
   return { teams, unled };
 }
+/** The role a rig's spec gives a seat that is a Studio app's own agent (Rig Architect's architect, for one): never a team's seat. */
+export const APP_AGENT_ROLE = "studio-app";
+/** Whether a roster node is a Studio app's own agent: the one test the post, the front page and the stopping of old duties share. */
+export const isAppSeat = (/** @type {any} */ n) => n?.role === APP_AGENT_ROLE;
 /** @returns {Team[]} */
 export const teamsOf = (/** @type {any} */ nodes) => podsOf(nodes).teams;
 
@@ -154,7 +163,7 @@ export function frontWriterOf(nodes, configLead = null) {
   const ordered = [...teams].sort((a, b) => cmp(a.rigId, b.rigId) || cmp(a.pod, b.pod));
   const led = ordered.find((t) => t.lead.startsWith(`${t.pod}-lead@`));
   if (led) return led.lead;
-  const agents = (Array.isArray(nodes) ? nodes : []).filter((n) => n && (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(str(n.canonicalSessionName)));
+  const agents = (Array.isArray(nodes) ? nodes : []).filter((n) => n && (!n.nodeKind || n.nodeKind === "agent") && SEAT.test(str(n.canonicalSessionName)) && !isAppSeat(n));
   for (const t of ordered) {
     const members = agents.filter((n) => n.rigId === t.rigId && str(n.logicalId).startsWith(`${t.pod}.`)).map((n) => ({ seat: str(n.canonicalSessionName), role: roleOf(str(n.logicalId).slice(t.pod.length + 1)) }));
     for (const role of ["orchestrator", "planner", "reviewer"]) { const m = members.find((x) => x.role === role); if (m) return m.seat; }
@@ -372,6 +381,8 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const said = new Map();
   /** The workstreams with a lead, as last settled (their ids): a change since (one retired, a lead taken off) re-checks their journal duties. */
   let ledSeen = /** @type {string | null} */ (null);
+  /** The app seats whose Studio duties were all stopped (their sorted list, as JSON), so a round with the same ones reads nothing more. */
+  let appSeen = /** @type {string | null} */ ("[]");   // no app seats: nothing of theirs to stop, and nothing read for it
   /** The stopped duties a person turned back on from Home (turnOn), by job id: those stops no longer keep a duty off. A stop made after
    *  that is a new job's and is kept as usual. */
   /** @type {Set<string>} */
@@ -614,7 +625,13 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     if (!nodes) { note("roster", "unread", "Core's roster couldn't be read; trying again at the next check"); return; }
     note("roster", "read", "");
     const { teams, unled } = podsOf(nodes);
-    for (const u of unled) note(`post:${u.rigId}\n${u.pod}`, "no-lead", `${u.pod}: its first seat isn't an agent and it has no ${u.pod}-lead seat, so no seat writes its post; no post duty`);
+    // A Studio app's own agent is no team's seat. Studio's own post or front-page duty for it, registered before the Press left such seats
+    // out, would keep its daily turn, so it is stopped. Only Studio's own for this host; a seat's or a person's reminder for it stays.
+    const appSeats = new Set(nodes.filter(isAppSeat).map((n) => str(n.canonicalSessionName)).filter(Boolean));
+    const appSig = JSON.stringify([...appSeats].sort());
+    for (const u of unled) note(`post:${u.rigId}\n${u.pod}`, "no-lead", u.app
+      ? `${u.pod}: the seat that would write its post, ${u.app}, is a Studio app's own agent, so no post duty`
+      : `${u.pod}: its first seat isn't an agent and it has no ${u.pod}-lead seat, so no seat writes its post; no post duty`);
     // Only the kernel (or no team with a lead) yet: no post or front page to set up, but a workstream an Advisor leads still gets its journal.
     const front = teams.length ? frontWriterOf(nodes, str(cfg.lead)) : null;
     // The front page is settled for its writer (a later lead, or a new config lead, settles it again), or for good (a person stopped it), or there's none to set up (no team yet).
@@ -633,10 +650,24 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
     // registry that was read: an unread one says nothing about which workstreams are gone.
     const ledIds = reg?.ok ? new Set(led.map((x) => x.id)) : null;
     const ledSig = ledIds ? JSON.stringify(led.map((x) => `${x.id}\n${x.coordinator}`).sort()) : ledSeen;
-    if (!wanted.length && frontSettled() && !journalsWanted.length && ledSig === ledSeen) return;
+    if (!wanted.length && frontSettled() && !journalsWanted.length && ledSig === ledSeen && appSig === appSeen) return;
     let jobs = await duties();
     if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read, so nothing was registered; trying again at the next check"); return; }
     note("watchdog", "read", "");
+    if (appSig !== appSeen) {
+      let left = 0, any = false;
+      for (const j of jobs.filter((x) => ours(x) && (mineHere(x) || !x.specYaml.includes("--config ")) && appSeats.has(str(x.targetSession)) && APP_SEAT_SPEC.test(x.specYaml))) {
+        const why = `${j.targetSession} is a Studio app's own agent, which the Press leaves out`;
+        const r = await rig(["watchdog", "stop", String(j.jobId), "--reason", why], { env: envAs(REGISTRAR, env) });
+        if (r.code !== 0) { left++; continue; }
+        any = true;
+        // What was settled for that seat isn't any more: if it stops being an app's seat, its team's post and front page are set up again.
+        for (const [k, v] of done) if (v === j.targetSession && (k === "front" || k.startsWith("post:"))) done.delete(k);
+        log(`studio-ui: Press duties: reminder ${j.jobId} for ${j.targetSession} was stopped: ${why}`);
+      }
+      if (!left) appSeen = appSig;
+      if (any) { jobs = await duties(); if (!jobs) { note("watchdog", "unread", "the watchdog list couldn't be read again; trying at the next check"); return; } }
+    }
     let file = null, src = "";
     const skillReady = () => {
       if (file) return true;

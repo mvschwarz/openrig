@@ -1621,10 +1621,10 @@ function requireSeatSession(ignoredFlag: string, personAnswer = false): string |
   return undefined;
 }
 
-/** The flags `rig queue update` takes that write more than a note. `--source` records a note only (#2866). */
+/** The flags `rig queue update` takes that write more than a note. `--source` records a note (#2866), or withdraws a row. */
 const UPDATE_STATE_WRITE_FLAGS = [
   ["state", "--state"], ["reopen", "--reopen"], ["closureReason", "--closure-reason"], ["closureTarget", "--closure-target"],
-  ["closureRequiredAt", "--closure-required-at"], ["resolution", "--resolution"], ["blockedOn", "--blocked-on"],
+  ["closureRequiredAt", "--closure-required-at"], ["resolution", "--resolution"], ["resolutionFile", "--resolution-file"], ["blockedOn", "--blocked-on"],
   ["wakeWatchdog", "--wake-watchdog"], ["wakeAfter", "--wake-after"], ["summary", "--summary"], ["evidenceRef", "--evidence-ref"],
 ] as const;
 
@@ -1636,7 +1636,7 @@ const UPDATE_STATE_WRITE_FLAGS = [
  * external path records a note only, on the local daemon (the caller refuses a --host that resolves to another host).
  * Returns the body actor to send (undefined = the header decides), or false after printing why nothing was sent.
  */
-function resolveUpdateActor(source: string | undefined, opts: Record<string, unknown>): { actorSession?: string } | false {
+function resolveUpdateActor(source: string | undefined, opts: Record<string, unknown>): { actorSession?: string; withdraw?: true } | false {
   const refuse = (message: string): false => { console.error(message); process.exitCode = 1; return false; };
   // The same resolver the DaemonClient header uses, so the preflight and transport can never disagree.
   const seat = resolveSenderSession();
@@ -1647,15 +1647,19 @@ function resolveUpdateActor(source: string | undefined, opts: Record<string, unk
       return refuse(`--source must be <name>@external (got '${source}'): it names a routine outside any seat, never a seat. Nothing was sent.`);
     }
     const writes = UPDATE_STATE_WRITE_FLAGS.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
-    if (!hasNote || writes.length > 0) {
-      return refuse(`--source records a note only: pass --note or --note-file and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
-        "Changing a row needs a seat. Nothing was sent.");
+    // A routine may also take back an ask: --state done --closure-reason canceled, with a note if it likes, and nothing else
+    // that writes. Any row, as the daemon itself allows; one already closed is left as it is (below).
+    const withdraw = opts.state === "done" && opts.closureReason === "canceled"
+      && writes.every((flag) => flag === "--state" || flag === "--closure-reason");
+    if (!withdraw && (!hasNote || writes.length > 0)) {
+      return refuse(`--source records a note (--note or --note-file), or withdraws a row (--state done --closure-reason canceled), and nothing else that writes${writes.length > 0 ? ` (got ${writes.join(", ")})` : ""}. ` +
+        "Any other change to a row needs a seat. Nothing was sent.");
     }
     if (seat) {
-      process.stderr.write(`warning: --source ${trimmed} is ignored: this runs in the seat ${seat}, which is the note's actor.\n`);
+      process.stderr.write(`warning: --source ${trimmed} is ignored: this runs in the seat ${seat}, which is the actor.\n`);
       return {};
     }
-    return { actorSession: trimmed };
+    return { actorSession: trimmed, ...(withdraw ? { withdraw: true as const } : {}) };
   }
   if (seat) return {};
   const noteOnly = hasNote && UPDATE_STATE_WRITE_FLAGS.every(([key]) => opts[key] === undefined);
@@ -1855,7 +1859,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--alert", "For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now. It stands out in Slack (an interrupt with a mention). Without it the ask still posts to Slack for a person on the default Slack subscription (every-ask), and waits on Steering and the TUI for one on urgent-only")
     .option("--human-detail-file <path>", "One explicitly authored supplemental thread reply; keep the complete action/options in --body-file")
     .option("--reply-to <qitemId>", "Post this update into an earlier qitem's Slack thread (requires --human-intent update; posts as a new top-level message instead if that thread can't be used, e.g. it is missing or still has an open human decision; --verify reports why)")
-    .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?}]} with 2-4 options; Slack shows them as buttons")
+    .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?, then?}]} with 2-4 options (then: one line on what happens next if picked); Slack shows them as buttons")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
     .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. For a goal's delegated work, copy that goal's recorded returnRoute with --return-route <address>, even after blocking the goal. Without it, ordinary seats inherit only when all in-progress tasks carry the same usable route; pending/blocked work alone, an unrouted active task or an own-address active route supplies none. Conversation callers keep their existing route behavior. This does not establish that a new task belongs to active work. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
@@ -1946,7 +1950,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         } catch (err) {
           emitBodyResolveError(Object.assign(new Error(`--human-questions-file ${opts.humanQuestionsFile} is not valid JSON: ${(err as Error).message}`), {
             consequence: "The queue command did not run; the daemon was not contacted.",
-            action: "Pass a JSON array of questions, each {id, question, options: [{id, label, recommended?}]}.",
+            action: "Pass a JSON array of questions, each {id, question, options: [{id, label, recommended?, then?}]}.",
           }), opts.json ?? false);
           return;
         }
@@ -2388,7 +2392,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .description("Append a note and/or mutate qitem state. A note without --state never changes row state. state=done REQUIRES --closure-reason (one of: handed_off_to, denied, canceled, no-follow-on, escalation, superseded). To cancel a row: --state done --closure-reason canceled. To wait for another qitem, use rig queue block <id> --on <child>. Closure ≠ acceptance: handed_off_to records delivery to the next stage; acceptance is the next stage's verdict on its own qitem, not this closure.")
     .option("--actor <session>", "(deprecated, ignored) the actor is derived from the seat env (X-OpenRig-Session); P21 I3 made the update route derive it from the transport header")
     .option("--state <state>", "New state: pending | in-progress | done | blocked | failed | denied | canceled | handed-off")
-    .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on")
+    .option("--expect-state <state>", "Apply the update only if the row is still in this state (the one you last read), checked in the same transaction as the write; otherwise nothing is written or triggered (no note, event or wake) and the command fails with qitem_state_changed and the current state. An older daemon that doesn't know --expect-state ignores it and applies the update unchecked, so the check holds only against a daemon that has it. A closer that read pending: --expect-state pending --state done --closure-reason no-follow-on. A withdraw by --source <name>@external expects the state it reads just before; this value is used only when that read fails.")
     .option("--reopen", "Explicitly acknowledge a deliberate terminal-to-active repair; requires --state and --note (or --note-file)")
     .option("--closure-reason <reason>", "Required for state=done. --state canceled takes no reason, except 'superseded' (with --closure-target = the successor), which records a supersession, distinct from an abandoned cancel")
     .option("--closure-target <target>", "Required for state=done with handed_off_to or escalation, and for state=canceled with superseded (the successor qitem); state=done with superseded does not require it. blocked_on park records use state=blocked with --blocked-on")
@@ -2409,7 +2413,7 @@ The note can accompany the closing update or be appended later; a separate note 
 A trailing period, comma, semicolon, colon or closing parenthesis is accepted; a longer or different target is not.
 For a new cross-host transfer, prefer rig queue handoff --host <registered-host>.
 `)
-    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, recorded as an external actor (claimed:v1), never a seat; note only, on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
+    .option("--source <name@external>", "Outside a managed seat: the external routine that appends the --note / --note-file, or withdraws a row (--state done --closure-reason canceled; a closed row is left as it is), recorded as an external actor (claimed:v1), never a seat; on this host's daemon (a --host that resolves to another host is refused). A managed seat stays the actor. Like any note, it resets the item's stall and notification timing (and its recovery and operator episodes) and advances a claimed item's last activity, but never resets how long an unclaimed item has waited")
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
@@ -2487,9 +2491,25 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           process.exitCode = 1;
           return;
         }
+        // A withdraw never relabels a row that's already closed (the person may have answered it first): it writes nothing
+        // there and says how it closed. It goes with the state it read, so a close that lands meanwhile is refused by the
+        // daemon's own check. A row that can't be read here is sent as asked, and the daemon decides, as for any update.
+        let withdrawFrom: string | undefined;
+        if (actor.withdraw) {
+          const row = await local.get<{ state?: string; closureReason?: string | null }>(`/api/queue/${encodeURIComponent(qitemId)}`).catch(() => null);
+          const read = row?.status === 200 ? row.data : undefined;
+          if (typeof read?.state === "string" && CLOSING_STATES.includes(read.state)) {
+            console.error(`${qitemId} is already closed (${read.state}${read.closureReason ? `, ${read.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
+            process.exitCode = 1;
+            return;
+          }
+          // The state it read is the expectation; a caller's --expect-state stands in only when that read failed.
+          if (typeof read?.state === "string") withdrawFrom = read.state;
+        }
+        const { withdraw: _withdraw, ...actorBody } = actor;
         const requested = {
           state: opts.state,
-          ...(opts.expectState !== undefined ? { expectState: opts.expectState } : {}),
+          ...(withdrawFrom !== undefined ? { expectState: withdrawFrom } : opts.expectState !== undefined ? { expectState: opts.expectState } : {}),
           reopen: opts.reopen,
           closureReason: opts.closureReason,
           closureTarget: opts.closureTarget,
@@ -2501,7 +2521,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           summary: opts.summary,
           evidenceRef: opts.evidenceRef,
           transitionNote: resolvedNote,
-          ...actor,
+          ...actorBody,
         };
         let transitionFloor: number | undefined;
         let floorUnknown: string | undefined;
