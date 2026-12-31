@@ -16,19 +16,23 @@
 
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 import { assembleBundle, assemblePlainFiles } from "../domain/context-packs/bundle-assembler.js";
-import { ContextPackError, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
+import { ContextPackError, isContextProfileRuntime, type ContextPackAtom, type ContextPackEntry } from "../domain/context-packs/context-pack-types.js";
 import { parseManifest } from "../domain/context-packs/manifest-parser.js";
-import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeRuntime, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { composeNamedProfile, composeProfile, ProfileComposeError, type ComposeInput, type ComposeSituation } from "../domain/context-packs/profile-composer.js";
+import { BUILT_IN_RUNTIMES, loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { isSeatRecapAddress, makeProfileReadFile, sourceKindForAddress, SourceResolutionError, type ProfileSourceRoots, type SourceReadRecord } from "../domain/context-packs/profile-source-resolver.js";
 import { AddressResolutionError, parseAddress, resolveAddress } from "../domain/markdown-address.js";
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
+import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
+import { ProjectReadError, projectMissionsRoot, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { insideProject } from "../domain/workspace/project-read.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -294,71 +298,8 @@ export function contextPacksRoutes(): Hono {
     if (!lib) return c.json({ error: "context_pack_library_unavailable" }, 503);
     const address = c.req.query("address");
     if (!address) return c.json({ error: "missing_address", message: "address is required: <pack-ref>/<file>[#H2-slug[/H3-slug]]" }, 400);
-
-    let parsed;
-    try {
-      parsed = parseAddress(address);
-    } catch (err) {
-      return c.json({ error: "invalid_address", message: (err as Error).message }, 400);
-    }
-
-    // Longest-prefix pack match: pack refs and file paths share '/', so the
-    // library index decides the split — never a guess. BORROWED INVARIANT,
-    // named here because this loop's correctness rests on it (r1 4c rec): the
-    // scanner does NOT recurse into a pack directory, so no pack ref can be a
-    // segment-boundary prefix of another and this loop matches AT MOST ONE
-    // pack. If sub-pack indexing is ever added, this split becomes ambiguous —
-    // the no-nested-packs pin in context-pack-address-route.test.ts goes red
-    // there so the change cannot land silently.
-    const entries = lib.list();
-    const segments = parsed.ref.split("/");
-    let entry: ContextPackEntry | undefined;
-    let filePath = "";
-    for (let cut = segments.length - 1; cut >= 1; cut--) {
-      const candidateRef = segments.slice(0, cut).join("/");
-      const found = entries.find((e) => e.relativePath === candidateRef);
-      if (found) {
-        entry = found;
-        filePath = segments.slice(cut).join("/");
-        break;
-      }
-    }
-    if (!entry) {
-      return c.json({ error: "pack_not_found", message: `no library pack matches any prefix of '${parsed.ref}' — run 'rig context list' for the available refs` }, 404);
-    }
-    if (filePath.length === 0) {
-      return c.json({ error: "missing_file_path", message: `'${parsed.ref}' names pack '${entry.relativePath}' but no file within it — the addressable unit is the file: <pack-ref>/<file>[#...]` }, 400);
-    }
-    const declared = entry.files.find((f) => f.path === filePath);
-    if (!declared) {
-      return c.json({ error: "file_not_in_pack", message: `pack '${entry.relativePath}' declares no file '${filePath}' — declared: ${entry.files.map((f) => f.path).join(", ")}` }, 404);
-    }
-    let fileText: string;
-    try {
-      fileText = readFileSync(lib.resolveFileWithinPack(entry, filePath), "utf-8");
-    } catch (err) {
-      return c.json({ error: "file_unreadable", message: `pack '${entry.relativePath}' file '${filePath}': ${(err as Error).message}` }, 422);
-    }
-    if (parsed.headerPath.length === 0) {
-      return c.json({ address, packRef: entry.relativePath, filePath, text: fileText });
-    }
-    try {
-      const section = resolveAddress(fileText, parsed.headerPath);
-      return c.json({
-        address,
-        packRef: entry.relativePath,
-        filePath,
-        headerPath: section.headerPath,
-        headerLine: section.headerLine,
-        text: section.text,
-        ownText: section.ownText,
-      });
-    } catch (err) {
-      if (err instanceof AddressResolutionError) {
-        return c.json({ error: "address_unresolved", message: `${parsed.ref}: ${err.message}` }, 422);
-      }
-      throw err;
-    }
+    const resolved = resolveLibraryAddress(lib, address);
+    return resolved.ok ? c.json(resolved.body) : c.json(resolved.body, resolved.status);
   });
 
   // OPR.0.5.3.5 Atom 4b — GET /library/by-ref/profile?ref=&situation=&runtime=
@@ -378,9 +319,10 @@ export function contextPacksRoutes(): Hono {
     if (situation !== "fresh" && situation !== "handover" && situation !== "post-compaction") {
       return c.json({ error: "invalid_situation", message: `situation must be fresh | handover | post-compaction (got: ${situation ?? "(missing)"})` }, 400);
     }
-    const runtime = c.req.query("runtime");
-    if (runtime !== "claude" && runtime !== "codex") {
-      return c.json({ error: "invalid_runtime", message: `runtime must be claude | codex (got: ${runtime ?? "(missing)"})` }, 400);
+    const requestedRuntime = c.req.query("runtime");
+    const runtime = requestedRuntime === "claude-code" ? "claude" : requestedRuntime;
+    if ((runtime !== "any" && !isContextProfileRuntime(runtime)) || (runtime !== "claude" && !BUILT_IN_RUNTIMES.has(runtime) && !loadCommunityHarnessPreset(runtime).ok)) {
+      return c.json({ error: "invalid_runtime", message: `Unknown context profile runtime '${requestedRuntime ?? "(missing)"}'; use a built-in runtime or a registered community harness.` }, 400);
     }
     const budgetRaw = c.req.query("budget");
     let budgetTokens: number | undefined;
@@ -411,7 +353,10 @@ export function contextPacksRoutes(): Hono {
       }, 400);
     }
     if (selectedProfile && !selectedProfile.situations.includes(situation)) {
-      return c.json({ error: "profile_situation_mismatch", message: `profile '${selectedProfile.id}' does not apply to situation '${situation}'` }, 400);
+      return c.json({
+        error: "profile_situation_mismatch",
+        message: `profile '${selectedProfile.id}' does not apply to situation '${situation}'; supported situations: ${selectedProfile.situations.join(", ")}. Request the pack without --profile to compose its default atoms for '${situation}', or choose a profile authored for that situation.`,
+      }, 400);
     }
     if (selectedProfile && !selectedProfile.runtimes.includes(runtime)) {
       return c.json({ error: "profile_runtime_mismatch", message: `profile '${selectedProfile.id}' does not apply to runtime '${runtime}'` }, 400);
@@ -431,6 +376,10 @@ export function contextPacksRoutes(): Hono {
     const contextAtoms: Partial<Record<"project" | "mission" | "seat" | "slice", ContextPackAtom[]>> = {};
     const workMeta = new Map<string, { altitude: "project" | "mission" | "seat" | "slice"; source: "default" | "manifest" }>();
     const warnings: string[] = [];
+    if (runtime === "any")
+      warnings.push('Community harness "any" collides with the runtime-independent context selector "any"; composing only runtime-independent atoms. Rename the preset to select runtime-specific content.');
+    if (runtime === "claude" && loadCommunityHarnessPreset(runtime).ok)
+      warnings.push('Community harness "claude" collides with the reserved context profile alias "claude"; composing built-in Claude content. Rename the preset to select it as a community runtime.');
     const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
     const rig = c.req.query("rig");
     const seat = c.req.query("seat");
@@ -452,18 +401,20 @@ export function contextPacksRoutes(): Hono {
       }];
       workMeta.set("profile-seat-learned", { altitude: "seat", source: "default" });
     }
-    // Mission root on the RULED existing key (desk row 2675535d: reuse
-    // workspace.slices_root, never mint a sibling): mission root =
-    // <slices_root>/<mission>, same bounded-segment gate, same grant
-    // semantics — naming the mission grants this compose read access to that
-    // mission directory subtree.
+    // Only an explicit project selects the catalog. Rig/seat grant seat context;
+    // project-less requests keep the established workspace.slices_root meaning.
     const mission = c.req.query("mission");
     const slice = c.req.query("slice");
+    const project = c.req.query("project");
+    if (project !== undefined && !SEGMENT.test(project)) {
+      return c.json({ error: "invalid_project_param", message: "project must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
+    }
     const requiredProfileContext = new Set(selectedProfile?.phases.flatMap((phase) => phase.context ?? []) ?? []);
     if (requiredProfileContext.has("seat") && (!rig || !seat)) {
       return c.json({ error: "profile_context_missing", message: `profile '${selectedProfile!.id}' needs seat context; pass both rig and seat` }, 400);
     }
-    if (["project", "mission", "slice"].some((source) => requiredProfileContext.has(source as "project" | "mission" | "slice")) && (!mission || !slice)) {
+    const requiresWorkContext = ["project", "mission", "slice"].some((source) => requiredProfileContext.has(source as "project" | "mission" | "slice"));
+    if (requiresWorkContext && (!mission || !slice)) {
       return c.json({ error: "profile_context_missing", message: `profile '${selectedProfile!.id}' needs situated project/mission/task context; pass both mission and slice` }, 400);
     }
     if (slice !== undefined && mission === undefined) {
@@ -472,13 +423,44 @@ export function contextPacksRoutes(): Hono {
     if (slice !== undefined && !SEGMENT.test(slice)) {
       return c.json({ error: "invalid_slice_param", message: "slice must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
     }
-    if (mission !== undefined) {
-      if (!SEGMENT.test(mission)) {
-        return c.json({ error: "invalid_mission_param", message: "mission must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
-      }
+    if (mission !== undefined && !SEGMENT.test(mission)) {
+      return c.json({ error: "invalid_mission_param", message: "mission must be a single bounded segment ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" }, 400);
+    }
+    const usesWorkTreeAtoms = selectedProfile?.phases.some(phase => phase.atoms?.some(id => {
+      const atom = atoms.find(atom => atom.id === id);
+      return atom && ["project", "mission"].includes(sourceKindForAddress(atom.address));
+    })) ?? false;
+    if (mission !== undefined && (project === undefined || !selectedProfile || requiresWorkContext || usesWorkTreeAtoms)) {
       const settings = new SettingsStore();
       const slicesRoot = String(settings.resolveOne("workspace.slices_root").value);
-      roots.mission = join(slicesRoot, mission);
+      const workspaceRoot = String(settings.resolveOne("workspace.root").value);
+      let selected: { id: string; root: string } | null;
+      let projectManifest: { id?: unknown; metadata?: { id?: unknown }; missions?: { root?: unknown };
+        install?: { intent?: unknown; context?: unknown } } | null;
+      let projectRoot: string;
+      try {
+        selected = project === undefined ? null : selectCatalogProject(String(settings.resolveOne("workspace.catalog_path").value), project);
+        projectRoot = selected?.root ?? workspaceRoot;
+        const projectManifestPath = join(projectRoot, "project.yaml");
+        projectManifest = null;
+        if (project !== undefined && existsSync(projectManifestPath)) {
+          try { projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")); }
+          catch (err) { throw new ProjectReadError("project_source_unavailable", `${projectManifestPath}: ${(err as Error).message}`); }
+        }
+        const declaredId = projectManifest?.id ?? projectManifest?.metadata?.id;
+        if (project !== undefined && declaredId && declaredId !== project) {
+          throw new ProjectReadError("project_identity_conflict", `Selected project conflicts with project.yaml identity '${declaredId}'`);
+        }
+        if (project !== undefined && !selected && declaredId !== project) {
+          throw new ProjectReadError("project_not_found", `project '${project}' cannot be resolved from the uncatalogued workspace`);
+        }
+        const missionsRoot = project !== undefined ? projectMissionsRoot(projectRoot, projectManifest, warnings) : slicesRoot;
+        if (!missionsRoot) throw new ProjectReadError("missions_root_escape", "project.yaml missions.root resolves outside the selected project root");
+        roots.mission = join(missionsRoot, mission);
+        if (project !== undefined && existsSync(roots.mission)) insideProject(realpathSync(projectRoot), roots.mission);
+      } catch (err) {
+        return c.json({ error: err instanceof ProjectReadError ? err.code : "project_source_unavailable", message: (err as Error).message }, 422);
+      }
 
       const hasAuthoredWorkAtom = manifest.atoms.some((atom) => {
         const kind = sourceKindForAddress(atom.address);
@@ -493,30 +475,31 @@ export function contextPacksRoutes(): Hono {
 
       // Story 1's bounded compatibility seam. Supplying BOTH mission and slice
       // asks for the existing single-project hierarchy's conventional Markdown
-      // walk. It is deliberately limited to the unambiguous legacy layout;
-      // multi-project/catalog resolution belongs to its later story.
+      // walk, rooted in the selected catalog project or the legacy workspace.
       if (slice !== undefined) {
         if (situation !== "fresh") {
           return c.json({ error: "legacy_default_fresh_only", message: "the bounded legacy default work walk is available only for a fresh profile" }, 400);
         }
-        const workspaceRoot = String(settings.resolveOne("workspace.root").value);
-        if (resolve(slicesRoot) !== resolve(workspaceRoot, "missions")) {
+        if (!selected && project === undefined && resolve(slicesRoot) !== resolve(workspaceRoot, "missions")) {
           return c.json({
             error: "legacy_workspace_required",
             message: `legacy default composition requires workspace.slices_root to be <workspace.root>/missions; got ${slicesRoot}`,
           }, 422);
         }
-        roots.project = workspaceRoot;
+        roots.project = projectRoot;
+        // Keep the project-less validation order: fresh/layout refusals precede
+        // optional workspace enrichment, as they do for the legacy request.
+        const workspaceManifestPath = join(projectRoot, "project.yaml");
+        if (project === undefined && existsSync(workspaceManifestPath)) {
+          try { projectManifest = parseYaml(readFileSync(workspaceManifestPath, "utf-8")); }
+          catch (err) { return c.json({ error: "project_source_unavailable", message: `${workspaceManifestPath}: ${(err as Error).message}` }, 422); }
+        }
         const maxOrder = atoms.reduce((max, atom) => Math.max(max, atom.order), Number.MIN_SAFE_INTEGER);
         const idPrefix = selectedProfile ? "profile" : "legacy-default";
         let projectIntent = "SPEC.md";
         let projectIntentSource: "default" | "manifest" = "default";
         let projectContext: string[] = [];
-        const projectManifestPath = join(workspaceRoot, "project.yaml");
-        if (existsSync(projectManifestPath)) {
-          const projectManifest = parseYaml(readFileSync(projectManifestPath, "utf-8")) as {
-            install?: { intent?: unknown; context?: unknown };
-          } | null;
+        if (projectManifest) {
           const manifestIntent = projectManifest?.install?.intent;
           if (isRelativeMarkdownAddress(manifestIntent)) {
             projectIntent = manifestIntent;
@@ -648,7 +631,7 @@ export function contextPacksRoutes(): Hono {
       const composeInput: ComposeInput = {
         atoms,
         situation: situation as ComposeSituation,
-        runtime: runtime as ComposeRuntime,
+        runtime,
         ...(budgetTokens !== undefined ? { budgetTokens } : {}),
         readFile: makeProfileReadFile({
           packDir: entry.sourcePath,

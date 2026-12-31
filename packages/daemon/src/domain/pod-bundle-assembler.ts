@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isAlias, isScalar, isSeq, parseDocument } from "yaml";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
-import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
+import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps, type ResolvedAgentSpec } from "./agent-resolver.js";
 import { serializePodBundleManifest, type PodBundleManifest, type PodBundleAgentEntry, type PodBundleAgentImportEntry, type BundleProvenance, type BundleCompatibility } from "./bundle-types.js";
 import type { RigSpec, StartupBlock } from "./types.js";
 
@@ -84,6 +84,37 @@ export class PodBundleAssembler {
     const collectedFiles: string[] = [];
     const agentEntries: PodBundleAgentEntry[] = [];
     const resolvedAgentPaths = new Set<string>();
+    const vendorPaths = new Map<string, string>();
+    // Compared without letter case: on a case-insensitive volume agents/Worker-2 and agents/worker-2 are one folder.
+    const usedVendorPaths = new Set<string>();
+    // A name can hold a slash: agents/worker-2/sub is inside agents/worker-2, so one copy could replace the other's files.
+    const overlapsVendorPath = (candidate: string): boolean => {
+      const folder = `${candidate.toLowerCase()}/`;
+      return [...usedVendorPaths].some((used) => folder.startsWith(`${used}/`) || `${used}/`.startsWith(folder));
+    };
+    let rigAgentFolders: Set<string> | undefined;
+    const rigHasFolder = (candidate: string): boolean => {
+      rigAgentFolders ??= new Set(this.fs.listFiles(nodePath.join(opts.rigRoot, "agents"), () => true)
+        .map((file) => `agents/${file.split(/[\\/]/)[0]!}`.toLowerCase()));
+      return rigAgentFolders.has(candidate.toLowerCase()) || this.fs.exists(nodePath.join(opts.rigRoot, candidate));
+    };
+    const vendorPathFor = (agent: ResolvedAgentSpec): string => {
+      const existing = vendorPaths.get(agent.sourcePath);
+      if (existing) return existing;
+      const base = `agents/${agent.spec.name}`;
+      let path = base;
+      // A suffixed folder must not land on one the rig already has: its declared files travel at their own paths.
+      const taken = (candidate: string) => overlapsVendorPath(candidate)
+        || (candidate !== base && rigHasFolder(candidate));
+      // Flattened, so the suffixed folder can't stay inside another agent's, and cut to fit the 255-byte limit on a folder name.
+      const stem = Buffer.from(agent.spec.name.replace(/\//g, "-")).subarray(0, 200).toString().replace(/\uFFFD+$/, "");
+      for (let suffix = 2; taken(path); suffix++) path = `agents/${stem}-${suffix}`;
+      vendorPaths.set(agent.sourcePath, path);
+      usedVendorPaths.add(path.toLowerCase());
+      return path;
+    };
+    // Wrappers can share a base: a second pass over its file would match refs the first pass already rewrote.
+    const rewrittenDirs = new Set<string>();
     const unresolvedSkills = new Set<string>();
 
     // 2a. Rig spec — written after ref rewriting (deferred to step 4)
@@ -156,7 +187,7 @@ export class PodBundleAssembler {
         };
 
         // Dedup: skip if already collected (but still record rewrite)
-        const agentVendorPath = `agents/${result.resolved.spec.name}`;
+        const agentVendorPath = vendorPathFor(result.resolved);
         refRewrites.set(member.agentRef, `local:${agentVendorPath}`);
 
         if (resolvedAgentPaths.has(result.resolved.sourcePath)) continue;
@@ -167,7 +198,7 @@ export class PodBundleAssembler {
         const importEntries: PodBundleAgentImportEntry[] = [];
         const wrapped = result.resolved.wrapped;
         for (const imp of result.imports) {
-          const importVendorPath = `agents/${imp.spec.name}`;
+          const importVendorPath = vendorPathFor(imp);
 
           // Vendor files only once (dedup by path), but always record importEntry
           if (!resolvedAgentPaths.has(imp.sourcePath)) {
@@ -189,23 +220,26 @@ export class PodBundleAssembler {
         // #4314: a wrapper's own file points at the stock spec (`wraps`) and at its imports, and the stock spec's file at
         // its imports: each is rewritten to the vendored folders, so an installed bundle resolves them from the archive.
         if (wrapped) {
-          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", `agents/${wrapped.base.spec.name}`]] as const) {
+          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", vendorPathFor(wrapped.base)]] as const) {
+            if (rewrittenDirs.has(dir)) continue;
+            rewrittenDirs.add(dir);
             this.rewriteAgentYamlImportRefs(
               nodePath.join(opts.outputDir, dir, "agent.yaml"),
               dir,
-              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: `agents/${r.spec.spec.name}` })),
+              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: vendorPathFor(r.spec) })),
             );
           }
         }
 
         // Rewrite vendored agent.yaml import refs to local: vendored paths
-        if (!wrapped && result.imports.length > 0) {
+        if (!wrapped && result.imports.length > 0 && !rewrittenDirs.has(agentVendorPath)) {
+          rewrittenDirs.add(agentVendorPath);
           this.rewriteAgentYamlImportRefs(
             nodePath.join(opts.outputDir, agentVendorPath, "agent.yaml"),
             agentVendorPath,
             result.imports.map((imp) => ({
               originalRef: this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
-              vendoredPath: `agents/${imp.spec.name}`,
+              vendoredPath: vendorPathFor(imp),
             })),
           );
         }

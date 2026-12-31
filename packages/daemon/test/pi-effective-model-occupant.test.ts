@@ -108,7 +108,7 @@ function runnerCommand(f: Pick<Fixture, "entryPath" | "stateRoot">, launchId: st
     cwd: "/p", trust: "approve", model: PIN, launchId, thinking: opts.thinking,
   });
   const ps = built.replace(/'([^']*)'/g, "$1");
-  return opts.node ? ps.replace(/^node /, `${opts.node} `) : ps;
+  return opts.node ? `${opts.node} ${ps.slice(process.execPath.length + 1)}` : ps;
 }
 
 function processes(f: Fixture): ProcessRow[] {
@@ -341,12 +341,26 @@ describe("Pi runner must match the supported managed-launch shape", () => {
   it("a runner from another path, through another node spelling, or with another state root stays pending", async () => {
     const shapes: Array<[Parameters<typeof runnerCommand>[2], RegExp]> = [
       [{ entryPath: "/tmp/copy/pi-runner.js" }, /managed runner arguments/],
-      [{ node: "/usr/bin/node" }, /managed runner arguments/],
+      [{ node: "/bin/sh -c node" }, /managed runner arguments/],
       [{ stateRoot: "/elsewhere" }, /managed runner arguments/],
     ];
     for (const [opts, reason] of shapes) {
       const f = fixture(mismatching, { paneChildren: [child(PANE_PID + 1, PANE_PID, runnerCommand({ entryPath: ENTRY, stateRoot: STATE_ROOT }, "L2", opts))] });
       expect(await pendingReason(f)).toMatch(reason);
+    }
+  });
+
+  // #5222: the launch names the daemon's own interpreter by its absolute path. A runner started before that, as `node`, is
+  // still the managed runner; any other spelling isn't (above).
+  it("a runner started as plain node, from before the absolute interpreter, still matches", async () => {
+    expect(runnerCommand({ entryPath: ENTRY, stateRoot: STATE_ROOT }, "L2").startsWith(`${process.execPath} `)).toBe(true);
+    // Any node by its absolute path: a runner the daemon started before its node moved (a Homebrew upgrade, nvm) is still the managed runner.
+    for (const node of [process.execPath, "node", "/opt/homebrew/Cellar/node/22.11.0/bin/node"]) {
+      const f = fixture(matching);
+      const r = await pass(monitorFor({ ...f, paneChildren: [child(PANE_PID + 1, PANE_PID, runnerCommand(f, f.paneLaunchId ?? "L1", { node })),
+        child(PANE_PID + 2, PANE_PID + 1, "pi --mode rpc --model anthropic/claude-fable-5")] }));
+      expect(r.fired).toEqual([]);
+      expect(r.pending).toEqual([]);
     }
   });
 

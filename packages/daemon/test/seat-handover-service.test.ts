@@ -3199,7 +3199,7 @@ describe("SeatHandoverService", () => {
       expect(guidance).not.toContain("didn't end the predecessor");
       if (failure === "ready") {
         expect(result).toMatchObject({ replacementStarted: true, successorPane: "%9" });
-        expect(guidance).toContain('The previous occupant was already ended, and a successor was launched in pane "%9"');
+        expect(guidance).toContain('The previous agent has stopped, and a successor was launched in pane "%9"');
       }
       expect(signalPaneProcess).toHaveBeenCalled();
       // The commit never ran: the seat's only session is still its predecessor's, bound as before, and nothing new is marked.

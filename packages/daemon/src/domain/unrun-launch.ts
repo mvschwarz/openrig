@@ -26,6 +26,17 @@ export async function describeUnrunLaunch(
     + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
 }
 
+/** #5222: what the pane showed when a typed launch didn't become ready and no launch script is left to say more (an inline
+ *  launch, such as a Pi runner's): its last lines, read through describePaneTail (wrapped lines joined, credentials masked). */
+export async function describeFailedLaunchScreen(
+  tmux: Partial<Pick<TmuxAdapter, "capturePaneContent">>,
+  target: string | null | undefined,
+  pane?: string | null,
+): Promise<string | undefined> {
+  if (!target || !tmux.capturePaneContent) return undefined;
+  return `${await describePaneTail(tmux, pane || target)} Look at the pane with rig capture ${target}.`;
+}
+
 /** What a failed launch's pane last printed, as one sentence: its last non-blank lines, or that its screen couldn't be read
  *  or showed no text. #5222: a runner that never reported ready says what its pane printed (`env: 'node': No such file or
  *  directory`), not only that it timed out. */

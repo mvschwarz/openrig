@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
+import type { GuardTarget, WithheldPaste } from "./seat-delivery-guard.js";
 import type Database from "better-sqlite3";
 
 /**
@@ -15,6 +16,8 @@ import type Database from "better-sqlite3";
  * select it. Single source of truth for the drain query only.
  */
 export const WAKE_INTENT_PREFIX = "wake-intent-";
+/** The outbox id prefix of a watchdog duty occurrence's delivery (watchdog-delivery-receipts.ts). */
+export const WATCHDOG_OCCURRENCE_PREFIX = "watchdog-occurrence-";
 /** #48: a held queue row's one notice to its sender in one held episode (`<prefix><qitem>-<episode>`). */
 export const HELD_SENDER_NOTICE_PREFIX = "held-sender-notice-";
 /** The sender a watchdog's reminders carry; their audit pointer is the job. */
@@ -28,6 +31,12 @@ export const COALESCED_INTO = "coalesced into ";
  *  DRAFT_HELD_PER_SENDER from one sender at a seat. Written only when the message is first held under this behaviour, so
  *  messages held before it, hold-mode messages and other held reasons stay as they were. */
 export const DRAFT_HELD_ELIGIBLE_TAG = "delivery:draft-eligible";
+/** A message kept for a standby seat's wake (standby-send.ts): typed once the seat runs, so it keeps its own outcome and is never
+ *  coalesced with the sender's other held messages. */
+export const STANDBY_WAKE_HELD_TAG = "standby-wake-held";
+/** A held message whose own paste the guard refused for good (withdrawDraftHeld): it won't be typed as it is. Only this
+ *  marks it; a message held for any other reason (a hold mode, restore custody, a drain) is typed later. */
+export const PASTE_REFUSED_TAG = "delivery:paste-refused";
 /** A plain message held, with the input clear, because an earlier one from the same sender is still held for a draft at
  *  this seat: it's typed after that one, in order (DraftAwareDelivery). */
 export const DRAFT_HELD_BEHIND_EARLIER = "draft_held_behind_earlier";
@@ -39,6 +48,9 @@ export const HELD_RETRY_NOT_ADMITTED = "held_retry_not_admitted";
  *  a draft known to be there), a drain, restore or mode change stopped it (`paused`), nothing eligible was left to try
  *  (`done`), or it didn't run (`skipped`: not idle, not draft-aware, or a pass already running). */
 export type DraftHeldPassEnd = "draft" | "unknown" | "paused" | "done" | "skipped";
+/** The held-message pass's end for kept-for-wake messages too: the seat is still asleep, a queue notification owed from
+ *  before goes first, or one stayed held (and so do the ones after it). */
+export type HeldPassEnd = DraftHeldPassEnd | "asleep" | "behind_queue" | "held";
 /** The draft-aware refusals that mean only "a draft is in the input", and the hold that keeps a sender's order behind one. */
 export const DRAFT_HELD_REASONS: ReadonlySet<string> = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", DRAFT_HELD_BEHIND_EARLIER]);
 /** How many draft-held messages one sender keeps at a seat, each with its own outcome. Past it, the sender's oldest is
@@ -91,6 +103,8 @@ export interface OutboxEntry {
   retiredAt?: string | null;
   retiredBy?: string | null;
   retirementReason?: string | null;
+  /** When the send log's retention removed this message's text (retention.send_log_text_days); null while it's kept. */
+  textScrubbedAt?: string | null;
 }
 
 interface OutboxEntryRow {
@@ -107,6 +121,7 @@ interface OutboxEntryRow {
   guard_binding?: string | null;
   retired_at?: string | null;
   retired_by?: string | null;
+  text_scrubbed_at?: string | null;
   retirement_reason?: string | null;
 }
 
@@ -186,6 +201,7 @@ export class OutboxHandler {
   private readonly hasIdentityProvenanceColumn: boolean;
   private readonly hasIdentityPrincipalColumn: boolean;
   private readonly hasGuardDeliveryColumn: boolean;
+  private readonly hasTextScrubbedColumn: boolean;
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -193,6 +209,7 @@ export class OutboxHandler {
     this.hasIdentityProvenanceColumn = columns.includes("identity_provenance");
     this.hasIdentityPrincipalColumn = columns.includes("identity_principal");
     this.hasGuardDeliveryColumn = columns.includes("guard_delivery");
+    this.hasTextScrubbedColumn = columns.includes("text_scrubbed_at");
   }
 
   /** The optional original-conversation constraint shares the existing durable delivery receipt. */
@@ -207,29 +224,32 @@ export class OutboxHandler {
   }
 
   /** `identityText` is the message a relayed send wraps in its envelope: a retry's re-stamped envelope around the same message
-   *  is the same input. Its digest is kept from the first bind; a plain send compares its text. */
+   *  is the same input. The input's digest (that message, or a plain send's text) is kept from the first bind, so a retry
+   *  still matches after the send log has removed the stored text, and changed text still conflicts. */
   bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string; identityText?: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
     if (!this.hasGuardDeliveryColumn) throw new OutboxHandlerError("expected_identity_unavailable", "The durable conditional-delivery schema is unavailable.");
     this.db.transaction(() => {
       const prior = this.getById(input.outboxId), bound = this.expectedIdentity(input.outboxId);
       if (this.runnerReceipt(input.outboxId) && !bound)
         throw new OutboxHandlerError("delivery_identity_conflict", "This native ID already selects a different original-conversation constraint.");
-      const digest = input.identityText === undefined ? undefined : createHash("sha256").update(input.identityText).digest("hex");
+      const digest = createHash("sha256").update(input.identityText ?? input.body).digest("hex");
       const kept = prior ? this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null } : null;
       const keptDigest = kept?.guard_delivery ? (JSON.parse(kept.guard_delivery) as { inputDigest?: string }).inputDigest : undefined;
-      const sameInput = !prior || prior.body === input.body || (digest !== undefined && keptDigest === digest);
+      // Once the send log removed the stored text, its empty body names nothing: only the kept digest says what was sent.
+      const sameInput = !prior || (prior.textScrubbedAt == null && prior.body === input.body) || keptDigest === digest;
       if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || !sameInput)
         || bound && ["nodeId", "sessionName", "runtime", "nativeId"].some(key => bound[key as keyof ExpectedConversation] !== expected[key as keyof ExpectedConversation]))
         throw new OutboxHandlerError("delivery_identity_conflict", "This delivery ID already selects different input or an original conversation.");
       if (!prior) this.record(input);
-      // A retry after a positive no-input result, or of a held send, types the envelope it carries now; the record keeps that.
-      else if (prior.body !== input.body) this.db.prepare("UPDATE outbox_entries SET body=? WHERE outbox_id=? AND delivery_state IN ('failed','retained')")
-        .run(input.body, input.outboxId);
+      // A retry after a positive no-input result, or of a held send, types the envelope it carries now; the record keeps that,
+      // and a failed send whose text the send log removed has it again.
+      else if (prior.body !== input.body) this.db.prepare(`UPDATE outbox_entries SET body=?${this.hasTextScrubbedColumn ? ", text_scrubbed_at=NULL" : ""}
+        WHERE outbox_id=? AND delivery_state IN ('failed','retained')`).run(input.body, input.outboxId);
       const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null };
       const receipt = row.guard_delivery ? JSON.parse(row.guard_delivery) : { ids: [input.outboxId] };
       this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?")
         .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}),
-          ...(!prior && digest !== undefined ? { inputDigest: digest } : {}) }), input.outboxId);
+          ...(!prior ? { inputDigest: digest } : {}) }), input.outboxId);
     })();
   }
 
@@ -709,14 +729,14 @@ export class OutboxHandler {
 
   /** The sender's held messages at this seat, oldest first. */
   private heldFrom(senderSession: string, nodeId: string): string[] {
-    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
+    // A draft-held message, and one kept for a standby seat's wake, keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
     // blanked is the same: the queue writes it again from its record, so no send folds it or is folded into it (#4419).
     return (this.db.prepare(`SELECT outbox_id FROM outbox_entries
       WHERE delivery_state='retained' AND sender_session=? AND json_extract(guard_binding,'$.nodeId')=?
-        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?,?))
         AND NOT (outbox_id LIKE 'wake-intent-claim-overridden-%' AND body='')
       ORDER BY ts_dispatched,rowid`)
-      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
+      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
   }
 
   /** #2430: the held messages coalesced into this one, oldest first. */
@@ -771,6 +791,13 @@ export class OutboxHandler {
 
   /** #48: a queue wake the draft-aware guard held goes back to pending for one more guarded attempt, which re-checks the
    *  input and holds it again if it still can't go. Only a held entry moves; any other state is left as it is. */
+  /** Wake on a send: a message kept for a sleeping seat follows the same seat to its woken pane. Only a held entry, and
+   *  only to a binding for the same node, moves. */
+  rebindHeld(outboxId: string, binding: NonNullable<OutboxEntry["guardBinding"]>): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ? AND delivery_state = 'retained'
+      AND json_extract(guard_binding, '$.nodeId') = ?`).run(JSON.stringify(binding), outboxId, binding.nodeId).changes === 1;
+  }
+
   reopenHeld(outboxId: string): boolean {
     return this.db.prepare("UPDATE outbox_entries SET delivery_state='pending' WHERE outbox_id=? AND delivery_state='retained'")
       .run(outboxId).changes === 1;
@@ -799,12 +826,16 @@ export class OutboxHandler {
     return rows.some(({ outbox_id }) => !ids.includes(outbox_id) && JSON.stringify(this.getById(outbox_id)?.guardBinding) === exact);
   }
 
-  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft: it
-   *  keeps its custody and result, and later work stops waiting behind it. */
-  withdrawDraftHeld(outboxId: string): void {
-    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value != ?)
-      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)`)
-      .run(DRAFT_HELD_ELIGIBLE_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG);
+  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft, nor
+   *  to its seat's wake: it keeps its custody and result (rig seat held-messages shows why it wasn't typed), and later work
+   *  stops waiting behind it. */
+  withdrawDraftHeld(outboxId: string, opts: { pasteRefused?: boolean } = {}): void {
+    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value NOT IN (?, ?))
+      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`)
+      .run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
+    // Said explicitly, only for the guard's own-paste refusal, so a retry can tell it from a message that's only waiting.
+    if (opts.pasteRefused) this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(PASTE_REFUSED_TAG, outboxId, PASTE_REFUSED_TAG);
   }
 
   /** The seats with draft-held messages, each with its newest one's dispatch time: what the periodic offer reads once per
@@ -1061,14 +1092,116 @@ export class OutboxHandler {
         retiredBy: row.retired_by ?? null,
         retirementReason: row.retirement_reason ?? null,
       } : {}),
+      ...(row.text_scrubbed_at !== undefined ? { textScrubbedAt: row.text_scrubbed_at } : {}),
     };
   }
 }
 
-/** The line a seat's new occupant is told when its seat holds messages (#2431): a started seat, a handover successor and a
- *  runtime-switch successor alike. Held messages are never replayed; null when there are none or no held-message store. */
+/** The start of withheldInputNotice: a wake's nudge result that carries it names a paste standing in its seat's input. */
+export const WITHHELD_INPUT_NOTICE_START = "input holds OpenRig's unsubmitted message ";
+
+/** What a seat's input holds while OpenRig's own paste there stands unsubmitted, as the display surfaces say it. */
+export function withheldInputNotice(outboxId: string, since: string): string {
+  return `${WITHHELD_INPUT_NOTICE_START}${outboxId} since ${since}`;
+}
+
+/** A delivery whose paste the draft-aware guard left in the seat's input with its Enter withheld, while it stands. */
+export interface StandingWithheldPaste {
+  outboxId: string;
+  /** Every delivery that one paste was (a combined wake covers several). */
+  outboxIds: string[];
+  auditPointer: string | null;
+  destinationSession: string;
+  withheld: WithheldPaste;
+  /** When the paste went in, else when its Enter was withheld. */
+  since: string;
+  /** withheldInputNotice for it. */
+  notice: string;
+  /** Deliveries to the seat held before any paste since, because its input wasn't clear or couldn't be read, oldest first:
+   *  later ones, and this one when it was tried again and held. */
+  heldBehind: string[];
+}
+
+/** The newest paste the draft-aware guard left in a seat's input with the Enter withheld, while it stands: its receipt
+ *  names the withheld paste and no settlement (the guard records one when the input reads empty, when the seat is seen
+ *  to take OpenRig's Enter, or when the seat changes), and no other delivery first recorded after that paste reached the
+ *  input. Read from the receipts alone, so it survives a daemon restart, which forgets the guard's own record of the
+ *  paste. Order is the paste's own time, never the
+ *  order deliveries were recorded in: a wake recorded earlier can be pasted after a later send (a wake window defers it).
+ *  `sessions`: the names deliveries to the seat are addressed by, which keep the read to that seat's own rows. `current`:
+ *  the seat's binding now; a paste made for another occupant or pane isn't in this one's input (a handover respawns the
+ *  pane). Null otherwise. */
+export function standingWithheldPaste(db: Database.Database, nodeId: string, sessions: readonly (string | null | undefined)[],
+  current?: Pick<GuardTarget, "occupant" | "pane"> | null): StandingWithheldPaste | null {
+  const names = [...new Set(sessions.filter((name): name is string => !!name))];
+  if (!names.length) return null;
+  try {
+    // An attempt held again before any paste (a restart's recovery of the same wake) leaves it held, its facts kept.
+    const row = db.prepare(`SELECT rowid AS rid, outbox_id, audit_pointer, destination_session, delivery_state, guard_delivery FROM outbox_entries
+      WHERE destination_session IN (${names.map(() => "?").join(",")}) AND delivery_state IN ('indeterminate','retained','sending')
+        AND guard_delivery LIKE '%"withheldPaste"%' AND json_valid(guard_delivery)
+        AND json_extract(guard_binding,'$.nodeId')=? AND json_extract(guard_delivery,'$.withheldResolved') IS NULL
+        AND json_extract(guard_delivery,'$.withheldPaste.attemptId') IS NOT NULL
+        AND (? = 0 OR (json_extract(guard_binding,'$.occupant') IS ? AND json_extract(guard_binding,'$.pane') IS ?))
+      ORDER BY COALESCE(json_extract(guard_delivery,'$.withheldPaste.pastedAt'), json_extract(guard_delivery,'$.withheldPaste.recordedAt')) DESC, rowid DESC
+      LIMIT 1`).get(...names, nodeId, current ? 1 : 0, current?.occupant ?? null, current?.pane ?? null) as { rid: number; outbox_id: string;
+        audit_pointer: string | null; destination_session: string; delivery_state: string; guard_delivery: string } | undefined;
+    if (!row) return null;
+    const receipt = JSON.parse(row.guard_delivery) as { ids?: unknown; withheldPaste: WithheldPaste; result?: { reason?: string } };
+    const withheld = receipt.withheldPaste;
+    const since = withheld.pastedAt ?? withheld.recordedAt;
+    const ids = Array.isArray(receipt.ids) && receipt.ids.every(id => typeof id === "string") ? receipt.ids as string[] : [row.outbox_id];
+    // Another delivery reached the input after this paste, so the input was clear then: one first recorded after the
+    // paste, and delivered or recorded as written. One recorded before the paste proves nothing either way, even one
+    // delivered after it: its delivered time is when its send settled, which can come after a later paste.
+    const reached = db.prepare(`SELECT 1 FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId')=?
+      AND outbox_id NOT IN (SELECT value FROM json_each(?)) AND ts_dispatched > ?
+      AND (delivery_state='delivered' OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1)) LIMIT 1`)
+      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since);
+    if (reached) return null;
+    const heldBehind = (db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state='retained' AND rowid > ?
+      AND json_extract(guard_binding,'$.nodeId')=? AND json_valid(guard_delivery)
+      AND json_extract(guard_delivery,'$.result.reason') IN ('draft_input_busy','draft_input_unknown') ORDER BY rowid`)
+      .all(row.rid, nodeId) as Array<{ outbox_id: string }>).map(held => held.outbox_id);
+    // That delivery itself tried again and held before any paste: its input still wasn't clear.
+    if (row.delivery_state === "retained" && ["draft_input_busy", "draft_input_unknown"].includes(receipt.result?.reason ?? "")) heldBehind.unshift(row.outbox_id);
+    return { outboxId: ids[0] ?? row.outbox_id, outboxIds: ids, auditPointer: row.audit_pointer, destinationSession: row.destination_session,
+      withheld, since, notice: withheldInputNotice(ids[0] ?? row.outbox_id, since), heldBehind };
+  } catch {
+    return null;
+  }
+}
+
+/** A launched seat's line (#2431), told when it starts with messages waiting. Messages kept while it slept (wake on a
+ *  send) are typed once it runs, in send order, so they're counted as that, whether still kept or already being typed.
+ *  Any other held message isn't replayed, and keeps the line below. Null when there are none or no held-message store. */
+export function launchHeldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
+  let kept = 0, held = 0;
+  try {
+    const row = db.prepare(`SELECT
+        sum(CASE WHEN tagged AND delivery_state IN ('retained','pending','sending') THEN 1 ELSE 0 END) AS kept,
+        sum(CASE WHEN NOT tagged AND delivery_state = 'retained' THEN 1 ELSE 0 END) AS held
+      FROM (SELECT delivery_state, EXISTS (SELECT 1 FROM json_each(COALESCE(tags,'[]')) WHERE value = ?) AS tagged
+        FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId') = ?)`).get(STANDBY_WAKE_HELD_TAG, nodeId) as { kept: number | null; held: number | null };
+    kept = row.kept ?? 0; held = row.held ?? 0;
+  } catch { /* no held-message store: nothing to tell */ }
+  const parts = [
+    kept === 1 ? "1 message kept while this seat slept is next to be typed; if it isn't typed, it stays kept."
+      : kept ? `${kept} messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept.` : null,
+    held ? heldSentence(held, seat) : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length ? parts.join(" ") : null;
+}
+
+function heldSentence(count: number, seat: string): string {
+  return `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.`;
+}
+
+/** The line a seat's new occupant is told when its seat holds messages (#2431): a handover successor and a runtime-switch
+ *  successor (a launch says what it types: launchHeldMessagesNotice). Held messages are never replayed here; null when
+ *  there are none or no held-message store. */
 export function heldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
   let count = 0;
   try { count = new OutboxHandler(db).retentionUsage(nodeId).count; } catch { /* no held-message store: nothing to tell */ }
-  return count ? `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.` : null;
+  return count ? heldSentence(count, seat) : null;
 }

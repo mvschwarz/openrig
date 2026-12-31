@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { statSync } from "node:fs";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { piPinReadings, piSeatPinReadings, readPiEffectiveModel } from "./effective-model-readers.js";
-import { piSeatPaths } from "../../adapters/pi-runner-protocol.js";
+import { piRunnerInterpreter, piSeatPaths } from "../../adapters/pi-runner-protocol.js";
 import { canonicalModelPin, modelsMatch } from "./model-divergence-monitor.js";
 import { isShellForeground } from "../shell-classifier.js";
 import { commandNamesClaude } from "../native-process-lineage.js";
@@ -146,12 +146,16 @@ function findDescendants(processes: ProcessRow[], parentPid: number, matches: (c
   }
   const root = processes.find((p) => p.pid === parentPid);
   const out: number[] = root && matchesRuntimeRoot(root, command => matches(command, root)) ? [root.pid] : [];
-  const queue = [parentPid];
-  while (queue.length > 0) {
-    const pid = queue.shift()!;
-    for (const child of byParent.get(pid) ?? []) {
+  // A reused Windows PID may close a cycle or name a parent younger than its child.
+  const seen = new Set([parentPid]);
+  const queue = [root ?? { pid: parentPid, startedAt: undefined }];
+  for (const parent of queue) {
+    for (const child of byParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
       if (matches(child.command, child)) out.push(child.pid);
-      queue.push(child.pid);
+      queue.push(child);
     }
   }
   return out;
@@ -520,13 +524,19 @@ export async function resolveIdentityVerifiedPiRecord(
   // exact order buildPiRunnerCommand writes pins where each value ends: the next fixed flag must
   // follow it, so an extra word after the entry path or the state root does not match.
   const command = runner.command.trim();
-  const head = `node ${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
+  // The interpreter is node by an absolute path (#5222: the daemon's own when it started the runner, which may since have moved with a node
+  // upgrade), or plain `node` for a runner started before that. The managed arguments after it are what identify the runner.
+  const args = `${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
+  const at = command.indexOf(` ${args}`);
+  const interpreter = at > 0 ? command.slice(0, at) : "";
+  const startsAsRunner = interpreter === "node" || interpreter === piRunnerInterpreter()
+    || (/^\/\S+$/.test(interpreter) && basename(interpreter) === "node");
   const words = native ? parseWindowsCommandLine(command) : command.split(/\s+/);
   const matchesHead = native ? runner.platform === "win32" && nativeExecutableIs(runner, "node")
     && sameWindowsObject(words[1] ?? "", input.runner.entryPath, "file")
     && words[2] === "--session-name" && words[3] === input.sessionName
     && words[4] === "--state-root" && sameWindowsObject(words[5] ?? "", input.runner.stateRoot, "directory")
-    && words[6] === "--cwd" && !!words[7] : command.startsWith(head);
+    && words[6] === "--cwd" && !!words[7] : startsAsRunner;
   if (!matchesHead) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} does not start with the managed runner arguments` };
   }

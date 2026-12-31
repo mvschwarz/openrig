@@ -269,14 +269,20 @@ cited here by number with the code that carries them):
   own result (`sessionsKilled`, `errors`).
 - `rig up <rig-name>`: a source with no `/` and no
   `.yaml`/`.yml`/`.rigbundle`/`.rigtopology` extension is a rig name
-  (`packages/daemon/src/domain/up-command-router.ts:49–50`). The CLI refuses
-  a name that matches only archived rigs, with `rig unarchive` guidance
-  (`packages/cli/src/commands/up.ts:256`). It then checks the spec library
-  unless `--existing` is given, and refuses a name that matches both
-  (`up.ts:306–325`); when `first-project` resolves to the built-in `starter`
-  spec, the archived and existing-rig checks also apply to `starter`
-  (`up.ts:314–317`). The daemon finds the rig by name, preferring unarchived
-  rigs (`packages/daemon/src/routes/up.ts:223–226`), and restores from
+  (`packages/daemon/src/domain/up-command-router.ts:49–50`). Unless
+  `--existing` is given, the CLI checks the spec library first
+  (`packages/cli/src/commands/up.ts:433–470`): a library name launches that
+  spec fresh, and names any archived rig of that name with the way to bring
+  it back instead (`up.ts:459–465`); a name that matches both an active rig
+  and a library spec is refused as ambiguous (`up.ts:448`). When
+  `first-project` resolves to the built-in `starter` spec, these checks also
+  apply to `starter` (`up.ts:444`). The daemon gives MCP `rig_up` and other
+  HTTP callers the same library answer
+  (`packages/daemon/src/routes/up.ts:252–264`). Any other name restores the
+  rig of that name: the daemon prefers an active one
+  (`routes/up.ts:288`), refuses several as `ambiguous_name` (`:295`), and
+  unarchives a sole archived one as it restores it, saying so in the answer
+  (`:300–317`). It restores from
   `selectRestoreUsable` (`routes/up.ts:106`), which prefers the newest
   snapshot of an automatic kind (`auto-pre-down`, `auto-periodic`,
   `runtime-switch`, `fresh-launch` or `handover`), even when a manual one is
@@ -290,7 +296,9 @@ cited here by number with the code that carries them):
   an `auto-rehydrate` snapshot of current DB state when that state is
   eligible (`routes/up.ts:137–146`). Otherwise it errors with code
   `no_snapshot` and guidance ("… current DB state is insufficient for
-  rehydrate. Start fresh with: rig up <spec-path>", `routes/up.ts:118–123`).
+  rehydrate. Bring each seat back with: rig launch <rig> <seat> …", worded by
+  `restoreRefusalNext` in `domain/existing-rig-restore.ts`; with no usable
+  snapshot it first says rig launch needs one too, `rig snapshot <rig>`).
   Eligibility (`assessCurrentStateRehydrateEligibility`) is the one rule for
   both fallbacks, `chooseRestoreSnapshot` (`rig up --existing`, daemon start)
   and `POST /api/rigs/:id/up` (`rig start`), and restore-check reports it. A
@@ -407,6 +415,32 @@ cited here by number with the code that carries them):
   `seat.handover_completed` carry `recoveredFrom`. Codes: 404
   `no_handover_to_recover`, 409 `handover_attempt_superseded` and
   `successor_identity_unproven`, 501 `recover_runtime_unsupported`.
+
+### Pruning manual snapshots
+
+Automatic retention never deletes a snapshot of kind `manual`. `rig snapshot prune <rig> --keep <n>`
+(`POST /api/rigs/:rigId/snapshots/prune`) deletes one rig's older ones on request; the rig can be
+active, or already removed (then by its id).
+
+- `<rig>` is looked up as `rig snapshot list` does it (`snapshotRigIds`), for the preview and for `--apply`: an exact
+  id, also a removed rig's with kept snapshots, comes before a name. It stops, with nothing deleted, when the
+  snapshots under that id can't be read or when several rigs, archived ones included, have the name.
+- Without `--apply` it shows what it would delete and keep, and changes nothing. With `--apply` it works that out
+  again and deletes in the same write transaction. It takes no snapshot ids and doesn't use an earlier preview.
+- `--keep` is a target, not a cap. Besides the newest N it keeps, with the reason in the result:
+  `newest_restore_usable` (the newest that can be restored, when none of the newest N can), `seat_comeback` (a seat
+  would come back from it, or a running pool attempt names it) and `restore_attempt` (the rig's newest
+  `restore.started` names it, whether or not that restore has finished: a later request for daemon start's restore
+  gets its outcome only while that snapshot can be read).
+- If any of that can't be read, it deletes nothing and answers 409 `snapshot_dependencies_unreadable`. Any other failure
+  answers 500 `snapshot_prune_failed`, also with nothing deleted.
+- A restore chooses its snapshot shortly before it records `restore.started`. An older snapshot chosen by id can be
+  pruned in that moment; the restore then runs from what it already read, or reports `snapshot_not_found`.
+- The daemon reads each snapshot it would delete, so a prune of thousands keeps it busy meanwhile. The space is
+  reused inside the database; the file doesn't shrink by itself.
+
+The calculation is `retentionSplit` in `packages/daemon/src/domain/snapshot-repository.ts`, which the retention of
+event snapshots uses too.
 
 ## 5. Daemon-side restore-check and CLI restore-packet
 

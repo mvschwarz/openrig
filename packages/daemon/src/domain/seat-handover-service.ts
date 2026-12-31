@@ -16,7 +16,7 @@ import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { EventBus } from "./event-bus.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../adapters/shell-quote.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { SeatStatusService, type SeatStatus, type SeatStatusResult } from "./seat-status-service.js";
 import { declaredCapabilities } from "./connection-contract.js";
@@ -50,7 +50,7 @@ import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, sea
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyAgentExitedToShell, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
@@ -276,7 +276,8 @@ type ClaudeRestorePacketObservation =
 type RestorePacketDelivery =
   | { ok: true; confirmation: "confirmed" }
   | { ok: true; confirmation: "unconfirmed" | "accepted"; reason: string }
-  | { ok: false; message: string; kind?: "staged" };
+  /** `not_sent`: nothing was typed, so a failed handover records its packet as not sent, not as unconfirmed. */
+  | { ok: false; message: string; kind?: "staged" | "not_sent" };
 
 interface NodeRow {
   id: string;
@@ -906,7 +907,7 @@ export class SeatHandoverService {
         // The conversation start a committed handover records before its commit, recorded for the successor that may run.
         if (recorded && failedToken) recordPrompt(failedToken.token);
         // With the attempt recorded, the guidance gains the --recover line in front.
-        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous occupant was already ended, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
+        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous agent has stopped, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. If its start failed and the pane is back at its shell, start the seat with rig launch ${shellWord(statusResult.status.rig_name)} ${shellWord(statusResult.status.logical_id)}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
         return {
           ok: false,
           code: "successor_create_failed",
@@ -956,7 +957,7 @@ export class SeatHandoverService {
         const failedToken = this.successorLaunchToken(forkSource, launch.resumeToken, launch.resumeType, latestSession.id);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken: failedToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, failedStep: "deliver-restore-packet", failureCode: "context_delivery_failed" });
         if (recorded && failedToken) recordPrompt(failedToken.token);
@@ -1042,9 +1043,13 @@ export class SeatHandoverService {
         await this.successorLauncher.cleanup(launch.tmuxSession, launch.discoveredId, launch.activityGrantId);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed" });
+        // A packet known not to have been typed can't still be processed; only an unconfirmed one can.
+        const packetLine = delivered.kind === "not_sent"
+          ? "No priming packet was typed into the successor."
+          : "The successor may still process the priming packet.";
         return {
           ok: false,
           code: "context_delivery_failed",
@@ -1052,8 +1057,8 @@ export class SeatHandoverService {
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
           ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
-            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
-            : "The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.",
+            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
+            : `The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.`,
         };
       }
       if (delivered.confirmation === "unconfirmed") {
@@ -2084,7 +2089,7 @@ export class SeatHandoverService {
     // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     if ("result" in committed && input.launchedHarness) {
-      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+      try { await this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
     }
     // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
     // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
@@ -2295,6 +2300,10 @@ export class SeatHandoverService {
   /** All handover input uses the runtime's receipt when available, including the post-commit notice. */
   private async sendInteractiveText(successorSession: string, packet: string, runtime: string | null): Promise<RestorePacketDelivery> {
     let received: ReturnType<NonNullable<RuntimeAdapter["prepareInput"]>> | undefined;
+    // A successor agent that has exited to its shell would get this text as shell commands. When that's seen, nothing is typed.
+    if (runtime !== "terminal" && await verifyAgentExitedToShell({ target: successorSession, tmux: this.tmuxAdapter, listProcesses: this.listProcesses })) {
+      return { ok: false, kind: "not_sent", message: `The ${runtime ?? "seat's"} agent in ${successorSession} has exited to its shell, so nothing was typed (the shell would run it as commands).` };
+    }
     if (runtime === "omp-tui") {
       try {
         const adapter = this.runtimeAdapters["omp-tui"];

@@ -176,7 +176,7 @@ describe.skipIf(process.platform === "win32")("runtime probe groups end when the
       "--import", createRequire(import.meta.url).resolve("tsx"),
       path.join(import.meta.dirname, "fixtures/listening-daemon-with-probe.ts"), pidFile, termMarker,
     ], {
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
       env: {
         PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, TMPDIR: os.tmpdir(), VITEST: "true", OPENRIG_NO_KERNEL: "1",
         OPENRIG_HOME: path.join(home, "openrig"), OPENRIG_DB: path.join(home, "openrig", "test.sqlite"),
@@ -188,6 +188,10 @@ describe.skipIf(process.platform === "win32")("runtime probe groups end when the
     const isReady = new Promise<void>((resolve) => { ready = resolve; });
     let output = "";
     daemon.stdout!.on("data", (chunk: Buffer) => { output += String(chunk); if (output.includes("ready")) ready(); });
+    // The daemon's own log, so an exit other than the clean one shows what the process printed before it ended: a
+    // native abort's message is on stderr and nowhere else.
+    let log = "";
+    daemon.stderr!.on("data", (chunk: Buffer) => { log = (log + String(chunk)).slice(-16_000); });
     const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => daemon.once("close", (code, signal) => resolve({ code, signal })));
     try {
       await waitFor(isReady, "the listening daemon");
@@ -199,8 +203,13 @@ describe.skipIf(process.platform === "win32")("runtime probe groups end when the
 
       // Exit 0 and a clean receipt: the real shutdown handler ran. If the startup handler were still armed it
       // would re-raise SIGTERM and the daemon would die of the signal instead.
-      expect(await closed).toEqual({ code: 0, signal: null });
-      expect(JSON.parse(fs.readFileSync(path.join(home, "openrig", "daemon-shutdown.json"), "utf-8"))).toMatchObject({ outcome: "clean" });
+      const exit = await closed;
+      // A receipt written before an abort places it after the shutdown phases finished, inside process.exit; no
+      // receipt places it during a phase.
+      const receiptPath = path.join(home, "openrig", "daemon-shutdown.json");
+      const receipt = fs.existsSync(receiptPath) ? fs.readFileSync(receiptPath, "utf-8").trim() : "(no receipt written)";
+      expect(exit, `daemon stderr (last 16 KB):\n${log}\nshutdown receipt: ${receipt}`).toEqual({ code: 0, signal: null });
+      expect(JSON.parse(fs.readFileSync(receiptPath, "utf-8"))).toMatchObject({ outcome: "clean" });
       expect(await gone(child)).toBe(true);
       // The "runtime-probes" shutdown phase TERMed the group; the exit hook alone would only KILL it.
       expect(fs.existsSync(termMarker)).toBe(true);

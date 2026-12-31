@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
  * Commander option parser — a positive integer (>= 1). Rejects negative, zero,
@@ -27,6 +28,19 @@ export function positiveIntArg(value: string): number {
     throw new InvalidArgumentError(`must be a positive integer (>= 1); got '${value}'`);
   }
   return n;
+}
+
+// Commander option parser. InvalidArgumentError (like positiveIntArg/enumArg) is what Commander
+// renders as its usual "option ... argument ... is invalid" error; a plain Error would escape parse.
+const WAKE_DURATION_FORMAT = "must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)";
+export function wakeDurationSeconds(value: string): number {
+  const match = /^(\d+)(s|m|h)?$/i.exec(value.trim());
+  if (!match) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  const amount = Number.parseInt(match[1]!, 10);
+  const factor = match[2]?.toLowerCase() === "h" ? 3600 : match[2]?.toLowerCase() === "m" ? 60 : 1;
+  const seconds = amount * factor;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  return seconds;
 }
 
 /** Commander option parser factory — the value must be one of `allowed` (finding 3). */
@@ -74,6 +88,26 @@ export function formatCliError(err: unknown): { ok: false; error: { code: string
   return { ok: false, error: { code: e?.code ?? "cli_error", message } };
 }
 
+/** A command's own error, the way runProgram renders an error that reaches it: under --json one
+ *  `{ ok: false, error: { code, message } }` object on stdout, so a script reading stdout gets JSON; otherwise the message
+ *  on stderr, as before. A caller that says nothing about json follows the command line. Sets the exit code. */
+export function printCommandError(message: string, code: string, json?: boolean, exitCode = 1): void {
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  else console.error(message);
+  process.exitCode = exitCode;
+}
+
+/** A DaemonGuardError, printed as the shared daemon guard prints its refusal: under --json (the caller's, else the command
+ *  line's) one `{ ok: false, error: { code, outcome: "not_delivered", message, fact, consequence, action } }` object on
+ *  stdout; otherwise its three lines on stderr. Returns false for any other error, which the caller reports as before. */
+export function renderDaemonGuardError(e: unknown, json?: boolean, io?: { out: (l: string) => void; err: (l: string) => void }): boolean {
+  if (!(e instanceof DaemonGuardError)) return false;
+  const out = io?.out ?? ((l: string) => console.log(l)); const err = io?.err ?? ((l: string) => console.error(l));
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) out(JSON.stringify({ ok: false, error: { code: e.code, outcome: "not_delivered", message: e.guard.fact, ...e.guard } }));
+  else { err(`Error: ${e.guard.fact}`); err(`  ${e.guard.consequence}`); err(`  ${e.guard.action}`); }
+  return true;
+}
+
 /** Recursively give every command exitOverride so parse errors throw instead of exiting. */
 export function applyExitOverride(program: Command): void {
   const walk = (cmd: Command) => {
@@ -101,8 +135,9 @@ export interface RunProgramIo {
  */
 export function renderDaemonTransportError(
   e: unknown,
-  io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
+  io: { out: (l: string) => void; err: (l: string) => void; json: boolean; check?: string },
 ): boolean {
+  if (e instanceof DaemonGuardError) return renderDaemonGuardError(e, io.json || undefined, io);
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
   if (e instanceof DaemonHttpRefusalError) {
@@ -160,24 +195,38 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
+  const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {
     // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
     const { code, outcome, ...rest } = parts;
-    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest, ...(check ? { check } : {}) } }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);
     io.err(`  ${parts.action}`);
+    if (check) io.err(`  To check: ${check}`);
   }
   return true;
 }
 
 /** For a command's own catch around a daemon request: renders a daemon transport error as the shared
  *  path does (a timeout says the outcome is unknown and to check its effect before any retry) and returns
- *  true; returns false for any other error, which the caller reports as before. */
-export function renderCaughtTransportError(e: unknown, json = false): boolean {
-  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json });
+ *  true; returns false for any other error, which the caller reports as before. `check`, when the outcome is unknown, says how
+ *  to check this command's own effect. */
+export function renderCaughtTransportError(e: unknown, json = false, check?: string): boolean {
+  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json, ...(check ? { check } : {}) });
 }
+
+/** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),
+ *  that write fails after the text is out: with EPIPE, or with ENOTCONN where stdout is a socket whose reader has shut down
+ *  (as on macOS). The output simply ends. Any other stdout failure is still raised. */
+const CLOSED_READER_CODES = new Set(["EPIPE", "ENOTCONN"]);
+const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (!CLOSED_READER_CODES.has(e.code ?? "")) throw e; };
+const writeHelpOut = (text: string) => {
+  if (!process.stdout.listeners("error").includes(endOnClosedReader)) process.stdout.on("error", endOnClosedReader);
+  process.stdout.write(text);
+};
 
 /**
  * Parse+run the program through the shared error path. Injectable IO for tests.
@@ -196,7 +245,7 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Commander itself wrote an error, so the catch below can tell what is still unprinted.
   let commanderWrote = false;
   const suppressErr = (cmd: Command) => {
-    cmd.configureOutput({ writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
+    cmd.configureOutput({ writeOut: writeHelpOut, writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
     for (const sub of cmd.commands) suppressErr(sub);
   };
   suppressErr(program);

@@ -13,7 +13,7 @@ import type { DispatchResult } from "./dispatcher.js";
 import type { HumanFragment, LoadResult } from "./human-registry.js";
 import { loadHumanRegistry } from "./human-registry.js";
 import { resolveDefaultPerson } from "./participants.js";
-import { loadConfig } from "./slack/config.js";
+import { readConfig } from "./slack/config.js";
 import { resolveSecret } from "./slack/secrets.js";
 import { resolveHumanDeliveryReadiness } from "./human-readiness.js";
 import { quietHoldFor } from "./human-quiet-windows.js";
@@ -77,14 +77,18 @@ function escalatedSeat(row: QueueItem): string {
 function relayBody(row: QueueItem, route: string, relayId: string, notificationKey: string, anchors: string[], reason: string): string {
   const seat = escalatedSeat(row);
   const work = anchors.length ? ` (${anchors.join(", ")})` : "";
-  // Every value is quoted for the shell, and the person's words go in single quotes, so nothing in a name or in their words
-  // is run or changed.
+  // Every value is quoted for the shell. The person's answer goes in a file, which no shell reads, and their words in a send's
+  // reason go in single quotes, so nothing in a name or in their words is run or changed. A seat kept across an upgrade can still
+  // run a rig from before --resolution-file, and this task's words don't change on a retry, so the record names the
+  // single-quoted form for that rig.
   const queue = `OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue`;
   const literal = `Keep their words in single quotes, writing each ' in them as '\\'', so the shell runs and changes nothing in them.`;
   const pickup = `Claim it when you pick it up (${queue} claim ${shellQuote(relayId)}). That tells OpenRig it reached you; it isn't the ` +
     `person's answer or approval, and closing or canceling this task doesn't clear anything at the seat.`;
-  const record = `Record only what they tell you: ${queue} update ${shellQuote(relayId)} --state done --closure-reason no-follow-on ` +
-    `--resolution '<their words>'. ${literal}`;
+  const record = `Record only what they tell you: write their words to a file exactly as they gave them (not through a shell), then run ` +
+    `${queue} update ${shellQuote(relayId)} --state done --closure-reason no-follow-on --resolution-file <that file>. ` +
+    `The file is read as written, so nothing in their words is run or changed. If that rig has no --resolution-file, use ` +
+    `--resolution with their words in single quotes instead, writing each ' in them as '\\''.`;
   const ref = `(OpenRig escalation ${row.qitemId}, notification ${notificationKey})`;
   if (row.tags?.includes("wake-prompt-refusal")) {
     return `${seat} is stopped at a prompt in the work you handed over${work}, and it can't go on until someone answers.\n\n` +
@@ -93,8 +97,8 @@ function relayBody(row: QueueItem, route: string, relayId: string, notificationK
       `Show them the seat, the exact action and the choices. ${record}\n\n` +
       `No other agent passes this answer on. Once you've recorded it, send their choice yourself, as the rigs skill says for a ` +
       `seat's prompt: capture the seat again first (a changed prompt needs a new answer), then ` +
-      `rig send ${shellQuote(seat)} "<key>" --dangerously-interact --reason 'task ${relayId}: <their words>', quoting their words the ` +
-      `same way. A no stays a no, never pick a ` +
+      `rig send ${shellQuote(seat)} "<key>" --dangerously-interact --reason 'task ${relayId}: <their words>'. ${literal} ` +
+      `A no stays a no, never pick a ` +
       `"don't ask again" choice they didn't pick, and never send again while the effect is unknown. If the prompt has gone when ` +
       `you look, tell them it isn't waiting any more and send nothing. OpenRig retires its alert when the seat's prompt reads ` +
       `clear.\n\n${ref}`;
@@ -247,13 +251,14 @@ export function makeOperatorDeliveryEngine(deps: {
       if (!human) {
         return { decision: reg.entities.length ? "undeliverable:no-default-person" : "undeliverable:no-registered-human", resolved: false, dispatched: false };
       }
-      const cfg = loadConfig(deps.home);
+      const { cfg, problem } = readConfig(deps.home);
       // A local carrier remains visible; no new gateway decision belongs to a channel that cannot post.
       // Already-accepted decisions returned above retain gateway custody, even if readiness later changes.
       try {
         const readiness = await (deps.readiness?.(human) ?? resolveHumanDeliveryReadiness({
           human,
           config: cfg,
+          configProblem: problem,
           gatewayState: deps.gatewayState?.() ?? "unavailable",
           botToken: resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined }),
           home: deps.home,

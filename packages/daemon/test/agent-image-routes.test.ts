@@ -5,9 +5,14 @@ import { Hono } from "hono";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { ulid } from "ulid";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
+import { AgentImageError } from "../src/domain/agent-images/agent-image-types.js";
+import { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
-import type { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function writeImage(root: string, name: string, manifest: string, files: Record<string, string> = {}) {
   const dir = join(root, name);
@@ -125,6 +130,92 @@ files: []
     expect(res.status).toBe(400);
   });
 
+  it.each<[AgentImageError["code"], number]>([
+    ["manifest_invalid", 400],
+    ["manifest_parse_error", 400],
+    ["runtime_mismatch", 400],
+    ["image_not_found", 404],
+    ["manifest_missing", 404],
+    ["image_referenced", 409],
+    ["image_pinned", 409],
+    ["stats_write_failed", 500],
+  ])("POST /snapshot maps AgentImageError(%s) to HTTP %d", async (code, expectedStatus) => {
+    capturer.capture.mockImplementationOnce(() => {
+      throw new AgentImageError(code, `simulated ${code}`, { reason: code });
+    });
+    const app = buildApp();
+    const res = await app.request("/api/agent-images/snapshot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceSession: "x@y", name: "fresh" }),
+    });
+    expect(res.status).toBe(expectedStatus);
+    expect(await res.json()).toEqual({
+      error: code,
+      message: `simulated ${code}`,
+      details: { reason: code },
+    });
+  });
+
+  it("POST /snapshot returns 500 snapshot_failed for unexpected non-AgentImageError errors", async () => {
+    capturer.capture.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    const app = buildApp();
+    const res = await app.request("/api/agent-images/snapshot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceSession: "x@y", name: "fresh" }),
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "snapshot_failed", message: "disk full" });
+  });
+
+  it.each(["../escaped", ".", ".."])("POST /snapshot returns 400 manifest_invalid through real SnapshotCapturer for invalid destination name %s", async (badName) => {
+    const db = createAllMigrationsTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const rig = rigRepo.createRig("src-rig");
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: tmp });
+      const sessionId = ulid();
+      db.prepare(`INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'live', ?)`).run(
+        sessionId, node.id, "dev-impl@src-rig", new Date().toISOString(),
+      );
+      db.prepare(`UPDATE sessions SET resume_token = ?, resume_type = 'claude_id' WHERE id = ?`).run("SECRET-TOKEN", sessionId);
+
+      const realCapturer = new SnapshotCapturer({
+        db,
+        rigRepo,
+        sessionRegistry: new SessionRegistry(db),
+        agentImageLibrary: lib,
+        targetRoot: libRoot,
+      });
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("agentImageLibrary" as never, lib);
+        c.set("snapshotCapturer" as never, realCapturer);
+        await next();
+      });
+      app.route("/api/agent-images", agentImagesRoutes({ specRoots: () => [specRoot] }));
+
+      const res = await app.request("/api/agent-images/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceSession: "dev-impl@src-rig", name: badName }),
+      });
+      expect(res.status).toBe(400);
+      const raw = await res.text();
+      expect(raw).not.toContain("SECRET-TOKEN");
+      expect(JSON.parse(raw)).toMatchObject({
+        error: "manifest_invalid",
+        details: { name: badName, root: libRoot },
+      });
+      expect(existsSync(join(tmp, "escaped"))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
   it("POST /library/:id/pin + /unpin round-trips", async () => {
     writeImage(libRoot, "pinned", `
 name: pinned
@@ -144,6 +235,24 @@ files: []
     res = await app.request(`/api/agent-images/library/${id}/unpin`, { method: "POST" });
     expect(res.status).toBe(200);
     expect(existsSync(join(libRoot, "pinned", ".pinned"))).toBe(false);
+  });
+
+  it("POST /library/:id/pin and /unpin map AgentImageError via shared status helper", async () => {
+    const app = buildApp();
+    const missingId = encodeURIComponent("agent-image:missing:1");
+    for (const action of ["pin", "unpin"] as const) {
+      const notFoundRes = await app.request(`/api/agent-images/library/${missingId}/${action}`, { method: "POST" });
+      expect(notFoundRes.status).toBe(404);
+      expect(await notFoundRes.json()).toMatchObject({ error: "image_not_found" });
+
+      const spy = vi.spyOn(lib, action).mockImplementationOnce(() => {
+        throw new AgentImageError("image_pinned", `simulated ${action} conflict`);
+      });
+      const conflictRes = await app.request(`/api/agent-images/library/${missingId}/${action}`, { method: "POST" });
+      expect(conflictRes.status).toBe(409);
+      expect(await conflictRes.json()).toEqual({ error: "image_pinned", message: `simulated ${action} conflict` });
+      spy.mockRestore();
+    }
   });
 
   it("preserves a pinned version when another version shares its image name", async () => {
@@ -282,7 +391,7 @@ session_source:
     expect(body.evictable.map((e) => e.imageName).sort()).toEqual(["evictable"]);
   });
 
-  it("POST /prune (no dry-run) deletes evictable + leaves protected", async () => {
+  it.each([false, true])("POST /prune (no dry-run) deletes evictable + leaves protected (cyclic YAML=%s)", async (cyclic) => {
     writeImage(libRoot, "delete-me", `
 name: delete-me
 version: 1
@@ -303,6 +412,7 @@ files: []
 `);
     mkdirSync(join(specRoot, "rigs", "x"), { recursive: true });
     writeFileSync(join(specRoot, "rigs", "x", "rig.yaml"), `
+${cyclic ? "loop: &loop { again: *loop }" : ""}
 name: x
 pods:
   - id: dev

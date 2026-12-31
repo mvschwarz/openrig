@@ -4,7 +4,10 @@ import { createHash } from "node:crypto";
 import { parseDocument, stringify } from "yaml";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { readRunnerObservation } from "./agent-activity-store.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
+import { reusedStatement } from "../db/reused-statement.js";
+import { physicalSessionName } from "./session-registry.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
 import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 import { retargetedJobSpec, sameValue } from "./yaml-spec-edit.js";
@@ -130,6 +133,13 @@ export interface WatchdogJob {
   declaredRigName: string | null;
   declaredRigId: string | null;
   declarationId: string | null;
+  /** #5132: when an operator paused this job (`rig watchdog pause`); null when it isn't paused. A paused job stays
+   *  `active`: the scheduler leaves it out until it is resumed. */
+  pausedAt: string | null;
+  /** #5132: when the scheduler resumes a paused job on its own (an ISO UTC time); null = no end, resumed by hand. */
+  pausedUntil: string | null;
+  /** #5132: the operator's note on why the job is paused. */
+  pauseReason: string | null;
 }
 
 export function isGeneratedContinuityWatch(input: Pick<WatchdogJob, "registeredBySession" | "specYaml">): boolean {
@@ -193,6 +203,9 @@ interface JobRow {
   declared_rig_name?: string | null;
   declared_rig_id?: string | null;
   declaration_id?: string | null;
+  paused_at?: string | null;
+  paused_until?: string | null;
+  pause_reason?: string | null;
 }
 
 export class WatchdogJobsError extends Error {
@@ -283,6 +296,7 @@ export class WatchdogJobsRepository {
   private readonly hasThresholdUnitsColumns: boolean;
   private readonly hasCompactionUnitsColumns: boolean;
   private readonly hasDeclaredColumns: boolean;
+  private readonly hasPauseColumns: boolean;
   /** Per job, the spec and interval a caller's update replaced, for a delivery still in flight (see updateInPlace). */
   private readonly updatedFrom = new Map<string, Array<{ specYaml: string; intervalSeconds: number }>>();
   /** Per job, the schedule its delivery in flight started under (see deliverySchedule). */
@@ -302,6 +316,7 @@ export class WatchdogJobsRepository {
     this.hasThresholdUnitsColumns = detectWatchdogColumn(db, "threshold_tokens");
     this.hasCompactionUnitsColumns = detectWatchdogColumn(db, "threshold_compactions");
     this.hasDeclaredColumns = detectWatchdogColumn(db, "declaration_id");
+    this.hasPauseColumns = detectWatchdogColumn(db, "paused_at");
   }
 
   /**
@@ -373,6 +388,36 @@ export class WatchdogJobsRepository {
     fresh: boolean;
   } | null {
     if (!occupantGeneration) return null;
+    const sessionName = physicalSessionName(this.db, targetSession);
+    const seat = this.db.prepare(`SELECT s.node_id AS nodeId, n.runtime AS runtime
+      FROM sessions s JOIN nodes n ON n.id = s.node_id
+      JOIN occupant_tenures AS tenure ON tenure.node_id = s.node_id AND tenure.generation_uuid = ?
+      WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(occupantGeneration, sessionName) as
+      { nodeId: string; runtime: string | null } | undefined;
+    // A runner report that carries only a count cannot answer a percentage question, so it must not
+    // pre-empt a stored sample that can: a percentage rule that stops evaluating silently stops
+    // the watchdog firing. The runner reading is kept as the fallback for when no stored sample can answer.
+    let runnerSample: { usedPercentage: number | null; contextWindowSize: number | null; usedTokens: number | null;
+      sampledAt: string | null; fresh: boolean } | null = null;
+    if (seat) {
+      const read = readRunnerObservation(this.db, new Date(), seat.nodeId, "context",
+        { freshnessMs: Number.POSITIVE_INFINITY, ...(seat.runtime ? { runtime: seat.runtime } : {}) });
+      if (read.report && contextSampleOwnership(this.db, seat.nodeId,
+        { occupantGeneration: read.report.generation }, occupantGeneration) === "current") {
+        const context = read.report.observations.context!;
+        const contextWindowSize = context.windowTokens ?? null;
+        const usedPercentage = context.usedPercentage ?? (context.usedTokens !== undefined && contextWindowSize != null && contextWindowSize > 0
+          ? context.usedTokens / contextWindowSize * 100 : null);
+        const sampledAt = read.report.occurredAt;
+        const sampledMs = Date.parse(sampledAt), now = Date.now();
+        runnerSample = { usedPercentage, contextWindowSize,
+          usedTokens: context.usedTokens ?? (usedPercentage != null && contextWindowSize != null && contextWindowSize > 0
+            ? Math.round(usedPercentage / 100 * contextWindowSize) : null),
+          sampledAt,
+          fresh: Number.isFinite(sampledMs) && sampledMs <= now && now - sampledMs < CONTEXT_SAMPLE_FRESHNESS_MS };
+        if (usedPercentage != null && runnerSample.fresh) return runnerSample;
+      }
+    }
     const row = this.db
       .prepare(
         `SELECT usage.*
@@ -390,7 +435,7 @@ export class WatchdogJobsRepository {
           ORDER BY session.id DESC
           LIMIT 1`,
       )
-      .get(occupantGeneration, targetSession, targetSession) as {
+      .get(occupantGeneration, sessionName, sessionName) as {
       node_id: string;
       session_id: string | null;
       session_name: string | null;
@@ -402,7 +447,7 @@ export class WatchdogJobsRepository {
       sampled_at: string | null;
     } | undefined;
     if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
-      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return runnerSample;
     const contextWindowSize = row.context_window_size ?? null;
     const usedPercentage = row.used_percentage ?? null;
     // Token estimate: seat-reported totals when present (Codex token_count),
@@ -877,11 +922,9 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
-  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id). The answer and
-   *  its decoding are bounded by the page; the database still reads and sorts every job the filter selects, since no index
-   *  covers that order. `after` continues after that job. `nextAfter` is the page's last id when more jobs match, and null
-   *  when this page completes the selection. */
-  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+  /** Filters by state, target and policy in SQL and orders by registration time, then job id.
+   * `after` continues after that job; `nextAfter` is the last returned id if more jobs match, otherwise null. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; policy?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
     const where: string[] = [];
     const args: unknown[] = [];
     if (opts.states && opts.states.length > 0) {
@@ -891,6 +934,10 @@ export class WatchdogJobsRepository {
     if (opts.target !== undefined) {
       where.push("target_session = ?");
       args.push(opts.target);
+    }
+    if (opts.policy !== undefined) {
+      where.push("policy = ?");
+      args.push(opts.policy);
     }
     if (opts.after !== undefined) {
       const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;
@@ -1221,6 +1268,62 @@ export class WatchdogJobsRepository {
   }
 
   /**
+   * #5132: pause an active job (`rig watchdog pause`). The job stays `active`, with its id, history, target and queue
+   * attachments; the scheduler leaves it out until it is resumed. Pausing a paused job replaces its end time and note and
+   * keeps the time its pause began.
+   */
+  pause(jobId: string, pausedAt: string, pausedUntil: string | null, reason: string | null): { job: WatchdogJob; alreadyPaused: boolean } {
+    if (!this.hasPauseColumns) {
+      throw new WatchdogJobsError("pause_schema_missing", "this database predates watchdog pause; restart the daemon to migrate it", { jobId });
+    }
+    const existing = this.getByIdOrThrow(jobId);
+    if (existing.state === "terminal") {
+      throw new WatchdogJobsError("job_terminal", `cannot pause watchdog job ${jobId}: state is terminal`, { jobId, state: existing.state });
+    }
+    if (existing.state === "stopped") {
+      throw new WatchdogJobsError("job_stopped",
+        `cannot pause watchdog job ${jobId}: it is stopped, so it doesn't run; there is nothing to pause`, { jobId, state: existing.state });
+    }
+    this.db.prepare(
+      `UPDATE watchdog_jobs SET paused_at = COALESCE(paused_at, ?), paused_until = ?, pause_reason = ? WHERE job_id = ? AND state = 'active'`,
+    ).run(pausedAt, pausedUntil, reason, jobId);
+    return { job: this.getByIdOrThrow(jobId), alreadyPaused: existing.pausedAt !== null };
+  }
+
+  /**
+   * #5132: lift a pause. The schedule is measured from `resumedAt`, written as the job's last evaluation (the due boundary
+   * the scheduler reads, as a park's re-arm does), so the runs it missed while paused are not replayed. Its fire record and
+   * history are unchanged. A wake-now marker set during the pause (the epoch, #860: a blocker change or custody move) is
+   * kept, so the owner is woken once on resume: one wake, not a catch-up burst. Returns whether the job was paused.
+   */
+  resume(jobId: string, resumedAt: string): boolean {
+    if (!this.hasPauseColumns) return false;
+    const changed = this.db.prepare(
+      `UPDATE watchdog_jobs SET paused_at = NULL, paused_until = NULL, pause_reason = NULL,
+         last_evaluation_at = CASE WHEN last_evaluation_at = ? THEN last_evaluation_at ELSE ? END
+       WHERE job_id = ? AND state = 'active' AND paused_at IS NOT NULL`,
+    ).run(new Date(0).toISOString(), resumedAt, jobId).changes > 0;
+    if (changed) this.updatedFrom.delete(jobId);
+    return changed;
+  }
+
+  /** #5132: resume every active job whose pause has reached its end time, measured from `now`. Returns the jobs it resumed. */
+  resumeDuePauses(now: Date): WatchdogJob[] {
+    if (!this.hasPauseColumns) return [];
+    const at = now.toISOString();
+    const ids = reusedStatement(this.db,
+      "SELECT job_id FROM watchdog_jobs WHERE paused_until IS NOT NULL AND paused_until <= ? AND state = 'active' ORDER BY paused_until ASC, job_id ASC",
+    ).all(at) as Array<{ job_id: string }>;
+    const resumed: WatchdogJob[] = [];
+    for (const { job_id } of ids) {
+      if (!this.resume(job_id, at)) continue;
+      const job = this.getById(job_id);
+      if (job) resumed.push(job);
+    }
+    return resumed;
+  }
+
+  /**
    * GHOST-STAGE (e/Class-B): at a seat swap, stop every ARMED (state='active') job registered by the
    * RETIRING generation that wakes the retiring seat itself (`wakesRetiringSeat`, which the caller
    * decides from the job's delivery target) — a stale wake firing into the successor's context is the
@@ -1292,5 +1395,8 @@ function rowToJob(row: JobRow): WatchdogJob {
     declaredRigName: row.declared_rig_name ?? null,
     declaredRigId: row.declared_rig_id ?? null,
     declarationId: row.declaration_id ?? null,
+    pausedAt: row.paused_at ?? null,
+    pausedUntil: row.paused_until ?? null,
+    pauseReason: row.pause_reason ?? null,
   };
 }

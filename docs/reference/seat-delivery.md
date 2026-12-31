@@ -22,6 +22,11 @@ level only changes how OpenRig's notices reach the seat, so managed compaction a
 seat still compacts when its context runs out. Each write they make is checked as at `draft-aware`, so it never types
 over a person's draft or an input it can't read (it waits for a later attempt), but an active seat isn't refused the
 way `draft-aware` refuses lifecycle work. Binding reconciliation stays refused, as at every level but `off`.
+`rig down` asks each seat's agent to exit before it closes the seat's terminal. Once the agent is seen to exit, or was
+already gone, the close goes ahead past the shell prompt the agent leaves, which doesn't read as an input box; text in
+the input box still stops it. When OpenRig couldn't ask the agent (its input box held text or couldn't be read), or
+didn't see it exit (it was still running, or its process couldn't be checked), the close is checked as before: it
+leaves copy mode to read the input box, and text there or an input box it can't read stops it.
 
 At `queue-only` a watchdog reminder never types. One about the seat's parked rows (a park timer, a wait, a
 `--wake-watchdog` attachment) is noted on each row of the seat whose current park that job wakes, with the reminder's
@@ -277,10 +282,22 @@ and effective modes and retains the text `Typing guard: on (hold)` for hold.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below). `rig send` to several seats and `rig broadcast` print a held
-recipient as `retained, not delivered; inspect with rig seat held-messages`, never
-as sent, and their summary adds the held count (`1/3 delivered, 1 held`). A held
-recipient alone doesn't make the command fail. The reasons are:
+for a draft" below). A held message isn't delivered, so `rig send` exits 1 for it,
+as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
+changes: the saved message, its reason and outbox ids stay as they are, and it isn't
+retried, retired or marked failed because of it. `rig send` to several seats and
+`rig broadcast` print a held recipient as `retained, not delivered; inspect with rig
+seat held-messages`, never as sent, and their summary adds the held count
+(`1/3 delivered, 1 held`). One held recipient makes the command exit 1, without
+counting as delivered or failed, and the other recipients' sends stand. Exit 0
+alone still doesn't prove the agent took a message: it covers `Typed into <seat>,
+unconfirmed` too. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do. The
+daemon's HTTP answer and MCP `rig_send` don't change: a held send is still a
+successful request whose `outcome` is `retained`, so read the outcome there. Over an
+ssh host the remote `rig send` decides the exit, so a remote running an older version
+still exits 0 for it. The reasons are:
 
 - `typing_guard_enabled`: the seat's mode holds this send (`hold`, or a level that
   holds this kind of message).
@@ -440,7 +457,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 
 **Handed over is not read or acted on.**
 - The waiter's acknowledgement marks the row `delivered`, with `guard_delivery.state` `handed-to-hook`. It wrote the message to its hook's output and is exiting 2. Claude Code reports nothing back, so that Claude read it isn't observed.
-- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`.
+- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt before any text was typed is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`. A wake whose text was pasted but whose Enter was withheld, because a prompt opened while it was being typed, is recorded as `indeterminate` instead and isn't retried when the prompt clears, since its text may still be in the input box; the queue's rule for an uncertain wake follows it up.
 - The row's claim and result stay with what the agent actually does.
 - A batch whose answer was lost is handed to the same waiter, for the same seat and occupant, again at its next poll, unless the typing guard holds it by then: then it's left `indeterminate` (`claimed-unacked`), never handed out or requeued.
 - The waiter acknowledges a batch only once it has written all of it to the hook's output; a write that fails isn't acknowledged, and the batch becomes uncertain as below.
@@ -664,3 +681,20 @@ so a held input cannot starve another owner. Interactive prompts stay with the e
 Its own reminders wait while managed compaction owes the turn boundary, restore or audit, including a fresh check
 at the paste and Enter boundary. A stage that begins after paste leaves an honest partial-input result; OpenRig
 does not erase or replay that text. Peer messages and unrelated reminder policies keep their existing behavior.
+
+The same parked-owner reminder also covers a positively idle seat whose only work is healthy `blocked` rows waiting on
+another open agent task, using the existing waiting view and reminder cadence (idle grace, `owner_min_interval_s`,
+compaction/background-shell/sign-out/queue-only/terminal guards). It names the waiting task, its dependency and
+recorded continuation, the dependency's known state, and the activity of the agent assigned to it (keeping unknown
+activity as `unknown`), and asks whether anything can go ahead while the dependency remains. Judgment stays with the
+agent: the reminder makes no claim that the dependency is unnecessary, that the seat is unhealthy, or that work can
+proceed, and leaves both tasks, the dependency, and any required review unchanged. The dependency's assigned agent need
+not be idle. It sends at most one reminder per unchanged wait once delivery reaches the seat or writes/attempts input
+(`ok`, `written`, or `attempted`); if a soft attempt is held back or fails before input reaches the seat (`retained` or
+`not_reached`), it waits `owner_min_interval_s` before trying again (activity or open-state changes on the dependency
+alone, or re-blocking on the same dependency and continuation, do not re-trigger a sent reminder). When a cadence or
+delivery guard defers or excludes a healthy waiting seat (sign-out, compaction, terminal seat, unchanged retention
+quota, idle grace, a recorded background shell of any age, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
+rows. It uses its own dependency-wait row notes rather than parked-owner wake-failure notes, does not start the
+ordinary parked-owner minimum interval or feed unclaimed-row escalation once a waiting task unblocks, and skips waits
+on people, external events or other recorded gates, and seats waiting at an input prompt or with unknown activity.

@@ -11,6 +11,9 @@
 // matches `rig specs add` shape (regular files only; no symlinks).
 
 import { Command } from "commander";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
   existsSync,
@@ -48,6 +51,8 @@ import { resolveRecapSeat, type RigSeat } from "../recap-seat.js";
 import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
 import { reconstructionCommand } from "./context-reconstruction.js";
+import { addContextCheckCommands } from "./context-check.js";
+import { addCraftRefreshCommand } from "./context-craft-refresh.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -255,6 +260,9 @@ Examples:
   rig context work-install --runtime claude-code
   rig context trace --rig factory --seat orch-lead --name LEARNED.md
   rig context trace --rig factory --pod dev --seat dev-qa --name LEARNED.md
+  rig context seat dev-qa@factory
+  rig context check --rig factory
+  rig context repair apply <id>
 `);
 
   cmd.addCommand(reconstructionCommand());
@@ -429,7 +437,7 @@ Examples:
     }
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
@@ -442,8 +450,8 @@ Examples:
       ...(result.worlds ?? []).map((selection) => ({ selection, from: "project" as const })),
     ];
     if (selections.length === 0) return [];
-    const requested = runtimeOpt ?? process.env["OPENRIG_RUNTIME"];
-    const runtime = requested === "codex" ? "codex" : "claude";
+    const requested = runtimeOpt ?? (process.env["OPENRIG_RUNTIME"] || "claude");
+    const runtime = requested === "claude-code" ? "claude" : requested;
     let client: DaemonClient;
     try {
       client = await getClient();
@@ -464,12 +472,10 @@ Examples:
     });
   }
 
-  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
-   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
-   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
   function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
     const position = result.position;
-    if (!position.missionRoot) return undefined;
+    if (!position.missionRoot || !position.mission) return undefined;
     if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
     const store = new ConfigStore();
     const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -479,9 +485,15 @@ Examples:
     const sliceRoot = real(position.sliceRoot);
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
+    if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
+      if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
+        outsideLegacyWorkTree: !readable };
+    }
     return readable
-      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
-      : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
+      ? { mission: position.mission, slice: basename(sliceRoot) }
+      : { limit: `${position.projectId ? `project '${position.projectId}' has an id the profile route cannot accept; ` : ""}the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 
   /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */
@@ -616,7 +628,7 @@ Examples:
           console.log(`${e.relativePath.padEnd(36)} ${e.name.padEnd(24)} v${String(e.version).padEnd(6)} ${(e.taxonomy ?? "—").padEnd(8)} ${String(e.files.length).padStart(2)} files  ~${String(e.derivedEstimatedTokens).padStart(6)} tokens  ${e.sourceType}  ${e.sourcePath}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -652,7 +664,7 @@ Examples:
           if (f.summary) console.log(`    ${f.summary}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -682,7 +694,7 @@ Examples:
         console.log("# ---");
         console.log(preview.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -751,7 +763,7 @@ Examples:
         }
         console.log(bundle.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -765,38 +777,21 @@ Examples:
     .description("Compose a context pack's atoms into the profile for one --situation and print it")
     .argument("<name-or-ref>", "Context pack name or path-like ref (its manifest must declare atoms)")
     .requiredOption("--situation <situation>", "fresh | handover | post-compaction")
-    // r1 4d obs 2: default from the seat's own environment — a codex seat that
-    // forgets the flag must not silently get a claude profile (mini-req 3 is
-    // the rule that the runtimes compose DIFFERENT profiles). Flag beats env;
-    // an unrecognized env value falls back to claude rather than erroring a
-    // surface the env owner may not control.
-    .option("--runtime <runtime>", "claude-code (alias: claude) or codex (default: $OPENRIG_RUNTIME, else claude-code)", contextRuntimeArg)
+    // Preserve community names for the daemon's registration check, including a remote daemon's presets.
+    .option("--runtime <runtime>", "Built-in runtime (claude is an alias for claude-code) or registered community harness (default: $OPENRIG_RUNTIME, else claude-code)")
     .option("--profile <profile>", "Named install profile declared by the pack (selection + ordered phases)")
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
+    .option("--project <id>", "Catalog project for mission/slice context")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
-    .option("--slice <slice>", "With --mission: compose the legacy default project/mission/slice SPEC walk")
+    .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
-    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; mission?: string; slice?: string; json?: boolean }) => {
+    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; project?: string; mission?: string; slice?: string; json?: boolean }) => {
       try {
         const client = await getClient();
         const entry = await resolvePack(client, nameOrRef);
-        // r1 F2: the product's runtime vocabulary is "claude-code" / "codex"
-        // (the adapters' values, live on real seats) — map it EXPLICITLY. A
-        // genuinely unknown value falls back to claude WITH A VOICE: a future
-        // third runtime must not silently get a claude profile (the exact
-        // mini-req 3 hazard this default exists to close).
-        const envRuntime = process.env["OPENRIG_RUNTIME"];
-        let runtime = opts.runtime;
-        if (runtime === undefined) {
-          if (envRuntime === "codex") runtime = "codex";
-          else if (envRuntime === "claude-code" || envRuntime === "claude") runtime = "claude";
-          else {
-            if (envRuntime) console.error(`Warning: unrecognized OPENRIG_RUNTIME '${envRuntime}' — composing the claude profile; pass --runtime to override.`);
-            runtime = "claude";
-          }
-        }
+        let runtime = opts.runtime ?? (process.env["OPENRIG_RUNTIME"] || "claude");
         // Keep the composer/manifest key and returned metadata compatible.
         if (runtime === "claude-code") runtime = "claude";
         const params = new URLSearchParams({ ref: entry.relativePath, situation: opts.situation, runtime });
@@ -804,6 +799,7 @@ Examples:
         if (opts.budget !== undefined) params.set("budget", opts.budget);
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
+        if (opts.project !== undefined) params.set("project", opts.project);
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
@@ -854,7 +850,7 @@ Examples:
           console.log("");
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -1097,6 +1093,11 @@ Examples:
         process.exitCode = 1;
       }
     });
+
+  // What a seat was told, the gaps in it, and the repairs a person accepts. Reads, plus one accepted line change to a
+  // context source file; nothing is sent to a seat.
+  addContextCheckCommands(cmd, () => getClient());
+  addCraftRefreshCommand(cmd, () => getClient());
 
   return cmd;
 }
