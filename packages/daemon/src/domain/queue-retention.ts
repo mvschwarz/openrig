@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { ProviderHoldsStore, WakeAttemptsStore } from "./wake-records.js";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
 
@@ -696,6 +697,8 @@ export interface RetentionSweepSummary {
   archivedQitems: number;
   archivedRows: number;
   watchdogDeleted: number;
+  /** Wake attempts and cleared provider holds, past the watchdog's retention (wake-records.ts). */
+  wakeRecordsDeleted: number;
   usageSamplesDeleted: number;
   streamDeleted: number;
   transitionBatches: number;
@@ -708,7 +711,8 @@ export interface RetentionSweepSummary {
   eventsBatches: number;
   /** the events low-water seq persisted after the pass (null when none is stored) */
   eventsLowWater: number | null;
-  /** closed rows whose content was removed, rows deleted, and rows a workflow kept (queue-erasure, routine) */
+  /** closed rows whose content was removed, rows deleted, and rows kept (queue-erasure, routine): a workflow still references
+   *  them, a handoff chain's work is still open, or they changed during the run */
   closedScrubbed: number;
   closedDeleted: number;
   closedKept: number;
@@ -737,6 +741,7 @@ export async function runQueueRetentionSweep(
     archivedQitems: 0,
     archivedRows: 0,
     watchdogDeleted: 0,
+    wakeRecordsDeleted: 0,
     usageSamplesDeleted: 0,
     streamDeleted: 0,
     transitionBatches: 0,
@@ -822,6 +827,20 @@ export async function runQueueRetentionSweep(
     summary.watchdogDeleted += batch.deletedRows;
     summary.watchdogBatches++;
     await yieldToLoop();
+  }
+
+  // Wake records keep the watchdog's retention. A wake's latest attempt with an uncertain receipt stays past it only until a
+  // newer attempt at the same wake was positively taken; that one then ages out like any other. So the records remember a
+  // wake only as long as retention keeps them: once both are gone, the wake has no evidence and reads as never attempted.
+  const wakeCutoff = cutoffIso(opts.nowIso, opts.watchdogRetentionDays ?? RETENTION_DEFAULTS.watchdogRetentionDays);
+  const wakeBatch = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
+  for (const prune of [new WakeAttemptsStore(db), new ProviderHoldsStore(db)]) {
+    for (let i = 0; i < maxBatches; i++) {
+      const deleted = prune.prune(wakeCutoff, wakeBatch);
+      if (deleted === 0) break;
+      summary.wakeRecordsDeleted += deleted;
+      await yieldToLoop();
+    }
   }
 
   for (let i = 0; i < maxBatches; i++) {

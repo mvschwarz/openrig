@@ -1,6 +1,6 @@
 // A paired machine's agent this Studio doesn't type into: its terminal socket still reaches Core (the screen streams), but the viewer's
 // keys and text never do, including bytes sent with the upgrade request and on a socket opened before the list changed. Another agent's
-// socket passes everything, and so does a local agent's while it is running; one that quit to its shell gets no keys.
+// socket passes everything, and so does a local agent's: Core's terminal socket decides typing into a shell an agent left (Talk).
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
@@ -72,44 +72,11 @@ test("a local agent that's running gets every frame (paired typing doesn't apply
   assert.match(got.toString("latin1"), /^GET \/api\/terminal\/lead%40lab HTTP\/1\.1\r\n/); assert.ok(has(got, KEYS) && has(got, TEXT) && has(got, SCROLL));
 });
 
-test("a local agent that quit to its shell since the socket opened gets no more keys or text; scroll-back still passes", async () => {
+test("a local agent's frames all reach Core whatever its roster says: Core's terminal socket decides typing into a shell it left", async () => {
+  // Talk refuses it there with a line beside the terminal; Full terminal types as is. Dropping keys here silently broke Full terminal.
   let running = true, n = 0;
   const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "echo AFTER" });
   const got = await through({ path: LOCAL, available: async () => running, later: [before, after, KEYS, SCROLL],
     between: async () => { if (++n === 1) running = false; } });
-  assert.ok(has(got, before), "typed while it ran");
-  assert.ok(!has(got, after) && !has(got, KEYS), "nothing typed reaches the shell it left behind");
-  assert.ok(has(got, SCROLL), "scroll-back still reaches Core");
-});
-
-test("a roster read that fails or is slow keeps the last known state: a busy machine never swallows a running agent's keys", async () => {
-  const failed = await through({ path: LOCAL, available: async () => { throw new Error("roster down"); }, later: [TEXT, SCROLL] });
-  assert.ok(has(failed, TEXT) && has(failed, SCROLL), "a failed read keeps 'running'");
-  const slow = await through({ path: LOCAL, available: () => new Promise(() => {}), later: [KEYS] });
-  assert.ok(has(slow, KEYS), "a read that never answers doesn't hold the key past the bound");
-});
-
-test("a slow roster is read once at a time: keys during a stalled read all reach Core, in order, with one read", async () => {
-  let reads = 0;
-  const f = (n) => frame({ type: "text", text: `K${n}` }), frames = [1, 2, 3, 4, 5].map(f);
-  const got = await through({ path: LOCAL, later: frames, available: () => { reads++; return new Promise(() => {}); } });
-  assert.equal(reads, 1, "one read in flight, however many keys came");
-  const at = frames.map((x) => got.indexOf(x));
-  assert.ok(at.every((i) => i >= 0), "every key reached Core (the last known state is running)");
-  assert.deepEqual([...at].sort((a, b) => a - b), at, "in the order they were typed");
-});
-
-test("a roster that answers 'the rig couldn't be read' keeps the last known state; only a readable 'not available' stops keys", async () => {
-  const got = await through({ path: LOCAL, later: [TEXT, SCROLL], roster: async () => ({ why: "Core is busy", list: [] }) });
-  assert.ok(has(got, TEXT), "an unreadable answer doesn't drop a running agent's keys");
-  const rigUnread = await through({ path: LOCAL, later: [KEYS], roster: async () => ({ list: [], unread: [{ rig: "lab", why: "busy" }] }) });
-  assert.ok(has(rigUnread, KEYS), "nor does the seat's rig listed as unread");
-});
-
-test("after a quit is seen, a failed read keeps 'not running': keys stay out of the shell", async () => {
-  let step = 0;
-  const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "echo AFTER" });
-  const got = await through({ path: LOCAL, later: [before, KEYS, after],
-    available: async () => { step++; if (step === 1) return false; throw new Error("roster down"); } });
-  assert.ok(!has(got, before) && !has(got, KEYS) && !has(got, after), "once not running, an unreadable roster never lets keys back in");
+  assert.ok(has(got, before) && has(got, after) && has(got, KEYS) && has(got, SCROLL), "every frame reached Core");
 });

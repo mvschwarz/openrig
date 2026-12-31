@@ -1,10 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
 import type Database from "better-sqlite3";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { PsmuxAdapter } from "../src/adapters/psmux.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
@@ -36,7 +37,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
-import { verifyClaudePaneRuntime } from "../src/domain/native-process-lineage.js";
+import { listNativeProcesses, verifyClaudePaneRuntime, type NativeProcessLister } from "../src/domain/native-process-lineage.js";
+import { inspectComposerInput } from "../src/domain/session-transport.js";
 
 
 function mockTmux(killResult?: { ok: boolean; code?: string; message?: string }): TmuxAdapter {
@@ -578,21 +580,74 @@ describe("RigTeardownOrchestrator", () => {
       sessionRegistry.updateBinding(node.id, { tmuxSession: "r01-dev", tmuxPane: "%1" });
       return { rigId: rig.id, nodeId: node.id };
     }
-    function teardownWith(pane: Pane, marker: string | undefined, opts: { kill?: { ok: boolean; code?: string; message?: string } } = {}) {
+    function teardownWith(pane: Pane, marker: string | undefined, opts: { kill?: { ok: boolean; code?: string; message?: string }; guard?: boolean } = {}) {
       const tmux = { ...mockTmux(), ...pane.tmux(), getSessionEnv: vi.fn(async () => marker),
-        killSession: vi.fn(async () => { pane.effects.push("kill-session"); return opts.kill ?? { ok: true }; }) } as unknown as TmuxAdapter;
+        sessionIdAddress: TmuxAdapter.prototype.sessionIdAddress,
+        killSession: vi.fn(async () => { pane.effects.push("kill-session"); return opts.kill ?? { ok: true }; }),
+        // `guard`: a delivery guard whose lifecycle lease rig down already holds, recording what the exit step notes.
+        ...(opts.guard ? { deliveryGuard: { ownsLifecycle: () => true, noteAgentExit: vi.fn() } } : {}) } as unknown as TmuxAdapter;
       // As the daemon wires it: a claimed session is released, as rig unclaim does.
       const releaseClaimedSession = vi.fn(async () => ({ ok: true as const }));
       return { tmux, td: new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, snapshotCapture: mockSnapshotCapture(db),
         eventBus, listProcesses: pane.list, runtimeExitTiming: exitTiming, releaseClaimedSession }) };
     }
 
-    it("TERMs a Claude Code seat's agent, then closes its terminal, and reports it graceful", async () => {
+    it("reads the marker on the pane's psmux server when session ids repeat", async () => {
       const { rigId, nodeId } = seedSeat("claude-code");
       const pane = claudePane();
-      const { td } = teardownWith(pane, nodeId);
+      sessionRegistry.updateBinding(nodeId, { tmuxSession: pane.session, tmuxPane: "psmux:cjAxLWRldg:%1" });
+      const psmux = new PsmuxAdapter(async () => "", undefined, async argv => {
+        const seat = argv.join(" ") === "tmux -t =r01-dev show-environment -t $1 OPENRIG_NODE_ID";
+        return `OPENRIG_NODE_ID=${seat ? nodeId : "other-node"}\n`;
+      });
+      const td = new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, tmuxAdapter: Object.assign(psmux, mockTmux(), pane.tmux()),
+        snapshotCapture: mockSnapshotCapture(db), eventBus, listProcesses: pane.list, runtimeExitTiming: exitTiming });
+      await td.teardown(rigId);
+      expect(pane.effects).toEqual(["TERM 200"]);
+    });
+
+    it.each([["claude-code", "queue-only", false], ["codex", "queue-only", false], ["claude-code", "off", true], ["codex", "off", true]] as const)(
+      "on psmux, a %s seat with typing protection %s exits before its terminal closes: %s", async (runtime, mode, exits) => {
+      const { rigId, nodeId } = seedSeat(runtime);
+      const pane = runtime === "codex" ? codexPane() : claudePane();
+      const { td, tmux } = teardownWith(pane, nodeId);
+      tmux.sessionIdAddress = (_pane, id) => `psmux:cjAxLWRldg:${id}`;
+      const guard = tmux.deliveryGuard = new SeatDeliveryGuard(db, name => [nodeId, "r01-dev", "%1"].includes(name) ? { nodeId, session: "r01-dev", occupant: "g1", pane: "%1" } : null);
+      guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
+      await guard.set(nodeId, { mode }, "person@test-rig", "a person types here");
       const result = await td.teardown(rigId);
-      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+      expect(result).toMatchObject({ sessionsKilled: 1, errors: [] });
+      expect(pane.effects.length > 1, pane.effects.join(", ")).toBe(exits);
+      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: exits ? "graceful" : "unverified", detail: exits ? expect.any(String)
+        : "Its typing protection checks its input before the terminal closes, so OpenRig didn't ask its agent to exit first." }]);
+      expect(pane.effects.at(-1)).toBe("kill-session");
+    });
+
+    it.each(["claude-code", "codex"])("on psmux, a %s seat with draft-aware typing protection refuses rig down before anything is sent or closed", async (runtime) => {
+      const { rigId, nodeId } = seedSeat(runtime);
+      const pane = runtime === "codex" ? codexPane() : claudePane();
+      const { td, tmux } = teardownWith(pane, nodeId);
+      tmux.sessionIdAddress = (_pane, id) => `psmux:cjAxLWRldg:${id}`;
+      const guard = tmux.deliveryGuard = new SeatDeliveryGuard(db, name => [nodeId, "r01-dev", "%1"].includes(name) ? { nodeId, session: "r01-dev", occupant: "g1", pane: "%1" } : null);
+      guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
+      await guard.set(nodeId, { mode: "draft-aware" }, "person@test-rig", "a person types here");
+      await expect(td.teardown(rigId)).rejects.toMatchObject({ code: "draft_aware_lifecycle" });
+      expect(pane.effects).toEqual([]);
+      expect(sessionRegistry.getSessionsForRig(rigId)[0]?.status).toBe("running");
+    });
+
+    it("reports Ctrl+Break before closing a Windows Claude Code seat", async () => {
+      const { rigId, nodeId } = seedSeat("claude-code");
+      const paneStartedAt = "2026-12-01T10:00:00.1234560Z", targetStartedAt = "2026-12-01T10:00:01.1234560Z";
+      const pane = new Pane([
+        { platform: "win32", pid: 100, ppid: 1, command: "powershell.exe", startedAt: paneStartedAt },
+        { platform: "win32", pid: 200, ppid: 100, command: "C:\\claude.exe", executablePath: "C:\\claude.exe", executableName: "claude.exe", startedAt: targetStartedAt },
+      ]);
+      const { td, tmux } = teardownWith(pane, nodeId);
+      const result = await td.teardown(rigId);
+      expect(tmux.signalPaneRuntime).toHaveBeenCalledWith("%1", 200, "TERM", expect.any(Function), undefined,
+        { panePid: 100, paneStartedAt, targetStartedAt });
+      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: "graceful", detail: expect.stringMatching(/^Claude Code exited on Ctrl\+Break in /) }]);
       expect(pane.effects).toEqual(["TERM 200", "kill-session"]);
       expect(result).toMatchObject({ sessionsKilled: 1, errors: [] });
     });
@@ -689,6 +744,27 @@ describe("RigTeardownOrchestrator", () => {
       const result = await td.teardown(rigId);
       expect(result.runtimeExits).toBeUndefined();
       expect(tmux.signalPaneRuntime).not.toHaveBeenCalled();
+    });
+
+    // Under typing protection, the close lets the shell an agent leaves stand for its input only once the exit step saw
+    // that agent gone, or saw only its shell (noteAgentExit). An agent that may still be up keeps the close's own checks.
+    const ignoring = (...signals: Array<"TERM" | "KILL">) => { const pane = claudePane(); for (const signal of signals) pane.runtimeIgnores.add(signal); return pane; };
+    it.each([
+      { agent: "exits on TERM", pane: () => claudePane(), path: "graceful", noted: true },
+      { agent: "is killed at the end of its window", pane: () => ignoring("TERM"), path: "forced", noted: true },
+      { agent: "had already left (only its shell runs)", pane: () => new Pane([bash(100)]), path: "graceful", noted: true },
+      { agent: "is still running after KILL", pane: () => ignoring("TERM", "KILL"), path: "unverified", noted: false },
+      { agent: "can't be seen to end (no process table after TERM)", pane: () => {
+        const pane = claudePane();
+        pane.list.mockImplementation(async () => { if (pane.effects.includes("TERM 200")) throw new Error("ps: no output"); return pane.rows.map((row) => ({ ...row })); });
+        return pane;
+      }, path: "unverified", noted: false },
+    ])("an agent that $agent ($path) is noted for the close only once it's seen gone", async ({ pane: make, path, noted }) => {
+      const { rigId, nodeId } = seedSeat("claude-code");
+      const { tmux, td } = teardownWith(make(), nodeId, { guard: true });
+      const result = await td.teardown(rigId);
+      expect(result.runtimeExits).toEqual([{ session: "r01-dev", path, detail: expect.any(String) }]);
+      expect(vi.mocked(tmux.deliveryGuard!.noteAgentExit).mock.calls).toEqual(noted ? [[nodeId, "%1"]] : []);
     });
   });
 
@@ -2208,6 +2284,279 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       // The new terminal and its agent are still there; the stop left it running too (it doesn't carry the seat's marker).
       expect(await h.tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_dead} #{pane_current_command}")).toBe("0 claude");
       expect(result.sessionsKilled).toBe(0);
+    } finally { await h.close(); }
+  });
+});
+
+// rig down under typing protection, on a real tmux server with the real adapter, delivery guard, teardown and process
+// table. The seat's agent is this Node, renamed claude or codex, running the editable input fixture under the pane's
+// shell. It leaves as its runtime does (Claude Code on TERM, its last frame left above the cursor; Codex on a submitted
+// /exit, clearing its screen), and the shell then shows its prompt, which doesn't read as an input box.
+describe.skipIf(process.platform === "win32")("rig down under typing protection", () => {
+  const NAME = "worker@my-team";
+  const exec = promisify(execFile);
+  const composer = new URL("./fixtures/draft-composer.mjs", import.meta.url).href;
+  const unstyled = (screen: string) => screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  let bin = "";
+
+  beforeAll(() => {
+    bin = fs.mkdtempSync(path.join(os.tmpdir(), "qo-bin-"));
+    for (const name of ["claude", "codex"]) {
+      fs.copyFileSync(fs.realpathSync(process.execPath), path.join(bin, name));
+      fs.chmodSync(path.join(bin, name), 0o755);
+    }
+    // The fixture's own arguments follow its URL. Claude Code leaves on TERM (unless its seat says QO_ON_TERM=stay); Codex
+    // on a submitted /exit.
+    fs.writeFileSync(path.join(bin, "agent.mjs"), [
+      "const fixture = process.argv.splice(2, 1)[0];",
+      "const runtime = process.argv[2];",
+      // Node 24.24 can report MainThread in Linux /proc even when the executable was copied under the seat's name.
+      "process.title = runtime;",
+      "const leave = () => { process.stdout.write(runtime === 'codex' ? '\\x1b[?2004l\\x1b[2J\\x1b[H' : '\\x1b[?2004l\\x1b[999;1H'); process.exit(0); };",
+      "process.on('SIGTERM', process.env.QO_ON_TERM === 'stay' ? () => {} : leave);",
+      "let typed = '';",
+      "process.stdin.on('data', (data) => { for (const char of data.toString('utf8')) {",
+      "  if (char !== '\\r') typed += char; else if (typed === '/exit') leave(); else typed = ''; } });",
+      "await import(fixture);",
+    ].join("\n"));
+  });
+  afterAll(() => { if (bin) fs.rmSync(bin, { recursive: true, force: true }); });
+
+  /** `none`: a Claude Code seat whose agent had already left, so only its shell runs. `staysOnTerm`: its agent stays up on
+   *  TERM. `onWait`: runs at each of the exit step's waits for the agent to end. */
+  async function harness(runtime: "claude-code" | "codex" | "none", level: string,
+    opts: { listProcesses?: NativeProcessLister; timeoutMs?: number; onShell?: (command: string) => void; staysOnTerm?: boolean; onWait?: () => Promise<void> } = {}) {
+    // Short socket path for macOS sockaddr_un, no inherited server, no config.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "qo-"));
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, TMUX_TMPDIR: home, SHELL: "/bin/sh" };
+    const server = ["-L", "qo", "-f", "/dev/null"];
+    const tmux = async (...args: string[]) => (await exec("tmux", [...server, ...args], { env, timeout: 5000 })).stdout.trim();
+    const signalled: string[] = [];
+    // Each screen the guard read; the last one before the close is the one the close was checked on.
+    const screens: string[] = [];
+    const adapter = new TmuxAdapter(async (command) => {
+      signalled.push(command);
+      opts.onShell?.(command);
+      return (await exec("/bin/sh", ["-c", command], { timeout: 5000 })).stdout;
+    }, undefined, async (argv) => {
+      const out = (await exec(argv[0]!, argv.slice(1), { env, timeout: 5000 })).stdout;
+      if (argv.includes("capture-pane")) screens.push(unstyled(out));
+      return out;
+    }, server);
+    const db = createAllMigrationsTestDb();
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+    const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
+    guard.recoverActivation();
+    adapter.deliveryGuard = guard;
+    const rig = rigRepo.createRig("my-team");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: runtime === "none" ? "claude-code" : runtime, cwd: home });
+    const stateFile = path.join(home, "input.json");
+    // The agent runs under the pane's shell, which stays at its prompt once the agent has gone.
+    const agent = runtime === "none" ? "" : [path.join(bin, runtime === "codex" ? "codex" : "claude"), path.join(bin, "agent.mjs"), composer,
+      runtime === "codex" ? "codex" : "claude", stateFile].map(shellQuote).join(" ") + "; ";
+    // The shell's prompt is set on the shell itself, because /bin/sh's own differs by platform (dash shows `$ `, macOS's bash 3.2
+    // `sh-3.2$ `), and a PS1 in the session's environment doesn't reach it: tmux starts this command with `sh -c`, and bash unsets
+    // PS1 in a shell that isn't interactive. An empty HISTFILE keeps bash from writing its history into `home` when
+    // kill-server hangs it up, which would race the rmSync in close().
+    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, ...(opts.staysOnTerm ? ["-e", "QO_ON_TERM=stay"] : []), `${agent}exec env 'PS1=$ ' HISTFILE= /bin/sh -i`);
+    const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
+    const session = sessionRegistry.registerSession(node.id, NAME);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: NAME, tmuxPane: pane });
+    if (runtime === "none") {
+      await vi.waitFor(async () => expect(unstyled(await tmux("capture-pane", "-p", "-t", pane))).toMatch(/\$\s*$/), { timeout: 5000, interval: 25 });
+    } else {
+      await vi.waitFor(async () => expect(inspectComposerInput(await adapter.captureComposerSnapshot(pane)).state).toBe("empty"), { timeout: 5000, interval: 25 });
+    }
+    await guard.set(node.id, { mode: level }, "person@test", "a person types in this seat");
+    screens.length = 0;
+    const state = () => JSON.parse(fs.readFileSync(stateFile, "utf8")) as { input: string; submissions: string[] };
+    const teardown = () => new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: adapter,
+      snapshotCapture: mockSnapshotCapture(db), ...(opts.listProcesses ? { listProcesses: opts.listProcesses } : {}),
+      runtimeExitTiming: { pollMs: 20, timeoutMs: opts.timeoutMs ?? 3000, sleep: async (ms: number) => { await opts.onWait?.(); await new Promise<void>((resolve) => setTimeout(resolve, ms)); } },
+    }).teardown(rig.id, { snapshot: false });
+    const alive = () => tmux("has-session", "-t", `=${NAME}`).then(() => true, () => false);
+    // The agent is still under the pane's shell (tmux names the shell as the pane's command while `sh -c` waits on it).
+    const running = async () => {
+      const panePid = Number(await tmux("display-message", "-p", "-t", pane, "#{pane_pid}"));
+      return (await listNativeProcesses()).some((row) => row.ppid === panePid && row.executableName === "claude");
+    };
+    const lastRow = () => screens.at(-1)?.trimEnd().split("\n").at(-1);
+    const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
+    return { tmux, adapter, pane, signalled, screens, state, teardown, alive, running, lastRow, close, agentCommand: agent.replace(/; $/, "") };
+  }
+
+  describe("at queue-only (a seat a person types in), the close that follows OpenRig's own exit request goes ahead", () => {
+    it("a Claude Code seat is asked to exit, its shell prompt shows, and its terminal closes", async () => {
+      const h = await harness("claude-code", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+        // The close was checked on the shell prompt the agent left.
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([expect.stringMatching(/^kill -TERM \d+$/)]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a Codex seat exits through /exit, its shell prompt shows, and its terminal closes", async () => {
+      const h = await harness("codex", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Codex exited through \/exit in /) }]);
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a seat whose agent had already left (only its shell runs) closes too", async () => {
+      const h = await harness("none", "queue-only");
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: "No Claude Code was running in the pane, only its shell." }]);
+        expect(h.lastRow()).toMatch(/^\$\s*$/);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("a person starts another agent in the shell the exit left, types a draft and scrolls back: the close leaves copy mode, finds the draft and is refused", async () => {
+      const h = await harness("claude-code", "queue-only");
+      // After the exit step saw the agent go, and before rig down closes the terminal.
+      let inModeAtClose = "";
+      const close = h.adapter.killSession.bind(h.adapter);
+      h.adapter.killSession = async (...args: Parameters<TmuxAdapter["killSession"]>) => {
+        await h.tmux("send-keys", "-t", h.pane, "-l", h.agentCommand);
+        await h.tmux("send-keys", "-t", h.pane, "Enter");
+        await vi.waitFor(async () => expect(inspectComposerInput(await h.adapter.captureComposerSnapshot(h.pane)).state).toBe("empty"), { timeout: 5000, interval: 25 });
+        await h.tmux("send-keys", "-t", h.pane, "-l", "half a thought");
+        await vi.waitFor(() => expect(h.state().input).toBe("half a thought"), { timeout: 5000, interval: 25 });
+        await h.tmux("copy-mode", "-t", h.pane);
+        inModeAtClose = await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_in_mode}");
+        return close(...args);
+      };
+      try {
+        const result = await h.teardown();
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The seat's input box holds text that hasn't been sent, `
+          + "so OpenRig didn't close its terminal. Send or clear that text, then run the command again."]);
+        expect(inModeAtClose).toBe("1");
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        expect(h.state().input).toBe("half a thought");
+      } finally { await h.close(); }
+    });
+
+    it("a person's draft in the input box: the agent isn't asked to exit, and the close is refused, saying what to do", async () => {
+      const h = await harness("claude-code", "queue-only");
+      try {
+        await h.tmux("send-keys", "-t", h.pane, "-l", "half a thought");
+        await vi.waitFor(() => expect(h.state().input).toBe("half a thought"), { timeout: 5000, interval: 25 });
+        const result = await h.teardown();
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The seat's input box holds text that hasn't been sent, `
+          + "so OpenRig didn't close its terminal. Send or clear that text, then run the command again."]);
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "unverified",
+          detail: "Claude Code wasn't signalled: The seat has an unsubmitted input. Automatic delivery is held." }]);
+        expect(h.signalled).toEqual([]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        expect(await h.running()).toBe(true);
+        expect(h.state().input).toBe("half a thought");
+      } finally { await h.close(); }
+    });
+  });
+
+  // An agent the exit step didn't see end may still be up, with a person's draft in its input box: the close keeps its own
+  // checks (it leaves copy mode, reads the input again, and refuses text or an input it can't read), as before #3901's exit.
+  describe("at queue-only, an agent whose end wasn't seen keeps the close's own checks", () => {
+    it("an agent whose end can't be checked isn't taken for gone: the close is refused on the input it can't read, and a rerun closes it", async () => {
+      let termSent = false;
+      const h = await harness("claude-code", "queue-only", {
+        // The process table can't be read once TERM has gone, so the agent's exit can't be seen.
+        listProcesses: async () => { if (termSent) throw new Error("ps: no output"); return listNativeProcesses(); },
+        onShell: (command) => { if (command.startsWith("kill -TERM")) termSent = true; }, timeoutMs: 200,
+      });
+      try {
+        const result = await h.teardown();
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "unverified",
+          detail: expect.stringMatching(/^Claude Code was sent TERM, but its exit couldn't be checked: the process table couldn't be read, and KILL wasn't sent/) }]);
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The current input cannot be read. Automatic delivery is held.`]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        // Run again with the process table readable: the exit step sees only the shell, and the terminal closes.
+        termSent = false;
+        const again = await h.teardown();
+        expect(again.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: "No Claude Code was running in the pane, only its shell." }]);
+        expect(again.errors).toEqual([]);
+        expect(again.sessionsKilled).toBe(1);
+        expect(await h.alive()).toBe(false);
+      } finally { await h.close(); }
+    });
+
+    it("an agent still up after TERM, a draft typed meanwhile and a scroll back: the close leaves copy mode, finds the draft and is refused", async () => {
+      let person: (() => Promise<void>) | undefined;
+      const h = await harness("claude-code", "queue-only", { staysOnTerm: true, timeoutMs: 300,
+        // While rig down waits for the agent to exit, a person types in its input box, once.
+        onWait: async () => { const typing = person; person = undefined; await typing?.(); } });
+      person = async () => {
+        await h.tmux("send-keys", "-t", h.pane, "-l", "half a thought");
+        await vi.waitFor(() => expect(h.state().input).toBe("half a thought"), { timeout: 5000, interval: 25 });
+      };
+      // Then scrolls back in the seat's terminal (tmux copy mode) before rig down closes it.
+      let inModeAtClose = "";
+      const close = h.adapter.killSession.bind(h.adapter);
+      h.adapter.killSession = async (...args: Parameters<TmuxAdapter["killSession"]>) => {
+        await h.tmux("copy-mode", "-t", h.pane);
+        inModeAtClose = await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_in_mode}");
+        return close(...args);
+      };
+      try {
+        const result = await h.teardown();
+        expect(inModeAtClose).toBe("1");
+        // The draft held KILL back, so the agent's end wasn't seen.
+        expect(result.runtimeExits).toEqual([{ session: NAME, path: "unverified", detail: "Claude Code didn't exit within 0.3 s of TERM, and KILL wasn't sent "
+          + "(The seat has an unsubmitted input. Automatic delivery is held), so its end wasn't verified." }]);
+        expect(result.errors).toEqual([`Kill failed for session '${NAME}': The seat's input box holds text that hasn't been sent, `
+          + "so OpenRig didn't close its terminal. Send or clear that text, then run the command again."]);
+        expect(result.sessionsKilled).toBe(0);
+        expect(await h.alive()).toBe(true);
+        expect(await h.running()).toBe(true);
+        expect(h.state().input).toBe("half a thought");
+        expect(await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_in_mode}")).toBe("0");
+      } finally { await h.close(); }
+    });
+  });
+
+  // The other levels keep what they did: draft-aware, and the levels stored as hold, refuse the down before anything is
+  // sent or closed; sends-only checks no input, so the agent is asked to exit and its terminal closes.
+  it.each([
+    ["draft-aware", "draft_aware_lifecycle"], ["openrig-urgent", "typing_guard_enabled"], ["urgent-only", "typing_guard_enabled"],
+  ])("at %s, rig down is refused before anything is sent or closed (%s)", async (level, code) => {
+    const h = await harness("claude-code", level);
+    try {
+      await expect(h.teardown()).rejects.toMatchObject({ code });
+      expect(h.signalled).toEqual([]);
+      expect(await h.alive()).toBe(true);
+      expect(await h.running()).toBe(true);
+    } finally { await h.close(); }
+  });
+
+  it("at sends-only, the agent is asked to exit and its terminal closes, with no input read", async () => {
+    const h = await harness("claude-code", "sends-only");
+    try {
+      const result = await h.teardown();
+      expect(result.errors).toEqual([]);
+      expect(result.runtimeExits).toEqual([{ session: NAME, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in /) }]);
+      expect(h.screens).toEqual([]);
+      expect(result.sessionsKilled).toBe(1);
+      expect(await h.alive()).toBe(false);
     } finally { await h.close(); }
   });
 });

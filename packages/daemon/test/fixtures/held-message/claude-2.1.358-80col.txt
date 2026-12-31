@@ -1,0 +1,26 @@
+∷ Held peer message — from uds:/run/user/<uid>/cc-socks/<pid>.sock
+  [verified pid <pid>] (peer claims name: Synthetic greeting via
+  SendMessage); preview: «Synthetic greeting from the sender session.» —
+  not delivered to Claude (1 held). The sending session's permission
+  mode class doesn't match this session's. Review it below, or set
+  "crossSessionInbound" to "accept".
+
+────────────────────────────────────────────────────────────────────────────────
+ Held message from another session
+
+ Another Claude session sent a message: from
+ uds:/run/user/<uid>/cc-socks/<pid>.sock [verified pid <pid>] (peer claims
+ name: Synthetic greeting via SendMessage)
+
+ The sending session's permission mode class doesn't match this session's, so
+ it wasn't delivered automatically.
+
+ Message body (this is what will be delivered):
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Synthetic greeting from the sender session.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Deliver by default: /config → Messaging → Messages from your other sessions
+ ❯ Deny — drop it and tell the sender it was declined
+   Deliver this message to Claude
+
+ ctrl+x a to always deliver › · esc to cancel

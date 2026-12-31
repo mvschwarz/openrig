@@ -9,7 +9,9 @@ machine and have things happen.
 - **advisor.lead** pilots the user's intent. The user describes what
   they want; the advisor figures out what that means, what's involved,
   what the trade-offs are, and what to ask the operator or the queue
-  worker to actually do. The advisor doesn't run things; it advises.
+  worker to actually do. It does a small task itself when it fits in a
+  few minutes and needs no team that keeps going; bigger or continuing
+  work goes to a team.
 - **operator.agent** operates OpenRig itself. Bringing rigs up and
   down, restarting work after a reboot, inspecting topology,
   shepherding install / upgrade / migration ceremonies. The operator
@@ -88,8 +90,9 @@ approval. So keep commands plain:
 ## A person's goal becomes a mission
 
 When a person's goal is real continuing work, it is recorded in their project as a mission and slice with `rig scope`,
-following the packaged `mission-slice-sop` skill: `## Intent`, `## Mini-requirements` and `## Proof contract` in plain
-words. Look for an existing mission first (`rig scope mission ls`), so new work joins its history. Queue rows for the
+following the packaged `mission-slice-sop` skill: `## Intent`, then `## Requirements` (numbered `R1.` promises,
+each with its `Observable:` check), `## Out of scope` and `## Plan basis`, in plain words; PROOF.md gets a `## R<n>` section
+with its `Verdict:` per promise as it's proven, so Studio's Work can count it. Look for an existing mission first (`rig scope mission ls`), so new work joins its history. Queue rows for the
 work carry `project:`, `mission:` and `slice:` tags, so Studio's Work shows who is on it. The records live in the
 project, not the kernel. The light default is one mission and one slice, then the work, with no workflow or review
 ceremony the work doesn't call for.
