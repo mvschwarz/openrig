@@ -104,6 +104,32 @@ describe("rig ps --host HTTP", () => {
     expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
   });
 
+  it("--nodes gives an adopted seat whose agent exited on another machine rig unclaim, to run on that machine", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const seat = "ops-codex@demo";
+    const nodes = [{ rigId: "d1", rigName: "demo", logicalId: "ops.codex", canonicalSessionName: seat,
+      runtime: "codex", storedSessionStatus: "running", sessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-12-26T20:00:00.000Z", adopted: true } }];
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "d1", name: "demo", rigName: "demo" }] },
+      "/api/rigs/d1/nodes": { status: 200, data: nodes },
+      "/api/rigs/d1/nodes?full=true": { status: 200, data: nodes },
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    for (const view of [[], ["--full"]]) {
+      const text = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "demo", ...view]);
+      });
+      const out = text.stdout.join("\n");
+      expect(out).toContain("This seat is on host-b: run these steps there (rig unclaim acts on the daemon it runs on, and the process and tmux session are that machine's). "
+        + `It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ${seat}`);
+      expect(out).not.toContain(`rig seat stop ${seat}`);
+      expect(out).not.toContain("rig snapshot demo");
+      expect(out).not.toContain("--host host-b");
+    }
+  });
+
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({

@@ -231,6 +231,20 @@ export class SeatColdStarter {
     return this.trackAttempt(seat.nodeId, () => this.resumeStandby(seat, standby, workStillOwed), standby.stopSeq);
   }
 
+  /** Why a standby seat's wake can't start at all, read without waking it, so a sender is told rather than shown progress:
+   *  the same refusals resumeStandby makes that no retry would change (a pool agent, a seat no longer in its spec, an
+   *  address that isn't one seat). Null: the wake can be asked for. */
+  standbyWakeRefusal(destinationSession: string): string | null {
+    const parsed = parseSessionName(destinationSession);
+    if (parsed.kind !== "canonical") return "its address isn't a seat this machine can start";
+    const seat = this.resolveSeat(parsed.member, parsed.rig, destinationSession);
+    if (!seat) return "its address doesn't name exactly one seat of a live rig";
+    if (isPoolAgent(this.deps.db, seat.nodeId)) return "it's a seat pool's agent, which is never woken this way";
+    const recipe = this.deps.getNodeLaunchRecipe(seat.nodeId);
+    const isCurrent = recipe?.rigSpec.pods.some(pod => pod.members.some(member => `${pod.id}.${member.id}` === seat.logicalId));
+    return isCurrent ? null : "it's no longer in its rig's spec";
+  }
+
   private trackAttempt(nodeId: string, attempt: () => Promise<boolean>, standbyStopSeq?: number): Promise<boolean> {
     const pending = Promise.resolve().then(attempt).finally(() => this.inFlight.delete(nodeId));
     this.inFlight.set(nodeId, { standbyStopSeq, pending });
