@@ -1,3 +1,4 @@
+import { CLAUDE_FLOOR_EFFECT as keptAppliedLaunch } from "./helpers/claude-launch-effects.js";
 import { NativePermissionSupportUnavailable } from "../src/domain/native-permission-selection.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -54,18 +55,6 @@ describe("Claude directory trust is never ready or auto-driven", () => {
     expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
   });
 });
-
-// The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
-// for attention now carries it on the result (claude-code-adapter.ts:705), so the exact-result
-// expectations below pin it.
-const keptAppliedLaunch = {
-  runtime: "claude-code",
-  axis: "permission",
-  state: "observed",
-  value: "acceptEdits",
-  reason: "emitted_launch_arguments",
-  claudeAutoMode: null,
-};
 
 function mockTmux(): TmuxAdapter {
   return {
@@ -2523,7 +2512,7 @@ describe("Claude Code runtime adapter", () => {
       ok: true,
       resumeToken: "abc-123",
       resumeType: "claude_id",
-      appliedLaunch: { runtime: "claude-code", axis: "permission", state: "observed", value: "acceptEdits", reason: "emitted_launch_arguments", claudeAutoMode: null },
+      appliedLaunch: keptAppliedLaunch,
     });
     expect(tmux.sendKeys).toHaveBeenCalledTimes(2);
     expect(tmux.sendKeys).toHaveBeenNthCalledWith(2, "r01-impl", ["Enter"]);
@@ -2555,7 +2544,7 @@ describe("Claude Code runtime adapter", () => {
       ok: true,
       resumeToken: "abc-123",
       resumeType: "claude_id",
-      appliedLaunch: { runtime: "claude-code", axis: "permission", state: "observed", value: "acceptEdits", reason: "emitted_launch_arguments", claudeAutoMode: null },
+      appliedLaunch: keptAppliedLaunch,
     });
   });
 
