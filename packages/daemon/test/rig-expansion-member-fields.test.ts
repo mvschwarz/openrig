@@ -173,4 +173,17 @@ describe("expansion member fidelity", () => {
     const response = await routeExpand(rig.id, null);
     expect(response.status).toBe(400); expect(bindings).toHaveLength(0);
   });
+
+  // A fragment added to a running rig may carry a cross-pod edge to a live seat that is not in
+  // the fragment; launch must ignore it, not refuse the expansion as a cycle.
+  it.each(["delegates_to", "spawned_by"])("expand ignores a %s edge to a live seat outside the fragment", async (kind) => {
+    const rig = setup.rigRepo.createRig("cross-edge-rig");
+    const seed = await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "qa", label: "QA",
+      members: [{ id: "terminal", runtime: "terminal", agentRef: "builtin:terminal", profile: "none", cwd: "/tmp" }], edges: [] } });
+    expect(seed.ok).toBe(true);
+    const result = await setup.rigExpansionService.expand({ rigId: rig.id, rigRoot: "/project/rig",
+      pod: { id: "web", label: "Web", members: [member()], edges: [] },
+      crossPodEdges: [{ from: "web.reviewer", to: "qa.terminal", kind }] });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, status: "ok", nodes: [{ logicalId: "web.reviewer", status: "launched" }] });
+  });
 });

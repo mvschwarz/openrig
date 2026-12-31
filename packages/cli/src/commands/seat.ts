@@ -730,6 +730,33 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     console.log(JSON.stringify(result.data, null, json ? undefined : 2));
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
+  cmd.command("rename")
+    .argument("<seat>", "Canonical session, logical id or exact durable node id on this daemon")
+    .requiredOption("--to <pod.member>", "New logical name in the same rig; no alias remains")
+    .option("--dry-run", "List stopped-seat readiness, files, work, timers, bindings and omissions without changing anything")
+    .option("--rename-id <id>", "Retry this exact operation after a lost answer or an interrupted file move")
+    .option("--reason <text>", "Why the seat is renamed; required for apply")
+    .option("--operator <address>", "Operator when no managed sender identity is present")
+    .option("--json", "Print JSON for agents")
+    .description("Rename an intentionally stopped managed seat in place, preserving its identity and leaving its old name free")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; renameId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      if (!opts.dryRun && !opts.reason?.trim()) { console.error("Apply needs --reason <text>; use --dry-run to inspect first."); process.exitCode = 1; return; }
+      const deps = getDeps(), daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const renameId = opts.dryRun ? undefined : opts.renameId ?? `rename-${randomUUID()}`;
+      if (renameId) console.error(`Rename id: ${renameId}. If the answer is lost, repeat this command with --rename-id ${renameId}; its recorded node is used even if the old name is reused.`);
+      try {
+        const result = await deps.clientFactory(getDaemonUrl(daemon)).post<Record<string, unknown>>("/api/seat/rename", {
+          source, to: opts.to, dryRun: !!opts.dryRun,
+          ...(renameId ? { renameId } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+        console.log(JSON.stringify(result.data, null, opts.json ? undefined : 2));
+        if (result.status >= 400 || result.data.ok !== true) process.exitCode = 1;
+      } catch (error) {
+        console.error(`Rename outcome is unknown: ${error instanceof Error ? error.message : "daemon request failed"}. ${renameId ? `Retry the same command with --rename-id ${renameId}.` : "Preview again."}`);
+        process.exitCode = 1;
+      }
+    });
   cmd.command("history")
     .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")

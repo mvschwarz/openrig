@@ -1,3 +1,5 @@
+import { buildSessionIdentityAction } from "./session-identity-action.js";
+import { seatStorageKey } from "./seat-storage-key.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
 import { appAssignedTo } from "./studio-app-skills.js";
@@ -28,9 +30,7 @@ import type { LegacyRigSpec as RigSpec, LegacyRigSpecEdge as RigSpecEdge, Instan
 import { resolveLaunchCwd, ProjectCwdError } from "./cwd-resolution.js";
 import type { RecordCreated } from "./operation-correlation.js";
 import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
-
-// Only these edge kinds constrain launch order
-const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
+import { computeLaunchOrder, computePodLaunchOrder } from "./launch-order.js";
 
 /** Compare installed templates by physical location, keeping absolute spelling for paths not yet present. */
 function rigSpecRoot(path: string): string {
@@ -116,7 +116,7 @@ export class RigInstantiator {
     // 3. Compute launch order BEFORE materialization (detect cycles early)
     let launchOrder: string[];
     try {
-      launchOrder = this.computeLaunchOrder(spec);
+      launchOrder = computeLaunchOrder(spec.nodes.map((n) => n.id), spec.edges);
     } catch (err) {
       return {
         ok: false,
@@ -128,7 +128,7 @@ export class RigInstantiator {
     const instantiateWarnings: string[] = [];
     // 4. Atomic DB materialization: rig + nodes + edges
     let rigId: string;
-    const nodeIdMap: Record<string, string> = {}; // logicalId -> DB id
+    const nodeIdMap: Record<string, string> = Object.create(null); // logicalId -> DB id; no prototype, so any id is a plain key
     try {
       const txn = this.db.transaction(() => {
         const rig = this.rigRepo.createRig(spec.name);
@@ -207,6 +207,7 @@ export class RigInstantiator {
     const allFailed = nodeResults.every((n) => n.status === "failed");
     if (allFailed && nodeResults.length > 0) {
       const cleanup = async () => {
+        this.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             const stopped = await this.tmuxAdapter.killSession(sessionName);
@@ -271,75 +272,6 @@ export class RigInstantiator {
     };
   }
 
-  private computeLaunchOrder(spec: RigSpec): string[] {
-    const nodes = spec.nodes;
-    const edges = spec.edges;
-
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    for (const node of nodes) {
-      inDegree[node.id] = 0;
-      adjacency[node.id] = [];
-    }
-
-    for (const edge of edges) {
-      if (!LAUNCH_DEPENDENCY_KINDS.has(edge.kind)) continue;
-
-      let from: string;
-      let to: string;
-
-      if (edge.kind === "delegates_to") {
-        from = edge.from;
-        to = edge.to;
-      } else {
-        // spawned_by: target (parent) before source (child)
-        from = edge.to;
-        to = edge.from;
-      }
-
-      if (adjacency[from]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = Object.keys(inDegree)
-      .filter((id) => inDegree[id] === 0)
-      .sort();
-
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-
-      const neighbors = (adjacency[current] ?? []).slice().sort();
-      for (const neighbor of neighbors) {
-        inDegree[neighbor] = (inDegree[neighbor] ?? 1) - 1;
-        if ((inDegree[neighbor] ?? 0) === 0) {
-          // Insert sorted
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) {
-              queue.splice(i, 0, neighbor);
-              inserted = true;
-              break;
-            }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if not all nodes reached, there's a cycle
-    if (order.length !== nodes.length) {
-      const missing = nodes.filter((n) => !order.includes(n.id)).map((n) => n.id);
-      throw new Error(`Dependency cycle detected among nodes: ${missing.join(", ")}`);
-    }
-
-    return order;
-  }
 }
 
 // -- Pod-aware instantiator (AgentSpec reboot) --
@@ -353,7 +285,6 @@ import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type Resolu
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
@@ -1185,7 +1116,7 @@ export class PodRigInstantiator {
     cwdOverride?: string,
     launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean; onSessionRegistered?: (sessionId: string) => void },
   ): Promise<LaunchMaterializedOutcome> {
-    const launchOrder = this.computePodLaunchOrder(rigSpec);
+    const launchOrder = computePodLaunchOrder(rigSpec);
     const podWarnings: string[] = [];
     const nodeResults: LaunchMaterializedNodeResult[] = [];
 
@@ -1443,7 +1374,7 @@ export class PodRigInstantiator {
 
     // A fork's launch additions go only into the seat just validated and created above (OPR.0.7.0.9).
     const launchAdditions = opts?.launchAdditionsFrom && member.runtime === "claude-code"
-      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, runtime: member.runtime }))
+      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, storageKey: this.deps.rigRepo.getRig(rigId)?.nodes.find(n => n.logicalId === qualifiedId)?.seatStorageKey, runtime: member.runtime }))
       : undefined;
 
     // 9. The shared launch effect owns startup projection + delivery +
@@ -1698,7 +1629,7 @@ export class PodRigInstantiator {
     // restore-target" UX trap on the very next `rig up <builtin>` retry.
     let launchOrder: string[];
     try {
-      launchOrder = this.computePodLaunchOrder(rigSpec);
+      launchOrder = computePodLaunchOrder(rigSpec);
     } catch (err) {
       return { ok: false, code: "cycle_error", message: (err as Error).message };
     }
@@ -2086,6 +2017,7 @@ export class PodRigInstantiator {
     if (allTerminal) {
       let serviceCleanupError: string | undefined;
       const cleanup = async () => {
+        this.deps.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.deps.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             if (this.deps.tmuxAdapter.probeSession) {
@@ -2184,68 +2116,6 @@ export class PodRigInstantiator {
       ok: true,
       result: { rigId, specName: rigSpec.name, specVersion: rigSpec.version, nodes: resultNodes, warnings: podInstantiateWarnings.length > 0 ? podInstantiateWarnings : undefined },
     };
-  }
-
-  private computePodLaunchOrder(rigSpec: PodRigSpec): string[] {
-    const LAUNCH_DEP_KINDS = new Set(["delegates_to", "spawned_by"]);
-    const allIds: string[] = [];
-    const inDegree: Record<string, number> = {};
-    const adjacency: Record<string, string[]> = {};
-
-    // Collect all qualified member ids
-    for (const pod of rigSpec.pods) {
-      for (const member of pod.members) {
-        const qid = `${pod.id}.${member.id}`;
-        allIds.push(qid);
-        inDegree[qid] = 0;
-        adjacency[qid] = [];
-      }
-    }
-
-    // Build adjacency from pod-local edges (qualify them) and cross-pod edges (already qualified)
-    for (const pod of rigSpec.pods) {
-      for (const edge of pod.edges) {
-        if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-        const from = `${pod.id}.${edge.kind === "delegates_to" ? edge.from : edge.to}`;
-        const to = `${pod.id}.${edge.kind === "delegates_to" ? edge.to : edge.from}`;
-        if (adjacency[from]) { adjacency[from]!.push(to); inDegree[to] = (inDegree[to] ?? 0) + 1; }
-      }
-    }
-    for (const edge of rigSpec.edges) {
-      if (!LAUNCH_DEP_KINDS.has(edge.kind)) continue;
-      const from = edge.kind === "delegates_to" ? edge.from : edge.to;
-      const to = edge.kind === "delegates_to" ? edge.to : edge.from;
-      if (adjacency[from] && adjacency[to]) {
-        adjacency[from]!.push(to);
-        inDegree[to] = (inDegree[to] ?? 0) + 1;
-      }
-    }
-
-    // Topological sort with alphabetical tiebreaker
-    const queue = allIds.filter((id) => inDegree[id] === 0).sort();
-    const order: string[] = [];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      order.push(current);
-      for (const neighbor of (adjacency[current] ?? []).sort()) {
-        inDegree[neighbor]! -= 1;
-        if (inDegree[neighbor] === 0) {
-          let inserted = false;
-          for (let i = 0; i < queue.length; i++) {
-            if (queue[i]!.localeCompare(neighbor) > 0) { queue.splice(i, 0, neighbor); inserted = true; break; }
-          }
-          if (!inserted) queue.push(neighbor);
-        }
-      }
-    }
-
-    // Cycle detection: if any nodes remain unvisited, the graph has a cycle
-    if (order.length < allIds.length) {
-      const cycled = allIds.filter((id) => !order.includes(id));
-      throw new Error(`Dependency cycle detected among nodes: ${cycled.join(", ")}`);
-    }
-
-    return order;
   }
 
   private async processTerminalMember(
@@ -2895,6 +2765,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const resolveResult = input.resolveResult ?? resolveAgentRef(input.member.agentRef, input.rigRoot, this.deps.fsOps);
     if (!resolveResult.ok) {
       const msg = resolveResult.code === "validation_failed"
@@ -2959,7 +2831,7 @@ export class PodRigInstantiator {
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
     const seatRuntime = configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" ? configResult.config.runtime : undefined;
-    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, runtime: seatRuntime }) : undefined;
+    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, storageKey: seatStorageKey(this.deps.rigRepo.db, input.nodeId), runtime: seatRuntime }) : undefined;
     let loadoutReceipts = 0;
     if (seatSkills && seatRuntime === "claude-code") {
       keptSkillWarnings.push(...ensureSeatSkillPlugin(seatSkills));
@@ -3359,7 +3231,7 @@ export class PodRigInstantiator {
       resolvedStartupFiles: finalResolvedStartupFiles,
       startupActions: [
         ...configResult.config.startup.actions,
-        this.buildSessionIdentityAction({
+        buildSessionIdentityAction({
           rigName: input.rigSpec.name,
           pod: input.pod,
           member: input.member,
@@ -3459,6 +3331,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingTerminalMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
     const startup = resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
       rigCultureFile: terminalRigLayers.cultureFile, rigStartup: terminalRigLayers.startup,
@@ -3783,42 +3657,6 @@ export class PodRigInstantiator {
       }
       return !projectedManagedGuidancePaths.has(file.absolutePath);
     });
-  }
-
-  private buildSessionIdentityAction(input: {
-    rigName: string;
-    pod: RigSpecPod;
-    member: RigSpecPodMember;
-    runtime: string;
-    sessionName: string;
-    resolvedSpecName?: string | null;
-  }): StartupAction {
-    const lines = [
-      input.sessionName,
-      "OpenRig session identity:",
-      `- rig: ${input.rigName}`,
-      `- pod: ${input.pod.id}`,
-      `- pod_label: ${input.pod.label}`,
-      `- member: ${input.member.id}`,
-      input.member.label ? `- member_label: ${input.member.label}` : null,
-      `- logical_id: ${input.pod.id}.${input.member.id}`,
-      input.resolvedSpecName ? `- agent_spec: ${input.resolvedSpecName}` : null,
-      `- runtime: ${input.runtime}`,
-      `- session: ${input.sessionName}`,
-      "This is your startup identity hint. For durable identity recovery after compaction, run:",
-      "  rig whoami --json",
-      "That command returns your full topology context: rig, pod, peers, edges, and transcript path.",
-      "If its peersNote says some peers are not shown, rig whoami --json --all-peers lists them all.",
-    ].filter((line): line is string => Boolean(line));
-
-    return {
-      type: "send_text",
-      value: withSeatNotesPointer(lines.join("\n"), input),
-      phase: "after_ready",
-      appliesOn: ["fresh_start", "restore"],
-      idempotent: true,
-      builtin: "session_identity",
-    };
   }
 
   /**
