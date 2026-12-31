@@ -2825,7 +2825,7 @@ export class TmuxAdapter {
 
   /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
   protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void, _onDispatch: () => void,
-    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
+    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, _length?: number): Promise<TmuxResult | null> {
     return null;
   }
 
@@ -2840,7 +2840,7 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy, text.length);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);

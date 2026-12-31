@@ -120,6 +120,7 @@ const TYPED_CHAR = /^[^\u0000-\u001f\u007f]$/u;
  * broker is unit-testable with a plain mock; the real TmuxAdapter satisfies it.
  */
 export interface BrokerTmux {
+  readonly isNativeWindows?: boolean;
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
   /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. With `server`,
@@ -351,6 +352,8 @@ export class TerminalSessionBroker {
   private lastSize = 0;
   private outputDecoder = new StringDecoder("utf8");
   private inputQueue: Promise<void> = Promise.resolve();
+  // Native Windows: counts failed texts. Input that took an earlier count is cancelled (see input).
+  private failedTexts = 0;
   // Singleflight the pipe-open as a shared promise so EVERY concurrent attach
   // awaits the SAME open result before it seeds/adds (a bare boolean would let a
   // later attach add itself before the open result is known, then never be
@@ -505,15 +508,20 @@ export class TerminalSessionBroker {
     }
   }
 
+  /** The count of failed texts now; pass it to `input` for input that was queued before it ran. */
+  get inputGeneration(): number { return this.failedTexts; }
+
   /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). `from`: the viewer typing, so a fit's
-   *  holder counts as active (its idle clock restarts); input never takes a fit over. */
-  async input(msg: TerminalInputMessage, from?: TerminalSubscriber): Promise<void> {
+   *  holder counts as active (its idle clock restarts); input never takes a fit over. On native Windows a failed text
+   *  cancels the input queued behind it: `generation`, taken when the input was queued, is older than its failure. */
+  async input(msg: TerminalInputMessage, from?: TerminalSubscriber, generation = this.failedTexts): Promise<void> {
     if (from && this.fit?.sub === from) this.fit.lastInputAt = Date.now();
     if (this.torndown) return;
     // A typed character waiting behind a write still in progress joins the characters typed after it: when its turn comes they go as one
     // send-keys (one input check, one tmux call), so a fast burst doesn't pay each key's cost in turn. Only lone typed characters join; a
     // named key (Backspace, an arrow, Enter, Ctrl-C) or text closes the open batch, so nothing ever moves ahead of it.
-    if (msg.type === "keys" && msg.keys.length === 1 && TYPED_CHAR.test(msg.keys[0]!)) {
+    // Not on native Windows, where a failed text cancels what's queued behind it: each key keeps its own check there (below).
+    if (!this.tmux.isNativeWindows && msg.type === "keys" && msg.keys.length === 1 && TYPED_CHAR.test(msg.keys[0]!)) {
       if (this.keyBatch) { this.keyBatch.keys.push(msg.keys[0]!); return this.keyBatch.done; }
       const batch: { keys: string[]; done: Promise<void> } = { keys: [msg.keys[0]!], done: Promise.resolve() };
       this.keyBatch = batch;
@@ -548,6 +556,9 @@ export class TerminalSessionBroker {
       // flight. Drop it if the last subscriber detached before its turn;
       // otherwise stale terminal input would reach the seat after teardown.
       if (this.torndown) return;
+      if (generation !== this.failedTexts) {
+        throw Object.assign(new Error("Earlier terminal text failed."), { code: "terminal_input_cancelled" });
+      }
       // The composer's words then Enter never go to a menu on the screen: Enter would pick its highlighted option, and the agent's
       // state can take seconds to say a menu is up. Read the screen itself, whole: a narrow pane draws Claude Code's menu as a
       // scrolling list with a short footer that the current-dialog reader doesn't know, while the whole read still sees its pointed
@@ -576,7 +587,7 @@ export class TerminalSessionBroker {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
           : await this.tmux.sendText(this.sessionName, msg.text);
-        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
+        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code, inputIssued: result.inputIssued });
         // The composer's Enter belongs to its words: pressed in the same guarded write, and never when the words didn't land
         // (an Enter on its own would submit whatever else sits at the prompt).
         if (msg.type === "text" && msg.submit === true) {
@@ -590,8 +601,15 @@ export class TerminalSessionBroker {
           if (!enter.ok) throw Object.assign(new Error(enter.message ?? "Enter was not sent."), { code: enter.code });
         }
       };
-      if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
-      else await write();
+      try {
+        if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
+        else await write();
+      } catch (error) {
+        if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
+        // The text may be partly in the console, where a queued Enter could run it in the pane's shell.
+        this.failedTexts++;
+        throw Object.assign(error instanceof Error ? error : new Error("Terminal text failed."), { cancelQueued: true });
+      }
     });
   }
 

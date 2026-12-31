@@ -174,6 +174,7 @@ import type { WorkflowRuntime } from "./domain/workflow-runtime.js";
 import { envRoutes } from "./routes/env.js";
 import type { RigLifecycleService } from "./domain/rig-lifecycle-service.js";
 import { seatRoutes } from "./routes/seat.js";
+import { mcpToolCallRoutes } from "./routes/mcp-tool-calls.js";
 import { createRouteTimingMiddleware } from "./domain/route-timing-recorder.js";
 import { browserBoundary, type BrowserBoundaryOptions } from "./middleware/browser-boundary.js";
 
@@ -294,6 +295,8 @@ export interface AppDeps {
   terminalReachability?: import("./domain/terminal-server-reachability.js").TerminalServerReachability;
   inboxHandler?: InboxHandler;
   outboxHandler?: OutboxHandler;
+  /** Wake on a send: keeps a send to a standby seat and wakes the seat (standby-send.ts). */
+  standbySends?: import("./domain/standby-send.js").StandbySends;
   shadowCapture?: import("./domain/shadow-capture.js").ShadowCapture;
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
@@ -751,6 +754,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
+    c.set("standbySends" as never, deps.standbySends);
     c.set("shadowCapture" as never, deps.shadowCapture);
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
@@ -1244,6 +1248,8 @@ export function createApp(deps: AppDeps): Hono {
   // SCOPES VIEW (d64d2f5c): the store-direct TUI read.
   app.route("/api/scopes", scopesRoutes());
   // 51-08 A3 — usage series + top-N burn over usage_samples (one projection, CLI+HTTP).
+  // MCP per-tool counts: rig mcp serve reports each call's tool, profile and outcome; counts only, kept here.
+  app.route("/api/mcp/tool-calls", mcpToolCallRoutes({ db: () => deps.rigRepo.db }));
   app.route("/api/telemetry", telemetryRoutes({ db: () => deps.rigRepo.db,
     source: { hostId: getSelfHostId(), bootEpoch: deps.daemonBootEpoch ?? null } }));
   // OPR.0.4.4.19 FR-9 — scope approve: frontmatter stamp + audit row.

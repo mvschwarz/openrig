@@ -254,19 +254,22 @@ export function registerTerminalWs(
       // land here while onOpen is still awaiting attach. Buffer those frames and
       // drain them once the broker resolves; dropping them loses the one
       // pre-populated CHAT frame every time attach is slower than the client.
-      const earlyFrames: string[] = [];
+      // Each keeps the failure count of the session's broker when it arrived (see TerminalSessionBroker.input). Attach
+      // registers this broker before any frame arrives, so a frame never counts against another one.
+      const earlyFrames: { data: string; generation: number }[] = [];
       let earlyFrameBytes = 0;
 
-      const handleFrame = async (target: TerminalSessionBroker, data: string): Promise<void> => {
+      // `generation`: for a frame that waited for attach, the broker's failure count when it arrived (see input).
+      const handleFrame = async (target: TerminalSessionBroker, data: string, generation?: number): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined);
+            await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined, generation);
           } else if (msg.type === "text" && typeof msg.text === "string") {
             // submit: the composer's words then Enter, as one guarded write (Enter only once the words landed).
-            await target.input({ type: "text", text: msg.text, ...(msg.submit === true ? { submit: true } : {}) }, subscriber ?? undefined);
+            await target.input({ type: "text", text: msg.text, ...(msg.submit === true ? { submit: true } : {}) }, subscriber ?? undefined, generation);
           } else if (msg.type === "fit" && subscriber && typeof msg.cols === "number" && typeof msg.rows === "number") {
             // FR-7's one exception, "Fit to my phone": an explicit request by this viewer (the person chose it), held on a lease.
             // A refusal goes back to the asker as a fit frame with why, so the page can say it in words.
@@ -299,7 +302,8 @@ export function registerTerminalWs(
           // "Fit to my phone" above: chosen by a person, one holder, leased, shown
           // to every other viewer, and given back (TerminalSessionBroker fitTo).
         } catch (error) {
-          const reason = (error as { code?: unknown })?.code;
+          const failure = error as { code?: unknown; cancelQueued?: boolean; inputIssued?: boolean } | undefined;
+          const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
           // A viewer that reads control frames hears a held-back submit there (its page says it in words and keeps the words).
           if (code === "choice_waiting" || code === "draft_waiting" || code === "words_changed") {
@@ -307,8 +311,10 @@ export function registerTerminalWs(
             console.warn(`[terminal] ${target.sessionName}: a composer send was held back (${code}).`);
             if (subscriber?.refused) { subscriber.refused(code); return; }
           }
+          // A failed native Windows text (cancelQueued) may already be in the console.
+          const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane" : "was not sent";
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
-          try { subscriber?.send(`\r\n[OpenRig: terminal input was not sent (${code}).]\r\n`); } catch { /* disconnected */ }
+          try { subscriber?.send(`\r\n[OpenRig: terminal input ${status} (${code}).]\r\n`); } catch { /* disconnected */ }
         }
       };
 
@@ -364,10 +370,11 @@ export function registerTerminalWs(
           if (closed) { b.detach(sub); return; }
           // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
           // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
+          // On native Windows a text that failed after a frame arrived, from any viewer, cancels it.
           while (earlyFrames.length > 0 && !closed) {
             const next = earlyFrames.shift()!;
-            earlyFrameBytes -= Buffer.byteLength(next, "utf8");
-            await handleFrame(b, next);
+            earlyFrameBytes -= Buffer.byteLength(next.data, "utf8");
+            await handleFrame(b, next.data, next.generation);
           }
           broker = b;
         },
@@ -386,11 +393,12 @@ export function registerTerminalWs(
               try { ws.close(1009, "terminal input before ready exceeded buffer limit"); } catch { /* already closed */ }
               return;
             }
-            earlyFrames.push(data);
+            earlyFrames.push({ data, generation: registry?.get(sessionName)?.inputGeneration ?? 0 });
             earlyFrameBytes += bytes;
             return;
           }
-          await handleFrame(broker, data);
+          // The broker's failure count when this frame arrived (native Windows cancels input queued behind a failed text).
+          await handleFrame(broker, data, broker.inputGeneration);
         },
 
         async onClose() {

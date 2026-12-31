@@ -282,14 +282,8 @@ export function slicesRoutes(): Hono {
     if (!qualified && (!slice || !slice.proofPacket)) {
       return c.json({ error: "proof_packet_not_found" }, 404);
     }
-    // Hono path: c.req.path = "/api/slices/<name>/proof-asset/<rest>".
-    // Pull everything after "/proof-asset/".
-    const fullPath = c.req.path;
-    const marker = `/proof-asset/`;
-    const idx = fullPath.indexOf(marker);
-    if (idx === -1) return c.json({ error: "proof_asset_path_invalid" }, 400);
-    const relPath = decodeURIComponent(fullPath.slice(idx + marker.length));
-    if (!relPath || relPath.includes("..")) {
+    const relPath = extractSliceWildcardPath(c);
+    if (!relPath) {
       return c.json({ error: "proof_asset_path_invalid" }, 400);
     }
     slice ??= await deps.indexer.getCooperatively(name);
@@ -315,12 +309,8 @@ export function slicesRoutes(): Hono {
     const selected = selectSliceDeps(c, name, { includeEvidenceRoot: false });
     if ("response" in selected) return selected.response;
     const { deps } = selected;
-    const fullPath = c.req.path;
-    const marker = `/doc/`;
-    const idx = fullPath.indexOf(marker);
-    if (idx === -1) return c.json({ error: "doc_path_invalid" }, 400);
-    const relPath = decodeURIComponent(fullPath.slice(idx + marker.length));
-    if (!relPath || relPath.includes("..")) {
+    const relPath = extractSliceWildcardPath(c);
+    if (!relPath) {
       return c.json({ error: "doc_path_invalid" }, 400);
     }
     // readDoc's get() then answers from the record this caches.
@@ -343,6 +333,33 @@ export function slicesRoutes(): Hono {
   });
 
   return app;
+}
+
+/**
+ * Extracts and decodes the wildcard tail of `/:name/proof-asset/*` and
+ * `/:name/doc/*` from the raw URL pathname at the `*` segment position in
+ * `routePath`, avoiding slice-name collisions (e.g. a slice named "doc" or
+ * "proof-asset"). Returns null on malformed percent-encoding, empty tails,
+ * or `..` path segments.
+ */
+function extractSliceWildcardPath(c: Pick<Context, "req">): string | null {
+  const starIdx = c.req.routePath.split("/").lastIndexOf("*");
+  if (starIdx === -1) return null;
+  let pathname: string;
+  try {
+    pathname = new URL(c.req.url).pathname;
+  } catch {
+    return null;
+  }
+  const rawTail = pathname.split("/").slice(starIdx).join("/");
+  let relPath: string;
+  try {
+    relPath = decodeURIComponent(rawTail);
+  } catch {
+    return null;
+  }
+  if (!relPath || relPath.split(/[\\/]/).includes("..")) return null;
+  return relPath;
 }
 
 const UNAVAILABLE_EVIDENCE_ROOT_CODES = new Set([

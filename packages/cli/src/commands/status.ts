@@ -16,6 +16,7 @@ import { realDeps } from "./daemon.js";
 import { ConfigStore } from "../config-store.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } from "../seat-attention.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { runningVersion } from "../daemon-running-version.js";
 
 export interface StatusDeps {
   lifecycleDeps: LifecycleDeps;
@@ -48,8 +49,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // (or could not) read are null rather than absent.
     const emit = (daemon: Record<string, unknown>, rest: Record<string, unknown> = {}): void => {
       // #3315: `terminals` (whether the daemon reaches its tmux server) is read from healthz, apart from `healthy`.
+      // `version`: the installed OpenRig beside the running daemon's (null when it reported none), as rig daemon status says.
       console.log(JSON.stringify({ daemon: { ...daemon, ...(status.databaseWarnings ? { databaseWarnings: status.databaseWarnings } : {}) }, kernel: null, workspaceRoot: null, rigs: null, cmux: null,
-        terminals: status.terminals ?? null, ...rest }, null, 2));
+        terminals: status.terminals ?? null, version: runningVersion(status.version), ...rest }, null, 2));
     };
 
     const deps = depsOverride ?? {

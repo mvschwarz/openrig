@@ -16,7 +16,7 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
-import { herdrAppHref } from "./agent-page.mjs";
+import { herdrWhere } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
 import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, findRows, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
@@ -27,7 +27,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_RIG_LABEL, HERDR_RIG_ARIA, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -801,19 +801,18 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
     l.kind === "machine" ? html`<div data-forget-machine></div>` : nothing}</div>`;
 }
 
-// ---- Herdr's "Open all terminals", for this machine's location and a rig on it --------------------------------------------------
+// ---- Herdr's "Open in Herdr", for this machine's location and a rig on it --------------------------------------------------
+// The same one answer as the agent page (herdrWhere): only when the real Herdr runs on this machine and opens from this browser.
+// Studio's Herdr app isn't needed, and this never opens it.
 async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
-  const h = await ctx.api("/api/studio/terminal/herdr", { signal }).catch(() => null);
-  // The Herdr app on this Studio: the terminals open here, in Studio.
-  if (h?.app === true) return "app";
-  if (h?.herdr === "desktop") return "desktop";
-  if (h?.herdr === "forwarded" && (await ctx.api("/api/studio/place", { signal }).catch(() => null))?.team === "/team/") return "forwarded";
-  return null;
+  const w = await herdrWhere(ctx); if (signal.aborted || !w.show) return null;
+  return w.at;
 }
 function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal) {
   if (!at) return nothing;
-  if (at === "app") return html`<a class="or-btn small" href=${herdrAppHref(rig)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`;
-  if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
+  // A phone has no Herdr to open (as the agent page's header): each form is desktop only.
+  // Through /team/ only the machine's Location links to Herdr: a link can't add one rig's workspace, so a rig's section offers nothing there.
+  if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small v2a-desk-only" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
   const where = ctx.workspace || "this computer";
   const go = async () => {
     st.busy = true; st.said = ""; redraw();
@@ -821,7 +820,8 @@ function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /*
     st.busy = false; if (signal.aborted) return;
     st.said = r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why); redraw();
   };
-  return html`${st.said ? html`<span class="v2-dim" role="status">${st.said}</span>` : nothing}<button class="or-btn small" type="button" title=${HERDR_DESKTOP_TIP(where)} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`;
+  // A rig's button says it's the whole rig: its space, nine to a tab, or that space in front if it's already open.
+  return html`${st.said ? html`<span class="v2-dim v2a-desk-only" role="status">${st.said}</span>` : nothing}<button class="or-btn small v2a-desk-only" type="button" title=${HERDR_DESKTOP_TIP(where, rig)} aria-label=${rig ? HERDR_RIG_ARIA(rig) : nothing} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${rig ? HERDR_RIG_LABEL : HERDR_LABEL} ↗</button>`;
 }
 
 // ---- what each agent says: the latest read (this machine's agents only), on screen first, every SAY_MS while the page shows --------------
