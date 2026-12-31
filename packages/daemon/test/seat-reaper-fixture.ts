@@ -51,10 +51,11 @@ export function fixture() {
       // starting while the stop's liveness probe runs): a refusal there has no effect. The recheck isn't part of what a
       // test compares.
       stopSeat: async (input: unknown) => {
-        const { recheck, ...rest } = input as { recheck?: () => StopSeatResult | null };
+        const { recheck, recheckBeforeEffect, ...rest } = input as { recheck?: () => StopSeatResult | null;
+          recheckBeforeEffect?: () => Promise<StopSeatResult | null> };
         stops.push(rest);
         hooks.duringStop?.();
-        const refusal = recheck?.();
+        const refusal = (await recheckBeforeEffect?.()) ?? recheck?.();
         return refusal ? { ...refusal, partialEffect: false, stopPhase: "none" } as StopSeatResult : result;
       } } };
   const service = new SeatReaperService(deps);

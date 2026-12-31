@@ -258,7 +258,13 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(effect).not.toHaveProperty("thresholdMinutes");
     f.input.empty = false;
     for (let i = 0; i < 4; i++) await f.tick();
-    expect(f.events().filter(e => e.phase === "decision" && e.onDemand === true).every(e => e.reason === "work_done")).toBe(true);
+    const draft = f.events().find(e => e.phase === "decision" && e.decision === "input-not-empty");
+    expect(draft).toBeDefined();
+    expect(draft).toMatchObject({ onDemand: true, reason: "work_done" });
+    // The early decisions say work_done too: a seat with work owed is told apart before the capture.
+    row(f, "pending");
+    for (let i = 0; i < 2; i++) await f.tick();
+    expect(f.events().find(e => e.phase === "decision" && e.decision === "pending-work")).toMatchObject({ onDemand: true, reason: "work_done" });
   });
 
   it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {

@@ -94,6 +94,20 @@ describe("a send that waits while the daemon puts its seat to sleep", () => {
     } finally { f.db.close(); }
   });
 
+  it("a send that would wait for idle, to a seat already asleep, answers asleep at once and types nothing", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'; UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+      f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+        operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      const started = Date.now();
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 3_000 });
+      expect(sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
   it("guard: a send to the same seat awake is typed as before", async () => {
     const f = fixture();
     try {

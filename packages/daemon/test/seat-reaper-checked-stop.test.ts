@@ -88,13 +88,15 @@ function standbyStop(opts: { exitsOnTerm?: boolean; on?: (command: string) => Pr
     { pid: 4343, ppid: 1, pgid: 4343, tpgid: 4343, executableName: "fixture", startedAt: "fixture", command: "fixture" },
   ] });
   const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard;
-  guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
+  let box = "empty";
+  guard.attachInputInspection(async () => ({ state: box }) as never, async () => false);
   const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db), sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 1, sleep: async () => {} } });
   let at = 0;
   const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
   const run = async () => { for (let i = 0; i <= 60; i++) { at += 60_000; await service.tick(); } };
   return { f, tmux, guard, lifecycle, service, commands, run, remain: () => remain, setRemain: (value: string | null) => { remain = value; },
+    setBox: (state: string) => { box = state; },
     killed: () => killed, changeIdentity: () => { pid = 9999; },
     signals: () => commands.filter(command => command.startsWith("kill -")),
     terminal: () => (f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get() as { terminal_reason: string | null } | undefined)?.terminal_reason ?? null };
@@ -253,4 +255,29 @@ it("D4: an option someone else changed after this stop set it is theirs too: it'
   expect(s.signals()).toEqual([]);
   expect(s.remain()).toBe("off");
   expect(s.f.events()).not.toContainEqual(expect.objectContaining({ decision: "pane-option-unrestored" }));
+});
+
+it("E1: a draft typed in the seat's box while the stop runs keeps it up: no signal", async () => {
+  // A Claude seat, so its box must read empty; the person starts typing once the stop has set its hold.
+  const s = standbyStop({ on: command => { if (command.includes("set-option") && command.includes("remain-on-exit on")) s.setBox("typed"); return undefined; } });
+  s.f.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = 'a'").run();
+  await s.run();
+  expect(s.signals()).toEqual([]);
+  expect(s.f.events()).toContainEqual(expect.objectContaining({ decision: "input-not-empty" }));
+  expect(s.terminal()).toBe(null);
+});
+
+it("E2: activity that moves during the adapter's own reads, just before the signal, keeps the seat up: no signal", async () => {
+  // After the hold, the adapter reads the pane's pid for TERM; a turn starts as it does.
+  let held = false, moved = false;
+  const s = standbyStop({ on: command => {
+    if (command.includes("set-option") && command.includes("remain-on-exit on")) held = true;
+    if (held && !moved && command.includes("#{pane_pid}")) { moved = true; s.f.state.seq += 1; }
+    return undefined;
+  } });
+  await s.run();
+  expect(moved).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.f.events()).toContainEqual(expect.objectContaining({ decision: "activity-moved" }));
+  expect(s.terminal()).toBe(null);
 });
