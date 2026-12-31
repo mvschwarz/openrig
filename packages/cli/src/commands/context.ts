@@ -49,6 +49,7 @@ import { parseSessionName } from "../session-name.js";
 import type { StatusDeps } from "./status.js";
 import { reconstructionCommand } from "./context-reconstruction.js";
 import { addContextCheckCommands } from "./context-check.js";
+import { addCraftRefreshCommand } from "./context-craft-refresh.js";
 
 const contextRuntimeArg = enumArg(["claude-code", "claude", "codex"]);
 
@@ -468,12 +469,10 @@ Examples:
     });
   }
 
-  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
-   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
-   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
   function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
     const position = result.position;
-    if (!position.missionRoot) return undefined;
+    if (!position.missionRoot || !position.mission) return undefined;
     if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
     const store = new ConfigStore();
     const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -483,9 +482,15 @@ Examples:
     const sliceRoot = real(position.sliceRoot);
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
+    if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
+      if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
+        outsideLegacyWorkTree: !readable };
+    }
     return readable
-      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
-      : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
+      ? { mission: position.mission, slice: basename(sliceRoot) }
+      : { limit: `${position.projectId ? `project '${position.projectId}' has an id the profile route cannot accept; ` : ""}the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 
   /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */
@@ -775,10 +780,11 @@ Examples:
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
+    .option("--project <id>", "Catalog project for mission/slice context")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
-    .option("--slice <slice>", "With --mission: compose the legacy default project/mission/slice SPEC walk")
+    .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
-    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; mission?: string; slice?: string; json?: boolean }) => {
+    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; project?: string; mission?: string; slice?: string; json?: boolean }) => {
       try {
         const client = await getClient();
         const entry = await resolvePack(client, nameOrRef);
@@ -790,6 +796,7 @@ Examples:
         if (opts.budget !== undefined) params.set("budget", opts.budget);
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
+        if (opts.project !== undefined) params.set("project", opts.project);
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
@@ -1087,6 +1094,7 @@ Examples:
   // What a seat was told, the gaps in it, and the repairs a person accepts. Reads, plus one accepted line change to a
   // context source file; nothing is sent to a seat.
   addContextCheckCommands(cmd, () => getClient());
+  addCraftRefreshCommand(cmd, () => getClient());
 
   return cmd;
 }

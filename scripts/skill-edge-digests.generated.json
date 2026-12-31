@@ -2,7 +2,7 @@
   "version": 1,
   "edges": {
     "bundle": {
-      "working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3"
+      "working-with-an-openrig-team/SKILL.md": "f1775464c7bf0fe72d61fcd077a561c40b62a85a9f19f353fc44483888e0daeb"
     },
     "canonical": {
       "core/agent-starters/SKILL.md": "8e8961f44fccb812f39e01174a331dab24f153ceaba91925f1e42371836cdec0",
@@ -27,7 +27,7 @@
       "core/specification-system/SKILL.md": "5226d6e8b1362df89ba3d5afd82e4b4add355870132ca4b140d7f9f4324ffdc1",
       "core/topology-mutation-and-seat-management/SKILL.md": "527ca074432ce6513fb25cd27e8c709dabe0c91361b8999e09b272f3813abe62",
       "core/watchdog/SKILL.md": "88e097e7fe7321e166541b9eac42016fa7a3d362a86fde8946e666f22409f145",
-      "core/working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3",
+      "core/working-with-an-openrig-team/SKILL.md": "f1775464c7bf0fe72d61fcd077a561c40b62a85a9f19f353fc44483888e0daeb",
       "pm/backlog-capture/SKILL.md": "345c2b47fc85e48c15c0d42bbb48fb27dd3b0ceec36bf59dc6ed20daaea47a84",
       "pm/context-builder/SKILL.md": "0134c9b0a9f196565109f7f51b6ec78d5c3e4b5982a0d7105a93b29952625b3c",
       "pm/exec-summary/SKILL.md": "ada0f42337920e7acdd94e24cad4f5c269b057e750f4a7fc627ea9efbc02fcb6",
@@ -80,7 +80,7 @@
       "delegating-work/SKILL.md": "fc5638949ce7600446a04e59dbe94996ea910e94beef1fa71cb7a31fa140fce6",
       "digests/SKILL.md": "ba7675101932a0adc2c344f6407be70dd7225567b102c82cc0b2d98de26b39ce",
       "digests/scripts/code-result.mjs": "18e73d05976ae0c3692b85ddeb6c42d2b110d41d597d29a91bb031e5196f3eae",
-      "digests/scripts/digests.mjs": "5658880ba7c3177e99eda1821db1fe92729187dfd5c7606bb6d663ffd015e436",
+      "digests/scripts/digests.mjs": "8fd809c576863ee730e87037fd3c151cb9443e3a5f12dbd03d2b0716fbe77395",
       "digests/scripts/press-pieces.mjs": "7654edf75983a34c5116e127a6ab6c8b387d2af0b976fc103d6827c86fba706e",
       "digests/templates/front-page-quiet.html": "996513921ba10aa5cecfb3758043bbe1ceeddc21984edad84484157b600fba8b",
       "digests/templates/front-page.html": "9748d83c090de83563438c8113f5afb5c575f8ed68e0efe3f9e4f03b29c68cf0",
@@ -101,7 +101,7 @@
       "openrig-operating-model/templates/SOP.md": "1eaf0daf4f9bbf0715e6a5aaf0f29f030af5fe8b8a10232488ee97c507afa6dc",
       "openrig-operating-model/templates/SPEC.md": "f126536daa59cea3f1cfb0898d83c7cdf99f6392f6f155ea64fe55187dd0f5f1",
       "openrig-skills/SKILL.md": "366afd7e792a965b62f7441eacb3d9828d4783a8d88c3c4773e74a630170dc6a",
-      "openrig-user/SKILL.md": "4eb15adb3ef93e9aa0b4095a9c0db346cfd6c7d1867b170ecc7d64d1f03ae6c3",
+      "openrig-user/SKILL.md": "f436b83a7e0d3cdc981b16885b323f3bf298dd2b28f0b0faec2b01084e9cd803",
       "orienting-to-an-inherited-seat/CHANGELOG.md": "ebaa0805570fc4cd92f90b513251a60edbae4178a7ba12bc7996f5f00e533577",
       "orienting-to-an-inherited-seat/SKILL.md": "3f91f7a932d750d816d4b8ac2d5ed7445f6aa13d0075ee415c408ff1cfc48f1c",
       "queue-handoff/SKILL.md": "eee08ef086506d68633fc5e5fa7d449e0246f13250705f9b47d771a090d30307",
@@ -147,7 +147,7 @@
       "core/specification-system/SKILL.md": "5226d6e8b1362df89ba3d5afd82e4b4add355870132ca4b140d7f9f4324ffdc1",
       "core/topology-mutation-and-seat-management/SKILL.md": "527ca074432ce6513fb25cd27e8c709dabe0c91361b8999e09b272f3813abe62",
       "core/watchdog/SKILL.md": "88e097e7fe7321e166541b9eac42016fa7a3d362a86fde8946e666f22409f145",
-      "core/working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3",
+      "core/working-with-an-openrig-team/SKILL.md": "f1775464c7bf0fe72d61fcd077a561c40b62a85a9f19f353fc44483888e0daeb",
       "pm/backlog-capture/SKILL.md": "345c2b47fc85e48c15c0d42bbb48fb27dd3b0ceec36bf59dc6ed20daaea47a84",
       "pm/context-builder/SKILL.md": "0134c9b0a9f196565109f7f51b6ec78d5c3e4b5982a0d7105a93b29952625b3c",
       "pm/exec-summary/SKILL.md": "ada0f42337920e7acdd94e24cad4f5c269b057e750f4a7fc627ea9efbc02fcb6",

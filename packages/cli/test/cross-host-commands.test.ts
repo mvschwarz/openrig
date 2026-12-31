@@ -242,6 +242,21 @@ describe("send --host (cross-host short-circuit)", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // The remote `rig send` exits 1 for "Recorded, not delivered". Red before: only its stderr reached the failure line, and
+  // the result line saying the message reached no seat was dropped.
+  it("remote-command-failed with result lines: the remote's own stdout comes first, verbatim, then the failure line", async () => {
+    const result = "Recorded, not delivered to s@r. Message recorded in the sender outbox, not delivered. No forwarding or automatic reassignment was performed.\n";
+    const cmd = sendCommand(deps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: result,
+        stderr: "Destination status: No local rig r; no live seat by this name on this daemon. The row keeps the exact destination.\n", remoteExitCode: 1 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "s@r", "msg"], { from: "user" });
+    expect(captured.stdoutLines[0]).toBe("[via host=vm-a (vm-a.local)]");
+    expect(captured.stdoutWrites.join("")).toBe(result);
+    expect(captured.stderrLines.join("\n")).toContain("remote rig command on host=vm-a failed (exit=1): Destination status: No local rig r");
+    expect(process.exitCode).toBe(1);
+  });
+
   it("JSON output for failure surfaces failedStep + permission-gate hint under result", async () => {
     const cmd = sendCommand(deps({
       run: async () => ({ ok: false, failedStep: "permission-gate", sshStderr: "Permission denied", hint: "See keychain doc" }),
