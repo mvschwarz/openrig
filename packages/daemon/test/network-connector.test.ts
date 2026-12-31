@@ -72,6 +72,10 @@ class FakeHub {
   keepQuestionWait = false;
   /** The next hold reaches the hub, then its reply is lost (the hub applied it). */
   loseHoldReply = false;
+  /** The next resume takes effect, then its reply is lost. */
+  loseResumeReply = false;
+  /** The next resume fails before reaching the hub. */
+  failResume = false;
   /** Hub items its blocked listing doesn't return (past the listing's first page, as the 201st held request is). */
   readonly unlisted = new Set<string>();
   /** Shows of these ids wait until the pass closes its connection. */
@@ -250,7 +254,11 @@ class FakeHub {
         if (this.keepQuestionWait && item.state === "blocked" && item.blockedOn && item.blockedOn !== "person" && item.blockedOn !== "held") return;
         Object.assign(item, { state: "blocked", blockedOn }); if (note) item.notes.push(note);
       },
-      resume: async (id, note) => { const item = get(id); Object.assign(item, { state: "in-progress", blockedOn: null }); item.notes.push(note); },
+      resume: async (id, note) => {
+        if (this.failResume) { this.failResume = false; throw new HubError("unavailable", "Resume was not applied"); }
+        const item = get(id); Object.assign(item, { state: "in-progress", blockedOn: null }); item.notes.push(note);
+        if (this.loseResumeReply) { this.loseResumeReply = false; throw new HubError("unavailable", "Resume reply lost"); }
+      },
       close: async (id, input) => {
         this.closes++;
         const item = get(id);
@@ -923,6 +931,63 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.items.get("hub-r2")).toMatchObject({ state: "in-progress", blockedOn: null });
     });
+
+    for (const kind of ["person", "held"] as const) {
+      it(`a lost resume reply cannot suppress a later ${kind} hold`, async () => {
+        const b = bind(), id = `hub-lost-resume-${kind}`;
+        hub.add(id); await pass(b.id);
+        const local = runs(id)[0]!;
+        const wait = () => repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked",
+          blockedOn: kind === "person" ? "human@host" : "external:private-check", summary: "Private go-ahead", evidenceRef: png(root, `${kind}-resume.png`) });
+        await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+        await wait(); await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: kind });
+        await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+        hub.loseResumeReply = true;
+        await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "in-progress", blockedOn: null }, "resume landed before its reply was lost");
+        await wait(); await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: kind }, "the new wait must reach the hub");
+        const notes = hub.items.get(id)!.notes.length;
+        await pass(b.id);
+        expect(hub.items.get(id)!.notes.length).toBe(notes, "a confirmed hold is still deduplicated");
+        expect(hub.items.get(id)!.notes.join(" ")).not.toMatch(/Private|private-check/);
+      });
+
+      it(`a failed resume attempt for a ${kind} hold remains retryable`, async () => {
+        const b = bind(), id = `hub-failed-resume-${kind}`;
+        hub.add(id); await pass(b.id);
+        const local = runs(id)[0]!;
+        await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+        await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked",
+          blockedOn: kind === "person" ? "human@host" : "external:private-check", summary: "Go-ahead", evidenceRef: png(root, `${kind}-failed.png`) });
+        await pass(b.id);
+        await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+        hub.failResume = true;
+        await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: kind }, "nothing landed");
+        await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "in-progress", blockedOn: null }, "the next pass retries the release");
+      });
+
+      it(`a lost kind-changing hold reply cannot suppress the next ${kind} wait`, async () => {
+        const b = bind(), id = `hub-lost-change-${kind}`, other = kind === "person" ? "held" : "person";
+        hub.add(id); await pass(b.id);
+        const local = runs(id)[0]!;
+        const wait = async (next: "person" | "held") => {
+          await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+          await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "blocked",
+            blockedOn: next === "person" ? "human@host" : "external:private-check", summary: "Private go-ahead", evidenceRef: png(root, `${kind}-change.png`) });
+        };
+        await wait(kind); await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: kind });
+        await wait(other); hub.loseHoldReply = true; await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: other }, "changed hold landed before its reply was lost");
+        await wait(kind); await pass(b.id);
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: kind }, "the prior kind must not remain cached");
+        expect(hub.items.get(id)!.notes.join(" ")).not.toMatch(/Private|private-check/);
+      });
+    }
 
     it("a wait on its own delegated work (an open row this seat made) isn't a hold: the hub item stays in progress, and a hold made before is taken back", async () => {
       const b = bind();

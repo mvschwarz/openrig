@@ -1141,8 +1141,10 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           else heldOnHub.delete(key);
         };
         try {
-          if (want === "person" && had !== "person") { await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); await confirm("person"); }
+          // A write can land and lose its reply: forget the earlier observation before trying to change it.
+          if (want === "person" && had !== "person") { heldOnHub.delete(key); await hub.hold(receipt.hub_qitem_id, HELD_WORDS.hold); await confirm("person"); }
           else if (want === HUB_HELD && had !== HUB_HELD) {
+            heldOnHub.delete(key);
             try { await hub.hold(receipt.hub_qitem_id, "", HUB_HELD); await confirm(HUB_HELD); } catch (error) {
               // A hub from before "held" reads it as an item id it can't reach (out_of_scope), or refuses the value (bad_request).
               if (!(error instanceof HubError) || !HELD_UNKNOWN.has(error.code ?? "")) throw error;
@@ -1159,7 +1161,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
           // The wait ended here, whatever the item is now (back at work, or put back to pending when its blocker closed): released.
           // Never while it waits on its own question to its requester: that's the hub item's wait now, whatever was remembered.
-          else if (!want && had && !waitingHere && !asksRequester) { await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); heldOnHub.delete(key); }
+          else if (!want && had && !waitingHere && !asksRequester) { heldOnHub.delete(key); await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume); }
           // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
           // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
           // the hub still holds it; a failed read is tried again next pass.
