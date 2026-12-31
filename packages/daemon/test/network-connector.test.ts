@@ -1142,6 +1142,26 @@ describe("network connector", () => {
       const notes = hub.items.get("hub-held-old")!.notes.length;
       await pass(b.id);
       expect(hub.items.get("hub-held-old")!.notes.length).toBe(notes);
+      // A restart (the hold cache is this process's memory): the same receipt, and the note still isn't posted again.
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old")!.notes.length).toBe(notes);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-old'").get()).toMatchObject({ held_sent_at: expect.any(String) });
+    });
+
+    it("an older hub that doesn't know 'held': a timer-only wait gets the old note once, across a restart too", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-old-t");
+      await pass(b.id);
+      const [local] = runs("hub-held-old-t");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", wakeAfterSeconds: 3600 });
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old-t")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old-t")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
     });
 
     it("a wait on its own request to its person (askPerson, addressed here to OpenRig itself) holds on its person, and the answer releases it", async () => {

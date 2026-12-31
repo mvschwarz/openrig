@@ -1162,7 +1162,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               const onItsPerson = had === "person" || (!had && await hub.show(receipt.hub_qitem_id)
                 .then((shown) => shown.state === "blocked" && shown.blockedOn === "person"));
               if (onItsPerson) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
-              await hub.note(receipt.hub_qitem_id, HELD_WORDS.held);
+              // Once for this request, across restarts too: the receipt keeps that the note went (#5773's held_sent_at), since
+              // the hold cache above is only this process's memory.
+              if (!receipt.held_sent_at) { await hub.note(receipt.hub_qitem_id, HELD_WORDS.held); mark("held_sent_at", receipt); }
               heldOnHub.set(key, HUB_HELD);
             }
           }
