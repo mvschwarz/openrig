@@ -1003,7 +1003,8 @@ export function leadNetworkOf(r, seats, connections = []) {
 // person sees and the page's links use. Never the flat <slug>@n-<id>.
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
-    id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    id: String(a.id), ...(typeof a.legacyId === "string" && /^[A-Za-z0-9_-]{22}$/.test(a.legacyId) && a.legacyId !== a.id ? { legacyId: a.legacyId } : {}),
+    ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
     ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
     // Its group, when the network names one of the kit's five (kit topology groupOf): a coding project's session sits with the coding agents.
