@@ -9,6 +9,8 @@ import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { StandbySends } from "../src/domain/standby-send.js";
 
 // Real services and private SQLite; terminal/file effects are injected, never executed.
 function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) => Promise<string>; realPanes?: boolean } = {}) {
@@ -59,6 +61,36 @@ describe("a send that waits while the daemon puts its seat to sleep", () => {
       await stop;
       expect(await sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
       expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("with the real transport and the caller's deliveryId, a send that waits through the stop can be kept under that same id", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      const stop = f.guard.lifecycle(["a"], async () => {
+        await gate.ready;
+        f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+        f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+          operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      });
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true, deliveryId: "d-kept-1" });
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, reason: "seat_asleep" });
+      // As the route does for seat_asleep: keep it for the seat, under the caller's deliveryId.
+      const queue = new QueueRepository(f.db, f.eventBus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+      queue.attachOutbox(f.outbox); queue.attachTransport(f.transport as never);
+      const keeper = new StandbySends({ db: f.db, wakeStandby: async () => false, wakeRefusal: () => null,
+        deliverKept: session => queue.deliverStandbyKeptMessages(session), log: () => {} });
+      const seat = keeper.standbyFor("worker@fixture");
+      expect(seat).not.toBeNull();
+      const kept = keeper.keep({ sessionName: "worker@fixture", text: "are you there?", sender: "sender@fixture", deliveryId: "d-kept-1" }, seat!);
+      expect(kept).toMatchObject({ ok: true, outcome: "retained" });
+      expect(f.db.prepare("SELECT count(*) AS n FROM outbox_entries WHERE outbox_id = 'd-kept-1'").get()).toEqual({ n: 1 });
+      // (Its delivery after the wake isn't shown here: in this fixture the kept-message pass types nothing. standby-send
+      // covers that delivery with a stand-in transport.)
     } finally { f.db.close(); }
   });
 
