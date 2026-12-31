@@ -317,6 +317,7 @@ export function scopeAuditRoutes(): Hono {
           const readmeOnlyMarker = sliceFm !== null && /^progress_rail\s*:\s*readme-only/m.test(sliceFm);
           const indexedSlice = indexer.get(entry);
 
+          const proofArtifacts = listProofArtifactsForAudit(proofDir);
           const sliceResult = classifyScopeItem({
             id: null,
             path: sliceDir,
@@ -329,11 +330,11 @@ export function scopeAuditRoutes(): Hono {
             proofFilePath: proofFile,
             proofDirExists: fs.existsSync(proofDir),
             proofDirPath: proofDir,
-            proofDirHasEntries: directoryHasEntries(proofDir),
+            proofDirHasEntries: directoryHasEntries(proofDir) || (proofArtifacts?.length ?? 0) > 0,
             hasProofPacket: indexedSlice?.proofPacket !== null && indexedSlice?.proofPacket !== undefined,
             sliceStatus: indexedSlice?.rawStatus ?? null,
             // OPR.0.4.4.19 FR-10 backstop inputs (parity with the CLI builder).
-            proofArtifacts: listProofArtifactsForAudit(proofDir),
+            proofArtifacts,
             implementationPrdExists: fs.existsSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md")),
             // OPR.0.4.4.23 convention-section advisory inputs (parity with the CLI builder).
             nodeFileName: path.basename(sliceReadme) as "SPEC.md" | "README.md",

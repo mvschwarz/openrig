@@ -505,6 +505,43 @@ describe("GET /api/scope/audit", () => {
     });
     expect(body.totalFindings).toBe(1);
   });
+
+  it("counts dot-prefixed markdown proof artifacts toward populated proof/ while still ignoring hidden non-markdown metadata", async () => {
+    const missionDir = path.join(missionsRoot, "dotdot-proof-mission");
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, "SPEC.md"), "---\nid: OPR.99.0.6\n---\n# mission\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "NOTES.md"), "# Notes\n", "utf8");
+
+    const dotdotSlice = path.join(missionDir, "slices", "01-dotdot-proof");
+    fs.mkdirSync(path.join(dotdotSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dotdotSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.6.1\nstatus: done\n---", "dotdot"), "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(
+      path.join(dotdotSlice, "proof", "..notes.md"),
+      "---\nslice: OPR.99.0.6.1\ncandidate_sha: abc1234\nartifact_type: qa\nverdict: CLEAR\nmoney_evidence: verified\n---\nbody\n",
+      "utf8",
+    );
+
+    const dsStoreSlice = path.join(missionDir, "slices", "02-hidden-only");
+    fs.mkdirSync(path.join(dsStoreSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dsStoreSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.6.2\nstatus: done\n---", "hidden"), "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "proof", ".DS_Store"), "finder metadata", "utf8");
+
+    const res = await app.request("/api/scope/audit?mission=dotdot-proof-mission");
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = body.slices.find((s) => s.name === "01-dotdot-proof");
+    const hidden = body.slices.find((s) => s.name === "02-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(dotdot?.findings.some((f) => f.kind === "proof_artifact_c1_invalid")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

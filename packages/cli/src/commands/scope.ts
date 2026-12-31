@@ -1877,6 +1877,7 @@ function buildAuditCommand(): Command {
             const sliceFm = extractFrontmatterRaw(sliceReadmeContent);
             const readmeOnlyMarker = sliceFm !== null && /^progress_rail\s*:\s*readme-only/m.test(sliceFm);
 
+            const proofArtifacts = listProofArtifactsForAudit(proofDir);
             const sliceResult = classifyScopeItem({
               id: null,
               path: sliceDir,
@@ -1889,10 +1890,10 @@ function buildAuditCommand(): Command {
               proofFilePath: proofFile,
               proofDirExists: fs.existsSync(proofDir),
               proofDirPath: proofDir,
-              proofDirHasEntries: directoryHasEntries(proofDir),
+              proofDirHasEntries: directoryHasEntries(proofDir) || (proofArtifacts?.length ?? 0) > 0,
               hasProofPacket: hasProofPacketForSlice(dogfoodEvidenceRoot, entry),
               // OPR.0.4.4.19 FR-10 backstop inputs.
-              proofArtifacts: listProofArtifactsForAudit(proofDir),
+              proofArtifacts,
               implementationPrdExists: fs.existsSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md")),
               // OPR.0.4.4.23 convention-section advisory inputs.
               nodeFileName: path.basename(sliceReadme) as "SPEC.md" | "README.md",
