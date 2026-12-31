@@ -326,13 +326,14 @@ export function urlLink(u) {
 }
 
 /** A code result as a change link: <repo>@<base>..<revision>. A hosted repo is written host/owner/name (Studio links it on GitHub and
- *  GitLab); a local one by its folder name. */
-export function changeLink(cr) {
+ *  GitLab); a local one by its folder name. `remote`: the change was made on another machine, so it isn't in any folder this Studio
+ *  reads: the link says so (`elsewhere`), and the page links the forge's compare page for a hosted repo, or nothing (SKILL.md). */
+export function changeLink(cr, { remote = false } = {}) {
   const r = String(cr.repo ?? "");
   // an https, ssh or scp-style remote (host, owner and name); never a local path.
   const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
   const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : (path.basename(r || "repo").replace(/\.git$/, "").replace(/[^\w.-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 80) || "repo");
-  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change" };
+  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change", ...(remote ? { elsewhere: true } : {}) };
 }
 
 /** A path as its real path, or as resolved when it can't be read (a root that isn't there yet). */
@@ -473,7 +474,7 @@ const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-chec
  * Reads, per run: one list per seat (at most LIST_LIMIT rows each), one full show per closed row (for its closing note), one history
  * read per open row (its latest progress), one artifact read per evidenceRef, and one stream read per named decision id.
  */
-export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null}) {
+export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null, remote = false}) {
   // places ({ roots }): Studio has the Press, so a line may link Studio's own places; the old team digest keeps the links it had.
   const reg = registry ?? { place: null, why: "Studio's workstreams weren't read, so no line has a workstream." };
   const rows = new Map();
@@ -541,7 +542,7 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
     const links = [], seen = new Set(), add = (l) => { if (l && !seen.has(l.target) && links.length < 12) { seen.add(l.target); links.push(l); } };
     if (full.evidenceRef) {
       if (/^https:\/\//.test(full.evidenceRef)) add(urlLink(full.evidenceRef));
-      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult)); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
+      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult, { remote })); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
     }
     const said = [full.resolution, full.summary].filter(Boolean).join("\n");
     for (const u of said.match(URLS) ?? []) add(urlLink(u));
@@ -855,7 +856,7 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     // No previous post: the band's start (a 25-hour day's band starts an hour before the last 24 hours do).
     const u = unpostedSince(pressDir, { team: id, now: until, timeZone, records }, press), since = u.from === "day" ? from : Math.max(u.since, from);
     if (since >= until) continue;
-    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? {} : { places, prefetched: local() }) }); }
+    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? { remote: true } : { places, prefetched: local() }) }); }
     catch { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length === seats.length) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length) couldnt.push(`part of the work of ${nameOf(t)} since its last post (${d.unread.join(", ")})`);
@@ -1229,7 +1230,7 @@ async function main(argv) {
       }
       // A team on another machine: its Work items, files and workstreams aren't this Studio's, so its lines link only what's outside any
       // Studio (a pull request, a preview); everything else stays words, never a link that opens nothing here or the wrong file.
-      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}) });
+      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}), ...(host ? { remote: true } : {}) });
       // The pod's label is read from this machine's Core: another machine's rig isn't there, so its team goes by its pod and rig.
       const label = host || p.pod === WHOLE_RIG ? teamWords({ pod: p.pod, rig }) : await podLabel(daemonGet, p.rigId, p.pod);
       const waiting = await openNeeds();
@@ -1430,7 +1431,8 @@ async function main(argv) {
       for (const id of have.team) { execFileSync(RIG, ["watchdog", "stop", String(id)], { encoding: "utf8" }); say(`Stopped the reminder from before the Press: ${id}.`); }
     } else if (flags.register && journalLead) {
       // One journal reminder per workstream and lead: one Studio (or an earlier setup) registered is kept; another Studio's isn't this one's.
-      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? null });
+      // The effective Studio, named or found (`where`), so another Studio's reminder on this machine isn't taken for this one's.
+      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? where.config ?? null });
       if (!have) { console.error("digests: the watchdog list couldn't be read, so nothing was registered (a second reminder would ask for two journals a day)."); process.exit(1); }
       if (have.length) say(`A journal reminder for ${flags.workstream} already exists (${have.join(", ")}); nothing registered.`);
       else { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }
