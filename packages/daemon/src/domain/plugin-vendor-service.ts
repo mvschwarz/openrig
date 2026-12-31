@@ -203,19 +203,29 @@ export class PluginVendorService {
         // Equal versions make the installed bytes authoritative. Still repair
         // mode on byte-identical paths: this is metadata reconciliation, not a
         // rollback, and preserves the established executable-helper repair.
+        // A file that can't be read gets no mode repair; the rest are repaired (the retirement below says what it couldn't read).
         for (const relPath of this.fs.listFiles(sourceDir)) {
           const srcPath = nodePath.join(sourceDir, relPath);
           const destPath = nodePath.join(targetDir, relPath);
-          if (
-            this.fs.exists(destPath) &&
-            hashContent(this.read(destPath)) === hashContent(platformPluginFile(pluginName, relPath, this.read(srcPath)))
-          ) {
-            this.preserveMode(srcPath, destPath);
-          }
+          try {
+            if (
+              this.fs.exists(destPath) &&
+              hashContent(this.read(destPath)) === hashContent(platformPluginFile(pluginName, relPath, this.read(srcPath)))
+            ) {
+              this.preserveMode(srcPath, destPath);
+            }
+          } catch { /* unread: no repair for this file */ }
         }
         this.logger(`[plugin-vendor] bundled '${pluginName}' ${sourceVersion} equals installed ${targetVersion}; leaving installed bytes unchanged`);
-        // Every start, not only an upgrade: a copy upgraded before this ran still holds files its version dropped.
-        this.removeRetired(pluginName, sourceVersion, targetDir, readUpdates(), leftOut);
+        // Every start, not only an upgrade: a copy upgraded before this ran still holds files its version dropped. That reads
+        // every bundled file; one it can't read keeps the copy and its record as they are, and the start goes on.
+        let shippedNow: Array<[string, FileContent]>;
+        try { shippedNow = readUpdates(); }
+        catch (error) {
+          this.logger(`[plugin-vendor] couldn't read the bundled '${pluginName}' files (${(error as Error).message}); nothing removed, the record kept, and a later start tries again`);
+          return;
+        }
+        this.removeRetired(pluginName, sourceVersion, targetDir, shippedNow, leftOut);
         return;
       }
     }
@@ -276,7 +286,12 @@ export class PluginVendorService {
     // would rewrite it without the evidence a later start needs.
     let prior: VendorRecord = {};
     if (this.fs.exists(recordPath)) {
-      try { prior = JSON.parse(this.fs.readFile(recordPath)) as VendorRecord; }
+      try {
+        const parsed: unknown = JSON.parse(this.fs.readFile(recordPath));
+        // Valid JSON that isn't a record (null, a list, a number) is as unreadable as broken JSON.
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a record");
+        prior = parsed as VendorRecord;
+      }
       catch (error) {
         this.logger(`[plugin-vendor] couldn't read ${recordPath} (${(error as Error).message}); kept as it is, nothing removed, and a later start tries again`);
         return;
@@ -308,6 +323,16 @@ export class PluginVendorService {
         const hash = hashContent(this.read(nodePath.join(targetDir, rel)));
         if (evidence.get(rel)?.sha256 === hash || (history[rel] ?? []).includes(hash)) ours.push(rel);
         else theirs.set(rel, "changed");
+      }
+      // A path OpenRig shipped that's now something the file list doesn't show (an empty folder) is the person's too.
+      if (this.fs.isPlainFile) {
+        for (const rel of new Set([...evidence.keys(), ...Object.keys(history)])) {
+          if (shipped.has(rel) || theirs.has(rel) || ours.includes(rel)) continue;
+          const skill = skillOf(rel);
+          if (skill !== null && leftOut.has(skill)) continue;
+          const abs = nodePath.join(targetDir, rel);
+          if (this.fs.exists(abs) && !this.fs.isPlainFile(abs)) theirs.set(rel, "not a plain file");
+        }
       }
       // A skill is whole or gone: a dropped skill holding anything of the person's stays as it is, all of it.
       const keptSkills = new Map<string, string[]>();

@@ -821,6 +821,66 @@ describe("PluginVendorService — files OpenRig no longer ships", () => {
     expect(said(logger)).toMatch(/is not newer than installed 0\.2\.0/);
   });
 
+  // At equal versions the retirement reads every bundled file. One it can't read (here a file the copy doesn't hold, so the
+  // mode repair skips it) leaves the copy and its record as they are, and the start goes on: the skills left out are still moved.
+  it("an unreadable bundled file at equal versions keeps the record and the copy, and the exclusions still run", async () => {
+    const fs = moveFs({ ...bundled("0.1.0", { "skills/new/SKILL.md": "# new" }),
+      ...Object.fromEntries(Object.entries(bundled("0.1.0")).map(([k, v]) => [k.replace("/asset-root/openrig-core", TARGET), v])),
+      [`${TARGET}/skills/digests/SKILL.md`]: "# digests", [RECORD]: JSON.stringify({ version: "0.0.9", files: {} }) });
+    const recordBefore = fs._store[RECORD];
+    const readFile = fs.readFile;
+    fs.readFile = (p: string) => { if (p === "/asset-root/openrig-core/skills/new/SKILL.md") throw new Error("EIO"); return readFile(p); };
+    const logger = vi.fn();
+    await expect(svc(fs, logger).ensureVendored("openrig-core", ["digests"])).resolves.toBeUndefined();
+    expect(said(logger)).toMatch(/couldn't read the bundled 'openrig-core' files \(EIO\); nothing removed, the record kept, and a later start tries again/);
+    expect(fs._store[RECORD]).toBe(recordBefore);
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# openrig-user 0.1.0");
+    expect(under(fs, `${TARGET}/skills/digests`)).toEqual([]);
+  });
+
+  // A record holding valid JSON that isn't a record (null) is kept as it is, nothing is retired that start, and the start goes
+  // on; a normal record is used.
+  it.each([["null", false], ['{"version":"0.0.9","files":{}}', true]] as const)("a record of %s: used only when it's a record, and the exclusions still run", async (text, used) => {
+    const fs = moveFs({ ...bundled("0.1.0"), ...Object.fromEntries(Object.entries(bundled("0.1.0")).map(([k, v]) => [k.replace("/asset-root/openrig-core", TARGET), v])),
+      [`${TARGET}/skills/digests/SKILL.md`]: "# digests", [RECORD]: text });
+    const logger = vi.fn();
+    await expect(svc(fs, logger).ensureVendored("openrig-core", ["digests"])).resolves.toBeUndefined();
+    expect(under(fs, `${TARGET}/skills/digests`)).toEqual([]);
+    if (used) expect(JSON.parse(fs._store[RECORD]!).version).toBe("0.1.0");
+    else {
+      expect(fs._store[RECORD]).toBe(text);
+      expect(said(logger)).toMatch(/couldn't read .*openrig-core.* \(not a record\); kept as it is, nothing removed, and a later start tries again/);
+    }
+  });
+
+  it("on disk: an empty folder where a dropped skill's file was keeps the whole skill, SKILL.md included, and is named", async () => {
+    const realFs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+    const { nodePluginVendorFs } = await import("../src/domain/plugin-vendor-service.js");
+    const root = realFs.mkdtempSync(path.join(os.tmpdir(), "c1-emptydir-"));
+    try {
+      const assets = path.join(root, "assets", "plugins"), history = path.join(root, "assets", "plugin-history"), copy = path.join(root, "home", "plugins", "openrig-core");
+      const put = (file: string, text: string) => { realFs.mkdirSync(path.dirname(file), { recursive: true }); realFs.writeFileSync(file, text); };
+      for (const dir of [path.join(assets, "openrig-core"), copy]) {
+        put(path.join(dir, ".claude-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, ".codex-plugin/plugin.json"), '{"name":"openrig-core","version":"0.1.67"}');
+        put(path.join(dir, "skills/openrig-user/SKILL.md"), "# user");
+      }
+      put(path.join(history, "openrig-core.shipped.json"), JSON.stringify({
+        "skills/openrig-operator/SKILL.md": [hashOf("# operator")], "skills/openrig-operator/ref/a.md": [hashOf("a")] }));
+      // The dropped skill as OpenRig shipped it, except that the person replaced one of its files with an empty folder.
+      put(path.join(copy, "skills/openrig-operator/SKILL.md"), "# operator");
+      realFs.mkdirSync(path.join(copy, "skills/openrig-operator/ref/a.md"), { recursive: true });
+      const logger = vi.fn();
+      await new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: path.join(root, "home", "plugins"), fs: nodePluginVendorFs(), logger }).ensureVendored("openrig-core");
+      expect(realFs.readFileSync(path.join(copy, "skills/openrig-operator/SKILL.md"), "utf8")).toBe("# operator");
+      expect(realFs.lstatSync(path.join(copy, "skills/openrig-operator/ref/a.md")).isDirectory()).toBe(true);
+      expect(realFs.existsSync(path.join(root, "home", "backups"))).toBe(false);
+      expect(said(logger)).toMatch(/no longer ships skill openrig-operator, but it holds a change of the person's \(skills\/openrig-operator\/ref\/a\.md not a plain file\)/);
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("a record that can't be read is kept, nothing is removed that start, and the next start finishes", async () => {
     const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
     await svc(fs).ensureVendored("openrig-core");
