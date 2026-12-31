@@ -106,6 +106,21 @@ window.harness.run = async () => {
   check("light: 'Check again' looks for more", [...host().querySelectorAll(".thread [data-tcheck]")].some((b) => b.textContent === "Check again"));
   $("[data-tfollow]").click();
   check("Ask a follow-up brings the box back, focused", await until(() => !!$("textarea[data-tq]") && document.activeElement === $("textarea[data-tq]")));
+  // A replayed question keeps its explanation only until this question appears as a user turn.
+  H.refuse = { ok: false, status: 409, held: true, waits: true, code: "draft_input_busy" };
+  const heldBox = $("textarea[data-tq]"); heldBox.value = "Will this cover holidays?"; heldBox.dispatchEvent(new Event("input", { bubbles: true }));
+  $("[data-tsend]").click();
+  await until(() => /your question is waiting/.test($(".thread")?.textContent ?? ""));
+  H.conv.push({ from: "me", text: "A different question", at: new Date().toISOString(), about: { item: A } });
+  $("[data-tcheck]")?.click(); await wait(300);
+  check("an unrelated user turn does not settle a held question", /your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
+  H.conv.push({ from: "agent", text: "A different answer", at: new Date().toISOString() });
+  $("[data-tcheck]")?.click(); await wait(300);
+  check("an agent reply does not settle a held question", /your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
+  H.conv.push({ from: "me", text: "Will this cover holidays?", at: new Date().toISOString(), about: { item: A } });
+  $("[data-tcheck]")?.click(); await wait(300);
+  check("matching question arrival clears its stale held explanation", !/your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
+  $("[data-tfollow]")?.click(); await wait(100);
   // The owner is waiting on a choice in its own terminal: the send is refused, the words say where to act, and the link goes there.
   H.refuse = { ok: false, status: 409, waiting: true, why: "waiting for input" };
   const fq = $("textarea[data-tq]"); fq.value = "And for repeat customers?"; fq.dispatchEvent(new Event("input", { bubbles: true }));
