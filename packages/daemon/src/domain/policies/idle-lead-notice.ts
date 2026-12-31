@@ -52,6 +52,11 @@ export interface IdleLeadNoticeDeps {
   notify: (notice: IdleLeadNotice) => Promise<{ ok: true; qitemId: string } | { ok: false; error: string }>;
   /** This host's id, which the notice's id includes: two hosts with a seat of the same name don't make the same row. */
   hostId?: () => string | null;
+  /** The seat is waiting on its person to sign in again: it isn't idle with nothing to do (the parked-owner consumer's own
+   *  check). One that can't be read isn't evidence: the seat is read as it otherwise is. */
+  seatSignedOut?: (sessionName: string) => boolean;
+  /** A managed compaction's restore is still owed to the seat: it's mid-compaction, not idle with nothing to do. */
+  compactionPending?: (sessionName: string) => boolean;
   now?: () => Date;
 }
 
@@ -82,6 +87,12 @@ export function makeIdleLeadNoticePolicy(deps: IdleLeadNoticeDeps): Policy {
       for (const seat of deps.seatsOf(job.target.session)) {
         const diagnosis = deps.diagnoseSeat(seat);
         if (!idleWithNoWork(diagnosis, deps.isInformational)) continue;
+        // A seat waiting on a sign-in or a compaction's restore isn't idle with nothing to do, though its prompt can look it.
+        // (A running background job is already in the diagnosis: idleWithNoWork reads its backgroundWork.)
+        let waiting = false;
+        try { waiting = deps.seatSignedOut?.(seat.sessionName) === true || deps.compactionPending?.(seat.sessionName) === true; }
+        catch { /* not knowing reads the seat as it otherwise is */ }
+        if (waiting) continue;
         // The episode starts at the later of entering idle and the seat's last work change, never an old activity time. It's
         // no earlier than entering idle, so a seat idle for less than the threshold needs no read.
         const entered = diagnosis.activity.since && Number.isFinite(Date.parse(diagnosis.activity.since)) ? diagnosis.activity.since : null;

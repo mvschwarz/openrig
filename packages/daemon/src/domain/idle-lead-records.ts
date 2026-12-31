@@ -77,16 +77,17 @@ const FALLBACK_ORIGIN = /^fallback-routed: (\S+) → /;
 
 /** When a fallback reroute last moved one of the seat's rows to another seat (#5842), later than `after`: the reroute rewrites
  *  the row's destination in place, so the row's own reads no longer find it under this seat, but the move was a change to
- *  this seat's work. Read from the reroute's own transition (its actor and its note's `<from> → <to>`), newest first in the
- *  actor index's own order (transition id, as transitions are appended), stopping at the first one no later than `after`:
- *  its cost follows the reroutes since then, with no sort. A note whose origin can't be read counts as work for the seat. */
+ *  this seat's work. Read from the reroute's own transition (the queue's fallback actor, its note's `<from> → <to>`), newest
+ *  first by its time, through the fallback reroutes' own time index (migration 242): its cost follows the reroutes since
+ *  `after`, with no sort, in time order whatever order their ids were appended in. A note whose origin can't be read
+ *  counts as work for the seat. The actor is a literal so the partial index applies, and the index is named (INDEXED BY) so
+ *  the planner can't fall back to the actor index and a sort. */
 function reroutedAwayAt(db: Database.Database, addresses: readonly string[], after: string | null): string | null {
-  const moves = db.prepare(`SELECT qitem_id, ts, transition_note FROM queue_transitions
-     WHERE actor_session = ? AND substr(transition_note, 1, ?) = ? ORDER BY transition_id DESC`)
-    .iterate(FALLBACK_ACTOR, FALLBACK_NOTE.length, FALLBACK_NOTE) as IterableIterator<{ qitem_id: string; ts: string; transition_note: string }>;
-  const bound = after === null ? null : Date.parse(after);
+  const moves = db.prepare(`SELECT qitem_id, ts, transition_note FROM queue_transitions INDEXED BY idx_queue_transitions_fallback_reroute_ts
+     WHERE actor_session = '${FALLBACK_ACTOR}' AND substr(transition_note, 1, ?) = ?${after ? " AND ts > ?" : ""}
+     ORDER BY ts DESC, transition_id DESC`)
+    .iterate(FALLBACK_NOTE.length, FALLBACK_NOTE, ...(after ? [after] : [])) as IterableIterator<{ qitem_id: string; ts: string; transition_note: string }>;
   for (const move of moves) {
-    if (bound !== null && !(Date.parse(move.ts) > bound)) break;
     const origin = FALLBACK_ORIGIN.exec(move.transition_note)?.[1];
     if (origin !== undefined && !addresses.includes(origin)) continue;
     if (!isIdleLeadInformational(db, move.qitem_id)) return move.ts;
@@ -151,10 +152,14 @@ export function idleLeadNoticeDeps(db: Database.Database, queue: QueueRepository
   diagnosis: ParkedQueryDeps;
   createOnHost: (body: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
   selfHostId: () => string | null;
+  seatSignedOut?: (sessionName: string) => boolean;
+  compactionPending?: (sessionName: string) => boolean;
 }): IdleLeadNoticeDeps {
   return {
     seatsOf: (target) => idleLeadSeatsOf(db, target),
     hostId: wiring.selfHostId,
+    ...(wiring.seatSignedOut ? { seatSignedOut: wiring.seatSignedOut } : {}),
+    ...(wiring.compactionPending ? { compactionPending: wiring.compactionPending } : {}),
     diagnoseSeat: (seat) => diagnoseSeatParked(wiring.diagnosis, seat),
     isInformational: (qitemId) => isIdleLeadInformational(db, qitemId),
     lastWorkChangeAt: (seat, after) => idleLeadLastWorkChangeAt(db, queue.sessionAddresses(seat.sessionName), after ?? null),

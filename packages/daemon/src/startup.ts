@@ -3210,6 +3210,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             return { status: res.status, body: answer };
           },
           selfHostId: () => getSelfHostIdNow(),
+          // The same two checks the parked-owner consumer makes: a seat waiting on sign-in or a compaction isn't idle.
+          seatSignedOut: (sessionName) => seatSignedOut(agentActivityStore, sessionName),
+          compactionPending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
         })),
         makeParkedOwnerConsumerPolicy({
           diagnoseRig: (rigName) => {

@@ -81,6 +81,22 @@ describe("idle lead notice: what counts as idle with no work", () => {
     expect(s.sent).toHaveLength(1);
   });
 
+  // A seat waiting on its person to sign in again, or on a managed compaction's restore, can sit at a prompt that looks idle:
+  // it isn't idle with nothing to do, so its lead isn't told. A check that can't be read isn't evidence: the notice goes.
+  it.each([
+    ["signed out, waiting on its person to sign in", { seatSignedOut: () => true }],
+    ["mid-compaction, its restore still owed", { compactionPending: () => true }],
+  ] as const)("no notice for a seat %s", async (_what, over) => {
+    const s = stub(over);
+    expect((await s.policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
+    expect(s.sent).toEqual([]);
+  });
+  it("a sign-in or compaction check that can't be read leaves the seat read as it otherwise is", async () => {
+    const s = stub({ seatSignedOut: () => { throw new Error("unreadable"); }, compactionPending: () => false });
+    await s.policy.evaluate(job());
+    expect(s.sent).toHaveLength(1);
+  });
+
   it("nothing before the threshold, which a job can set", async () => {
     expect((await stub({ nowMin: 59 }).policy.evaluate(job())).reason).toBe(IDLE_LEAD_NOTHING_NEW);
     const s = stub({ nowMin: 16 });
@@ -287,6 +303,29 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     expect(idleLeadLastWorkChangeAt(db, ["dev-third@team"])).not.toBeNull();
   });
 
+  // Transitions take their time from the wall clock when appended, so a later id can carry an earlier time (a clock step
+  // back). The reroute read goes by time, never id order: the seat's latest reroute is found past a later-appended, earlier-
+  // stamped one for another seat, bounded or not, and an unreadable origin likewise.
+  it("finds a seat's latest reroute by time, past a reroute appended after a clock step back", async () => {
+    const at = (iso: string) => new Date(iso).toISOString();
+    const own = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "own work", nudge: false });
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at("2026-12-31T10:00:00Z"), own.qitemId);
+    const movedA = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "a's work", nudge: false });
+    queue.routeToFallback(movedA.qitemId, "dev-other@team", "a can't take it");
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at("2026-12-31T09:00:00Z"), movedA.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND actor_session = 'system:queue-fallback'").run(at("2026-12-31T10:05:00Z"), movedA.qitemId);
+    // Appended after A's reroute (a higher id) but stamped earlier: another seat's row, rerouted after the clock stepped back.
+    const movedB = await queue.create({ sourceSession: "x@team", destinationSession: "dev-third@team", body: "b's work", nudge: false });
+    queue.routeToFallback(movedB.qitemId, "dev-other@team", "b can't take it");
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at("2026-12-31T09:59:00Z"), movedB.qitemId);
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"])).toBe(at("2026-12-31T10:05:00Z"));
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], at("2026-12-31T09:30:00Z"))).toBe(at("2026-12-31T10:05:00Z"));
+    // An unreadable origin on A's reroute counts as work, found the same way.
+    db.prepare("UPDATE queue_transitions SET transition_note = 'fallback-routed: (unreadable)' WHERE qitem_id = ? AND actor_session = 'system:queue-fallback'").run(movedA.qitemId);
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"])).toBe(at("2026-12-31T10:05:00Z"));
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], at("2026-12-31T09:30:00Z"))).toBe(at("2026-12-31T10:05:00Z"));
+  });
+
   it("reads the last recorded activity and the last notice from durable records", () => {
     const { node } = seat("team", "dev.impl", "dev-impl@team");
     const event = (state: string, createdAt: string) => db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'agent.activity', ?, ?)")
@@ -371,6 +410,16 @@ describe("the shared idle rule", () => {
       diagnosis({ activity: { backgroundWork: { rung: "shell", observedAt: at(0) } } }), diagnosis({ complete: false })]) {
       expect(idleAtPromptWithNothingPending(d)).toBe(false);
     }
+  });
+
+  // The rule asks only for what it reads, so a consumer's own view of the diagnosis (where `complete` may be absent and
+  // there's no confidence field) fits it too; an absent `complete` or confidence isn't an idle reading to trust.
+  it("takes a consumer's own view of the diagnosis: only the fields it reads", () => {
+    const view = { parked: false as const, activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null }, confidence: "oracle", backgroundWork: null },
+      obligations: { complete: true, held: [], items: [] } };
+    expect(idleAtPromptWithNothingPending(view)).toBe(true);
+    expect(idleAtPromptWithNothingPending({ ...view, obligations: {} })).toBe(false);
+    expect(idleAtPromptWithNothingPending({ ...view, activity: { value: "idle-at-prompt", needsInput: { count: 0 } } })).toBe(false);
   });
 
   it("is the diagnosis read for 'idle at its prompt with nothing to do'", () => {
