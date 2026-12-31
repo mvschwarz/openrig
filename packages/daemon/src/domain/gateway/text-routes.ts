@@ -11,7 +11,7 @@
 //
 // A broken file never disables the person registry or Slack: text routes report the error and send nothing.
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -93,10 +93,15 @@ export type ReadTextRoutesResult = { ok: true; file: TextRoutesFile; exists: boo
 /** Read and validate the file. Absent is an empty file: nobody has a text route. */
 export function readTextRoutesFile(home: string = getOpenRigHome(), personIds?: ReadonlySet<string>): ReadTextRoutesResult {
   const path = textRoutesPath(home);
-  if (!existsSync(path)) return { ok: true, file: emptyTextRoutesFile(), exists: false, warnings: [] };
+  let text: string;
+  try { text = readFileSync(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, file: emptyTextRoutesFile(), exists: false, warnings: [] };
+    return { ok: false, error: `the text routes file at ${path} can't be read: ${(error as Error).message}` };
+  }
   let raw: unknown;
   try {
-    raw = parseYaml(readFileSync(path, "utf8"));
+    raw = parseYaml(text);
   } catch (err) {
     return { ok: false, error: `the text routes file at ${path} doesn't parse: ${(err as Error).message}` };
   }

@@ -31,7 +31,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -1256,6 +1256,114 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(setTextRoute(PAT, "text-route.paused", "true", OPENRIG_HOME).ok).toBe(true);
       expect(await sendText(f, { eventId: "evt-prior-text-while-paused", text: `${code} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId } });
     }, 30_000);
+  });
+
+  describe("pull current-text eligibility", () => {
+    const list = async (f: TextFixture) => {
+      const r = await fetch(`${f.running.baseUrl}/api/gateway/relay/outbox`, { headers: { authorization: `Bearer ${TOKENS.phoneIn}` } });
+      expect(r.status).toBe(200);
+      return (await r.json()) as { deliveries: Array<{ deliveryId: string; replyRef: string }> };
+    };
+    async function staged(mode = "live") {
+      const f = await setupPat({ beforeBoot: () => {
+        for (const [file, token] of [["main-relay.env", TOKENS.mainIn], ["phone-text.env", TOKENS.phoneIn]])
+          writeFileSync(join(testScratchDir, file), `OPENRIG_RELAY_MODE=pull\nOPENRIG_RELAY_INBOUND_TOKEN=${token}\n`, { mode: 0o600 });
+        if (mode === "elapsed-away") {
+          expect(setHumanField(PAT, "delivery-class", "B", OPENRIG_HOME).ok).toBe(true);
+          expect(setHumanField(PAT, "availability", "away", OPENRIG_HOME).ok).toBe(true);
+        }
+      } });
+      const ask = await askPat(f, { summary: "A pull question", ...(mode === "elapsed-away" || mode === "escalation-quiet" ? { tags: ["escalation"] } : { alert: true }) });
+      await sweepOutboundOnce(f.daemon);
+      if (mode === "elapsed-away") {
+        const jobs = new WatchdogJobsRepository(f.queueRepo.db);
+        await waitForCondition(() => !!f.queueRepo.db.prepare("SELECT job_id FROM watchdog_jobs WHERE policy = 'delivery-deferral'").get());
+        const job = f.queueRepo.db.prepare("SELECT job_id AS id FROM watchdog_jobs WHERE policy = 'delivery-deferral'").get() as { id: string };
+        const arm = f.queueRepo.listTransitions(ask.qitemId).map(t => t.transitionNote ?? "").find(n => n.startsWith("delivery-deferral-armed "))!;
+        await fireDeliveryDeferralIfDue({ queueRepo: f.queueRepo, jobsRepo: jobs, jobId: job.id,
+          now: new Date(Date.parse(/fire_at=(\S+)/.exec(arm)![1]!) + 1000),
+          deliverInterrupt: async (qid, key, opts) => ({ ok: f.daemon.deps.gatewaySubsystem!.dispatch(OUTBOUND_OP, PAT_ADDRESS,
+            buildDeferralFirePayload(f.queueRepo.getById(qid)!, key, opts), { decisionId: `deferral:${key}` }).ok }) });
+      }
+      await waitForCondition(() => pendingDecisions().length === 2 && new SeenStore(relayStatePaths(OPENRIG_HOME).attemptedPath).statuses().size >= 2);
+      const kept = pendingDecisions().find(d => (d.payload as { textRoute?: unknown }).textRoute)!;
+      const code = f.store.findByDeliveryId(kept.decisionId)!.code;
+      const before = await list(f); expect(before.deliveries).toHaveLength(1);
+      return { f, ask, kept, code, before, key: `${baseKeyOf(f, ask.qitemId)}#text:${PHONE}` };
+    }
+
+    it.each(["answered", "reopened", "off", "focus", "away", "quiet", "live", "unreadable-quiet", "unreadable-config", "elapsed-away", "escalation-quiet"])(
+      "checks pull question and current outcome: %s", async mode => {
+        const { f, ask, kept, code, before, key } = await staged(mode);
+        if (mode === "answered" || mode === "reopened") {
+          const main = pendingDecisions().find(d => !(d.payload as { textRoute?: unknown }).textRoute)!;
+          const ref = (main.payload as { relayEnvelope: { replyRef: string } }).relayEnvelope.replyRef;
+          expect(await f.main.sendInboundReply(f.running.baseUrl, { eventId: "evt-pull-answer", sender: { handle: PAT_MAIN_HANDLE },
+            replyRef: ref, text: "Approved", ordering: "after-question" })).toMatchObject({ status: 200, body: { ok: true } });
+          if (mode === "reopened") f.queueRepo.update({ qitemId: ask.qitemId, actorSession: ASKER, state: "pending", reopen: true,
+            summary: "A different question", transitionNote: "New question after the answer" });
+        }
+        if (["off", "focus", "away"].includes(mode)) {
+          expect(setHumanField(PAT, "delivery-class", "B", OPENRIG_HOME).ok).toBe(true);
+          expect(setHumanField(PAT, "availability", mode, OPENRIG_HOME).ok).toBe(true);
+        }
+        const quiet = new HumanQuietStore(f.queueRepo.db);
+        if (mode === "quiet" || mode === "escalation-quiet") quiet.setUntil(PAT,
+          { until: new Date(Date.now() + 3600000), timezone: "UTC", setBy: "fixture", now: new Date() });
+        if (mode === "unreadable-quiet") vi.spyOn(HumanQuietStore.prototype, "quietStateFor").mockImplementation(() => { throw new Error("quiet unavailable (fixture)"); });
+        if (mode === "unreadable-config") { wroteSlackConfig = true; writeFileSync(configPathFor(OPENRIG_HOME), "{ broken"); }
+        const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const after = await list(f);
+        const allowed = ["live", "unreadable-quiet", "unreadable-config", "elapsed-away", "escalation-quiet"].includes(mode);
+        expect(after.deliveries.some(d => d.deliveryId === kept.decisionId)).toBe(allowed);
+        if (allowed) {
+          expect(after.deliveries).toEqual(before.deliveries);
+          if (mode.startsWith("unreadable")) expect(logs.mock.calls.flat().join("\n")).toMatch(/text-route-unknown/);
+        } else {
+          expect(f.queueRepo.listTransitions(ask.qitemId).some(t => (t.transitionNote ?? "").startsWith(`text-route-skipped delivery_id=${kept.decisionId} `))).toBe(true);
+          expect(f.queueRepo.getRelayOwnerNotificationReceipt(ask.qitemId, key)).toBeNull();
+          if (mode === "quiet") quiet.clear(PAT, { clearedBy: "fixture", now: new Date() });
+          if (["off", "focus", "away"].includes(mode)) expect(setHumanField(PAT, "availability", "available", OPENRIG_HOME).ok).toBe(true);
+          expect((await list(f)).deliveries.some(d => d.deliveryId === kept.decisionId)).toBe(false);
+        }
+        expect(f.store.findByDeliveryId(kept.decisionId)?.code).toBe(code);
+        expect(pendingDecisions().some(d => d.decisionId === kept.decisionId)).toBe(true); // Frozen correlation survives a possible late ack.
+        if (mode === "elapsed-away") expect((f.queueRepo.db.prepare("SELECT COUNT(*) AS n FROM watchdog_jobs WHERE policy='delivery-deferral'").get() as { n: number }).n).toBe(1);
+      }, 40000);
+
+    it("retains a skipped pull text through restart for a legitimate late first ack and earlier reply", async () => {
+      const { f, ask, kept, code } = await staged();
+      const quiet = new HumanQuietStore(f.queueRepo.db);
+      quiet.setUntil(PAT, { until: new Date(Date.now() + 3600000), timezone: "UTC", setBy: "fixture", now: new Date() });
+      expect((await list(f)).deliveries).toHaveLength(0);
+      quiet.clear(PAT, { clearedBy: "fixture", now: new Date() });
+      await f.running.stop();
+      const restarted = await bootProductionDaemon({ dbPath: f.dbPath });
+      f.running = restarted; f.daemon = restarted.daemon; f.queueRepo = restarted.daemon.deps.queueRepo!;
+      expect((await list(f)).deliveries.some(d => d.deliveryId === kept.decisionId)).toBe(false);
+      expect(pendingDecisions().some(d => d.decisionId === kept.decisionId)).toBe(true);
+      for (const duplicate of [false, true]) {
+        const ack = await fetch(`${f.running.baseUrl}/api/gateway/relay/outbox/ack`, { method: "POST", headers: {
+          authorization: `Bearer ${TOKENS.phoneIn}`, "content-type": "application/json" }, body: JSON.stringify({ deliveryId: kept.decisionId }) });
+        expect(ack.status).toBe(200); expect(await ack.json()).toMatchObject({ ok: true, alreadyAccepted: duplicate });
+      }
+      expect(pendingDecisions().some(d => d.decisionId === kept.decisionId)).toBe(false);
+      expect(await sendText(f, { eventId: "evt-reply-after-late-ack", text: `${code} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId } });
+    }, 40000);
+
+    it("offers the same pull text and reports a route symlink behind a denied fixture directory as unknown", async () => {
+      const { f, kept, before } = await staged();
+      const denied = join(testScratchDir, "denied-route"); mkdirSync(denied);
+      const target = join(denied, "routes.yaml"); writeFileSync(target, readFileSync(textRoutesPath(OPENRIG_HOME)));
+      rmSync(textRoutesPath(OPENRIG_HOME)); symlinkSync(target, textRoutesPath(OPENRIG_HOME)); chmodSync(denied, 0);
+      try {
+        expect(() => readFileSync(target)).toThrow(/EACCES/);
+        const logs = vi.spyOn(console, "warn").mockImplementation(() => {});
+        expect((await list(f)).deliveries).toEqual(before.deliveries);
+        expect(logs.mock.calls.flat().join("\n")).toMatch(/text-route-unknown/);
+        expect(pendingDecisions().some(d => d.decisionId === kept.decisionId)).toBe(true);
+      } finally { chmodSync(denied, 0o700); }
+    }, 40000);
   });
 
   describe("delivery that fails, and restarts", () => {

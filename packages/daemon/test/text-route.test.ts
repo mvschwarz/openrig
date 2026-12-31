@@ -6,7 +6,7 @@
 // The integration cases (a real daemon with two recording bridges) are in text-route-integration.test.ts.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -20,6 +20,7 @@ import {
   validateHumanFragment,
 } from "../src/domain/gateway/human-registry.js";
 import {
+  checkCurrentTextRoute,
   readTextRoutesFile,
   setTextRoute,
   textRouteBindingProblem,
@@ -110,6 +111,19 @@ describe("the text route side file (text-routes.ts)", () => {
       // Failure: a home without the file (every home before this feature) read as an error.
       expect(readTextRoutesFile(home)).toEqual({ ok: true, exists: false, warnings: [], file: { version: 1, routes: {} } });
       expect(textRoutesPath(home)).toBe(join(home, "gateway", "text-routes.yaml"));
+    });
+
+    it("distinguishes a missing route file from a non-ENOENT denied symlink target", () => {
+      const carry = { entityId: "pat", connectorRef: "phone-text" };
+      expect(checkCurrentTextRoute(home, carry)).toEqual({ kind: "skip", reason: "route-removed" });
+      const denied = join(home, "denied-route"); mkdirSync(denied);
+      const target = join(denied, "routes.yaml"); writeFileSync(target, "version: 1\nroutes: {}\n");
+      mkdirSync(join(home, "gateway")); symlinkSync(target, textRoutesPath(home)); chmodSync(denied, 0);
+      try {
+        expect(() => readFileSync(target)).toThrow(/EACCES/);
+        expect(readTextRoutesFile(home)).toMatchObject({ ok: false, error: expect.stringContaining("EACCES") });
+        expect(checkCurrentTextRoute(home, carry)).toMatchObject({ kind: "unknown", detail: expect.stringContaining("EACCES") });
+      } finally { chmodSync(denied, 0o700); }
     });
 
     it.each([

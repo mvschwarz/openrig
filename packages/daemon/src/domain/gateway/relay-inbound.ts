@@ -26,9 +26,10 @@ import {
   type RelayReplyRefToken,
 } from "./relay-outbound.js";
 import { DispatchBuffer } from "./dispatch-buffer.js";
+import { checkCurrentTextEligibility, recordTextSkip } from "./text-route-delivery.js";
 import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, textInboundQitemId, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
 import { stripLeadingReplyCode, TextRouteStore } from "./text-route-store.js";
-import { checkCurrentTextRoute, readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
+import { readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
 import { SeenStore, nodeStateFs, type StateFsOps } from "./slack/state-store.js";
 import type { RelayOwnerNotificationReceipt } from "../queue-transition-log.js";
 import type { QueueRepository } from "../queue-repository.js";
@@ -1144,9 +1145,10 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       }
 
       let attemptedMap: Map<string, string>;
+      let deliveredMap: Map<string, string>;
       try {
         attemptedMap = attemptedStore.statuses();
-        deliveredStore.statuses();
+        deliveredMap = deliveredStore.statuses();
       } catch {
         return errResponse(503, "seen_store_unavailable", "Relay outbound seen store is unreadable");
       }
@@ -1176,9 +1178,16 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
           );
         }
         if (p.textRoute) {
-          const route = checkCurrentTextRoute(deps.home, p.textRoute);
-          if (route.kind === "skip") continue; // Omitted, not accepted or deleted: prior replies and late acks still work.
-          if (route.kind === "unknown") console.warn(`${decision.decisionId}: text-route-unknown: ${route.detail}; sending the text as decided`);
+          const reportUnknown = (detail: string) => console.warn(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`);
+          const eligibility = checkCurrentTextEligibility(decision, p, { home: deps.home, queueRepo: deps.queueRepo, kept: true,
+            isLocallyAccepted: () => deliveredMap.has(decision.decisionId), reportUnknown });
+          if (eligibility.kind === "skip") {
+            if (!eligibility.permanent) continue; // A route pause/move stays reversible.
+            try {
+              recordTextSkip(deps.queueRepo, decision, p, eligibility.reason, true);
+              continue; // Settled as skipped, but frozen pending correlation remains available for a late first ack.
+            } catch (error) { reportUnknown(`the skipped outcome couldn't be recorded: ${(error as Error).message}`); }
+          }
         }
         deliveries.push(valid.envelope);
       }

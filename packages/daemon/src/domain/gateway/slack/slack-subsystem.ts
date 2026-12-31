@@ -48,8 +48,9 @@ import { envelopeChannel, forwardChannelProblems, makeEnvelopeForwarder } from "
 import type { HostRegistryLoadResult } from "../../hosts/hosts-registry-reader.js";
 import { startSocketInbound, type SocketInboundHandle, type WsLike } from "./socket-inbound.js";
 import { HUMAN_ALERT_TAG, loadHumanRegistry, resolveSlackHandle } from "../human-registry.js";
-import { checkCurrentTextRoute, readTextRoutesFile, textRouteBindingProblem } from "../text-routes.js";
+import { readTextRoutesFile, textRouteBindingProblem } from "../text-routes.js";
 import { TextRouteStore } from "../text-route-store.js";
+import { checkCurrentTextEligibility, decideHumanPayload, recordTextSkip } from "../text-route-delivery.js";
 import { sharedChannelAddresses, sharedChannelFor } from "../participants.js";
 import { hasLiveHumanGate, isBlockerLive, type QueueRepository } from "../../queue-repository.js";
 import { humanAnswerText } from "@openrig/work-rules/human-questions";
@@ -65,8 +66,6 @@ import {
 // survives ONLY as the stated degrade when the destination is not a
 // registered human (no prefs -> no engine input).
 import {
-  decideDelivery,
-  resolveAvailability,
   isEscalationClass,
   formatDeliveryTermination,
   DELIVERY_TERMINATION_PREFIX,
@@ -80,9 +79,7 @@ import { quietHoldFor } from "../human-quiet-windows.js";
 import { WatchdogJobsRepository } from "../../watchdog-jobs-repository.js";
 import { loadRelayProfiles } from "../relay-config.js";
 import {
-  buildRelayExpectedReceipts,
   createRelayOutboundTransport,
-  findPendingRelayReplyRef,
   prepareRelayDecision,
   relayStatePaths,
   resolvePrimaryRelayBinding,
@@ -470,46 +467,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // `pastUnreadableQuiet`, a routine ask that would post is decided from the person's other settings, with no mention
   // (quiet hours would have muted one), and `quietUnreadable` says why, for the post to say so. Quiet hours never change
   // an escalation, or an ask that posts nothing. Without it (a relay, which can't show that line) the read throws.
-  const decideForPayload = (p: OutboundPostPayload, { pastUnreadableQuiet }: { pastUnreadableQuiet: boolean }):
-    (DeliveryDecision & { quietUnreadable?: string }) | null => {
-    const local = (p.destinationSession ?? "").split("@")[0] ?? "";
-    if (!local) return null;
-    const reg = registrySurface.loadHumanRegistry(opts.home);
-    if (!reg.ok) return null;
-    const human = reg.entities.find((e) => e.entityId === local);
-    if (!human) return null;
-    const escalation = p.humanIntent !== "update" && isEscalationClass(p.tags);
-    // #5234: the person's own delay applies only to OpenRig's alert that a seat waits at a permission prompt.
-    const permissionAlertDelayMinutes = human.prefs.permissionAlertDelayMinutes;
-    const delayed = escalation && permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(p.tags).length > 0;
-    let quiet: ReturnType<typeof quietHoldFor>;
-    let quietUnreadable: string | undefined;
-    try {
-      quiet = quietHoldFor(opts.queueRepo.db, human.entityId, new Date());
-    } catch (error) {
-      if (!pastUnreadableQuiet) throw error;
-      quiet = null;
-      quietUnreadable = (error as Error).message;
-    }
-    const decision = decideDelivery({
-      level: p.ownerNotificationLevel ?? null,
-      escalation,
-      alerted: p.humanIntent !== "update" && (p.tags ?? []).includes(HUMAN_ALERT_TAG),
-      human: {
-        entityId: human.entityId,
-        deliveryClass: human.prefs.deliveryClass,
-        availability: resolveAvailability(human.prefs),
-      },
-      dials: {
-        minimumLevelThatPosts: cfg.minimumLevelThatPosts,
-        minimumLevelThatInterrupts: cfg.minimumLevelThatInterrupts,
-      },
-      quiet,
-      ...(delayed ? { permissionAlertDelayMinutes } : {}),
-    });
-    if (quietUnreadable === undefined || escalation || (decision.outcome !== "interrupt" && decision.outcome !== "notify")) return decision;
-    return { ...decision, outcome: "notify", mention: false, quietUnreadable };
-  };
+  const decideForPayload = (p: OutboundPostPayload, { pastUnreadableQuiet }: { pastUnreadableQuiet: boolean }) =>
+    decideHumanPayload(p, { home: opts.home, queueRepo: opts.queueRepo, dials: cfg,
+      loadRegistry: registrySurface.loadHumanRegistry, pastUnreadableQuiet });
   const outboundSeen = new SeenStore(path.join(stateDir(opts.home), "slack-outbound-seen.jsonl"));
   const delivered = new SeenStore(path.join(stateDir(opts.home), "slack-delivered-decisions.jsonl"));
   const attempted = new SeenStore(path.join(stateDir(opts.home), "slack-attempted-decisions.jsonl"));
@@ -1221,57 +1181,28 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     const targetDeliver = targetDeliverFor(decision, p);
     const text = (p as RelayPayloadCarry).textRoute;
     if (text) {
+      let kept: boolean;
+      try { kept = replayedAtStart.has(decision.decisionId) || relayTransport.wasAttempted(decision); }
+      catch (error) {
+        log(`${decision.decisionId}: text-route-unknown: ${(error as Error).message}; sending the text as decided`);
+        return targetDeliver(decision);
+      }
       const carry = p as RelayPayloadCarry;
-      const unknown = (detail: string) => log(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`);
-      const skip = (reason: string) => {
-        log(`${decision.decisionId}: not texted: ${reason}`);
+      const eligibility = checkCurrentTextEligibility(decision, carry, { home: opts.home, queueRepo: opts.queueRepo, kept,
+        loadRegistry: registrySurface.loadHumanRegistry, isLocallyAccepted: () => relayDelivered.statuses().has(decision.decisionId),
+        reportUnknown: detail => log(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`) });
+      if (eligibility.kind === "skip") {
+        log(`${decision.decisionId}: not texted: ${eligibility.reason}`);
         try {
-          const prefix = `text-route-skipped delivery_id=${decision.decisionId} `;
-          if (!opts.queueRepo.listTransitions(p.qitemId).some(t => (t.transitionNote ?? "").startsWith(prefix))) {
-            opts.queueRepo.update({ qitemId: p.qitemId, actorSession: "daemon@kernel",
-              transitionNote: `${prefix}notification_key=${p.notificationKey ?? p.qitemId} reason=${reason}` });
-          }
-        } catch (error) { log(`${decision.decisionId}: text skip record couldn't be written: ${(error as Error).message}`); }
-        releaseRef(p.notificationKey ?? p.qitemId);
-        return { ok: true as const }; // Existing dispatcher settlement, never a bridge-accepted receipt.
-      };
-      let kept = replayedAtStart.has(decision.decisionId);
-      try {
-        if (!carry.relayConnectorRef || !carry.relayEnvelope) { unknown("the frozen relay envelope is unavailable"); return targetDeliver(decision); }
-        const receipts = buildRelayExpectedReceipts(decision, carry, carry.relayConnectorRef, carry.relayEnvelope);
-        if (relayDelivered.statuses().has(decision.decisionId)
-          || receipts.some(r => opts.queueRepo.hasRelayOwnerNotificationReceipt(r.qitemId, r.notificationKey))) {
-          return targetDeliver(decision); // Repair local guards for an accepted delivery before any new eligibility check.
+          // Pull may already have fetched this envelope. Preserve its pending identity for a legitimate late first ack.
+          // If profile mode cannot be read, preserve correlation too; no new offer is made for a permanent skip.
+          const retainForAck = loadRelayProfiles(opts.home).get(text.connectorRef)?.mode !== "push";
+          recordTextSkip(opts.queueRepo, decision, carry, eligibility.reason, retainForAck);
+          releaseRef(p.notificationKey ?? p.qitemId);
+          return retainForAck ? { ok: false as const, class: "relay-pull-awaiting-ack" } : { ok: true as const };
+        } catch (error) {
+          return { ok: false as const, class: "text-skip-record-failed", detail: (error as Error).message };
         }
-        kept ||= relayTransport.wasAttempted(decision);
-      } catch (error) { unknown((error as Error).message); return targetDeliver(decision); }
-      const route = checkCurrentTextRoute(opts.home, text);
-      if (route.kind === "skip") return skip(route.reason);
-      if (route.kind === "unknown") unknown(route.detail);
-      // A new text is the interrupt its primary decision just minted (including a freshly fired away deferral).
-      // Only kept/replayed texts recheck the original question and the person's current interruption choice.
-      if (kept) {
-        try {
-          if (typeof text.baseNotificationKey !== "string" || !text.baseNotificationKey) {
-            unknown("the original question key couldn't be read"); return targetDeliver(decision);
-          }
-          const frozen = carry.relayEnvelope?.replyRef ? findPendingRelayReplyRef(opts.home, carry.relayEnvelope.replyRef) : null;
-          if (!frozen?.found || frozen.decisionId !== decision.decisionId || frozen.qitemId !== p.qitemId) {
-            unknown("the frozen question identity couldn't be read"); return targetDeliver(decision);
-          }
-          const row = opts.queueRepo.getById(p.qitemId);
-          if (!row) { unknown("the current question couldn't be read"); return targetDeliver(decision); }
-          if (row.state !== "pending" && row.state !== "blocked") return skip("question-not-active");
-          const episode = opts.queueRepo.currentHumanRequiredEpisode(p.qitemId);
-          if (!episode) { unknown("the current question episode couldn't be read"); return targetDeliver(decision); }
-          if (episode.key !== frozen.episodeKey || text.baseNotificationKey !== frozen.episodeKey
-            || opts.queueRepo.decisionRevision(row) !== frozen.decisionRevision
-            || (row.state === "blocked" ? "park" : "ask") !== frozen.mode) return skip("question-changed");
-          const current = decideForPayload(p, { pastUnreadableQuiet: false });
-          if (!current) { unknown("the current delivery rules couldn't be read"); return targetDeliver(decision); }
-          // This text's interrupt was already decided and any wait already elapsed: never arm another deferMinutes.
-          if (current.outcome !== "interrupt") return skip(`current-${current.outcome}`);
-        } catch (error) { unknown((error as Error).message); return targetDeliver(decision); }
       }
     }
     if (relay) {
