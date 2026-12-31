@@ -1099,6 +1099,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
+      // Then the server OpenRig started, which `tmux -D` keeps up while the daemon runs: it ends if no session is left.
+      ["tmux-server", () => deps.tmuxAdapter.endEmptyStartedServer()],
       ["recorder", async () => {
         deps.requestPhaseObserver?.close();
         if (await drainSlowOpRecorderOnShutdown(deps.slowOpRecorder) !== 0) {

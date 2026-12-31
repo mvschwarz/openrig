@@ -683,6 +683,10 @@ const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on
 /** #80: why a grouped launch started again on its ungrouped path. */
 const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
 const NOT_USER_SERVICE_REASON = "the daemon is not a systemd user service: MANAGERPID is unset";
+/** A server-wide user option on a tmux server OpenRig started with `tmux -D`, which turns tmux's `exit-empty` off so the
+ *  server is there before the first seat and stays while the daemon runs. It tells the daemon's stop which server it may
+ *  end when empty (endEmptyStartedServer). */
+const STARTED_SERVER_OPTION = "@openrig-started-server";
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -2124,6 +2128,18 @@ export class TmuxAdapter {
     await (this.argvExec as Partial<TmuxControlExec> | undefined)?.close?.();
   }
 
+  /** At daemon stop, after the control client: a server OpenRig started (marked with STARTED_SERVER_OPTION) with no
+   *  session left gets tmux's default `exit-empty on` back, and tmux ends it once no client is attached either. A server
+   *  with any session on it, or one OpenRig didn't start, is left as it is. Native Windows (psmux) keeps its own server. */
+  async endEmptyStartedServer(): Promise<void> {
+    if (process.platform === "win32") return;
+    try {
+      if ((await this.run(["tmux", "show-options", "-gqv", STARTED_SERVER_OPTION])).trim() !== "on") return;
+      if ((await this.run(["tmux", "list-sessions", "-F", "#{session_id}"])).trim() !== "") return;
+      await this.run(["tmux", "set-option", "-g", "exit-empty", "on"]);
+    } catch { /* No server, or one that doesn't answer: nothing to end. */ }
+  }
+
   /** Start an empty native terminal server, without inventing a seat/session. */
   async startServer(): Promise<TmuxResult> {
     this.serverStarting ??= this.startServerOnce().finally(() => { this.serverStarting = undefined; });
@@ -2146,7 +2162,7 @@ export class TmuxAdapter {
       // so stopping or restarting the daemon's unit no longer takes the seats with it. Any failure keeps the start below.
       this.sessionBusRestorePending = process.platform === "linux";
       if (await this.startServerInUserScope()) {
-        if (await awaitServer()) return await this.restoreSessionBusForPanes();
+        if (await awaitServer()) return await this.startedServer();
         console.warn("[tmux] The systemd user scope was made but the seat terminal server did not answer in time; starting it in the daemon's cgroup as before.");
       }
       // tmux -D keeps an empty server alive. Stays on the shell-string path
@@ -2155,11 +2171,18 @@ export class TmuxAdapter {
       // Native socket ownership arbitrates
       // concurrent starts; the readback below, not shell exit, proves availability.
       await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 &"));
-      if (await awaitServer()) return await this.restoreSessionBusForPanes();
+      if (await awaitServer()) return await this.startedServer();
       return { ok: false, code: "tmux_unavailable", message: "The terminal server did not become available. Check tmux and its socket permissions." };
     } catch (error) {
       return { ok: false, code: "tmux_unavailable", message: `Terminal server unavailable: ${(error as Error).message}` };
     }
+  }
+
+  /** A server this adapter just started with `tmux -D`: marked as OpenRig's, so the daemon's stop may end it once it's
+   *  empty (endEmptyStartedServer). A mark that can't be set leaves the server running at stop, as before. */
+  private async startedServer(): Promise<TmuxResult> {
+    await this.run(["tmux", "set-option", "-g", STARTED_SERVER_OPTION, "on"]).catch(() => undefined);
+    return this.restoreSessionBusForPanes();
   }
 
   /** #3253: the server this start made has no session bus in its own process (TMUX_SERVER_NO_SESSION_BUS), and tmux
