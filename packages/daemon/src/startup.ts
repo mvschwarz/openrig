@@ -10,6 +10,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
@@ -22,7 +23,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -141,7 +142,9 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OPENRIG_SENDER } from "./lib/pane-envelope.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
@@ -161,7 +164,7 @@ import { StreamIntakeCoordinator } from "./domain/stream-intake.js";
 import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
-import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
+import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory, type QueueDestinationAdvisoryContext } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
@@ -182,6 +185,7 @@ import {
   WatchdogPolicyEngine,
 } from "./domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "./domain/watchdog-scheduler.js";
+import { projectedNextFire } from "./domain/watchdog-due.js";
 import { SeatReaperService } from "./domain/seat-reaper-service.js";
 import { deriveResumeToken } from "./domain/resume-token-capture.js";
 import { KeepAliveSupervisor } from "./domain/keep-alive-supervisor.js";
@@ -256,6 +260,7 @@ import { restoreExistingRigUnattended } from "./domain/existing-rig-restore.js";
 import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
+import { watchOperatorDown } from "./domain/operator-down-notice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -400,6 +405,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
+  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat goes through its queue create.
+  let selfApp: Hono | null = null;
   const daemonHome = os.homedir();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
@@ -531,7 +538,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   };
   // Seat absence in positively known local topology is advice, never admission
   // authority. Keep every typed destination intact, including adopted aliases.
-  const topologyDestinationAdvisory = (sessionRef: string): QueueDestinationAdvisory | null => {
+  const topologyDestinationAdvisory = (sessionRef: string, context?: QueueDestinationAdvisoryContext): QueueDestinationAdvisory | null => {
     const parsed = parseSessionName(sessionRef);
     if (isHumanSeatSessionRef(sessionRef) || parsed.kind !== "canonical") return null;
     const withSuccessor = (advisory: QueueDestinationAdvisory): QueueDestinationAdvisory => {
@@ -601,7 +608,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           ORDER BY created_at DESC LIMIT 1`).get(parsed.rig) as { archived_at: string } | undefined;
         return archived
           ? status("archived", `Rig ${parsed.rig} is archived since ${archived.archived_at}; no live seat by this name on this daemon. The row keeps the exact destination.`)
-          : status("missing", `No local rig ${parsed.rig}; no live seat by this name on this daemon. The row keeps the exact destination. If this names another host, pass --host.`);
+          // A send from another machine already chose this one, so it isn't told to pass --host.
+          : status("missing", `No local rig ${parsed.rig}; no live seat by this name on this daemon. The row keeps the exact destination.${
+            context?.fromAnotherHost ? "" : " If this names another host, pass --host."}`);
       }
       const names = rigs.flatMap((rig) => db.prepare(`SELECT n.logical_id, s.session_name
         FROM nodes n LEFT JOIN sessions s ON s.id =
@@ -828,6 +837,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let rexSeatActivity: ((sessionName: string, current: import("./domain/terminal/rex-agent-status.js").SeatActivity) => void) | undefined;
   const currentSeatActivity = (sessionName: string) => readCurrentSeatActivity({ hooks: agentActivityStore,
     structural: seatStructuralActivityService, runtimeOf: (s) => sessionRegistry.findResumeContextByName(s)?.runtime ?? null }, sessionName);
+  // Set once the app's deps exist (below); an activity reading before then has no kept messages to send.
+  let standbySends: StandbySends | undefined;
   const retryPromptWakes = (sessionName: string) => {
     const { activity, runtime, structural } = currentSeatActivity(sessionName);
     const state = activity?.state;
@@ -842,6 +853,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // A plain message held only for that draft goes then too, in order, each through the same guarded delivery.
     void queueRepoInstance.deliverDraftHeldMessagesOnIdle(sessionName, state)
       .catch(error => console.warn(`Draft-held message delivery: ${error instanceof Error ? error.name : typeof error}`));
+    // A message kept while the seat slept goes once it's awake (running or idle), behind queue work owed from before it.
+    if (state === "idle" || state === "running") void standbySends?.deliverHeld(sessionName)
+      .catch(error => console.warn(`Kept-message delivery: ${error instanceof Error ? error.name : typeof error}`));
     restoredSeatActivity?.(sessionName, state);
     rexSeatActivity?.(sessionName, { activity, runtime });
   };
@@ -1817,6 +1831,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     requireCurrentOccupant: true,
     ...(standby ? { standby } : {}),
   });
+  // The kernel's Operator whose start fails or ends needing attention is told to its person once per episode, in Needs you.
+  // Watched from before the kernel boots, so a first boot's failure is told too. Nothing here retries or changes the start.
+  watchOperatorDown({ db, eventBus, queue: queueRepoInstance, onOutcome: (o) => {
+    if (o.outcome === "raised") console.log(`operator-down: told ${o.to} in Needs you (${o.qitemId})`);
+    else if (o.outcome === "no-person" || o.outcome === "failed") console.warn(`operator-down: not told (${o.outcome}): ${o.why}`);
+  } });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
   let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
@@ -2265,6 +2285,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     queueRepo: queueRepoInstance,
     inboxHandler: new InboxHandler(db, eventBus, queueRepoInstance),
     outboxHandler: outboxHandlerInstance,
+    // Wake on a send: the seat's standby wake (the queue's and the watchdog's), then the ordinary guarded send once it runs.
+    standbySends: new StandbySends({ db,
+      wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
+      wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
+      // The one held-message pass, which the draft-held messages use too.
+      deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -2403,6 +2430,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     },
   };
   Object.assign(deps, { watchdogAutoRegistration });
+  standbySends = deps.standbySends;
 
   // Copy bundled reference docs to ~/.openrig/reference/ so agents can find them at a stable path
   try {
@@ -3101,6 +3129,18 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
         isParkWakeJob: (jobId) => queueRepoInstance.isParkWakeJob(jobId),
+        // A target on another installation (member@rig@host, not this host): the reminder becomes a row on that host.
+        remoteSeatOf: (target) => remoteSeatOfTarget(target, (hostId) => resolvesToLocalHost(hostId)),
+        // This daemon's own queue create with the host named, as `rig queue create --host` sends it (push, or staged for a
+        // host that pulls), from OpenRig's own sender, so the receiving host wakes the seat with an OpenRig notice.
+        queueReminderOnHost: async (row) => {
+          if (!selfApp) return { status: 503, body: { error: "daemon_starting", message: "this daemon's routes aren't up yet" } };
+          const res = await selfApp.request("/api/queue/create", { method: "POST",
+            headers: { "content-type": "application/json", [SENDER_IDENTITY_HEADER]: OPENRIG_SENDER }, body: JSON.stringify(row) });
+          let body: unknown = null;
+          try { body = await res.json(); } catch { /* not JSON: said by the status */ }
+          return { status: res.status, body };
+        },
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
       }),
@@ -3314,6 +3354,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         queueRepoInstance.reconcileWaitReminders();
         void retryMissedDutyNotices()?.catch((error) => console.error(`[watchdog] missed-duty notices not retried: ${(error as Error).message}`));
       },
+      // #5132: a pause whose --until has come is lifted by the scheduler's pass; say so for anyone watching.
+      onPauseEnded: (job) => eventBus.emit({ type: "watchdog.job_resumed", jobId: job.jobId, trigger: "until",
+        nextDueAt: projectedNextFire(job, Date.now()).nextDueAt }),
     });
     deps.watchdogPolicyEngine = watchdogPolicyEngine;
     deps.watchdogScheduler = watchdogScheduler;
@@ -3842,6 +3885,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
   const { app, injectWebSocket, closeWebSocketConnections, closeTerminalSessions } = createAppWithWebSocket(deps);
+  selfApp = app;
 
   // The fleet inventory export: this daemon's own seats are read through its own routes, in process, so they're the
   // same records a registered daemon serves over http. Started with the connector once the listener is up.

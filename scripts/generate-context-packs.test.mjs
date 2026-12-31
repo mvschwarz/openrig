@@ -616,8 +616,8 @@ test("HELP ADDRESSES: every guide address taught in help.md resolves through the
     runProduction(out);
     const helpSource = readFileSync(join(REPO, "docs/reference/help.md"), "utf8");
     const refDir = join(out, "reference");
-    assert.deepEqual(readdirSync(refDir).sort(), ["acp-agents.md", "getting-started.md", "instance-layout.md", "manifest.yaml", "product-journey-sdlc.md", "rig-spec.md", "studio-local-install.md", "tmux-servers.md", "whats-new.md"]);
-    for (const f of ["acp-agents.md", "getting-started.md", "instance-layout.md", "product-journey-sdlc.md", "rig-spec.md", "studio-local-install.md", "tmux-servers.md", "whats-new.md"]) {
+    assert.deepEqual(readdirSync(refDir).sort(), ["acp-agents.md", "getting-started.md", "instance-layout.md", "manifest.yaml", "product-journey-sdlc.md", "rig-spec.md", "studio-local-install.md", "tailscale-fleets.md", "tmux-servers.md", "whats-new.md"]);
+    for (const f of ["acp-agents.md", "getting-started.md", "instance-layout.md", "product-journey-sdlc.md", "rig-spec.md", "studio-local-install.md", "tailscale-fleets.md", "tmux-servers.md", "whats-new.md"]) {
       assert.ok(!lstatSync(join(refDir, f)).isSymbolicLink(), `${f} ships as a real file`);
       assert.equal(readFileSync(join(refDir, f), "utf8"), readFileSync(join(REPO, "docs/reference", f), "utf8"));
     }
@@ -639,6 +639,8 @@ test("HELP ADDRESSES: every guide address taught in help.md resolves through the
     assert.deepEqual(await unresolvedAddresses(app, acpAddresses), []);
     // The operator's Studio address line names the Local Studio guide by this address (operator-guidance-notice.ts).
     assert.deepEqual(await unresolvedAddresses(app, ["reference/studio-local-install.md"]), []);
+    // The capability map, the reference map and the rigs skill name the Tailscale fleet guide by this address.
+    assert.deepEqual(await unresolvedAddresses(app, ["reference/tailscale-fleets.md"]), []);
     // Role guidance names its authority lookup by this address (#3193).
     assert.deepEqual(await unresolvedAddresses(app, ["reference/product-journey-sdlc.md#resolve-the-selected-path"]), []);
     // The daemon's tmux control mode log line and `rig doctor`'s tmux_control_mode fix name their guide the same way.
