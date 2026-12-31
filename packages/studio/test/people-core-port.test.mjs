@@ -59,7 +59,7 @@ test("the page decides by the door and the host's flags; the shell says whether 
   assert.match(src, /netPeople: readNetworkPeople\(\{ behindDoor: !!ctx\.behindDoor, networkPeople: typeof ctx\.has === "function" && ctx\.has\("networkPeople"\) \}\)/);
   assert.match(src, /if \(route\.notes\) return bringMain\(el, route, ctx, signal\);/);
   const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
-  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/);
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.door \|\| !!S\.info\.signOut; \}/);
 });
 
 test("the signed-in owner is one card: their own, with the owner's agents and Owner; a member by their name isn't listed again", () => {

@@ -95,13 +95,15 @@ export function bringTpl(d, st) {
 export async function bringMain(el, route, ctx, signal) {
   const root = mount(el);
   render(html`<div class="v2-page">${trusted(waiting(BRING_WORDS.reading))}</div>`, root);
-  // /people/you/notes is one's own (People's own key for you); any other is a person's id.
-  const url = route.who && route.who !== "you" ? `/api/places/people/notes/${encodeURIComponent(route.who)}` : "/api/places/people/notes";
+  // /people/you/notes is one's own (People's key for your card); someone's is /people/m:<id>/notes, as their card's key, so a person whose
+  // id is "you" is m:you and never read as the viewer. A bare id (an older link) still opens that person.
+  const id = route.who && route.who !== "you" ? (route.who.startsWith("m:") ? route.who.slice(2) : route.who) : "";
+  const url = id ? `/api/places/people/notes/${encodeURIComponent(id)}` : "/api/places/people/notes";
   const load = () => Promise.resolve(ctx.api(url, { signal })).catch(() => null);
   let d = await load(); if (signal.aborted) return;
   /** The revision the draft started from (base): a save is made from it, never from a newer one the person hasn't seen. */
   /** @type {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, base?: string, open: Set<string>, href: (id: string) => string }} */
-  const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ people: { who: id, notes: true } }) };
+  const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ people: { who: `m:${id}`, notes: true } }) };
   const draw = () => { if (!signal.aborted) render(bringTpl(d, st), root); };
   const who = String(d?.person?.id ?? "");
   // A change's read-back is of the person it changed, by address: another tab's "Viewing as" can't swap the person under the draft.

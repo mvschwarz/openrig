@@ -40,7 +40,8 @@ test("everyone who can open it, each marked when already a person here; the owne
   const everyone = [{ email: SAM, role: "collaborator", state: "admitted" }, { email: ROSA, role: "owner", state: "admitted" }, { email: KIT, role: "collaborator", state: "pending" }];
   assert.deepEqual(canOpenRows({ everyone, bound: [ROSA], viewer: { email: SAM }, access: "collaborator" }).map((x) => [x.email, x.you, x.here]), [[ROSA, false, true], [KIT, false, false], [SAM, true, false]]);
   assert.deepEqual(canOpenRows({ everyone, bound: [], viewer: null }).map((x) => x.email), [ROSA, KIT, SAM]);
-  assert.deepEqual(canOpenRows({ everyone, bound: undefined }), [], "the people here not known: nothing claimed");
+  // The people here not known (Core's read failed): the door's list still stands, and whether each is a person here is unknown (null).
+  assert.deepEqual(canOpenRows({ everyone, bound: undefined }).map((x) => [x.email, x.here]), [[ROSA, null], [KIT, null], [SAM, null]]);
 });
 
 test("with no list (no door, or an older one), the viewer alone", () => {

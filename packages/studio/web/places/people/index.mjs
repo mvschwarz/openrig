@@ -89,6 +89,9 @@ export const PWORDS = Object.freeze({
   invited: "Invited · hasn't opened this Studio yet", ownerRole: "Owner",
   // The door answered but the list didn't come: never "everyone" over the viewer alone.
   canOpenUnread: "The full list of who can open this Studio couldn't be read right now. Reload to try again.",
+  // The door's list came, but the people here didn't: who can open it is known, whether each is a person here yet isn't.
+  canOpenHereUnread: "Who among them is already a person here couldn't be read right now. Reload to try again.",
+  hereUnknown: "Can open this Studio",
   // The network's people, as the door's read gives them (the owner's view): a member with no name, and one invited but not joined yet.
   unnamedMember: "A member with no name yet", invitedMember: "Invited",
   // A Studio with no door (Core on its own, local only: it listens on this computer alone): who can open it, truthfully the computer, never
@@ -282,38 +285,44 @@ export function withNetworkPeople(persons, np) {
   const seen = new Set(persons.map((p) => p.name.toLowerCase())), out = [...persons];
   // One person listed twice (a joined membership beside an older invitation still pending): the joined one wins.
   const ordered = [...np.people].sort((a, b) => Number(b.state === "joined") - Number(a.state === "joined"));
-  ordered.forEach((m, i) => {
+  // Each card's key (it goes in the page's address) comes from the member, never their place in this read: the network sends no id, and a
+  // named member is one card per name, so the name is the key. Members with no name yet have nothing of their own to key on; they're
+  // keyed by their place among the unnamed ones of the same state only, so a named member joining or leaving never moves them.
+  const unnamedSeen = new Map();
+  ordered.forEach((m) => {
     const name = m.name || PWORDS.unnamedMember;
     if (m.name && seen.has(m.name.toLowerCase())) return;
     if (m.name) seen.add(m.name.toLowerCase());
-    out.push({ key: `nm:${i}`, name, you: false, role: m.state === "invited" ? PWORDS.invitedMember : m.role === "owner" ? ROLE.owner : ROLE.member, email: "", count: null, locations: [], agents: [] });
+    const u = m.name ? 0 : (unnamedSeen.get(m.state) ?? 0) + 1;
+    if (!m.name) unnamedSeen.set(m.state, u);
+    out.push({ key: m.name ? `nm:${m.name.toLowerCase()}` : `nm-unnamed:${m.state}:${u}`, name, you: false, role: m.state === "invited" ? PWORDS.invitedMember : m.role === "owner" ? ROLE.owner : ROLE.member, email: "", count: null, locations: [], agents: [] });
   });
   return out;
 }
 /** Who can open this Studio, each marked `here` when their e-mail is already a person here (they can answer what agents ask): the door's
  *  list; with no list (no door, a failed read), the viewer alone (always known from their own pass). The owner first, then by e-mail.
- *  Nothing when the people here aren't known.
+ *  When the people here couldn't be read (Core's read failed), the list still stands and `here` is null: unknown, never "not yet".
  * @param {{ everyone: { email: string, role: string, state: string }[] | null, bound: string[] | null | undefined, viewer?: { email?: string } | null, access?: string }} o */
 export function canOpenRows({ everyone, bound, viewer = null, access = "" }) {
-  if (!Array.isArray(bound)) return [];
-  const known = new Set(bound), me = String(viewer?.email ?? "").toLowerCase();
+  const known = Array.isArray(bound) ? new Set(bound) : null, me = String(viewer?.email ?? "").toLowerCase();
   // The viewer alone when there's no list: anyone admitted, under their own role (a label: roles beyond Owner aren't walls).
   const self = me && ["owner", "collaborator", "evaluator"].includes(access) ? [{ email: me, role: access === "owner" ? "owner" : access === "evaluator" ? "reviewer" : "collaborator", state: "admitted" }] : [];
   // The admitted viewer is always one of them: added when the door's list leaves them out.
   const list = everyone ? [...everyone, ...self.filter((x) => !everyone.some((e) => e.email === x.email))] : self;
-  return list.map((x) => ({ ...x, you: !!me && x.email === me, here: known.has(x.email) }))
+  return list.map((x) => ({ ...x, you: !!me && x.email === me, here: known ? known.has(x.email) : null }))
     .sort((a, b) => Number(b.role === "owner") - Number(a.role === "owner") || a.email.localeCompare(b.email));
 }
 /** The rows for those people: their e-mail (marked "(you)"), Owner where it is, and where they stand. With `unread` (the door was asked and
  *  the list didn't come) the heading says the full list couldn't be read, never "Everyone…", and any row shown is only what's known.
- * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean | "reach" }} [o] */
-export function canOpenList(rows, { unread = false, here = false } = {}) {
+ * @param {ReturnType<typeof canOpenRows>} rows @param {{ unread?: boolean, here?: boolean | "reach", hereUnread?: boolean }} [o] */
+export function canOpenList(rows, { unread = false, here = false, hereUnread = false } = {}) {
   // No door in front of this Studio (Core on its own): it opens on this computer only, said as the computer, never a person.
   if (here) return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" data-can-open-here>${here === "reach" ? PWORDS.canOpenReach : PWORDS.canOpenHere}</p>`;
   if (!rows.length && !unread) return nothing;
-  return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" role=${unread ? "note" : nothing}>${unread ? PWORDS.canOpenUnread : PWORDS.canOpenWhat}</p>${rows.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${
+  return html`<h3 class="v2-panelh pp-subh">${PWORDS.canOpen}</h3><p class="v2-sub" role=${unread ? "note" : nothing}>${unread ? PWORDS.canOpenUnread : PWORDS.canOpenWhat}</p>${
+    hereUnread ? html`<p class="v2-sub" role="note" data-can-open-here-unread>${PWORDS.canOpenHereUnread}</p>` : nothing}${rows.length ? html`<div class="or-table-wrap"><table class="or-table dense"><tbody>${
     rows.map((x) => html`<tr data-person=${`e:${x.email}`}><td><span class="v2-who"><span class="or-avatar" aria-hidden="true">${initial(x.email)}</span>${x.you ? PWORDS.youMark(x.email) : x.email}</span><span class="or-person-sub">${
-      x.state === "pending" ? PWORDS.invited : x.here ? PWORDS.canAnswer : x.you ? PWORDS.youNotYet : PWORDS.notYet}</span></td><td class="actions">${x.role === "owner" ? html`<span class="or-chip">${PWORDS.ownerRole}</span>` : nothing}</td></tr>`)}</tbody></table></div>` : nothing}`;
+      x.state === "pending" ? PWORDS.invited : x.here === null ? PWORDS.hereUnknown : x.here ? PWORDS.canAnswer : x.you ? PWORDS.youNotYet : PWORDS.notYet}</span></td><td class="actions">${x.role === "owner" ? html`<span class="or-chip">${PWORDS.ownerRole}</span>` : nothing}</td></tr>`)}</tbody></table></div>` : nothing}`;
 }
 
 /** The page, as a template.
@@ -321,15 +330,15 @@ export function canOpenList(rows, { unread = false, here = false } = {}) {
  *   help?: string, viewing?: string | null, only?: string, ctx?: any,
  *   netLink?: string, addMe?: { adding: boolean, line: string }, added?: string, someone?: boolean, unnamed?: boolean,
  *   remove?: { asking: string | null, busy: string | null, line: string, bad: boolean } | null,
- *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHere?: boolean | "reach",
- *   here?: { open: boolean, machine: string, sending: boolean, line: string, bad: boolean } | null, onNetwork?: boolean }} o */
+ *   canOpen?: ReturnType<typeof canOpenRows>, canOpenUnread?: boolean, canOpenHereUnread?: boolean, canOpenHere?: boolean | "reach",
+ *   here?: { open: boolean, machine: string, sending: boolean, line: string, bad: boolean, alsoNetwork?: boolean } | null, onNetwork?: boolean }} o */
 // onNetwork: a Studio that is the network itself (the host says it answers the members, with no door): the members ARE the people,
 // and there's no machine, so no "On this machine" panel.
 // addMe: "Add me" on a local Studio with no one set up (the host's addSelf): { adding, line }; added: the name just added, for its line.
 // Behind a door: canOpen, the door's list of who can open this Studio; here, the in-Studio invite instead of the link.
 // With no door: canOpenHere says this computer alone opens it.
 export function peopleTpl({ network, invite, people, persons = null, notes = [], help = "", viewing = null, only = "", ctx = { href: () => "" }, netLink = "",
-  addMe = { adding: false, line: "" }, added = "", someone = false, unnamed = undefined, canOpen = [], canOpenUnread = false, canOpenHere = false, here = null, onNetwork = false,
+  addMe = { adding: false, line: "" }, added = "", someone = false, unnamed = undefined, canOpen = [], canOpenUnread = false, canOpenHereUnread = false, canOpenHere = false, here = null, onNetwork = false,
   remove = /** @type {{ asking: string | null, busy: string | null, line: string, bad: boolean } | null} */ (null) }) {
   const cards = persons ? persons.filter((p) => !only || p.key === only) : [];
   const one = (people?.people?.length ?? 0) === 1;
@@ -344,11 +353,11 @@ export function peopleTpl({ network, invite, people, persons = null, notes = [],
     // What I bring you for the person viewed, where no "(you)" card carries it: a Core with no network has no cards, and this is
     // its way in besides a Needs you update.
     viewing && !cards.some((p) => p.you) ? html`<p class="v2-sub" data-bring-link>${BRING_WORDS.notesLab}: <a class="or-link" href=${ctx.href({ people: { who: "you", notes: true } })}>${BRING_WORDS.title}</a></p>` : nothing}${
-    canOpenList(canOpen, { unread: canOpenUnread, here: canOpenHere })}</section>`;
+    canOpenList(canOpen, { unread: canOpenUnread, here: canOpenHere, hereUnread: canOpenHereUnread })}</section>`;
   return html`<div class="v2-page pp-page" data-people><header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${PWORDS.title}</h1><p class="v2-sub">${network ? PWORDS.lede(network) : one ? PWORDS.ledeOne : PWORDS.ledeHere}</p></div>${
     here ? html`<div class="v2-switches"><button class="or-btn primary" type="button" data-invite-open aria-expanded=${here.open ? "true" : "false"}>${trusted(icon("add", { size: 14 }))}${PWORDS.invite}</button></div>`
     : invite ? html`<div class="v2-switches"><a class="or-btn primary" href=${invite} data-invite>${trusted(icon("add", { size: 14 }))}${PWORDS.invite}</a></div>` : nothing}</header>${
-    here?.open ? inviteFormTpl({ network, unnamed, machine: here.machine, sending: here.sending, line: here.line, bad: here.bad }) : nothing}${
+    here?.open ? inviteFormTpl({ network, unnamed, machine: here.machine, sending: here.sending, line: here.line, bad: here.bad, alsoNetwork: here.alsoNetwork }) : nothing}${
     // One notice for the page's status lines (four loose sentences read as a wall), with the way to the network's people.
     notes.length ? html`<div class="or-notice pp-notes" role="note">${notes.map((n) => html`<p>${n}${netLink && n.includes("openrig.ai") ? html` <a href=${netLink}>${PWORDS.netLink}</a>` : nothing}</p>`)}</div>` : nothing}${repeat(cards, (p) => p.key, (p) => personCard(p, ctx))}${
     !onNetwork && (!only || only.startsWith("m:")) ? machine : nothing}${help ? html`<p class="or-help-line">${PWORDS.stuck} <a href=${help}>${PWORDS.setupHelp}</a></p>` : nothing}</div>`;
@@ -434,12 +443,12 @@ export async function inviteThroughDoor({ email, name, network }, fetchImpl = gl
   } catch { return { ok: false, line: INVITE_WORDS.unknown }; }
 }
 /** The invite form, open or not: what was typed stays in the fields (lit keeps them across draws).
- * @param {{ network: string, unnamed?: boolean, machine: string, sending: boolean, line: string, bad: boolean }} o */
-export function inviteFormTpl({ network, unnamed = undefined, machine, sending, line, bad }) {
+ * @param {{ network: string, unnamed?: boolean, machine: string, sending: boolean, line: string, bad: boolean, alsoNetwork?: boolean }} o */
+export function inviteFormTpl({ network, unnamed = undefined, machine, sending, line, bad, alsoNetwork = true }) {
   return html`<form class="v2-panel or-form pp-invite" data-invite-form novalidate><h2 class="v2-panelh">${INVITE_WORDS.button}</h2>
     <label>${INVITE_WORDS.email}<input name="email" type="email" autocomplete="off" required maxlength="320"></label>
     <label>${INVITE_WORDS.name}<input name="name" type="text" autocomplete="off" maxlength="80"></label>
-    ${network ? html`<label class="pp-check"><input type="checkbox" name="network" checked data-invite-network> ${INVITE_WORDS.alsoNetwork(network, unnamed)}</label>` : nothing}
+    ${network ? html`<label class="pp-check"><input type="checkbox" name="network" ?checked=${alsoNetwork} data-invite-network> ${INVITE_WORDS.alsoNetwork(network, unnamed)}</label>` : nothing}
     <p class="pp-invite-go"><button class="or-btn primary" type="submit" ?disabled=${sending} aria-busy=${sending ? "true" : nothing}>${sending ? INVITE_WORDS.sending : INVITE_WORDS.button}</button></p>
     <p class="v2-sub" data-invite-control>${INVITE_WORDS.fullControl(machine)}</p>
     ${line ? html`<p class=${bad ? "or-notice bad" : "or-notice"} role="status" data-invite-said>${line}</p>` : nothing}</form>`;
@@ -514,7 +523,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let people = /** @type {any} */ (null), roster = /** @type {any} */ (null), net = /** @type {any} */ (null), read = false;
     let everyone = /** @type {any} */ (null), np = /** @type {any} */ (null);
     // The in-Studio invite (behind a door): open or not, sending, and the door's answer line for the last one.
-    const inv = { open: false, sending: false, line: "", bad: false };
+    // alsoNetwork: the person's choice on "Also add them to the network", kept here so a redraw (a network read that failed and came
+    // back) never checks a box they unchecked.
+    const inv = { open: false, sending: false, line: "", bad: false, alsoNetwork: true };
     // "Add me" (a local Studio with no one set up): pressed, the host's refusal, and the name once added.
     const me = { adding: false, line: "", added: "", someone: false };
     // Remove: the person being confirmed and the name it asks about, the one being removed, and the host's line for the last one.
@@ -528,7 +539,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Behind a door: its list. With none (Core on its own): this computer alone opens it. The network profile has
         // neither (no door; its own members page links from Invite).
         canOpen: read && ctx.behindDoor ? canOpenRows({ everyone: everyone?.list ?? null, bound: people?.bound, viewer: ctx.viewer ?? null, access: ctx.access ?? "" }) : [],
-        canOpenUnread: read && !!ctx.behindDoor && everyone?.failed === true && Array.isArray(people?.bound),
+        canOpenUnread: read && !!ctx.behindDoor && everyone?.failed === true,
+        canOpenHereUnread: read && !!ctx.behindDoor && !Array.isArray(people?.bound),
         // "Only this computer" only where the host says it answers on this computer alone (info.localOnly); else who can reach it.
         canOpenHere: !ctx.behindDoor && !(typeof ctx.has === "function" && ctx.has("networkPeople")) ? (ctx.has?.("localOnly") ? true : "reach") : false,
         onNetwork: onNetworkOf(ctx),
@@ -590,6 +602,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       me.added = typeof r.name === "string" && r.name ? r.name : name;
       globalThis.document?.dispatchEvent(new Event("studio-person-changed"));
       d.again(); await refresh(); globalThis.document?.dispatchEvent(new Event(PEOPLE_FRESH));
+    }, { signal });
+    root.addEventListener?.("change", (e) => {
+      const box = /** @type {any} */ (e.target);
+      if (box?.matches?.("[data-invite-network]")) inv.alsoNetwork = !!box.checked;
     }, { signal });
     root.addEventListener?.("submit", async (e) => {
       const form = /** @type {HTMLFormElement | null} */ (/** @type {any} */ (e.target)?.closest?.("[data-invite-form]"));

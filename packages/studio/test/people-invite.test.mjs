@@ -26,7 +26,7 @@ test("the form: Email, Name, the network box CHECKED, Invite people, and the ful
   const h = toHtml(inviteFormTpl({ network: "Harbor", machine: "General team", sending: false, line: "", bad: false }));
   assert.match(h, /<label>Email<input name="email" type="email"/);
   assert.match(h, /<label>Name \(optional\)<input name="name"/);
-  assert.match(h, /<input type="checkbox" name="network" checked data-invite-network> Also add them to Harbor<\/label>/);
+  assert.match(h, /<input type="checkbox" name="network" checked(="")? data-invite-network> Also add them to Harbor<\/label>/);
   assert.match(h, /<button class="or-btn primary" type="submit"[^>]*>Invite people<\/button>/);
   assert.match(h, /data-invite-control>They get full control of General team, as you have\.<\/p>/);
   assert.doesNotMatch(toHtml(inviteFormTpl({ network: "", machine: "General team", sending: false, line: "", bad: false })), /data-invite-network/, "no network known: no box");
