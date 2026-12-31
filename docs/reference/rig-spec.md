@@ -397,7 +397,9 @@ claude_denied_mcp_servers: ["claude.ai Slack", "github"]
 ```
 
 The list holds at least one server name. Empty names, leading or trailing whitespace, and C0 control
-characters or DEL are refused. It is also supported on legacy flat
+characters or DEL are refused. A list that takes more than 1 MiB (1,048,576 bytes) in Claude's settings
+is refused too, because Claude Code doesn't start with a settings file over 2 MiB and the seat's other
+settings share that file. It is also supported on legacy flat
 Claude nodes, and refused on other runtimes. A member with `claude_mcp: none` loads no MCP servers,
 so a list there has nothing to deny and `rig spec validate` says so.
 

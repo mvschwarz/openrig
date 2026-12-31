@@ -170,6 +170,16 @@ describe("saved denied MCP server names", () => {
     expect(f.db.prepare("SELECT claude_denied_mcp_servers_json AS saved FROM nodes WHERE id=?").get(f.claude.id)).toEqual({ saved: null });
   });
 
+  it("refuses a list over the size limit and keeps the saved one", async () => {
+    const f = fixture();
+    expect(await f.update(names)).toMatchObject({ ok: true });
+    const refused = await f.update(["a".repeat(1_048_576)]);
+    expect(refused).toMatchObject({ ok: false, message: expect.stringContaining("over the limit of 1048576 bytes") });
+    expect(f.db.prepare("SELECT claude_denied_mcp_servers_json AS saved FROM nodes WHERE id=?").get(f.claude.id))
+      .toEqual({ saved: JSON.stringify(names) });
+    expect(f.events()).toHaveLength(1);
+  });
+
   it("refuses the change when the seat's runtime changes under it, and rolls back when the audit can't be written", async () => {
     const f = fixture();
     const persist = vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementationOnce(() => { throw new Error("audit failed"); });

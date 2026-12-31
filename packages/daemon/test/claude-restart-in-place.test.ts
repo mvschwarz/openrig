@@ -832,6 +832,16 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
     expect(args.slice(args.indexOf("--mcp-config"), args.indexOf("--mcp-config") + 2)).toEqual(current.args);
   });
 
+  it("carries the seat's model choice and keeps the running denied MCP list", async () => {
+    const settings = JSON.stringify({ deniedMcpServers: [{ serverName: "github" }] });
+    const w = world({ savedModel: "sonnet", launchRecord: {}, runningOptions: ["--settings", settings, "--permission-mode", "auto"] });
+    // A carried saved model isn't a reason to restart on its own.
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted", launch: { model: "sonnet" } });
+    const args = w.builds[0]!.args;
+    expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "sonnet"]);
+    expect(JSON.parse(args[args.lastIndexOf("--settings") + 1]!).deniedMcpServers).toEqual([{ serverName: "github" }]);
+  });
+
   it("rejects a declaration edit between preview and execution before any stop", async () => {
     let current = declaration("preview-server");
     const w = world({ roleMcp: () => current });

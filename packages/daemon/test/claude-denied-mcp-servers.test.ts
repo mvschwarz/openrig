@@ -6,6 +6,7 @@ import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import { resumedClaudeArguments, sentClaudeAutoMode, sentClaudeDeniedMcpServers } from "../src/domain/claude-continuation-launch.js";
+import { readClaudeDeniedMcpServersForLaunch, validateClaudeDeniedMcpServers } from "../src/domain/claude-denied-mcp-servers.js";
 
 const names = ["claude.ai Gmail", "github"];
 const rig = (runtime: string, list: unknown, mcp?: string) => ({
@@ -18,6 +19,11 @@ const settings = (args: string[]) => {
   expect(args.filter(arg => arg === "--settings")).toHaveLength(1);
   return JSON.parse(args[args.indexOf("--settings") + 1]!) as Record<string, unknown>;
 };
+
+// Claude Code refuses a settings file over 2 MiB, so half of it is the most one list may take.
+const LIMIT = 1_048_576;
+const overhead = Buffer.byteLength(JSON.stringify([{ serverName: "" }]));
+const ofSize = (bytes: number) => ["a".repeat(bytes - overhead)];
 
 describe("a Claude seat's denied MCP servers", () => {
   it("T1 accepts exact names and keeps their order in the normalised member", () => {
@@ -41,6 +47,24 @@ describe("a Claude seat's denied MCP servers", () => {
     expect(result.valid).toBe(false);
     expect(result.errors.join(" ")).toMatch(/dev\.claude|pods\[0\]\.members\[0\]/);
     expect(result.errors.join(" ")).toMatch(reason as RegExp);
+  });
+
+  it("accepts a list whose settings form is exactly the limit, and refuses one byte more with both numbers", () => {
+    expect(validateClaudeDeniedMcpServers(ofSize(LIMIT))).toHaveLength(1);
+    expect(() => validateClaudeDeniedMcpServers(ofSize(LIMIT + 1)))
+      .toThrow(`claude_denied_mcp_servers: the list is 1048577 bytes in Claude's settings, over the limit of 1048576 bytes`);
+    const spec = RigSpecSchema.validate(rig("claude-code", ofSize(LIMIT + 1)));
+    expect(spec.valid).toBe(false);
+    expect(spec.errors.join(" ")).toContain("over the limit of 1048576 bytes");
+  });
+
+  it.each([
+    // Each name is under the limit counted in characters and over it in bytes of the settings form.
+    ["a name of two-byte characters", ["é".repeat(LIMIT / 2)]],
+    ["a name of quotes, which JSON escapes", ['"'.repeat(LIMIT / 2)]],
+    ["many short names", Array.from({ length: 60_000 }, (_, index) => `s${index}`)],
+  ])("measures the settings form in bytes: %s", (_name, list) => {
+    expect(() => validateClaudeDeniedMcpServers(list)).toThrow("over the limit of 1048576 bytes");
   });
 
   it("accepts a name with a letter outside ASCII", () => {
@@ -197,14 +221,14 @@ describe("what a launch sends and records for denied MCP servers", () => {
   const keptStart = "has a deniedMcpServers that OpenRig didn't send";
   const keptWarning = "The running Claude's --settings has a deniedMcpServers that OpenRig didn't send, and this seat has no saved claude_denied_mcp_servers, so the relaunch kept it. To replace it, run `rig seat set-permissions seat --denied-mcp-servers <names...> --reason \"<why>\"`.";
   type Launched = { ok: boolean; warnings?: string[]; appliedLaunch?: { claudeDeniedMcpServers?: unknown; claudeAutoMode?: unknown } };
-  type Input = { list?: unknown; captured?: string[]; recorded?: unknown; managed: boolean; roleMcp?: RoleMcpReader };
+  type Input = { list?: unknown; captured?: string[]; recorded?: unknown; managed: boolean; roleMcp?: RoleMcpReader; keepModel?: string };
 
   const launch = async (input: Input) => {
     const command = vi.fn((_args: string[]) => "private-launch"), terminal = tmux();
     const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {}, roleMcp: input.roleMcp,
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const result = await adapter.launchHarness({ ...binding, ...(input.managed ? { permissionMode: "auto" } : {}), claudeDeniedMcpServers: input.list,
-      ...(input.captured ? { claudeExecutable: "/native/claude", claudeLaunch: { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded } } : {}) } as never,
+      ...(input.captured ? { claudeExecutable: "/native/claude", claudeLaunch: { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded, keepModel: input.keepModel } } : {}) } as never,
     { name: "seat", ...(input.captured ? { resumeToken: "same" } : {}) }) as unknown as Launched;
     return { result, sent: input.managed ? command.mock.calls[0]![0].join(" ") : JSON.stringify([vi.mocked(terminal.sendText).mock.calls, vi.mocked(terminal.sendShellCommand).mock.calls]) };
   };
@@ -214,7 +238,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
     if (input.managed) { args[6] = "auto"; args[7] = "n1"; }
-    if (input.captured) { args[16] = "/native/claude"; args[19] = { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded } as never; }
+    if (input.captured) { args[16] = "/native/claude"; args[19] = { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded, keepModel: input.keepModel } as never; }
     args[26] = input.list as never;
     const result = await adapter.resume(...args) as unknown as Launched;
     return { result, sent: input.managed ? command.mock.calls[0]![0].join(" ") : JSON.stringify([vi.mocked(terminal.sendText).mock.calls, vi.mocked(terminal.sendShellCommand).mock.calls]) };
@@ -228,6 +252,28 @@ describe("what a launch sends and records for denied MCP servers", () => {
       expect(sent).not.toContain("old");
       expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual(names);
       expect((result.warnings ?? []).join(" ")).not.toContain("denied MCP server");
+    });
+
+    it("carries the chosen model and the saved list in the last --settings of one relaunch", async () => {
+      const first = JSON.stringify({ first: true });
+      const { result, sent } = await start({ list: names, captured: ["--settings", first, "--settings", running, "--model", "opus"],
+        keepModel: "claude-opus-5-5", managed: true });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(sent).toContain("--model claude-opus-5-5");
+      expect(sent).not.toContain("--model opus");
+      expect(sent).toContain(`--settings ${first} `);
+      expect(sent).toContain(`"deniedMcpServers":${JSON.stringify(names.map(serverName => ({ serverName })))}`);
+    });
+
+    it.each([true, false])("launches without a saved list over the limit and says it can't be read (managed: %s)", async managed => {
+      const stored = { logical_id: "dev.claude", claude_denied_mcp_servers_json: JSON.stringify(ofSize(1_048_577)) };
+      const list = readClaudeDeniedMcpServersForLaunch({ prepare: () => ({ get: () => stored }) } as never, "n1");
+      const { result, sent } = await start({ list, managed });
+      expect(result.ok).toBe(true);
+      expect(sent).not.toContain("deniedMcpServers");
+      expect(result.warnings!.join(" ")).toContain("the saved claude_denied_mcp_servers can't be read");
+      expect(result.warnings!.join(" ")).toContain("over the limit of 1048576 bytes");
+      expect(result.appliedLaunch!.claudeDeniedMcpServers).toBeNull();
     });
 
     it.each([true, false])("strips the running list and records none when the seat saves none (managed: %s)", async managed => {

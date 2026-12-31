@@ -7,17 +7,25 @@ export type AppliedClaudeDeniedMcpServers = ClaudeDeniedMcpServers | null | { un
 export interface UnreadableClaudeDeniedMcpServers { unreadable: string }
 export type ClaudeDeniedMcpServersChoice = ClaudeDeniedMcpServers | UnreadableClaudeDeniedMcpServers;
 
+/** Claude Code refuses a settings file over 2 MiB. Half is left for the seat's rules and other settings in that file. */
+const MAX_SETTINGS_BYTES = 1_048_576;
+
 export function validateClaudeDeniedMcpServers(value: unknown, label = "claude_denied_mcp_servers"): ClaudeDeniedMcpServers {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error(`${label}: expected at least one server name; use --clear-denied-mcp-servers to clear the list`);
   }
-  return value.map((name, index) => {
+  const names = value.map((name, index) => {
     if (typeof name !== "string") throw new Error(`${label}[${index}]: expected a string server name`);
     if (name.length === 0) throw new Error(`${label}[${index}]: an empty name is not allowed`);
     if (name.trim() !== name) throw new Error(`${label}[${index}]: leading or trailing whitespace is not allowed`);
     if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error(`${label}[${index}]: control characters are not allowed`);
     return name;
   });
+  const bytes = Buffer.byteLength(JSON.stringify(names.map(serverName => ({ serverName }))), "utf8");
+  if (bytes > MAX_SETTINGS_BYTES) {
+    throw new Error(`${label}: the list is ${bytes} bytes in Claude's settings, over the limit of ${MAX_SETTINGS_BYTES} bytes`);
+  }
+  return names;
 }
 
 export function claudeDeniedMcpServersForLaunch(choice: ClaudeDeniedMcpServersChoice | undefined): { names?: ClaudeDeniedMcpServers; warning?: string } {
