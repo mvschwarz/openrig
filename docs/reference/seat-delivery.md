@@ -694,7 +694,7 @@ not be idle. It sends at most one reminder per unchanged wait once delivery reac
 `not_reached`), it waits `owner_min_interval_s` before trying again (activity or open-state changes on the dependency
 alone, or re-blocking on the same dependency and continuation, do not re-trigger a sent reminder). When a cadence or
 delivery guard defers or excludes a healthy waiting seat (sign-out, compaction, terminal seat, unchanged retention
-quota, idle/background-shell grace, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
+quota, idle grace, a recorded background shell of any age, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
 rows. It uses its own dependency-wait row notes rather than parked-owner wake-failure notes, does not start the
 ordinary parked-owner minimum interval or feed unclaimed-row escalation once a waiting task unblocks, and skips waits
 on people, external events or other recorded gates, and seats waiting at an input prompt or with unknown activity.
