@@ -159,6 +159,7 @@ export class QueueTransferSource {
             outcome = "superseded";
             const closureTarget = `${qitemId}@${destinationHostId}`;
             supersede.run(recordedAt, closureTarget, qitemId);
+            this.repo.claimReleased(qitemId);
             this.repo.transitionLog.append({ ...actor, qitemId, state: "canceled", closureReason: "superseded", closureTarget,
               transitionNote: `superseded: transferred to ${destinationHostId} as ${qitemId} (operation ${result.operationId})` });
           } else outcome = !result.rows.erased.includes(qitemId) ? "unconfirmed" : "left_to_operator";

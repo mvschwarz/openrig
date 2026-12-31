@@ -865,8 +865,8 @@ describe("rig seat status", () => {
     };
     const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
     expect(shown).toContain("Startup: ready");
-    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
-      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the seat is running, but the conversation it was asked to "
+      + "resume isn't proven. A later proof of that conversation marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
     expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
   });
 
@@ -1983,9 +1983,10 @@ describe("seat request deadlines (#260)", () => {
     expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_refused" });
   });
 
+  // set-model left this list: it waits for a restart already holding the seat, so it takes the restart's deadline.
   it.each([
     ["dry-run handover", [...HANDOVER, "--dry-run"]],
-    ["set-model", ["seat", "set-model", "dev-impl@seat-rig", "--model", "m", "--reason", "r", "--json"]],
+    ["set-effort", ["seat", "set-effort", "dev-impl@seat-rig", "--effort", "high", "--reason", "r", "--json"]],
   ])("%s keeps the 5 s default deadline", async (_name, argv) => {
     vi.useFakeTimers();
     const { deps } = slowClient(null, () => Response.json({}));

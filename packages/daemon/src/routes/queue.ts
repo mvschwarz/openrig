@@ -18,7 +18,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, handoffSuccessorTags, inheritedPlaceTags, namesPlace, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -170,6 +170,14 @@ export function hostQualifiedRoute(route: string): string | null {
 function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string | null): string[] | undefined {
   if (!notCarried) return tags;
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
+}
+
+/** Where a handoff successor's place tags came from, for its scope check: the source item's (no tags, or none naming a
+ *  place), the caller's, or the caller's with the source's place tags above the named level kept. */
+function handoffScopeSource(given: string[] | null | undefined, sourceTags: string[] | null): Pick<CreateScopeAdvisoryContext, "tagSource" | "keptFromSource"> {
+  if (given == null || !namesPlace(given)) return { tagSource: "inherited" };
+  const kept = inheritedPlaceTags(given, sourceTags);
+  return kept.length > 0 ? { tagSource: "mixed", keptFromSource: kept } : { tagSource: "explicit" };
 }
 
 /** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
@@ -732,6 +740,10 @@ export function queueRoutes(opts: {
         : err.code === "subject_changed" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
+        // A filing correction: a tag that isn't a filing tag, or one named both ways, is the caller's to fix; a removed tag
+        // the row no longer has means its filing changed since the caller read it (the body carries its tags now).
+        : err.code === "tag_not_removable" || err.code === "tag_add_and_remove" ? 400
+        : err.code === "tags_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
         // caller id-reuse (a bug, not an idempotent retry) — surface as a
         // conflict, never overwrite.
@@ -1322,7 +1334,7 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    const effectiveTags = withRouteNotCarriedTag(handoffSuccessorTags(body.tags, source.tags) ?? undefined, routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1515,7 +1527,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      ...(hasAcceptedTags && acceptedTagsMatchRequest ? handoffScopeSource(body.tags, source.tags) : { tagSource: "unknown" as const }),
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -2937,24 +2949,33 @@ export function queueRoutes(opts: {
     }
   });
 
-  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }). Add-only: existing tags stay, a tag the
-  // row already has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender,
-  // as for update, and the tags added are recorded on a transition naming it.
+  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }), and correct where it's filed ({ remove: [...] },
+  // project:, mission: and slice: tags only, in the same write). Existing tags stay unless removed, a tag the row already
+  // has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender, as for update,
+  // and the change is recorded on one transition naming it.
   app.post("/:qitemId/tags", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ add?: unknown; actorSession?: string }>().catch(() => ({} as never));
+    const body = await c.req.json<{ add?: unknown; remove?: unknown; expectFilingTransitionId?: unknown; actorSession?: string }>().catch(() => ({} as never));
     const identity = requireSenderIdentity(c, { verb: "queue tag", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
     { const held = switchCustody(c, actorSession); if (held) return held; }
-    const add = body.add;
-    if (!Array.isArray(add) || add.length === 0 || !add.every((tag) => typeof tag === "string" && tag.trim().length > 0)) {
-      return c.json({ error: "tags_required", message: "add takes one or more non-blank tags; nothing was written" }, 400);
+    const list = (v: unknown) => v === undefined ? [] : Array.isArray(v) && v.every((tag) => typeof tag === "string" && tag.trim().length > 0) ? v as string[] : null;
+    const add = list(body.add), remove = list(body.remove);
+    if (!add || !remove || add.length + remove.length === 0) {
+      return c.json({ error: "tags_required", message: "add or remove takes one or more non-blank tags; nothing was written" }, 400);
+    }
+    // The caller's earlier view of the filing (the filingTransitionId it read; null when the row had no correction), as clear-timer
+    // takes its read of the park: checked inside the write, so a correction since, even one back to the same tags, writes nothing.
+    const expected = body.expectFilingTransitionId;
+    if (!(expected === undefined || expected === null || (typeof expected === "number" && Number.isSafeInteger(expected) && expected > 0))) {
+      return c.json({ error: "invalid_expectation", message: "expectFilingTransitionId is the filingTransitionId you read (a positive whole number), or null for a row with no correction yet; nothing was written" }, 400);
     }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove,
+        ...(expected !== undefined ? { expectFilingTransitionId: expected as number | null } : {}), ...resolveQueueWriterIdentity(c, identity) });
+      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}), filingTransitionId: getRepo(c).filingTransitionId(item.qitemId) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3102,7 +3123,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3218,7 +3239,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3932,7 +3953,7 @@ export function queueRoutes(opts: {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
     }
-    const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
+    const { item, filingTransitionId, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
@@ -3962,6 +3983,10 @@ export function queueRoutes(opts: {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // The version of where it's filed (the transition that last changed its project, mission or slice; null for none since it was
+      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read. Read with the
+      // item itself, so it's the version of these tags.
+      filingTransitionId,
       // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
       ...(item.state === "pending" ? (() => {
         try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }

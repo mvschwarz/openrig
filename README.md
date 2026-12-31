@@ -90,7 +90,7 @@ npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs --sk
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
-skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
+The skills installer may show a security rating for this skill, then ask **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the findings it links to (the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk)) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
 
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
@@ -143,9 +143,10 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr` (the one-command install doesn't take it: to skip Herdr, run
+>   `npm install -g @openrig/cli`, then `rig setup --no-herdr`). Plain `rig setup`, which is what the one-command
+>   install runs unless you give it `--providers`, checks both Claude Code and Codex and may install a missing one;
+>   `rig setup --providers claude` (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks and trust in `~/.codex/config.toml`.
 >   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection

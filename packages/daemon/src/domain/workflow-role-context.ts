@@ -114,7 +114,9 @@ export function rigDeclaresRole(
       `SELECT COUNT(*) as c FROM nodes n
          JOIN rigs r ON r.id = n.rig_id
          LEFT JOIN pods p ON p.id = n.pod_id
-        WHERE r.name = ? AND n.role = ? AND (? IS NULL OR (p.namespace = ? AND r.id = (SELECT id FROM rigs WHERE name = r.name ORDER BY archived_at IS NOT NULL, created_at LIMIT 1)))`,
+        WHERE r.name = ? AND n.role = ?
+          AND r.id = (SELECT id FROM rigs WHERE name = r.name ORDER BY archived_at IS NOT NULL, created_at LIMIT 1)
+          AND (? IS NULL OR p.namespace = ?)`,
     )
     .get(boundRig, role, boundPod ?? null, boundPod ?? null) as { c: number };
   return row.c > 0;

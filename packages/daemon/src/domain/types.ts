@@ -203,7 +203,8 @@ export type RigEvent =
   // S5 (OPR.0.5.4.7) — seat-lifecycle audit trail: the three supported seat verbs each persist
   // their mutation with actor + reason in the same transaction as the mutation itself.
   | { type: "node.terminal_policy_changed"; rigId: string; nodeId: string; scope: "seat" | "rig_default"; config: unknown; actor: string; reason: string }
-  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
+  /** `to: null`: the saved model was cleared (`rig seat set-model --clear`). */
+  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.cwd_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
   | { type: "node.launch_wrapper_changed"; rigId: string; nodeId: string; logicalId: string; from: string[] | null; to: string[] | null; reason: string; operator: string | null }
   | { type: "seat.runtime_home_recorded"; rigId: string; nodeId: string; logicalId: string; runtime: string; from: string | null; to: string;
@@ -246,11 +247,16 @@ export type RigEvent =
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "restore.subset_completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "node.held"; rigId: string; nodeId: string; logicalId: string; reason: string }
+  // A person acknowledged one full-restore attempt's attention for one occupant session when the strict reconciler
+  // couldn't prove recovery. Not a recovery: the outcome stays, and `unproven` names what the reconciler couldn't show.
+  // Its own type, so no reader of `restore.outcome_reconciled` takes it for one.
+  | { type: "restore.outcome_acknowledged"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; sessionId: string; reason: string; unproven: { code: string; detail: string; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence } }
   // L3: appended (never replaces) when reconcileNodeRuntimeTruth upgrades a
   // failed/attention_required restoreOutcome to operator_recovered after
   // visible-runtime-evidence preconditions hold. The original failure event
   // is preserved in the log; this event records the audit trail of the upgrade.
-  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
+  /** `to: "resumed"` is a later proof of an unproven resume (evidence source `later_proof`), never an operator recovery. */
+  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered" | "resumed"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
   | ({ type: "agent.runner_observation"; rigId: string } & RunnerObservation)
   | { type: "agent.activity"; rigId: string; nodeId: string; sessionName: string; runtime: string | null; activity: AgentActivity }
   /** What one send's own result says was admitted, written and seen on screen, for the seat and
@@ -381,6 +387,9 @@ export type RigEvent =
   | { type: "pod.created"; rigId: string; podId: string; namespace: string; label: string }
   | { type: "pod.deleted"; rigId: string; podId: string }
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
+  /** A resumed start typed its resume notice (resume-notice.ts); `resumedAfter` names the run it resumed after, so a retry
+   *  of the same resume isn't told again. */
+  | { type: "node.startup_resume_notice"; rigId: string; nodeId: string; sessionId: string; resumedAfter: string }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";
@@ -440,7 +449,9 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[];
+      /** A filing correction (queue tag --remove): what it took away and added, so a log reader rebuilds the tags. */
+      tagsRemoved?: string[]; tagsAdded?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
@@ -477,6 +488,9 @@ export type RigEvent =
   | { type: "watchdog.job_registered"; jobId: string; policy: string; targetSession: string; registeredBy: string }
   | { type: "watchdog.job_stopped"; jobId: string; reason: string }
   | { type: "watchdog.job_updated"; jobId: string; changed: string[] }
+  // #5132: an operator paused a job, or a pause ended (by hand, or at its --until).
+  | { type: "watchdog.job_paused"; jobId: string; pausedUntil: string | null; reason: string | null }
+  | { type: "watchdog.job_resumed"; jobId: string; trigger: "operator" | "until"; nextDueAt: string | null }
   // PL-004 Phase D: daemon-native Workflow Runtime events. Step closure
   // and next-qitem projection are emitted within the SAME daemon
   // transaction (transactional-scribe contract). Subscribers see the
@@ -730,6 +744,10 @@ export interface RestoreNodeResult {
   error?: string;
   /** Pane evidence captured when status is `attention_required` (L3, optional). */
   attentionEvidence?: string | null;
+  /** With `attention_required`: the resume was kept but couldn't be proven (no gate, no proof of another conversation). The
+   *  seat's conversation is unverified, not lost. On the managed launch path a later proof settles it; the legacy direct
+   *  restore path marks it but can't be settled later. */
+  resumeUnproven?: true;
   /** Managed guidance block ids the seat's guidance file still lacks after restore. The seat keeps
    *  its own status (a resumed session is still running); this only discloses the gap. */
   guidanceGaps?: string[];
@@ -1014,6 +1032,14 @@ export interface NodeInventoryEntry {
   /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
   stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
   standbyStopped?: true;
+  /** Wake on a send, for a standby seat's current stop: `waking` while its wake runs, `wake_failed` when this stop's wake
+   *  didn't bring it back (`wakeReason` says why; only this one is a problem to report). `waiting_for_capacity` is reserved:
+   *  nothing reports it yet, as no limit on awake seats exists. Absent: no wake for this stop (asleep is `standbyStopped`). */
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  /** When a wake or cold start last brought the seat up. */
+  lastWokeAt?: string;
   /** #2940: a supported stop was requested and is not confirmed yet; the seat is not reported as exited. */
   stopRequested?: boolean;
   /** #2940: the seat declares keep_alive, so the daemon relaunches it when it falls; absent = off. */
@@ -1198,6 +1224,19 @@ export interface NodeInventoryEntry {
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
    *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
   conversationUnverified?: { since: string; detail: string };
+  /** Present when a person acknowledged this occupant's current full-restore attention without proof of recovery:
+   *  `restoreOutcome` and `continuityOutcome` are unchanged, and `unproven` says what the reconciler couldn't show. */
+  restoreAcknowledgment?: { attemptId: number; reason: string; unproven: { code: string; detail: string } };
+  /** A running agent seat's `rig` command against the daemon's own (seat-rig-cli.ts), from the first `rig` on its agent's
+   *  PATH: a seat link its launch put there, or for a managed launch without one whatever the daemon's PATH found. `stale`
+   *  when that is another OpenRig CLI than the daemon's (a seat launched before an upgrade keeps its rig), `broken` when
+   *  its seat link or the CLI behind it is gone, `current` when it is the daemon's, and `unknown` (with `cause`) when
+   *  OpenRig can't tell: its launch recorded no rig, which `rig doctor` reads live; its rig is a launcher OpenRig can't
+   *  follow; or the daemon's own CLI can't be found. Read from the newest session's Claude launch record and file
+   *  metadata only: the lookup the seat's launch made (a PATH `rig` it found is followed again, not looked up again;
+   *  `rig doctor` reads such a seat's PATH live).
+   *  Absent for a seat that isn't a running agent. Report only: nothing is refused or repointed. */
+  seatRig?: import("./seat-rig-cli.js").SeatRigCliState;
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;

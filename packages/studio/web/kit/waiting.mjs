@@ -27,11 +27,13 @@ const attrOf = (a) => (typeof a === "string" && /^data-[a-z][a-z0-9-]{0,40}$/.te
 /**
  * Waiting on a read: the mark at once, then what it waits on, then that it's still waiting.
  * @param {string} what what it's waiting on, in the person's words ("Reading your Mac mini…")
- * @param {{ long?: string }} [opts] the line after WAIT.longMs (default WAIT_WORDS.long)
+ * @param {{ long?: string, lines?: number[] }} [opts] the line after WAIT.longMs (default WAIT_WORDS.long); lines: grey placeholder lines below
+ *   it, each as wide as the given percent (0 is a gap), where the content will be (a thread, a list), so the page keeps its shape while it reads
  */
-export function waiting(what, { long = WAIT_WORDS.long } = {}) {
-  return `<div class="or-wait" role="status" aria-live="polite"><span class="or-wait-mark" aria-hidden="true"><i></i><i></i><i></i></span>`
-    + `<span class="or-wait-what">${esc(what)}</span><span class="or-wait-long">${esc(long)}</span></div>`;
+export function waiting(what, { long = WAIT_WORDS.long, lines = [] } = {}) {
+  const ph = lines.length ? `<span class="or-wait-lines" aria-hidden="true">${lines.map((w) => (w > 0 ? `<i style="width:${Math.min(100, Math.round(w))}%"></i>` : "<b></b>")).join("")}</span>` : "";
+  return `<div class="or-wait${ph ? " or-wait-ph" : ""}" role="status" aria-live="polite"><span class="or-wait-mark" aria-hidden="true"><i></i><i></i><i></i></span>`
+    + `<span class="or-wait-what">${esc(what)}</span><span class="or-wait-long">${esc(long)}</span>${ph}</div>`;
 }
 
 /**

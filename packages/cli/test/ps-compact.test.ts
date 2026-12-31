@@ -997,6 +997,34 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // A seat still needing attention whose only cause is a kept, unproven resume reads as unverified, not as its raw
+  // launch error, in both views; a seat with a real error keeps its error.
+  it("names an attention seat's unproven resume as conversation unverified, and keeps a real error", async () => {
+    const detail = "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.";
+    const unproven = { ...makeFatNode("rig-a", "openrig-build", "ops.unp"), runtime: "claude-code", storedSessionStatus: "running",
+      startupStatus: "attention_required", needsAttention: true, latestError: `Harness launch requires attention: ${detail}`,
+      conversationUnverified: { since: "2026-12-04T15:00:20Z", detail } };
+    const failed = { ...makeFatNode("rig-a", "openrig-build", "ops.err"), runtime: "codex", storedSessionStatus: "running",
+      startupStatus: "attention_required", needsAttention: true, latestError: "Harness launch requires attention: Codex needs a sign-in" };
+    RIG_A_NODES.push(...([unproven, failed] as unknown as typeof RIG_A_NODES));
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        const lines = out.split("\n");
+        const unprovenRow = lines.find((line) => line.includes("ops-unp@openrig-build") && !line.startsWith("Conversation ("))!;
+        expect(unprovenRow).toContain("conversation unverified");
+        expect(unprovenRow).not.toContain("Harness launch");
+        const failedRow = lines.find((line) => line.includes("ops-err@openrig-build"))!;
+        expect(failedRow).not.toContain("conversation unverified");
+        expect(failedRow).toContain("Harness launch");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
+    }
+  });
+
   // An agent proven exited into its shell: the step is true for any seat (a Codex one here). rig launch --plan shows the
   // snapshot it would use, and --snapshot-id brings it back on its conversation.
   it("names the stop, the launch plan and the snapshot launch for a seat whose agent exited to its shell", async () => {
@@ -1064,8 +1092,8 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         const lines = out.split("\n");
         const codexRow = lines.find((line) => line.includes("ops-cdx@openrig-build") && !line.startsWith("Conversation ("))!;
         expect(codexRow).toContain("conversation unverified");
-        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the runtime is ready, but the `
-          + "conversation it was asked to resume isn't proven. A later match in Codex's own records marks it verified. "
+        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the seat is running, but the `
+          + "conversation it was asked to resume isn't proven. A later proof of that conversation marks it verified. "
           + `Startup said: ${detail}`);
         const provenRow = lines.find((line) => line.includes("ops-cdxok@openrig-build"))!;
         expect(provenRow).not.toContain("conversation unverified");
