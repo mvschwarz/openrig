@@ -1272,6 +1272,26 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         } catch (error) {
           deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} that its answer wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
         }
+        // A note on a closed item wakes nobody, and the seat that answered may already have told its person the answer was
+        // sent. One row to that seat, made once per receipt, puts the truth in its next turn.
+        try {
+          await deps.queueRepo.create({
+            qitemId: `qitem-net-undelivered-${createHash("sha256").update(receipt.local_qitem_id).digest("hex").slice(0, 24)}`,
+            sourceSession: LOCAL_SOURCE, destinationSession: end.destinationSession,
+            summary: `Not delivered: your answer on ${end.qitemId} didn't reach the requester`,
+            body: [
+              `Your answer on ${end.qitemId} didn't reach the requester. The requester's hub item was already closed (${how}) before it got there, so it wasn't delivered and won't be.`,
+              "Don't tell anyone it was sent. If you told your person or another agent that it was, tell them it wasn't, and why. There's nothing to resend: a closed request takes no answer, and an ended connection doesn't come back.",
+              `Close this item once you've done that (rig queue update <this item> --state done --closure-reason no-follow-on). ${end.qitemId} itself stays done.`,
+            ].join("\n\n"),
+            // Not tagged with the hub item: it isn't that item's local work.
+            tags: [`network-binding:${binding.id}`, `network-undelivered:${end.qitemId}`],
+          });
+        } catch (error) {
+          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_id_reuse") {
+            deps.log?.(`network ${binding.id}: couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
       }
