@@ -111,8 +111,19 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     ORDER BY transition_id DESC LIMIT 1`);
   const answerNotes = db.prepare(`SELECT actor_session AS who, transition_note AS note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'human-answer-recorded:%'
     ORDER BY transition_id`);
-  const closingOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions
-    WHERE qitem_id = ? AND state IN ('done', 'failed', 'handed-off', 'denied', 'canceled') ORDER BY transition_id DESC LIMIT 1`);
+  // The card's close: the transition that entered its current closed state, in the log's own order (its id; times can tie). A later
+  // transition in that same state (a tag added to the closed card) isn't the close, and a reopen starts the run again.
+  const transitionsOf = db.prepare(`SELECT ts, state, closure_target, actor_session FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id`);
+  const CLOSED = new Set(["done", "failed", "handed-off", "denied", "canceled"]);
+  const closingOf = (id: string) => {
+    let entry: { ts: string; state: string; closure_target: string | null; actor_session: string | null } | undefined, was: string | null = null;
+    for (const t of transitionsOf.all(id) as Array<{ ts: string; state: string; closure_target: string | null; actor_session: string | null }>) {
+      if (!CLOSED.has(t.state)) entry = undefined;
+      else if (t.state !== was) entry = t;
+      was = t.state;
+    }
+    return entry;
+  };
   const firstByPerson = db.prepare("SELECT MIN(ts) AS ts FROM queue_transitions WHERE qitem_id = ? AND actor_session = ? AND transition_note != 'created'");
 
   const cards: PersonSignalCard[] = rows.map((r) => {
@@ -170,7 +181,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     // when a record says they gave it; one only someone else gave is set apart. With no record of who answered at all (a card from
     // before answers were recorded), it stays the person's.
     const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
-      directAnswers?: Array<{ by?: unknown }>; corrections?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }> }>(r.relayed_answers, {});
+      directAnswers?: Array<{ by?: unknown; questionId?: unknown; text?: unknown }>; corrections?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }> }>(r.relayed_answers, {});
     const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
     const recorded = (answerBy.all(id, id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
     const saidByThem = said.some((e) => e.by === address) || recorded.includes(address);
@@ -186,6 +197,9 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       if (label && !choices.includes(label)) choices.push(label);
       else if (!label) typed = words(e.text) ?? typed;
     }
+    // A whole-card reply (Send and close on a card with a relay) is kept in the journal with no question, never on the row: the person's
+    // own is their words too, the latest in the journal's order.
+    for (const d of journal?.directAnswers ?? []) if (d?.by === address && (d.questionId ?? null) === null) typed = words(d.text) ?? typed;
     const byOther = !answering.length && !saidByThem && saidByOther;
     const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
     const state = String(r.state);
@@ -193,7 +207,7 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     const created = String(r.ts_created);
     // The last touch: the row's last change, or the person's last act on it (feedback changes no row).
     const lastTouch = Math.max(...[String(r.ts_updated ?? created), ...acts.map((a) => a.acted_at)].map((t) => Date.parse(t)).filter(Number.isFinite));
-    const closing = open ? undefined : closingOf.get(id) as { ts: string; state: string; closure_target: string | null; actor_session: string | null } | undefined;
+    const closing = open ? undefined : closingOf(id);
     const closedBy = closing?.actor_session ? (closing.actor_session === address ? "them" as const : "someone else" as const) : null;
     const firstAct = [acts.find((a) => a.action_verb !== "feedback")?.acted_at, (firstByPerson.get(id, address) as { ts: string | null } | undefined)?.ts]
       .filter((t): t is string => typeof t === "string").sort()[0];

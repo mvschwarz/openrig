@@ -253,6 +253,42 @@ describe("a person's signals", () => {
     expect(c?.answer?.choices).toEqual(["Merge it"]);
   });
 
+  // A tag added to a closed card writes a transition in the same closed state: it isn't the close. The close is the entry into the card's
+  // current closed run, in the transition log's order (its id, never its time); after a reopen, the new close.
+  it("who closed a card is who entered its closed state, never a later tag's writer; after a reopen, the new close", async () => {
+    const f = fixture();
+    const card = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "The oven is fixed", humanIntent: "update", evidenceRef: "/fixture", nudge: false })).qitemId;
+    await f.contract.act({ verb: "dismiss", qitemId: card, actorSession: PERSON });
+    const dismissedAt = (f.db.prepare("SELECT ts FROM queue_transitions WHERE qitem_id = ? AND state = 'done' ORDER BY transition_id LIMIT 1").get(card) as { ts: string }).ts;
+    f.repo.addTags({ qitemId: card, actorSession: "rosa@external", tags: ["kitchen:oven"] });
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_id > (SELECT MIN(transition_id) FROM queue_transitions WHERE qitem_id = ? AND state = 'done')").run("2026-12-26T11:00:00.000Z", card, card);
+    const first = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.cards.find((x) => x.title === "The oven is fixed")?.closed).toMatchObject({ by: "them", at: dismissedAt });
+    // Reopened, closed by Rosa, then tagged by the person, all in one millisecond: the close is Rosa's.
+    await f.repo.update({ qitemId: card, actorSession: ASKER, state: "pending", reopen: true, transitionNote: "reopened to try again" });
+    await f.repo.update({ qitemId: card, actorSession: "rosa@external", state: "done", closureReason: "no-follow-on" });
+    f.repo.addTags({ qitemId: card, actorSession: PERSON, tags: ["kitchen:done"] });
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run("2026-12-26T11:30:00.000Z", card);
+    const again = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!again.ok) throw new Error(again.error);
+    expect(again.cards.find((x) => x.title === "The oven is fixed")?.closed).toMatchObject({ by: "someone else" });
+  });
+
+  // Send and close on a card that already has a relay: the person's whole-card reply is kept in the journal (directAnswers, no question),
+  // and it's theirs: their words beside the relayed choice. Someone else's close there is never the person's.
+  it("a whole-card reply that closes a card with a relay is in the person's answer, beside the relayed choice", async () => {
+    const f = fixture();
+    const two = (title: string) => f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: title, humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false }).then((x) => x.qitemId);
+    const mine = await two("Relayed, then closed by Maya");
+    f.repo.writeRelayedAnswer({ qitemId: mine, actorSession: ASKER, nudge: false, relay: { attributedTo: PERSON, channel: "slack", questionId: "q1", optionId: "yes", text: "Merge it" } });
+    f.repo.writeRelayedAnswer({ qitemId: mine, actorSession: PERSON, nudge: false, direct: { text: "Merge it, and hold the release", closeAsk: true } });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    expect(read.cards.find((x) => x.title === "Relayed, then closed by Maya")?.answer).toEqual({ choices: ["Merge it"], words: "Merge it, and hold the release" });
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",
