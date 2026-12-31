@@ -66,8 +66,10 @@ shows the report only when it is complete, and otherwise prints nothing extra an
 ### Ordinary blocker reports
 
 A team using the factory culture can choose lead-first ordinary blocker reports with an explicit outgoing
-`escalates_to` edge for each seat that should use that preference. The choice lives in the rig file's existing typed
-edges, visible to the agent in `rig whoami --json` under `edges`; there is no separate lead setting or name in guidance.
+`escalates_to` edge to a same-rig member ID (a local-node edge) for each seat that should use that preference.
+The choice lives in the rig file's existing typed edges, visible to the agent in `rig whoami --json` under `edges`;
+there is no separate lead setting or name in guidance. Deferred address targets, including cross-rig targets, are not
+projected there and do not select this ordinary-reporting preference. Their automatic recovery behavior below is unchanged.
 The shipped factory already has `delegates_to` edges, so a parent alone does not opt a seat in. Without the explicit
 choice, today's human-first reporting stays. Direct contact with a person remains available either way.
 

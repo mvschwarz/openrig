@@ -138,6 +138,8 @@ describe("default onboarding pack", () => {
 
     const policy = paragraphs(pack).find(paragraph => paragraph.includes("factory culture"));
     expect(policy).toMatch(/factory culture.*explicit outgoing `escalates_to`/);
+    expect(policy).toContain("same-rig member ID (a local-node edge)");
+    expect(policy).toContain("Deferred address targets, including cross-rig targets, are not projected there");
     expect(policy).toContain("a delegation parent alone is not that choice");
     expect(policy).toContain("one incoming `delegates_to` parent wins over a different `escalates_to` target");
     expect(policy).toContain("With no opt-in or no resolved lead, keep the existing human reporting path");

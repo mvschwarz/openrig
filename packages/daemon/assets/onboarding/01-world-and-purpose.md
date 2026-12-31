@@ -30,7 +30,9 @@ facts again before using them.
 
 Keep a task's owner and return route when reporting its blockers, and follow your team's reporting guidance. A team
 using factory culture can opt a seat into lead-first ordinary reports with an explicit outgoing `escalates_to` edge
-in its rig file; a delegation parent alone is not that choice. Read your live `rig whoami --json` → `edges`:
+to a same-rig member ID (a local-node edge) in its rig file; a delegation parent alone is not that choice.
+Read your live `rig whoami --json` → `edges`. Deferred address targets, including cross-rig targets, are not projected there
+and do not select this preference. For an opted-in seat,
 one incoming `delegates_to` parent wins over a different `escalates_to` target; without a single parent, use the
 one valid fallback. With no opt-in or no resolved lead, keep the existing human reporting path. The agent records the exact refused command, context and failure,
 stops that operation, and continues unaffected work; the lead coordinates and raises decisions with the person.
