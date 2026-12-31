@@ -17,7 +17,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrAppHref } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -35,6 +35,7 @@ import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./si
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
+import { threadRequest, workLine, workOf, workAnsweredNone, UNREAD_WORK, READING_WORK } from "./network-requests.mjs";   // its requests with other agents and people
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
 export { splitRosterName };
@@ -477,7 +478,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
     followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
-    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
+    headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS, tab === "term");
     if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => chip() });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
     if (el.querySelector("#pin")) el.querySelector("#pin").onclick = () => { const p = pinsOf(ctx); const i = p.indexOf(a.id); if (i >= 0) { if (a.id !== ctx.lead) p.splice(i, 1); } else p.push(a.id); kept(ctx).set("pins", p); ctx.go(location.pathname + location.search, { replace: true }); };
@@ -594,7 +595,7 @@ export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "N
   lateTwice: "Not in the conversation yet. It may still arrive, so sending it again could send it twice.", againAnyway: "Send again anyway",
   // A send the agent refused stays in the thread with Retry, and while
   // the agent answers, the thread says so.
-  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…` };
+  failed: "Not sent.", retry: "Retry", asRequest: "Send as a request", backToBox: "Put it back in the box", working: (/** @type {string} */ name) => `${name} is working…` };
 /** The working sign shows this long after the person's newest message even when Studio hasn't heard the agent is working (its activity is
  *  read every 15 s; a reply usually starts within it). */
 export const WORKING_SIGN_MS = 3 * 60_000;
@@ -738,10 +739,10 @@ export function netReadOf(r) {
 export const othersInWork = (r, name) => (r?.othersInWork === true && typeof name === "string" && name ? { before: `${name}'s requests with other people are in `, link: "Work" } : null);
 export function threadRead(r, kept) {
   if (netReadOf(r).rows) return { r, kept: r };
-  if (!r?.dms) return { r: null, kept };
+  if (!r?.dms && !r?.work) return { r: null, kept };
   // requestsUnread: these requests are the last that could be read (or none yet), shown, never read now. Nothing settles a send from
-  // them, and an empty list here is unknown, never "no messages".
-  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, requestsUnread: true }, kept };
+  // them, and an empty list here is unknown, never "no messages". The agent's requests with others (work) are drawn the same way.
+  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, ...(r.work ? { work: r.work } : {}), requestsUnread: true }, kept };
 }
 /** How often an open network agent's Conversation reads its messages with other agents while it polls. Each read can wait on the account
  *  (Core gives it up to 8 s), so it is off the requests' 2 s poll: read when the page opens, on Check again, and then at most this often. */
@@ -910,8 +911,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
     const h = drafts.get(requestKey, "");
     if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
-  // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
-  let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  // Send fails open: it starts on, and only an answer that says this Studio can't send to the agent turns it off (the roster's canSend: false,
+  // or a successful conversation read saying so); a caller that doesn't know yet passes none. A read that's slow, fails or never answers
+  // never takes it away. So the box is never request-only before that answer: a quick typer's words went as a queue request while the
+  // page read, ticked, then unticked.
+  let canSend = opts.canSend !== false, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
   // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
   // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
   let readSettled = false;
@@ -1037,12 +1041,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // record's copy arrives), last in the thread.
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
-    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${ECHO_WORDS.retry}</button></span></div>`
+    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
   const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
+  // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
+  const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
   // Conversation continuity: above the thread, where Core reports this agent started a new session, the earlier session (folded,
   // its own list: the send matching below never sees it) and the boundary line. Read once per open; an older Core shows nothing new.
@@ -1112,10 +1118,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     paint(); findAgain();
   })();
   const draw = async ({ local = false } = {}) => {
-    const thisDraw = ++drawId;
-    if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
-    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    if (r.ok !== false) canSend = r.canSend === true;
+    // A local repaint stays outside the read generation: counting it dropped a read already on its way, the first one included, with its
+    // word on whether the agent takes messages (CodeRabbit J228S on #5767). Only a newer read makes an older one stale.
+    const thisDraw = local ? drawId : ++drawId;
+    if (local && previous === null) { if (unread) unreadView(); else loadingView(); return; }   // nothing read yet: the first read paints the thread
+    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || (!local && thisDraw !== drawId)) return;
+    // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
+    if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
@@ -1139,7 +1148,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
     const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
-    const next = JSON.stringify([messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
+    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
@@ -1253,10 +1262,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
     const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
     if (mine) { state.status = words; state.statusLink = false; }
-    if (signal.aborted) return;
+    // Its outcome goes back to the caller even when the view has closed: an accepted request still clears the failed bubble it came from,
+    // so a return can't offer the same words again.
+    if (signal.aborted) return r;
     if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
     if (mine) out.textContent = words;
     controls();
+    return r;
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
@@ -1268,6 +1280,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
     // By the bubble's own id, never its place in the list (which a read can change under the click).
     const echo = b ? state.echoes.find((x) => String(x.id) === b.getAttribute("data-resend")) : null;
+    // A message refused before the read said the agent takes only requests: its button sends those words as one request (gone from the
+    // thread once it went), or, with no request route, puts them back in the box after anything typed since. Never sent again by itself.
+    if (echo?.phase === "failed" && !canSend) {
+      const leave = () => { state.echoes = state.echoes.filter((x) => x !== echo); keepUnconfirmed(); if (!signal.aborted) void draw({ local: true }); };
+      if (opts.request) void sendRequest(echo.text).then((r) => { if (r?.ok) leave(); });
+      else { const typed = form.text.value.trimEnd(); form.text.value = typed ? `${typed}\n\n${echo.text}` : echo.text; form.text.dispatchEvent(new Event("input")); leave(); form.text.focus(); }
+      return;
+    }
     if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
@@ -1321,14 +1341,17 @@ export const TERM_DOWN = Object.freeze({
 // "Open in Herdr": the same agents in Herdr's own layout, in a new tab. Offered only where this Studio's apps runtime serves Herdr
 // (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
 // teaches the tool's name.
-export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab",
-  HERDR_APP_TIP = "Every agent's terminal side by side, in Herdr's layout, here in Studio";
+// One name everywhere: "Open in Herdr ↗", the real Herdr where it can open, keeping the spaces already open there. Never Studio's app.
+// A rig's own button opens the whole rig; a machine's Location keeps "Open in Herdr" (every rig there).
+export const HERDR_RIG_LABEL = "Open the rig in Herdr", HERDR_RIG_ARIA = (/** @type {string} */ rig) => `Open ${rig} in Herdr`;
+export const HERDR_LABEL = "Open in Herdr", HERDR_TIP = "This machine's Herdr, in a new tab, beside the spaces already open there",
+  HERDR_APP_TIP = "Herdr's layout of these terminals, here in Studio (Herdr itself can't be opened from this browser)";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
 // asks Core to open every rig side by side in the Herdr app here (no new tab). These words; a technical reason (a path,
 // an exit code, a code name) becomes a plain line, the raw reason stays in the host's answer for the logs; no Herdr installed: nothing.
 // The lines name the machine (the header's name), which stays true even when a tunnel makes "this computer" someone
 // else's; the tooltip says Herdr's size becomes the agents' while it's open.
-export const HERDR_DESKTOP_TIP = (/** @type {string} */ where) => `Every agent's terminal side by side, in Herdr on ${where}. While Herdr is open, your agents' terminals take its size.`,
+export const HERDR_DESKTOP_TIP = (/** @type {string} */ where, /** @type {string} */ rig = "") => `${rig ? `${rig}'s agents` : "Every agent's terminal"} side by side, in Herdr on ${where}. While Herdr is open, your agents' terminals take its size.`,
   HERDR_OPENED = (/** @type {string} */ where) => `Opened in Herdr on ${where}.`,
   HERDR_OPENED_SOME = (/** @type {string} */ where) => `Opened in Herdr on ${where}. Some agents weren't running, so they're not in it.`,
   // Said once, for every place that opens Herdr (this sidebar link, Everything, the agent page, the Wall).
@@ -1337,39 +1360,10 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
   const w = String(why ?? "").trim().replace(/\.+$/, "");
   return !w || /[/\\]|\bexit\b|\bcode\b|\berrno\b|\bspawn\b|\bE[A-Z]{3,}\b|\b[a-z]+_[a-z_]+\b|\d{2,}/i.test(w) ? "Herdr didn't open. Try again, or open Herdr yourself." : `Herdr didn't open: ${w}.`;
 };
-// The Herdr words, for Everything's groups and the agent page's '<Rig> rig in Herdr'.
+// The Herdr words, for Everything's groups and the agent page's "Open in Herdr".
 const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, appTip: HERDR_APP_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-async function herdrLink(bar, ctx, signal, /** @type {any} */ a = null) {
-  if (!bar) return;
-  // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
-  // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
-  const { at: herdr, app } = await herdrWhere(ctx);
-  if (signal.aborted) return;
-  // The Herdr app on this Studio: this agent's rig, here, on this agent (no new tab).
-  if (app && a?.id) {
-    const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";
-    render(html`<a class="or-btn small" href=${herdrAppHref(a.about?.rigName || a.rig || "", a.id)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`, slot);
-    bar.lastElementChild?.before(slot); return;
-  }
-  if (!herdr) return;
-  if (herdr === "desktop") {
-    const where = ctx.workspace || "this computer";
-    const slot = document.createElement("span"); slot.className = "herdr row"; slot.style.marginLeft = "auto";
-    const draw = (busy, said = "") => render(html`${said ? html`<span class="lab lab2" role="status">${said}</span>` : nothing}<button class="or-btn small" type="button" title=${HERDR_DESKTOP_TIP(where)} ?disabled=${busy} aria-busy=${busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`, slot);
-    async function go() {
-      draw(true);
-      const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body: {} }).catch(() => null);
-      if (signal.aborted) return;
-      draw(false, r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why));
-    }
-    draw(false); bar.lastElementChild?.before(slot); return;
-  }
-  const place = await ctx.api("/api/studio/place", { signal }).catch(() => null);
-  if (signal.aborted || place?.team !== "/team/") return;
-  const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";   // beside Watch/Type
-  if (herdr === "forwarded") render(html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`, slot);
-  bar.lastElementChild?.before(slot);
-}
+/** What an agent's Herdr open sends (agent-page.mjs): its rig and seat, never every rig on the machine (an empty body is open-all). */
+export { herdrOpenBody };
 
 // The Terminal tab's words No Allow/Deny anywhere: the person answers in the terminal itself.
 export const TWORDS = Object.freeze({
@@ -1489,7 +1483,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
-  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
+  // The page's header carries the agent's one Open in menu on every tab, so the Terminal tab has no second one.
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
@@ -1863,6 +1857,16 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     dmsNow = d; if (redrawDms) await redrawDms(d);
   }, { everyMs: NET_DMS_MS });
   if (id && tab === "conv") void dms.now();
+  // Its requests with other agents and people, read the same way on a pacer of their own (each can wait on the account too): a failed read
+  // is unread, with its own line; one in flight holds nothing. workNow is the latest (READING_WORK until one answers).
+  const workUrl = `/api/studio/network/${encodeURIComponent(id)}/work`;
+  const readWork = () => Promise.resolve().then(() => ctx.api(workUrl, { signal })).then(workOf, () => UNREAD_WORK);
+  let workNow = /** @type {any} */ (READING_WORK);
+  const work = dmPacer(async () => {
+    const w = await readWork(); if (signal.aborted) return;
+    workNow = w; if (redrawDms) await redrawDms(dmsNow);
+  }, { everyMs: NET_DMS_MS });
+  if (id && tab === "conv") void work.now();
   const [list, reqs] = id ? await Promise.all([first ?? networkList(ctx), tab === "about" ? null : ctx.api(reqUrl, { signal })])
     : [first, null]; if (signal.aborted) return;
   // A stale list (the hub couldn't be read: its last good read, core.mjs lastGood) still shows the agent, greyed.
@@ -2002,7 +2006,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       q.answerTruncated ? html`<p class="sub">${q.answer?.length ? `Only the first ${q.answer.length.toLocaleString()} of ${Number(q.answerLength).toLocaleString()} characters of this answer show here.` : `This answer is too long to show here (${Number(q.answerLength).toLocaleString()} characters).`}</p>` : nothing}</div>`;
   };
   const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "", pair)
-    : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
+    : x.q.work ? threadRequest(x.q.work, x.q.at ? when(x.q.at) : "", pair) : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
   // The messages that weren't sent, or may not have been, each its own bubble; then the one being sent, last in the thread.
   const unsentTpl = (/** @type {NonNullable<typeof send.unsent>[number]} */ u) => u.phase === "sending"
     ? html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${u.text}</span></div></div>`
@@ -2013,8 +2017,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${send.echo.text}</span></div></div>`}`;
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
-    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${workLine(r.work)}${
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !workAnsweredNone(r.work) || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address && r.work?.available !== true ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
@@ -2042,10 +2046,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     const live = new Set(requests.map((q) => q.id));
     for (const id of expanded) if (!live.has(id)) expanded.delete(id);
     // One thread, oldest first, whatever order the module returns (it scrolls to the newest at the end); the agent's direct messages
-    // with other agents sit among the requests by their own time.
-    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : []);
+    // and its requests with other agents and people sit among the requests by their own time (never one this Studio sent twice).
+    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : [], r.work?.available === true ? r.work.requests : []);
     for (const { q, i } of ordered) {
-      if (q.dm) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
+      if (q.dm || q.work) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
       let md = null, long = false;
       if (q.direction !== "received" && (q.answer || q.answerTruncated)) {
         // Use the same escape-first Markdown view as conversations. Availability reads remain bounded across the list.
@@ -2081,10 +2085,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const refresh = () => refreshPending ??= (async () => {
     const version = ++readVersion;
     const r = await ctx.api(reqUrl, { signal });
-    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow }); }
+    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow, work: workNow }); }
   })().finally(() => { refreshPending = null; });
-  // Check again reads both now (a messages read in flight is joined, never doubled).
-  body.querySelector("#ncheck").onclick = () => { void dms.now(); return refresh(); };
+  // Check again reads them all now (a messages or requests read in flight is joined, never doubled).
+  body.querySelector("#ncheck").onclick = () => { void dms.now(); void work.now(); return refresh(); };
   // One send, from the box or a refused message's Retry (it answers at once). The message shows in the thread now and the box
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
@@ -2118,11 +2122,13 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
     await sendNow(text, f.text.value);
   };
-  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d }, { settles: false });
-  await draw({ ...reqs, dms: dmsNow }); if (signal.aborted) return;
+  // A messages or requests read that lands redraws beside the latest requests read, settling nothing.
+  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d, work: workNow }, { settles: false });
+  await draw({ ...reqs, dms: dmsNow, work: workNow }); if (signal.aborted) return;
   // Its own lines follow the page's roster read (followRoster, above): the read notice, and the not-connected line.
   onRoster = (now) => { updateReadNotice(); const conn = el.querySelector("#nconn"); if (now && conn) conn.textContent = offlineLine(now, name); };
-  // The requests every 2 s; the messages, from the same poll, only when NET_DMS_MS has passed and none is in flight (never awaited here).
-  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); if (!signal.aborted) timer = setTimeout(poll, 2000); };
+  // The requests every 2 s; the messages and the agent's requests with others, from the same poll, each only when NET_DMS_MS has passed
+  // and none is in flight (never awaited here).
+  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) { void dms.tick(); void work.tick(); } if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }

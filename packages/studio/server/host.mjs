@@ -34,6 +34,7 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
@@ -251,6 +252,15 @@ export function rootsOf(c, env = process.env) {
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
 }
+/** The config's mirrors of other machines' folders: "m:<machine>:<folder>" -> a folder here (absolute; "~" is the home folder), which
+ *  Files serves that machine's same files from (machinefiles raw). Anything that isn't a paired folder id or a folder name is left out.
+ *  @param {any} c */
+export function mirrorsOf(c, env = process.env) {
+  const home = env.HOME ?? "", m = c?.mirrors;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return {};
+  return Object.fromEntries(Object.entries(m).filter(([id, p]) => /^m:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[^:\x00-\x1f\x7f]{1,120}$/.test(id) && typeof p === "string" && p)
+    .map(([id, p]) => [id, path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p))]));
+}
 /** studio-host's arguments: its private socket, who made an edit from this host, each Files root, and --versioned <folder> for each
  *  versioned root id that is one of these roots (an id that isn't is skipped, never a folder of its own).
  *  @param {{ socket: string, roots: Record<string, string>, versioned?: string[] }} o */
@@ -300,6 +310,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
     roots: rootsOf(c, env),
+    // Mirrors of other machines' folders here ("m:<machine>:<folder>" -> a folder): their same files are served from here (mirrorsOf).
+    mirrors: mirrorsOf(c, env),
     // Files roots whose saves are versioned in git by studio-host (Writing): root ids from roots. Each is passed as --versioned <its
     // folder>; none by default, so no flag. An older studio-host ignores the flag and keeps .files-backups, as every other root does.
     versioned: Array.isArray(c.versioned) ? [...new Set(c.versioned.filter((/** @type {unknown} */ id) => typeof id === "string" && id))] : [],
@@ -1423,7 +1435,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } catch { return { status: 503, body: null }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
-  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
+  // off, so where the person left off would otherwise last only until a restart.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync,
+    writeFile: (/** @type {string} */ f, /** @type {string} */ v) => { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, v); } });
   // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
@@ -2145,13 +2160,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) return false;
     return !Object.keys(req.headers).some((h) => h.startsWith("cf-") || h.startsWith("x-forwarded-") || h === "forwarded" || h === "via");
   };
+  /** Core's word on Herdr on this machine: installed (available) and running (alive); null when it can't be read. */
+  const herdrStatus = async () => {
+    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
+    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
+    // Core's status is a socket check: answering, Herdr is installed and running; silent, it may be stopped or not installed, so
+    // installed is unknown (null), never a false "not installed". The show rule reads running only.
+    return h ? { installed: h.status?.available ? true : null, running: Boolean(h.status?.available && h.liveness?.alive) } : st.status === 200 ? { installed: null, running: false } : null;
+  };
   const herdrDesktop = async (req) => {
     // Not "|| herdrForwarded(cfg)": a local Studio always has a direct SDK runtime, so it always looks able to carry /team/, yet its
     // SDK place offers no /team/ (team null), so that check would hide the desktop button.
     if (!ownComputer(req)) return false;
-    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
-    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
-    return Boolean(h?.status?.available && h?.liveness?.alive);
+    return (await herdrStatus())?.running === true;
   };
   // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
   if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
@@ -3092,7 +3113,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
   // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
   // ingress listener never reads the agent header or the agent cookie.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // Core's longest seat name: a 40-character pod, a dash and a 40-character member (81) before the @.
+  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -3679,6 +3701,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
       }
+      // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
+      // text only, never an error. The page matches one this machine already holds as a row by its ref against the row's hubKey.
+      const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
+      if (wkm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -3723,7 +3753,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), ...(typeof x.hubKey === "string" && /^[0-9a-f]{16}$/.test(x.hubKey) ? { hubKey: x.hubKey } : {}), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
@@ -3742,7 +3772,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // step that takes an app out of studio.json yet.
       if (p === "/api/studio/apps/shipped" && req.method === "GET") {
         const r = await daemon("/api/studio/apps/shipped");
-        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id))
+        // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
+        // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
+        if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
           .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
@@ -3872,11 +3904,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, body);
       }
       // Where side-by-side terminals open for this viewer, for Everything's group actions (the Terminal tab learns it from its own
-      // read): 'desktop' (Herdr on this computer; one status read, only on the owner's own computer), 'forwarded' (Herdr's /team/ through
-      // this host; config only), or null.
+      // read): 'desktop' (Herdr on this computer, the viewer on the owner's own computer), 'forwarded' (Herdr's /team/ through this host),
+      // or null. One status read for every viewer: whether Herdr runs decides every button.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
-        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+        // The one answer every "Open in Herdr" reads (shown when Herdr is installed on this machine; Studio's Herdr app isn't needed).
+        // installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr app (a
+        // fact only, no button waits on it); herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while
+        // it runs, 'forwarded' through /team/, else null).
+        const st = await herdrStatus();
+        const desktop = ownComputer(req) && st?.running === true;
+        return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -3885,15 +3923,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
-        let one = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; } catch { one = null; }
+        // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
+        // else opens just that agent in a space of its own, never its whole rig (alone).
+        let one = null, seat = null;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");
           const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
-          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true }, 30000);
+          // A seat is a session name. One that isn't is refused, never widened to the whole rig; no seat opens the rig.
+          if (seat !== null && !AGENT_SEAT.test(seat)) return json(res, 400, { ok: false, why: "That isn't an agent on this machine." });
+          const focusSeat = seat;
+          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat, alone: true } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
-          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0 });
+          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,
+            ...(focusSeat ? { focused: v.body.focusedSeat === focusSeat } : {}) });
         }
         const r = await daemonPost("/api/terminal/open-all", { provider: "herdr", reuseLive: true }, 30000);
         const rigs = Array.isArray(r.body?.rigs) ? r.body.rigs : [];
@@ -3902,7 +3947,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { ok: true, opened, absent });
       }
       // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
-      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // per live seat, in member order, pages of nine with each pod kept whole where that costs no page, a near-square grid of equal
+      // splits), read whether or not Herdr runs. Only the
       // shape and each pane's seat go to the page: the plan's tmux commands stay here.
       if (p === "/api/studio/terminal/layout" && req.method === "GET") {
         const one = url.searchParams.get("rig") ?? "";
@@ -4286,9 +4332,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
       // read (and an earlier version by ?rev=), versions, the bytes, and a save (places/machinefiles.mjs, through this Core and its
-      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search and pages
-      // stay each machine's own.
+      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search stays each
+      // machine's own.
       const mfAt = machineRootOf(url.searchParams.get("root") ?? ""), mfRoot = mfAt ? String(url.searchParams.get("root")) : null;
+      // Another machine's page at its own address (page/<m:root>/<path>, as this machine's pages are): the same bytes as its raw, so the
+      // page's relative links (style.css, img/a.png) land beside it on that machine. Read only; its HTML is sandboxed as any foreign bytes.
+      const mfPage = (() => {
+        if (!p.startsWith("/api/studio/files/page/")) return null;
+        try { const segs = p.slice("/api/studio/files/page/".length).split("/").map(decodeURIComponent), at = machineRootOf(segs[0] ?? "");
+          return at ? { at, root: String(segs[0]), rel: segs.slice(1).join("/") } : null; } catch { return null; }
+      })();
+      if (mfPage) {
+        const mf = await placeFor("machinefiles");
+        if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
+        const asRaw = Object.create(req, { url: { value: `/api/studio/files/raw?${new URLSearchParams({ root: mfPage.root, path: mfPage.rel })}` } });
+        const done = await mf(asRaw, res, { path: `/${encodeURIComponent(mfPage.at.machine)}/raw`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: cfg.mirrors?.[mfPage.root] ?? null,
+          noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
+        if (done !== false) return;
+        return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+      }
       // A save names its folder in its body: read it once here, and hand it on to this machine's Files when it isn't another machine's.
       let writeBody;
       if (p === "/api/studio/files/write" && req.method === "POST") {
@@ -4312,6 +4375,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const mf = await placeFor("machinefiles"), machine = mfAt.machine;
         if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
         const done = await mf(req, res, { path: `/${encodeURIComponent(machine)}/${mfVerb}`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: mfVerb === "raw" && mfRoot ? cfg.mirrors?.[mfRoot] ?? null : null,
           noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
         if (done !== false) return;
       }
@@ -4953,21 +5017,52 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
 }
 
+/** Another machine's bytes are typed here, from the file's name, never as that machine's answer says: a page shows as a page (Core answers
+ *  html, css and js as text/plain), and nothing it sends (its type, its policy, its sniffing header) decides how this Studio's origin runs
+ *  it. Anything unknown is bytes. */
+const FOREIGN_TYPE = Object.freeze({
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8",
+  csv: "text/plain; charset=utf-8", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  webp: "image/webp", avif: "image/avif", ico: "image/x-icon", bmp: "image/bmp", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm",
+  mov: "video/quicktime", ogv: "video/ogg", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", pdf: "application/pdf",
+  woff: "font/woff", woff2: "font/woff2",
+});
+/** A picture, film, sound or PDF: shown by the browser's own viewer, which a sandbox would stop (a PDF's viewer most of all). */
+const FOREIGN_MEDIA = /^(image\/(?!svg)|video\/|audio\/|application\/pdf$)/;
+/** Another machine's file, as this Studio sends it: its type from its name, nosniff (SEC), and this Studio's own sandbox. A page's scripts,
+ *  forms and dialogs run in an opaque origin, never as this Studio (no allow-same-origin); anything else that isn't a picture, film, sound
+ *  or PDF is sandboxed bare. Only its length and range headers are kept from the far answer. @param {any} res @param {any} r @param {string} rel */
+function sendForeignBytes(res, r, rel) {
+  const h = passHeaders(r, ["content-length", "content-range", "accept-ranges"]);
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const type = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "application/octet-stream";
+  h["content-type"] = type;
+  if (/^text\/html/.test(type)) h["content-security-policy"] = "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'";
+  else if (!FOREIGN_MEDIA.test(type)) h["content-security-policy"] = "sandbox; frame-ancestors 'self'";
+  const base = String(rel).split("/").filter(Boolean).at(-1) ?? "";
+  if (base) h["content-disposition"] = inlineDisposition(base);
+  res.writeHead(r.status, { ...SEC, ...h });
+  return pipeBody(res, r.body);
+}
+
 /** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
- *  and the sandbox every team-made page or picture opens in. @param {any} res @param {Response} r @param {string} rel */
+ *  and the sandbox every team-made page or picture opens in. Another machine's bytes go to sendForeignBytes. @param {any} res
+ *  @param {Response} r @param {string} rel */
 async function sendBytes(res, r, rel, { foreign = false } = {}) {
+  if (foreign) return sendForeignBytes(res, r, rel);
   const h = passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "content-security-policy", "x-content-type-options"]);
-  // Older studio-host exports use octet-stream for PDFs. Keep the byte/range stream, but require the browser's PDF parser (never HTML).
-  if (/\.pdf$/i.test(rel)) h["content-type"] = "application/pdf";
+  // Older studio-host exports use octet-stream for PDFs, and the file server sends some sounds untyped (.ogg): a picture, film, sound or
+  // PDF it didn't type as one is named from its file, so the browser's viewer or player takes it. Keep the byte/range stream; never HTML.
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const named = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "";
+  if (named && FOREIGN_MEDIA.test(named) && !FOREIGN_MEDIA.test(String(h["content-type"] ?? ""))) h["content-type"] = named;
   // A page or picture a team made always opens in its own opaque origin: never as Studio (no Studio cookies or same-origin API), no
   // forms, no top navigation. The file server's own policy is kept (the SDK's is `sandbox allow-scripts` for html, so a page's own
   // scripts run in that opaque origin); when it sends none, plain `sandbox` applies, which also stops scripts.
-  // By its name; and another machine's bytes also by the type they were answered with (x.png answered as html is sandboxed the same).
-  // This machine's Files names a file's type from its name.
-  const risky = /\.(html?|svg)$/i.test(rel) || (foreign && /html|svg|xml/i.test(String(h["content-type"] ?? "")));
+  // By its name: this machine's Files names a file's type from its name.
+  const risky = /\.(html?|svg)$/i.test(rel);
   if (risky && !h["content-security-policy"]) h["content-security-policy"] = "sandbox";
-  // Another machine's bytes always carry a sandbox: its own policy is kept only with one added when it has none.
-  else if (risky && foreign && !/(^|;)\s*sandbox\b/i.test(String(h["content-security-policy"]))) h["content-security-policy"] = `${h["content-security-policy"]}; sandbox`;
   // A page whose own scripts run (the file server's `sandbox allow-scripts`) gets its forms and printing too (a team's
   // "Make my summary" form, with a submit listener that calls preventDefault, did nothing: a sandbox without allow-forms blocks the
   // submission before the submit event fires). It adds nothing scripts and links can't already do in that opaque origin: still no Studio
@@ -5003,11 +5098,21 @@ export async function readCapped(body, max) {
  *  only: its headers are out, so the connection closes and the browser sees a cut-off answer; nothing is thrown. A reader that leaves
  *  first cancels the fetch. @param {any} res @param {ReadableStream<Uint8Array>} body */
 export async function pipeBody(res, body) {
-  const rd = body.getReader();
+  // No body (a 416, a 204): the answer is its headers, and it ends. A body that can't be read (already read, locked) ends this answer
+  // too: once the headers are out, nothing here may leave it open.
+  if (!body) { res.end(); return; }
+  let rd; try { rd = body.getReader(); } catch { res.destroy(); return; }
   const leave = () => { rd.cancel().catch(() => {}); };
+  // A browser that left before this began (an abandoned seek): its close has already fired, so the read from Core is cancelled here.
+  if (res.destroyed) { leave(); return; }
   res.once("close", leave);
   try {
-    for (;;) { const { done, value } = await rd.read(); if (done) break; res.write(value); }
+    // Only as fast as the reader takes it: a reader that stops never makes this hold the rest of the body in memory.
+    for (;;) {
+      if (res.destroyed) return;
+      const { done, value } = await rd.read(); if (done) break;
+      if (!res.write(value)) await new Promise((ok) => { const go = () => { res.off("drain", go); res.off("close", go); ok(undefined); }; res.once("drain", go); res.once("close", go); });
+    }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }
 }
