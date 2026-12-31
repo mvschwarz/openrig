@@ -18,7 +18,7 @@ import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
 import { readWakeOutcome } from "../connection-contract.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
+import { detectTable, QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
@@ -26,6 +26,7 @@ import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, r
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { askingPerson, carriedRequesterWaitNote, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
+import { recordedSeatAddress } from "../seat-address-identity.js";
 import { keyRefusedWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { hubDeadline } from "./hub-deadline.js";
 import { giveNetworkInstructions } from "./network-instructions.js";
@@ -418,9 +419,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // seat meanwhile (carryHeldBinding): this pass's destination is the seat it left, so nothing more is made or reported
   // there, and the next pass takes the work at the new seat (an item the hub has claimed for it comes back as held work).
   const seat = binding.nodeId;
+  const seatAddress = currentSession(deps.db, seat);
   const live = () => {
     const now = deps.bindings.get(binding.id);
-    return !deadline.expired() && currentRevision() && now?.state === "active" && now.nodeId === seat;
+    return !deadline.expired() && currentRevision() && now?.state === "active" && now.nodeId === seat
+      && currentSession(deps.db, seat) === seatAddress;
   };
   // New work is claimed only before intake's share of the deadline; an item already claimed still becomes local work.
   const taking = () => live() && used() < timeoutMs * INTAKE_SHARE;
@@ -1347,8 +1350,9 @@ export async function carryHeldBinding(deps: NetworkConnectorDeps & { installati
   }
 
   const from = currentSession(db, binding.nodeId) ?? binding.localSession;
-  // The names the old seat's work was addressed to: each session its node had, and the one it was bound as.
-  const oldNames = new Set([...(db.prepare("SELECT DISTINCT session_name AS name FROM sessions WHERE node_id = ?").all(binding.nodeId) as Array<{ name: string }>)
+  // Work keeps its historical address even after a same-node rename moved every saved session name.
+  const oldNames = new Set([...(db.prepare(`SELECT session_name AS name FROM sessions WHERE node_id = @node
+    ${detectTable(db, "seat_address_releases") ? "UNION SELECT address AS name FROM seat_address_releases WHERE node_id = @node" : ""}`).all({ node: binding.nodeId }) as Array<{ name: string }>)
     .map((row) => row.name), binding.localSession]);
   oldNames.delete(session);
   const { moved } = carryOwedWork(deps, { binding, to, session, note, from, oldNames });
@@ -1380,15 +1384,24 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   from: string | null; oldNames: ReadonlySet<string> }): { moved: NetworkCarry["moved"]; collectedFrom: string | null } {
   const { db, queueRepo } = deps;
   const { binding, to, session, note, from, oldNames } = carry;
-  const atOldSeat = (item: QueueItem | null | undefined): item is QueueItem => !!item && OPEN.has(item.state) && oldNames.has(item.destinationSession);
+  const atOldSeat = (item: QueueItem | null | undefined, requestOwner?: string): item is QueueItem => {
+    if (!item || !OPEN.has(item.state) || !oldNames.has(item.destinationSession)) return false;
+    const owner = (detectTable(db, "queue_seat_owners") ? db.prepare("SELECT destination_node_id AS nodeId FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
+      { nodeId: string | null } | undefined : undefined) ?? (requestOwner ? { nodeId: requestOwner } : undefined);
+    return recordedSeatAddress(db, item.destinationSession, { nodeId: binding.nodeId }) === item.destinationSession
+      || owner?.nodeId === binding.nodeId;
+  };
   // Work a pass made for this binding's participant at a seat the binding has since left, gone or archived: an item whose id
   // that seat's node derived (networkLocalItemId), never handed on, still open there. A pass under way when the binding moved
   // could make one there before this version (a pass now stops at the move), and nothing else would move it.
   const leftBehind = (receipt: { local: string; hub: string }, item: QueueItem | null | undefined): item is QueueItem => {
     const connectionId = binding.connectionId;
     if (!item || !connectionId || item.qitemId !== receipt.local || !OPEN.has(item.state) || item.destinationSession === session) return false;
-    return (db.prepare("SELECT DISTINCT node_id AS nodeId FROM sessions WHERE session_name = ?").all(item.destinationSession) as Array<{ nodeId: string }>)
-      .some(({ nodeId }) => nodeId !== to && seatRetired(db, nodeId) && networkLocalItemId({ nodeId, connectionId }, receipt.hub) === receipt.local);
+    const owner = detectTable(db, "queue_seat_owners") ? (db.prepare("SELECT destination_node_id FROM queue_seat_owners WHERE qitem_id=?").get(item.qitemId) as
+      { destination_node_id: string | null } | undefined)?.destination_node_id : null;
+    return (db.prepare(`SELECT node_id AS nodeId FROM sessions WHERE session_name = @address
+      ${detectTable(db, "seat_address_releases") ? "UNION SELECT node_id AS nodeId FROM seat_address_releases WHERE address = @address" : ""}`).all({ address: item.destinationSession }) as Array<{ nodeId: string }>)
+      .some(({ nodeId }) => (!owner || owner === nodeId) && nodeId !== to && seatRetired(db, nodeId) && networkLocalItemId({ nodeId, connectionId }, receipt.hub) === receipt.local);
   };
   const moved: NetworkCarry["moved"] = [];
   let collectedFrom: string | null = null;
@@ -1446,10 +1459,12 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   finishCarriedWork(deps, binding.id, session, note, from);
   // The waits for the answers to requests the seat sent through it, answered or not: one still waiting on its request moves in
   // place; one already released, or whose request has settled, is handed off. Its request isn't sent or opened again.
-  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt FROM network_requests
-    WHERE binding_id = ? ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string; settledAt: string | null }>) {
+  for (const request of db.prepare(`SELECT local_qitem_id AS localQitemId, hub_qitem_id AS hubQitemId, settled_at AS settledAt, node_id AS nodeId FROM network_requests
+    WHERE binding_id = ? ORDER BY created_at, local_qitem_id`).all(binding.id) as Array<{ localQitemId: string; hubQitemId: string; settledAt: string | null; nodeId: string }>) {
     const wait = networkRequestContinuation(deps, request);
-    if (atOldSeat(wait)) move(wait, wait.state === "blocked" && request.settledAt === null ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
+    // An old request can have been recorded after its node retired, before queue creation could pin its address.
+    // Its deterministic continuation still belongs to the node recorded on the request; a different queue owner wins.
+    if (atOldSeat(wait, request.nodeId)) move(wait, wait.state === "blocked" && request.settledAt === null ? null : `Carried here from ${from} with its network binding ${binding.id}. Resume from this item, not ${wait.qitemId}.`);
   }
   return { moved, collectedFrom };
 }

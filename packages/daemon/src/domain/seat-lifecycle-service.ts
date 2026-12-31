@@ -2393,7 +2393,7 @@ export class SeatLifecycleService {
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
-        ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, runtime: "claude-code" })) : null,
+        ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: "claude-code" })) : null,
       startup: { fileChecks, projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
@@ -2438,6 +2438,8 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    try { nodeLauncher.finishPendingSeatRename(node.id); }
+    catch (error) { return { ok: false, code: "launch_failed", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const viewWarnings: string[] = [];
     const checkStartupFiles = () => {
       const checks = this.freshStartupFileChecks(startup, adapter);

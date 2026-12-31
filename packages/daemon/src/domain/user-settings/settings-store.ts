@@ -1602,6 +1602,17 @@ export class SettingsStore {
     this.configPath = configPath ?? DEFAULT_CONFIG_PATH;
   }
 
+  /** Read-only references for rename preflight, including a saved value hidden by an environment override. */
+  explicitValues(key: SettingsValidKey): Array<{ source: "env" | "file"; value: unknown; location: string }> {
+    const values: Array<{ source: "env" | "file"; value: unknown; location: string }> = [];
+    const env = readEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+    if (env !== undefined && env !== "") values.push({ source: "env", value: env, location: ENV_MAP[key].primary });
+    const file = getNestedValue(this.readConfigFile(), KEY_TO_PATH[key]);
+    if (file !== undefined && file !== null && file !== "") values.push({ source: "file", value: file,
+      location: `${this.configPath}: ${KEY_TO_PATH[key].join(".")}` });
+    return values;
+  }
+
   resolveOne(key: SettingsValidKey, fileConfig?: Record<string, unknown>, workspaceRoot?: string): ResolvedSetting {
     const fc = fileConfig ?? this.readConfigFile();
     assertNoRemovedContextSetting(fc);
