@@ -3953,6 +3953,10 @@ export class SessionTransport {
       // main (guard held, target unresolvable, or a quick refusal).
       let sendOpts = opts;
       if (opts?.waitForIdleMs !== undefined && !opts.submitOnly && !opts.preWaitedIdle && inputRoute(guard.target(sessionName).nodeId) !== "native") {
+        // A seat already asleep (a confirmed standby stop) answers as asleep at once, rather than after a wait for idle
+        // that it can't end; one that falls asleep during the wait is still caught under the lease, below.
+        if (this.standbyStopped(sessionName)) return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "seat_asleep",
+          error: `${sessionName} is asleep (its work was done), so nothing was typed. Queued work wakes it: rig queue create --destination ${sessionName} ...` };
         const pre = await this.preWaitForIdle(sessionName, opts, guard);
         if (pre === null) {
           // Fall through with today's path (in-lease wait / retain / throw).

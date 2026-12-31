@@ -1579,7 +1579,8 @@ the same conversation. It's put to sleep when all of these hold, for the quiet w
 - no row addressed to it is pending or in progress. A row **blocked** on a dependency doesn't keep it awake: the
   answer, like any new work, wakes it;
 - it's idle at its prompt, with nothing to answer and no background work;
-- its input box reads empty: a draft someone is writing, or a box that can't be read, keeps it awake;
+- on Claude Code and Codex, its input box reads empty: a draft someone is writing, or a box that can't be read, keeps it
+  awake. Other runtimes have no input-box condition yet;
 - its activity hasn't moved during the window (a new turn starts the window again).
 
 **It sleeps only where seat scaling is on.** On a default install nothing sleeps: `policies.seat_scale.enabled` is

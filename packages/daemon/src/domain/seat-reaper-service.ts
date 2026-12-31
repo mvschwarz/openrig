@@ -187,13 +187,15 @@ export class SeatReaperService {
 
   private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings, workspaceCheck: () => Promise<WorkspaceProbe>): Promise<void> {
     const guard = this.deps.guard;
+    const onDemand = this.isOnDemand(seat.nodeId);
+    // Every decision about an on_demand seat names its sleep after work (work_done), the early ones included.
+    const od = onDemand ? { onDemand: true as const } : {};
     if (!guard || !seat.canonicalSessionName) {
       this.store.reset(seat.nodeId);
-      if (!guard) { this.failed = true; this.emitDecisionOnce(seat.nodeId, "defer-probe-failed"); }
+      if (!guard) { this.failed = true; this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", od); }
       return;
     }
     let attempted = false;
-    const onDemand = this.isOnDemand(seat.nodeId);
     // An on_demand seat sleeps after its quiet window (seconds); any other seat after the idle threshold (minutes).
     const quietLongEnough = (since: number, s: SeatReaperSettings) => onDemand
       ? this.now() - since >= s.onDemandQuietSeconds * 1000
@@ -210,7 +212,7 @@ export class SeatReaperService {
           this.store.reset(seat.nodeId);
           this.emitDecisionOnce(seat.nodeId,
             proof.snapshot.activity === "unknown" ? "defer-probe-failed" : proof.snapshot.inbox > 0 ? "pending-work" : "ineligible",
-            { rigId: seat.rigId });
+            { rigId: seat.rigId, ...od });
           return;
         }
         const since = this.store.observe({ nodeId: seat.nodeId, sessionId: proof.session.id, generation: proof.generation, activitySeq: proof.activitySeq }, this.now());
@@ -220,7 +222,7 @@ export class SeatReaperService {
         // idle clock keeps running (observe above) — the stage makes the seat not reapable-YET,
         // not not-idle — so it reaps on the first tick after the stage settles.
         if (this.deps.postCompactStagePending?.(current.canonicalSessionName)) {
-          this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", { rigId: seat.rigId });
+          this.emitDecisionOnce(seat.nodeId, "post-compact-stage-owed", { rigId: seat.rigId, ...od });
           return;
         }
         if (since === null || !quietLongEnough(since, settings)) return;
@@ -301,8 +303,22 @@ export class SeatReaperService {
           return { ok: false as const, code: "selection_changed" as const,
             message: this.shuttingDown ? "The daemon is shutting down." : "The seat's activity moved or it isn't eligible any more: it stays up." };
         };
+        // Before each effect, the box is read again (awaited), whatever the seat's typing protection: a draft typed while the
+        // stop ran keeps the seat up. The activity recheck above then runs once more, synchronously, at the adapter's final
+        // point before the signal, after its own awaited reads.
+        let draftRefused = false;
+        const recheckBeforeEffect = async (phase?: "before_signal" | "signalled") => {
+          if (phase === "signalled" || !inputBoxMustReadEmpty(current.runtime)) return null;
+          if (await guard.inputPositivelyEmpty?.(current.canonicalSessionName!) === true) return null;
+          draftRefused = true;
+          return { ok: false as const, code: "selection_changed" as const,
+            message: "The seat's input box isn't empty (a draft, or it can't be read): it stays up." };
+        };
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
-          reason, operator: "daemon:seat-reaper", recheck });
+          reason, operator: "daemon:seat-reaper", recheck, recheckBeforeEffect });
+        if (!result.ok && draftRefused && !result.partialEffect && result.code !== "pane_option_unrestored") {
+          this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "input-not-empty", common); return;
+        }
         // Refused before any signal (the seat waking, or the daemon going down), but the pane's remain-on-exit couldn't be
         // confirmed as put back: this stop sent no signal, and that is said, not passed off as a clean refusal.
         if (!result.ok && result.code === "pane_option_unrestored") {
@@ -331,13 +347,13 @@ export class SeatReaperService {
       // can't end the reaper by three of them.
       const code = (error as { code?: string } | null)?.code;
       if (!attempted && code && GUARD_REFUSALS.has(code)) {
-        this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "guard-holds", { rigId: seat.rigId, code });
+        this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "guard-holds", { rigId: seat.rigId, code, ...od });
         return;
       }
       this.store.reset(seat.nodeId); this.failed = true;
       // A stop that threw after it began is uncertain too: the work filed during it is woken again, below.
       if (attempted) { this.store.attention(seat.nodeId); this.terminate("stop_uncertain"); stopped.session ??= seat.canonicalSessionName ?? null; }
-      this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", { rigId: seat.rigId });
+      this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", { rigId: seat.rigId, ...od });
       if (!(error instanceof Error)) throw error;
     } finally {
       // Outside the seat's lease, now released: work that arrived while it stopped is woken again, which resumes it. Not
