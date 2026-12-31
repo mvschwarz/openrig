@@ -2492,9 +2492,12 @@ describe("network connector", () => {
       const counts = { looks: 0, passes: 0 };
       const s = started({ connect: lookConnect({ counts, stall: () => Promise.reject(new HubError("unavailable", "look failed")) }) }, { intervalMs: 1_000 });
       await firstPass(s);
+      // A look has run and failed before the work arrives. (A look starts only on the look tick, after its first spread,
+      // and never while the binding's pass is due or running, so on a loaded machine the pass could take the work before
+      // any look began, and the count read 0 though nothing was wrong.)
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(0), PROMPT);
       hub.add("hub-look-8");
       await vi.waitFor(() => expect(runs("hub-look-8")).toHaveLength(1), { timeout: 3_000, interval: 20 });
-      expect(counts.looks).toBeGreaterThan(0);
     });
 
     it("a look's answer that comes back after its own deadline isn't used: the look reads unavailable", async () => {
