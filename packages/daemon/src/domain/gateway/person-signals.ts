@@ -201,8 +201,10 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
       else if (!label && words(e.text)) { typed = words(e.text); typedAt = typeof e.at === "string" ? e.at : undefined; }
     }
     // A whole-card reply (Send and close on a card with a relay) is kept in the journal with no question, never on the row: the person's
-    // own is their words too, the latest in the journal's order. It never replaces a question's words, which a correction can still change
-    // after the card closed: both are kept, the whole-card words first unless they came strictly later than the question's journal words.
+    // own is their words too, the latest in the journal's order. A question's words can still be corrected after the card closed, so both
+    // are read, each as a bounded excerpt: the whole-card words first unless they came strictly later than the question's journal words.
+    // The later of the two (on a tie, the question's) keeps its whole excerpt; the earlier one gets only the room left in the word bound,
+    // shortened with an ellipsis, so it never pushes the current words out.
     let whole: { text: string; at?: string } | undefined;
     for (const d of journal?.directAnswers ?? []) {
       const text = d?.by === address && (d.questionId ?? null) === null ? words(d.text) : undefined;
@@ -210,7 +212,10 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     }
     if (whole && typed && whole.text !== typed) {
       const after = typedAt === undefined || (whole.at !== undefined && Date.parse(whole.at) > Date.parse(typedAt));
-      typed = words(after ? `${typed}\n${whole.text}` : `${whole.text}\n${typed}`);
+      const [earlier, later] = after ? [typed, whole.text] : [whole.text, typed];
+      const room = WORDS_MAX - later.length - 1;
+      const head = earlier.length <= room ? earlier : room > 1 ? `${earlier.slice(0, room - 1).trimEnd()}…` : "";
+      typed = head ? `${head}\n${later}` : later;
     } else if (whole) typed = whole.text;
     const byOther = !answering.length && !saidByThem && saidByOther;
     const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;

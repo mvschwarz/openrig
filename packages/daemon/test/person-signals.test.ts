@@ -306,6 +306,22 @@ describe("a person's signals", () => {
     expect(words.indexOf("Hold the release")).toBeLessThan(words.indexOf("Ship Monday instead"));
   });
 
+  it("a whole-card reply long enough to fill the word bound leaves room for a later correction, and the answer stays within the bound", async () => {
+    const f = fixture();
+    const card = await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "A long close, then corrected", humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false }).then((x) => x.qitemId);
+    const long = `Hold the release. ${"We need another week of testing on the importer before anyone ships it. ".repeat(10)}`.slice(0, 600);
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: ASKER, nudge: false, relay: { attributedTo: PERSON, channel: "slack", questionId: "q1", optionId: "yes", text: "Merge it" } });
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: PERSON, nudge: false, direct: { text: long, closeAsk: true } });
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: PERSON, nudge: false, direct: { text: "Ship Monday instead", questionId: "q1" } });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const words = read.cards.find((x) => x.title === "A long close, then corrected")?.answer?.words ?? "";
+    expect(words).toContain("Ship Monday instead");
+    expect(words.startsWith("Hold the release")).toBe(true);
+    expect(words.length).toBeLessThanOrEqual(600);
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",
