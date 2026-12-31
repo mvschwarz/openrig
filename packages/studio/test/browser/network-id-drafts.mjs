@@ -7,6 +7,12 @@ export async function run() {
   const id = "Ab3xQ9zK2mN7pR4sT8vW1y", old = "old_connection_digest1", prefix = "studio:IdUpgrade:agents:";
   const tab = new Map(), posts = [], pages = [];
   let landed = "";
+  const realSetItem = Storage.prototype.setItem;
+  let storageFull = false;
+  Storage.prototype.setItem = function (key, value) {
+    if (storageFull && String(key).startsWith(prefix)) throw new DOMException("Storage is full", "QuotaExceededError");
+    return realSetItem.call(this, key, value);
+  };
   const put = (key, value) => localStorage.setItem(prefix + key, JSON.stringify(value));
   const saved = (key) => JSON.parse(localStorage.getItem(prefix + key) ?? "null");
   const reset = () => { tab.clear(); posts.length = 0; landed = ""; for (const key of Object.keys(localStorage)) if (key.startsWith(prefix)) localStorage.removeItem(key); };
@@ -77,6 +83,44 @@ export async function run() {
     page.close();
 
     reset();
+    const { kept } = await import("/web/places/agents/index.mjs");
+    check("CodeRabbit on #5917: the shared helper reports a successful durable write", kept(ctx).set("persistence-probe", "Saved words") === true && saved("persistence-probe") === "Saved words");
+    put("network-draft:" + old, "The only durable draft");
+    storageFull = true;
+    check("CodeRabbit on #5917: the shared helper reports a failed write and keeps its tab fallback", kept(ctx).set("persistence-probe", "Tab-only words") === false && tab.get("persistence-probe") === "Tab-only words" && saved("persistence-probe") === "Saved words");
+    localStorage.removeItem(prefix + "persistence-probe");
+    check("CodeRabbit on #5917: removing an entry still succeeds while nonempty writes fail", saved("persistence-probe") === null);
+    page = await open();
+    type(page, "An edit that cannot be saved");
+    check("CodeRabbit on #5917: a failed edit preserves the recovered draft's old durable copy", saved("network-draft:" + old) === "The only durable draft" && saved("network-draft:" + id) === null);
+    page.close(); tab.clear(); page = await open();
+    check("CodeRabbit on #5917: a fresh tab can recover the original draft after the failed edit", page.root.querySelector("textarea")?.value === "The only durable draft" && posts.length === 0);
+    storageFull = false;
+    type(page, "A replacement that is saved");
+    check("CodeRabbit on #5917: a successful replacement edit clears the old copy", saved("network-draft:" + id) === "A replacement that is saved" && saved("network-draft:" + old) === null);
+    page.close(); tab.clear(); page = await open();
+    check("CodeRabbit on #5917: the successful replacement survives a fresh tab", page.root.querySelector("textarea")?.value === "A replacement that is saved" && posts.length === 0);
+    page.close();
+
+    reset(); put("network-draft:" + old, "A draft deliberately cleared"); storageFull = true;
+    page = await open(); type(page, "");
+    check("CodeRabbit on #5917: an explicit empty edit clears both copies even while nonempty writes fail", saved("network-draft:" + old) === null && saved("network-draft:" + id) === null);
+    page.close(); tab.clear(); page = await open();
+    check("CodeRabbit on #5917: a deliberately cleared draft does not return in a fresh tab", page.root.querySelector("textarea")?.value === "" && posts.length === 0);
+    page.close(); storageFull = false;
+
+    reset(); put("network-draft:" + old, "Initially recovered words");
+    page = await open();
+    put("network-draft:" + old, "New words from an older tab");
+    type(page, "Edit this tab's recovered draft");
+    check("CodeRabbit on #5917: an edit preserves different legacy words saved by another tab after opening", saved("network-draft:" + id) === "Edit this tab's recovered draft" && saved("network-draft:" + old) === "New words from an older tab");
+    type(page, "");
+    check("CodeRabbit on #5917: clearing this draft does not erase another tab's unrecovered words", saved("network-draft:" + id) === null && saved("network-draft:" + old) === "New words from an older tab");
+    page.close(); tab.clear(); page = await open();
+    check("CodeRabbit on #5917: the other tab's newer saved words can still be recovered", page.root.querySelector("textarea")?.value === "New words from an older tab" && posts.length === 0);
+    page.close();
+
+    reset();
     const now = Date.now();
     put("network-unsent:" + old, Array.from({ length: 5 }, (_, i) => unsent("Earlier message " + i, "failed", now - 40_000 + i)));
     put("network-unsent:" + id, Array.from({ length: 5 }, (_, i) => unsent("Current message " + i, "failed", now - 20_000 + i)));
@@ -91,6 +135,6 @@ export async function run() {
     page = await open(otherCtx, false);
     check("switching workspace in the same page module does not reuse another workspace's unsent words", !page.root.querySelector("[data-net-retry]") && !page.root.textContent.includes("Earlier message") && !page.root.textContent.includes("Current message"));
     page.close();
-  } finally { for (const page of pages) page.close(); window.fetch = realFetch; reset(); }
+  } finally { for (const page of pages) page.close(); window.fetch = realFetch; Storage.prototype.setItem = realSetItem; reset(); }
   return checks;
 }
