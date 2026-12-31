@@ -1,7 +1,7 @@
 // An upgrade's own `rig daemon start` can find this home's daemon still running the older version (an agent started it
 // from the old install's advice while the upgrade ran). "Already running" then says which version runs and how to finish
-// the upgrade, with the lines `rig daemon status` prints for it; never only that it runs. The same or a newer version, or a
-// daemon that reports none, adds nothing. Nothing new is refused or required.
+// the upgrade, with the lines `rig daemon status` prints for it; never only that it runs. The same or a newer version adds
+// nothing; a version that can't be read (or isn't stamped) is said in one line, with no advice. Nothing new is refused or required.
 import { describe, it, expect, vi } from "vitest";
 import type { ChildProcess } from "node:child_process";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
@@ -81,6 +81,20 @@ describe("rig daemon start finds this home's daemon already running", () => {
       expect(message).not.toContain("0.0.1");
       const asked = (d.fetch as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
       expect(asked.some((u) => u.includes(":7433/healthz"))).toBe(true);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  // An OPENRIG_URL here that names another responding daemon: the recorded one's older version is still said, but not the
+  // restart that would finish the upgrade, since rig daemon restart refuses that mismatch before stopping either daemon.
+  it("an older recorded daemon while OPENRIG_URL names another one: its version, and no restart advice that would be refused", async () => {
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:9999");
+    try {
+      const d = deps(stamped("0.0.1"));
+      d.fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => ({ status: "ok", pid: STATE.pid,
+        ...(String(url).includes(":9999") ? stamped(CLI_SEMVER) : stamped("0.0.1")) }) })) as LifecycleDeps["fetch"];
+      const message = await startError(d);
+      expect(message).toContain("the daemon runs 0.0.1 (0f0e0d0c)");
+      expect(message).not.toContain("Finish the upgrade with: `rig daemon restart`");
     } finally { vi.unstubAllEnvs(); }
   });
 

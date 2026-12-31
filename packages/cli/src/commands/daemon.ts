@@ -324,9 +324,6 @@ async function waitForKernel(host: string | undefined, port: number, timeoutMs: 
   }
 }
 
-/** What `rig daemon start` says after asking a running daemon to start its team. Exit 0 only when the answer shows the team
- *  starting or running; an answer that shows neither keeps the "already running" exit 1. With `waiting` (--wait-for-kernel)
- *  it returns true when the caller should go on to wait for the kernel's own state, which then decides the outcome. */
 /** When a start finds this home's daemon already running and it runs an older version than this install (an upgrade not yet
  *  finished), the lines `rig daemon status` prints for it: which version runs, and how to finish the upgrade. Nothing when
  *  it runs this version or a newer one; one line saying so when its version can't be read. */
@@ -343,13 +340,18 @@ async function olderDaemonLines(deps: LifecycleDeps, running: DaemonState): Prom
     if (order === null || order <= 0) return [];
     let registration: StartupRegistration | undefined;
     if (deps.startupRegistration) { try { registration = await deps.startupRegistration(); } catch { registration = undefined; } }
-    const local = interfacesWhenLocal(running.host ?? "127.0.0.1", networkInterfaces()) !== undefined;
+    // Restart advice only where `rig daemon restart` would act on this daemon: on this machine, and with no OPENRIG_URL that
+    // names another one (restart refuses that mismatch). The version line itself is said either way.
+    const local = interfacesWhenLocal(running.host ?? "127.0.0.1", networkInterfaces()) !== undefined && !addressesAnotherDaemon(deps);
     // As rig daemon status says it: a restart may refuse when this shell can't see the recorded daemon's process.
     const unseen = deps.processLiveness?.(running.pid) === "unknown";
     return runningVersionLines(version, { local, registration, ...(unseen ? { restartMayRefuse: "pid-unseen" as const } : {}) });
   } catch { return []; }
 }
 
+/** What `rig daemon start` says after asking a running daemon to start its team. Exit 0 only when the answer shows the team
+ *  starting or running; an answer that shows neither keeps the "already running" exit 1. With `waiting` (--wait-for-kernel)
+ *  it returns true when the caller should go on to wait for the kernel's own state, which then decides the outcome. */
 function reportKernelStart(alreadyRunning: string, outcome: RunningDaemonKernelStart, waiting: boolean): boolean {
   if (outcome.kind === "busy") {
     console.error(waiting

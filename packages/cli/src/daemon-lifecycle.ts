@@ -2600,8 +2600,8 @@ async function readHealthEvidence(
 }
 
 /** The build one recorded daemon reports, read from its own /healthz (its record's host and port), never the daemon an
- *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read;
- *  undefined when it doesn't answer or reports no build. */
+ *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read:
+ *  the build, or why there's none (it didn't answer or couldn't be read, or it answered with no version stamp). */
 export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<
   { build: DaemonBuild } | { unread: "unreachable" | "no_stamp" }> {
   try {
