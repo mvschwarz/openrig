@@ -12,6 +12,7 @@ import { observeStartReservation, type DaemonStartLock, type ReservationMark } f
 import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
+import { REQUIRE_HOME_DAEMON_ENV } from "./cross-host-executor.js";
 import { wantsJsonOutput } from "./cli-error.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -698,6 +699,10 @@ function readState(deps: LifecycleDeps): DaemonState | null {
 function resolveLifecycleFile(deps: LifecycleDeps, filename: "daemon.json" | "daemon.log"): string {
   const primary = filename === "daemon.json" ? STATE_FILE : LOG_FILE;
   if (deps.exists(primary)) return primary;
+
+  // #5755: a command an ssh entry ran for its selected home uses that home's own files only. The login user's legacy
+  // ~/.rigged record belongs to another installation, so it is never read for such a command (selected-home.ts).
+  if (process.env[REQUIRE_HOME_DAEMON_ENV] === "1") return primary;
 
   const legacy = filename === "daemon.json" ? LEGACY_STATE_FILE : LEGACY_LOG_FILE;
   if (deps.exists(legacy)) return legacy;

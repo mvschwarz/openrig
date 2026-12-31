@@ -59,6 +59,7 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
   let dir: string;
   let selected: Daemon;
   let other: Daemon;
+  let legacy: Daemon;
   let loginHome: string;
   let connectLog: string;
   let cli: string;
@@ -68,6 +69,7 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-install-selected-home-it's "));
     selected = await daemon();
     other = await daemon();
+    legacy = await daemon();
     loginHome = path.join(dir, "login-home");
     fs.mkdirSync(loginHome);
     writeHomeIdentity(loginHome, "login-home-host");
@@ -81,16 +83,18 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
   afterEach(async () => {
     await selected.close();
     await other.close();
+    await legacy.close();
     for (const entry of fs.readdirSync(dir)) {
       try { fs.chmodSync(path.join(dir, entry), 0o755); } catch { /* a file the test didn't lock */ }
     }
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  /** The login profile: the other installation's home and daemon address, and the connection rules for this case. */
-  function loginProfile(allow: Daemon[]): void {
+  /** The login profile: the other installation's home and, unless told not to, its daemon address, and the connection rules
+   *  for this case. */
+  function loginProfile(allow: Daemon[], exportsUrl = true): void {
     const exported: Record<string, string> = {
-      OPENRIG_HOME: loginHome, OPENRIG_URL: other.url,
+      OPENRIG_HOME: loginHome, ...(exportsUrl ? { OPENRIG_URL: other.url } : {}),
       OPENRIG_TEST_CONNECT_LOG: connectLog, OPENRIG_TEST_CONNECT_ALLOW: allow.map((d) => `127.0.0.1:${d.port}`).join(","),
     };
     fs.writeFileSync(path.join(dir, ".profile"), [
@@ -194,5 +198,62 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     expect(target.requests.some((r) => r.startsWith("GET /api/ps")), why).toBe(true);
     expect(target.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
     expect(target.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
+  }, 120_000);
+
+  // The login user's legacy record (~/.rigged/daemon.json, which the CLI reads when a home has no daemon.json of its own)
+  // belongs to another installation. A command for a selected home never reads it: it uses that home's daemon.json, else
+  // its config.json daemon.port, else it stops. An ordinary command keeps reading the legacy record as before.
+  function writeLegacyRecord(): void {
+    fs.mkdirSync(path.join(dir, ".rigged"));
+    fs.writeFileSync(path.join(dir, ".rigged", "daemon.json"), JSON.stringify({ pid: process.pid, port: legacy.port, host: "127.0.0.1" }));
+  }
+
+  it.each([
+    { label: "G1: a config daemon.port, no legacy record", config: true, record: false, legacyRecord: false },
+    { label: "G2: a config daemon.port and a live legacy record", config: true, record: false, legacyRecord: true },
+    { label: "G3: its own daemon.json and a live legacy record", config: false, record: true, legacyRecord: true },
+  ])("legacy record, $label: from the first health request on, only the selected home's daemon is reached", async ({ config, record, legacyRecord }) => {
+    const home = path.join(dir, "selected-home");
+    fs.mkdirSync(home);
+    writeHomeIdentity(home, "selected-home-host");
+    if (config) fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { port: selected.port } }));
+    if (record) fs.writeFileSync(path.join(home, "daemon.json"), JSON.stringify({ pid: process.pid, port: selected.port, host: "127.0.0.1" }));
+    if (legacyRecord) writeLegacyRecord();
+    selected.identity = "selected-home-host";
+    legacy.identity = "legacy-home-host";
+    loginProfile([selected]);
+    const results = await runAll({ remote_home: home });
+    const why = JSON.stringify({ results, connections: connections(), selected: selected.requests, legacy: legacy.requests }, null, 1);
+    expect(legacy.requests, why).toEqual([]);
+    expect(other.requests, why).toEqual([]);
+    expect(connections().every((c) => c === `allowed 127.0.0.1:${selected.port}`), why).toBe(true);
+    expect(selected.requests[0], why).toBe("GET /healthz");
+    expect(selected.requests.some((r) => r.startsWith("GET /api/ps")), why).toBe(true);
+    expect(selected.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
+    expect(selected.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
+  }, 120_000);
+
+  it("legacy record, G4: a home with no daemon of its own and only a live legacy record stops before any contact", async () => {
+    const home = path.join(dir, "home without a daemon");
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "config.json"), "{}");
+    writeLegacyRecord();
+    loginProfile([]);
+    const results = await runAll({ remote_home: home });
+    expectStoppedAt(home, "records no daemon", results);
+    expect(legacy.requests, JSON.stringify(results)).toEqual([]);
+  }, 120_000);
+
+  it("an ordinary command (no settings, no daemon address) still reads the login user's legacy record", async () => {
+    writeLegacyRecord();
+    legacy.identity = "login-home-host";
+    loginProfile([legacy], false);
+    const results = await runAll({});
+    const why = JSON.stringify({ results, connections: connections(), legacy: legacy.requests }, null, 1);
+    expect(selected.requests, why).toEqual([]);
+    expect(other.requests, why).toEqual([]);
+    expect(legacy.requests.some((r) => r.startsWith("GET /api/ps")), why).toBe(true);
+    expect(legacy.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
+    expect(legacy.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
   }, 120_000);
 });
