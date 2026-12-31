@@ -595,7 +595,7 @@ export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "N
   lateTwice: "Not in the conversation yet. It may still arrive, so sending it again could send it twice.", againAnyway: "Send again anyway",
   // A send the agent refused stays in the thread with Retry, and while
   // the agent answers, the thread says so.
-  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…` };
+  failed: "Not sent.", retry: "Retry", asRequest: "Send as a request", backToBox: "Put it back in the box", working: (/** @type {string} */ name) => `${name} is working…` };
 /** The working sign shows this long after the person's newest message even when Studio hasn't heard the agent is working (its activity is
  *  read every 15 s; a reply usually starts within it). */
 export const WORKING_SIGN_MS = 3 * 60_000;
@@ -911,8 +911,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
     const h = drafts.get(requestKey, "");
     if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
-  // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
-  let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  // Send fails open: it starts on, and only an answer that says this Studio can't send to the agent turns it off (the roster's canSend: false,
+  // or a successful conversation read saying so); a caller that doesn't know yet passes none. A read that's slow, fails or never answers
+  // never takes it away. So the box is never request-only before that answer: a quick typer's words went as a queue request while the
+  // page read, ticked, then unticked.
+  let canSend = opts.canSend !== false, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
   // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
   // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
   let readSettled = false;
@@ -1038,12 +1041,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // record's copy arrives), last in the thread.
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
-    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${ECHO_WORDS.retry}</button></span></div>`
+    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
   const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
+  // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
+  const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
   // Conversation continuity: above the thread, where Core reports this agent started a new session, the earlier session (folded,
   // its own list: the send matching below never sees it) and the boundary line. Read once per open; an older Core shows nothing new.
@@ -1113,10 +1118,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     paint(); findAgain();
   })();
   const draw = async ({ local = false } = {}) => {
-    const thisDraw = ++drawId;
-    if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
-    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    if (r.ok !== false) canSend = r.canSend === true;
+    // A local repaint stays outside the read generation: counting it dropped a read already on its way, the first one included, with its
+    // word on whether the agent takes messages (CodeRabbit J228S on #5767). Only a newer read makes an older one stale.
+    const thisDraw = local ? drawId : ++drawId;
+    if (local && previous === null) { if (unread) unreadView(); else loadingView(); return; }   // nothing read yet: the first read paints the thread
+    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || (!local && thisDraw !== drawId)) return;
+    // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
+    if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
@@ -1140,7 +1148,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
     const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
-    const next = JSON.stringify([messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
+    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
@@ -1254,10 +1262,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
     const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
     if (mine) { state.status = words; state.statusLink = false; }
-    if (signal.aborted) return;
+    // Its outcome goes back to the caller even when the view has closed: an accepted request still clears the failed bubble it came from,
+    // so a return can't offer the same words again.
+    if (signal.aborted) return r;
     if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
     if (mine) out.textContent = words;
     controls();
+    return r;
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
@@ -1269,6 +1280,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
     // By the bubble's own id, never its place in the list (which a read can change under the click).
     const echo = b ? state.echoes.find((x) => String(x.id) === b.getAttribute("data-resend")) : null;
+    // A message refused before the read said the agent takes only requests: its button sends those words as one request (gone from the
+    // thread once it went), or, with no request route, puts them back in the box after anything typed since. Never sent again by itself.
+    if (echo?.phase === "failed" && !canSend) {
+      const leave = () => { state.echoes = state.echoes.filter((x) => x !== echo); keepUnconfirmed(); if (!signal.aborted) void draw({ local: true }); };
+      if (opts.request) void sendRequest(echo.text).then((r) => { if (r?.ok) leave(); });
+      else { const typed = form.text.value.trimEnd(); form.text.value = typed ? `${typed}\n\n${echo.text}` : echo.text; form.text.dispatchEvent(new Event("input")); leave(); form.text.focus(); }
+      return;
+    }
     if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
