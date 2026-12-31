@@ -19,7 +19,8 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { parse as parseYaml } from "yaml";
-import { isPathWithin, pointersIn, type ContextPiece, type SeatContext } from "./seat-context.js";
+import { pointersIn, type ContextPiece, type SeatContext } from "./seat-context.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
 import { isShippedOpenRigPath } from "./builtin-startup-files.js";
 
 export type FindingKind = "path" | "context-ref" | "skill" | "routing" | "guidance";
@@ -204,7 +205,7 @@ export function foreignPath(p: string, exists: (p: string) => boolean, home: str
   // Another user's home that this machine doesn't have: the deepest part that's here is a folder of homes (this user's own home's, or the
   // usual /Users and /home, whatever folder this daemon's home is in), and the path isn't under this user's own home.
   const homesRoots = new Set([nodePath.dirname(home), "/Users", "/home"]);
-  if (homesRoots.has(top) && !isPathWithin(home, p)) return true;
+  if (homesRoots.has(top) && !isPathInsideRoot(p, home)) return true;
   return false;                                             // it reaches into this machine's own tree: a real gap
 }
 
@@ -214,7 +215,7 @@ function pieceRef(p: ContextPiece) { return { order: p.order, title: p.title, so
 // Also any recognized install's shipped files, not only the running one's (#5439).
 function protectedFileOf(env: CheckEnv, f: string): boolean {
   if (isShippedOpenRigPath(f)) return true;
-  return env.protectedRoots.some((r) => isPathWithin(r, f));
+  return env.protectedRoots.some((r) => isPathInsideRoot(f, r));
 }
 
 function editableSource(p: ContextPiece, env: CheckEnv, read: (p: string) => string | null): { file: string; offset: number } | { why: string } {

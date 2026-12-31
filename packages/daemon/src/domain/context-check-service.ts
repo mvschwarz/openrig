@@ -14,7 +14,8 @@ import { resolveLibraryAddress } from "./context-packs/library-address.js";
 import { parseManifest } from "./context-packs/manifest-parser.js";
 import { isShippedOpenRigPath } from "./builtin-startup-files.js";
 import { checkSeatContext, type CheckEnv, type ContextFinding, type ContextRepair, type SeatCheck } from "./context-check.js";
-import { OPENRIG_ASSETS_ROOT, OPENRIG_SPECS_ROOT, isPathWithin, readSeatContext, type SeatContext } from "./seat-context.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
+import { OPENRIG_ASSETS_ROOT, OPENRIG_SPECS_ROOT, readSeatContext, type SeatContext } from "./seat-context.js";
 import { traceTopologyChain } from "./topology-trace.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { EventBus } from "./event-bus.js";
@@ -176,7 +177,7 @@ function allowedTarget(deps: CheckDeps, repair: StoredRepair, ctx: SeatContext):
   try { real = fs.realpathSync(repair.file); } catch { return "The file isn't there now."; }
   const realOf = (root: string) => { try { return fs.realpathSync(root); } catch { return root; } };
   for (const root of [deps.assetsRoot ?? OPENRIG_ASSETS_ROOT, deps.specsRoot ?? OPENRIG_SPECS_ROOT]) {
-    if (isPathWithin(root, real) || isPathWithin(realOf(root), real)) return "It is built into OpenRig, which a repair never changes.";
+    if (isPathInsideRoot(real, root) || isPathInsideRoot(real, realOf(root))) return "It is built into OpenRig, which a repair never changes.";
   }
   if (isShippedOpenRigPath(real)) return "It is built into OpenRig, which a repair never changes.";
   const named = new Set<string>();

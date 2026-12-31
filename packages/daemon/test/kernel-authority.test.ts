@@ -189,6 +189,9 @@ describe("kernel operational launch default", () => {
       const insideRules = decisionsReaderAllow(home);
       expect(insideRules).toContain("Bash(node ~/..openrig/plugins/openrig-core/skills/decisions/scripts/decisions.mjs)");
 
+      const samePathRules = decisionsReaderAllow(join(insideOpenrig, scriptRel));
+      expect(samePathRules.some((r) => r.includes("~/"))).toBe(false);
+
       vi.stubEnv("OPENRIG_HOME", join(tmp, "other-openrig"));
       const outsideRules = decisionsReaderAllow(home);
       expect(outsideRules.some((r) => r.includes("~/"))).toBe(false);

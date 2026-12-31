@@ -32,6 +32,7 @@ import { findManagedBlocks } from "./managed-blocks.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
 import { codexAcceptsDeveloperInstructions } from "../adapters/codex-runtime-adapter.js";
 import { seatRuntimeHome } from "./seat-runtime-home.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
 
 export type ContextChannel = "guidance" | "skills" | "resources" | "first-input" | "pulled";
 export type ContextLayer = "openrig" | "rig" | "seat" | "user" | "runtime" | "skill" | "plugin";
@@ -146,19 +147,13 @@ export function managedBlocksIn(content: string): Array<{ id: string; start: num
     .sort((a, b) => a.start - b.start);
 }
 
-/** Whether `target` is equal to or inside `root` (segment-aware, so names starting with `..` like `..notes.md` stay inside). */
-export function isPathWithin(root: string, target: string): boolean {
-  const rel = nodePath.relative(root, target);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel));
-}
-
 /** Where a startup file's text comes from, in a person's words. */
 export function describeStartupSource(file: Pick<ResolvedStartupFile, "path" | "absolutePath" | "ownerRoot">, assetsRoot: string, specsRoot: string = OPENRIG_SPECS_ROOT): ContextSource {
-  if (isPathWithin(assetsRoot, file.absolutePath)) {
+  if (isPathInsideRoot(file.absolutePath, assetsRoot)) {
     return { layer: "openrig", path: file.absolutePath, describe: `Built into OpenRig (${nodePath.relative(assetsRoot, file.absolutePath)})` };
   }
   // A rig OpenRig ships (the kernel, the starter, ...) started from its own copy: its files are OpenRig's, replaced on an upgrade.
-  if (isPathWithin(specsRoot, file.absolutePath)) {
+  if (isPathInsideRoot(file.absolutePath, specsRoot)) {
     return { layer: "openrig", path: file.absolutePath, describe: `Built into OpenRig, one of the rigs it ships (${nodePath.relative(specsRoot, file.absolutePath)})` };
   }
   return { layer: "rig", path: file.absolutePath, describe: `The rig's startup file ${file.path}` };
@@ -237,7 +232,7 @@ export function runtimeGuidanceFiles(runtime: string | null, cwd: string, seatFi
   for (const r of startupRules(seatRules, read)) {
     let real = r;
     try { real = fs.realpathSync(r); } catch { /* listed by startupRules, so it resolved */ }
-    const outside = !isPathWithin(cwd, real);
+    const outside = !isPathInsideRoot(real, cwd);
     add(out.after, { rule: true, path: r, layer: "runtime", describe: `A rule in the seat's folder (.claude/rules/${nodePath.relative(seatRules, r)}), which Claude Code loads at its start`,
       ...(outside ? { note: "It links to a file outside the seat's folder, so Claude Code loads it only once external imports are approved for that folder (it asks once, at an interactive start); declined, it never loads." } : {}) });
   }
@@ -346,7 +341,7 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
       }
       // An import in a project file (not the user's own) that reaches outside the seat's folder is "external": an interactive session
       // asks once to approve it, a prompt a seat's agent can't answer itself, and until it's approved the file doesn't load.
-      const external = p.source.layer !== "user" && !!input.cwd && !isPathWithin(input.cwd, imp.path);
+      const external = p.source.layer !== "user" && !!input.cwd && !isPathInsideRoot(imp.path, input.cwd);
       const child: Omit<ContextPiece, "order"> = { channel: "guidance", kind: "guidance-file", title: nodePath.basename(imp.path),
         source: { layer: p.source.layer, path: imp.path, describe: `Imported by ${nodePath.basename(p.file)} (line ${imp.line}) with @${imp.written}` },
         file: imp.path, ...bounded(text), bytes: Buffer.byteLength(text), sha256: sha(text),

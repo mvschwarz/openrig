@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
 import { vendoredCorePluginDir } from "../domain/claude-core-plugin-env.js";
+import { isPathInsideRoot } from "../domain/cwd-resolution.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
@@ -104,10 +105,9 @@ export function decisionsReaderAllow(home: string = os.homedir()): string[] {
   let real = script;
   try { real = realpathSync(script); } catch { /* the path as vendored */ }
   const fromHome = (at: string) => {
-    const rel = home && path.isAbsolute(home) ? path.relative(home, at) : "";
-    return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
-      ? [`~/${rel.split(path.sep).join("/")}`]
-      : [];
+    if (!home || !path.isAbsolute(home) || !isPathInsideRoot(at, home)) return [];
+    const rel = path.relative(path.resolve(home), path.resolve(at));
+    return rel ? [`~/${rel.split(path.sep).join("/")}`] : [];
   };
   const spellings = [script, real].flatMap(at => [at, ...fromHome(at)]);
   return [...new Set(spellings)].filter(at => !/[\s*()]/.test(at))

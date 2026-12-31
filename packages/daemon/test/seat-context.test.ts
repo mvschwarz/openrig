@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildSeatContext, describeStartupSource, importsIn, isPathWithin, managedBlocksIn, pointersIn, runtimeGuidanceFiles } from "../src/domain/seat-context.js";
+import { buildSeatContext, describeStartupSource, importsIn, managedBlocksIn, pointersIn, runtimeGuidanceFiles } from "../src/domain/seat-context.js";
+import { isPathInsideRoot } from "../src/domain/cwd-resolution.js";
 import { IDENTITY_ONLY_STARTUP_ASK } from "../src/domain/startup-first-input.js";
 import type { ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 
@@ -95,15 +96,15 @@ describe("runtimeGuidanceFiles", () => {
   });
 });
 
-describe("isPathWithin", () => {
+describe("isPathInsideRoot", () => {
   it("accepts filenames and folders starting with '..' inside root while rejecting real traversal", () => {
-    expect(isPathWithin("/a/b", "/a/b")).toBe(true);
-    expect(isPathWithin("/a/b", "/a/b/..notes.md")).toBe(true);
-    expect(isPathWithin("/a/b", "/a/b/..dir/guide.md")).toBe(true);
-    expect(isPathWithin("/a/b", "/a/b/...")).toBe(true);
-    expect(isPathWithin("/a/b", "/a")).toBe(false);
-    expect(isPathWithin("/a/b", "/a/outside.md")).toBe(false);
-    expect(isPathWithin("/a/b", "/a/b-sibling/file.md")).toBe(false);
+    expect(isPathInsideRoot("/a/b", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/..notes.md", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/..dir/guide.md", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/...", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a", "/a/b")).toBe(false);
+    expect(isPathInsideRoot("/a/outside.md", "/a/b")).toBe(false);
+    expect(isPathInsideRoot("/a/b-sibling/file.md", "/a/b")).toBe(false);
   });
 });
 
