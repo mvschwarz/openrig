@@ -30,6 +30,31 @@ const probeEvidence = expect.objectContaining({
   capture: { lines: expect.any(Number), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/), columns: null, rows: null },
 });
 
+describe("Claude directory trust is never ready or auto-driven", () => {
+  const dialog = fs.readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+    .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+
+  it("checkReady reports the native dialog as attention, not a ready process", async () => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts: true });
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false, code: "claude_additional_directory_gate" });
+    expect(isAttentionRequiredReadinessCode("claude_additional_directory_gate")).toBe(true);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("resume reports attention without choosing an option (autoDrive: %s)", async autoDriveProviderPrompts => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts, sleep: async () => {} });
+    expect(await adapter.launchHarness(makeBinding(), { name: "dev-builder@demo", resumeToken: "same" }))
+      .toMatchObject({ ok: false, recovery: "attention_required" });
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
+  });
+});
+
 // The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
 // for attention now carries it on the result (claude-code-adapter.ts:705), so the exact-result
 // expectations below pin it.

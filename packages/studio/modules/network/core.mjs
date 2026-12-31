@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
-import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
+import { GROUPS, placeOf, groupOf } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf), and where an app's agents run
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -383,6 +383,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
         ...(GROUPS.includes(s.group) ? { group: s.group } : {}),
         ...(s.connected !== false && iso(s.connectedAt) ? { connectedAt: iso(s.connectedAt) } : {}),
         ...(s.connected === false ? { disconnectedAt: iso(s.disconnectedAt), ...(text(s.unavailable, 300) ? { unavailable: text(s.unavailable, 300) } : {}) } : {}),
+        // A chat's own link, when the hub keeps one: only an https (or the Claude app's claude:) address is ever a link on a page.
+        ...(typeof s.chatUrl === "string" && /^(?:https:|claude:)\/\//i.test(s.chatUrl) && s.chatUrl.length <= 2000 ? { chatUrl: s.chatUrl } : {}),
         _seat: session });
     }
     // Two agents with one name are told apart by their addresses, which every page shows with them. The machine an agent runs on is the
@@ -454,6 +456,32 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const t = await team();
       if (t.why) { const old = lastGood(t); return old ? { ...agentListOf(old), why: t.why, asOf: new Date(old.at).toISOString(), stale: true } : { agents: [], ...issue(t) }; }
       return t.overdue ? { ...agentListOf(t), asOf: new Date(t.at).toISOString() } : agentListOf(t);
+    },
+    /** The network's chat agents still connected (this roster's, by their recorded app), each with whether it has filed a report there:
+     *  Core's one read of the network's report items (GET /api/network/bindings/:id/reports). A report and a chat that both name a
+     *  connection match only on it: a chat that took over an address never inherits a report another connection filed under it. A report
+     *  or chat with no connection (filed before connections were recorded) matches by address. The network keeps a report's tag while it's
+     *  open and for 30 days after it closes, so false means no report in the last 30 days, never "never reported". null when the roster
+     *  can't be read, is overdue (the hub slow past its refresh: the last good roster, not today's, so Work never keeps it as a fresh
+     *  read), or is partial (membersIncomplete or bounded); reported is null for every chat when the reports can't be, and for an
+     *  unmatched chat when the reports read was bounded. */
+    async chats() {
+      const t = await team();
+      if (t.why || t.overdue) return null;
+      // By its group (the kit's groupOf): a coding project's session comes through its chat app's door, yet it's a coding agent, never a chat
+      // asked to report (CodeRabbit on #5331).
+      // A roster that's partial (a hosted member read failed, or the list stopped at its limit) lists only some chats: not said from it, as
+      // an overdue one isn't, so Work never counts a subset as the whole (CodeRabbit on #5331).
+      const all = agentListOf(t);
+      if (all.membersIncomplete || all.bounded) return null;
+      const list = all.agents.filter((a) => groupOf(a) === "chat" && !a.disconnectedAt);
+      if (!list.length) return [];
+      const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);
+      const known = r?.status === 200 && r.body?.offered === true && Array.isArray(r.body.reporters) ? r.body.reporters : null;
+      const filed = (/** @type {any} */ a) => { const conn = t.connections?.get(a.id) || null;
+        return (known ?? []).some((x) => (x?.connection && conn ? x.connection === conn : !!x?.address && x.address === a.address)); };
+      return list.map((a) => ({ address: a.address, name: a.name, app: a.app, chatUrl: a.chatUrl ?? null,
+        reported: known ? filed(a) || (r.body.complete === false ? null : false) : null }));
     },
     async requests(agentId) {
       // The rows are Core's own, on this machine: when the hub can't be read they still show, from the last good roster of this network,

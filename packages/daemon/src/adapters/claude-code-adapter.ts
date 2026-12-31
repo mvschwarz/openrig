@@ -798,8 +798,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
-    const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput)
-      : await sendClassic(classicCommand);
+    const inPlace = opts.inPlace === true && !opts.resumeToken;
+    let shellInvocation = managed ? cmd : classicCommand;
+    const onInvocation = inPlace ? (invocation: string) => { shellInvocation = invocation; } : undefined;
+    const textResult = managed
+      ? (onInvocation
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput))
+      : await sendClassic(classicCommand, onInvocation);
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -811,7 +817,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      inPlace, ...(inPlace ? { shellInvocation } : {}), executable: recordedExecutable,
       scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
@@ -1125,7 +1131,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       status: "inconclusive" as const, code: "awaiting_runtime",
       detail: "The in-place launch's current Claude prompt could not be observed.",
     };
-    // A retained frame can precede the shell's echo while the fork already owns the foreground.
+    // A retained frame can precede the shell's echo while the new Claude already owns the foreground.
     // Use the command sent to this pane so the boundary works with any shell prompt.
     if (shellInvocation) {
       const rows = screen.split(/\r?\n/);
