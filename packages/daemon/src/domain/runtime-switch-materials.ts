@@ -12,6 +12,7 @@ import { claudeConflictTargetPath, filterProtectedProjections, planProjection, p
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
@@ -51,7 +52,7 @@ export interface RuntimeSwitchMaterials {
   warnings: string[];
   /** Writes the target's seat storage, projects its materials and delivers its pre-launch files. Returns notes. */
   prepare(binding: NodeBinding, adapter: RuntimeAdapter): Promise<string[]>;
-  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected">;
+  bindingAdditions(): Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "claudeActivitySelected" | "roleMcpEntries">;
 }
 
 export interface RuntimeSwitchMaterialsInput {
@@ -131,7 +132,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       lastHashLookup: (file) => manifests.lastHash(file) });
     if (!projected.ok) throw new Error(`The seat's materials can't be planned for ${runtime}: ${projected.errors.join("; ")}`);
     plan = projected.plan;
-    warnings.push(...projectionConflictWarnings(plan));
+    warnings.push(...projectionConflictWarnings(plan), ...(plan.runtimeWarnings ?? []));
     // As at launch: an operator-edited skill target is protected, not overwritten.
     if (runtime === "codex") plan.entries = plan.entries.filter((entry) => entry.category !== "skill" || entry.classification !== "operator_conflict");
   } else if (input.saved?.plan.entries.length) {
@@ -160,7 +161,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   }] : [])];
 
   const actions = (input.saved?.startupActions ?? []).map((action) => action.builtin === "session_identity" && IDENTITY_RUNTIME_LINE.test(action.value)
-    ? { ...action, value: action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`) } : action);
+    ? { ...action, value: withSeatNotesPointer(action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`),
+      { runtime, rigName: input.rigName, sessionName: input.canonicalSession }) } : action);
   const identity = actions.find((action) => action.builtin === "session_identity");
   const firstTurn: string[] = identity ? [identity.value] : [];
   const notRun: string[] = [];
@@ -202,6 +204,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     },
     bindingAdditions: () => ({
       seatSkillsRoot: seatSkills.skillsRoot,
+      roleMcpEntries: plan.entries,
       ...(runtime === "claude-code" ? { claudeActivitySelected: plan.entries.some(entry => entry.category === "runtime_resource"
         && entry.resourceType === CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE) } : {}),
       ...(runtime === "claude-code" && input.claudeManagedBlockFile ? { claudeManagedBlockFile: input.claudeManagedBlockFile } : {}),

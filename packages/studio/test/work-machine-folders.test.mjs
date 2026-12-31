@@ -158,8 +158,9 @@ test("the files bridge reads a paired machine's folder by host for an app: roots
   assert.deepEqual(tree.entries.map((e) => [e.name, e.dir]), [["project.yaml", false], ["missions", true]]);
   const read = await (await call("/api/studio/files/read?root=m%3Astation-b%3Aworkspace&path=projects/ops/project.yaml")).json();
   assert.match(read.text, /id: ops/); assert.doesNotMatch(JSON.stringify(read), /\/Users\/someone/);
-  // Raw bytes and pages stay on their machine; nothing writes across machines.
-  assert.equal((await call("/api/studio/files/raw?root=m%3Astation-b%3Aworkspace&path=projects/ops/project.yaml")).status, 404);
+  // That Core doesn't carry raw bytes: said as needing a newer OpenRig, never as a file that isn't there.
+  const raw = await call("/api/studio/files/raw?root=m%3Astation-b%3Aworkspace&path=projects/ops/project.yaml");
+  assert.equal(raw.status, 409); assert.match((await raw.json()).why, /need a newer OpenRig/);
   // Search and earlier versions are this machine's own folders only.
   assert.equal((await call("/api/studio/files/search?root=m%3Astation-b%3Aworkspace&q=project")).status, 404);
   const vers = await call("/api/studio/files/versions?root=m%3Astation-b%3Aworkspace&path=projects/ops/project.yaml");
@@ -198,11 +199,13 @@ test("a save to a paired machine's folder goes to its Core by the version it was
   assert.deepEqual(posts[0].body, { root: "workspace", path: "projects/ops/project.yaml", content: "id: ops\n", baseMtime: 1765846800000 });
   assert.equal(posts[0].headers["x-openrig-by"], '{"person":"owner1"}', "who saved it, from this Studio's sign-in");
   assert.equal(posts[0].headers.authorization, "Bearer tok");
-  // Another machine's bytes answered as a page under a picture's name still open sandboxed, never as this Studio.
+  // Another machine's bytes answered as a page under a picture's name are a picture here (typed by name, nosniff): never run as a page.
   const pic = await fetch(`${base}/api/studio/files/raw?root=m%3Astation-b%3Aworkspace&path=x.png`);
-  assert.equal(pic.status, 200); assert.match(String(pic.headers.get("content-security-policy")), /\bsandbox\b/);
+  assert.equal(pic.status, 200); assert.equal(pic.headers.get("content-type"), "image/png"); assert.equal(pic.headers.get("x-content-type-options"), "nosniff");
+  // A page with a policy of its own gets this Studio's sandbox instead: the far policy never decides how this origin runs it.
   const own = await fetch(`${base}/api/studio/files/raw?root=m%3Astation-b%3Aworkspace&path=y.html`);
-  assert.match(String(own.headers.get("content-security-policy")), /default-src 'self'.*\bsandbox\b/, "its own policy, with a sandbox added");
+  const ownCsp = String(own.headers.get("content-security-policy"));
+  assert.match(ownCsp, /^sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'$/, ownCsp);
   // This machine's own folders still go to this machine's Files (none here, and writes are off): never to another machine.
   const mine = await fetch(`${base}/api/studio/files/write`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ root: "workspace", path: "a.md", content: "x", baseMtime: 1 }) });
   assert.notEqual(mine.status, 200); assert.equal(posts.length, 1);

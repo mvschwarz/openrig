@@ -43,6 +43,9 @@ export const READ_THROUGH_ASSET_TIMEOUT_MS = 30_000;
 /** A file's history (its versions, or an earlier version): the origin may first ask its Studio for its folders (2 s), then
  *  read the history from it (5 s), so a forward allows both and the origin's own answer gets back first. */
 export const READ_THROUGH_HISTORY_TIMEOUT_MS = 10_000;
+/** An agent's native conversation record (generation-record and its variants): one read ships up to 8 MiB of record, so on a slow
+ *  link between machines it needs the asset class's longer deadline rather than the 5 s JSON read class. */
+export const READ_THROUGH_RECORD_TIMEOUT_MS = 30_000;
 /** Statuses an answer may not carry a body with. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
@@ -265,8 +268,9 @@ export function hostReadThrough() {
     const asset = path === ASSET_PATH;
     const range = asset ? c.req.header("range") : undefined;
     const history = path === "/api/files/versions" || (path === "/api/files/read" && !!url.searchParams.get("rev"));
+    const record = TERMINAL_CLASS_READS.some((shape) => shape.test(path));
     const timeoutMs = write ? READ_THROUGH_WRITE_TIMEOUT_MS : asset ? READ_THROUGH_ASSET_TIMEOUT_MS
-      : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
+      : record ? READ_THROUGH_RECORD_TIMEOUT_MS : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
     const common = { timeoutMs, fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
     const res: RemoteRawResult | RemoteRawBytesResult = write
       ? await remoteRawRequest(resolved.host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })

@@ -11,7 +11,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { icon } from "../../kit/icons.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
-import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine } from "./locations.mjs";
+import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine, LWORDS } from "./locations.mjs";
 import { hereName } from "./machines.mjs";
 import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
@@ -19,11 +19,20 @@ import { recoveryOf, checkingLine } from "./recovery.mjs";
 import { notesTpl } from "./setup-notes.mjs";   // an agent that started without its setup notes: the line and its action
 import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
 
+/** An agent's one "Open in" menu: where this agent's terminal opens. "Herdr" names only the real Herdr app. */
+export const OWORDS = Object.freeze({
+  label: "Open in", aria: (/** @type {string} */ agent) => `Open ${agent} in…`,
+  terminal: "Terminal", terminalHint: "Here, in Studio",
+  herdr: (/** @type {string} */ computer) => `Herdr on ${computer}`, herdrHint: (/** @type {string} */ agent) => `Your Herdr app, with ${agent} in its own space`,
+  // What an agent's Herdr open did (Core: focused where it was open, else opened alone; not running: nothing to show).
+  focused: (/** @type {string} */ agent, /** @type {string} */ w) => `${agent} was already open in Herdr on ${w}. It's in front now.`,
+  opened: (/** @type {string} */ agent, /** @type {string} */ w) => `Opened ${agent} in Herdr on ${w}, in its own space.`,
+  notRunning: (/** @type {string} */ agent) => `${agent} isn't running, so Herdr has nothing to show. Start it, then open it again.`,
+});
 export const PWORDS = {
   now: (/** @type {string} */ t) => `Now: ${t}`,
   readingAgent: "Reading your agents…",
   popOut: "Pop out terminal ↗",
-  herdrRig: (/** @type {string} */ rig) => `${rig} rig in Herdr ↗`,
   pin: "Pin", pinned: "Pinned", leadPinned: "Your lead stays pinned",
   // While the agent can't work until its coding agent is signed in: the head's one orange, and the chip's words (as the Sign-ins card says).
   signIn: "Sign in", needsSignIn: "Needs a sign-in",
@@ -143,7 +152,8 @@ export function answersTo(a, lead) {
 export function subline(a, { APP, machine = "" }) {
   const rig = rigOf(a), app = a?.about?.runtime || a?.app || "";
   // A machine's name as the Agents tree says it, its host in brackets kept: two machines can share a name (two "Computer 1").
-  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? rig : "", machine].filter(Boolean).join(" · ");
+  // The team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
+  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? LWORDS.team(rig) : "", machine].filter(Boolean).join(" · ");
 }
 /** The rig name a Hosted box gives its team: generic, never the team's own name. */
 export const HOSTED_RIG = "hosted";
@@ -155,7 +165,7 @@ export function promptRef(d, a) {
   return open.length === 1 ? String(open[0].reference?.ref ?? "") : "";
 }
 /** The agent's state in THE one set of words (locations.mjs stateOf, the cards' own): Working · t, Waiting at a prompt · t, Needs you · t,
- *  Idle for / Idle since, On, Offline, Not running (a shell in front of the agent). @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
+ *  Idle for / Idle since, On, Offline, Stopped (a shell in front of the agent). @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
@@ -184,7 +194,8 @@ export function crumbsOf(a, ctx) {
     // A Hosted box's generic rig ("hosted") isn't a name: the location before it already names the machine (it read:
     // "General team · OpenRig hosts › hosted › workshop"). Its pod keeps its link, scoped under that rig.
     // Once the location is "Hosted machine <n>", its generic rig reads as its team, as in the tree: "Hosted machine 1 › General team".
-    ...(rig && rig !== HOSTED_RIG ? [{ label: rig, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
+    // A team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
+    ...(rig && rig !== HOSTED_RIG ? [{ label: LWORDS.team(rig), href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
       : rig === HOSTED_RIG && place !== name ? [{ label: name, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }] : []),
     ...(rig && pod ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
   return html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol>${items.map((c) => html`<li class=${c.cls || nothing}><a href=${c.href}>${c.label}</a></li>`)}</ol></nav>`;
@@ -214,7 +225,7 @@ const paintNow = (/** @type {HTMLElement} */ el, /** @type {string} */ t) => ren
 export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {(() => void) | null} */ onState = null,
   /** @type {{ win?: any, paint?: (el: HTMLElement, t: string) => unknown, everyMs?: number }} */ { win = globalThis, paint = paintNow, everyMs = NOW_MS } = {}) {
   if (!el || !a?.capabilities?.conversation) return;
-  let cursor = "", said = "", timer = /** @type {any} */ (null);
+  let cursor = "", said = "", saidAt = "", timer = /** @type {any} */ (null);
   const draw = (/** @type {string} */ t) => paint(el, t);
   const read = async () => {
     if (signal.aborted || win.document?.visibilityState !== "visible") return;
@@ -227,16 +238,23 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     for (const k of /** @type {const} */ (["state", "activity", "lastActivity"])) if (x[k] !== undefined && (k === "state" ? a.state : a.about?.[k]) !== x[k]) { if (k === "state") a.state = x[k]; else if (a.about) a.about[k] = x[k]; moved = true; }
     // And whether its agent has dropped to its shell (Core's reading; shellBlocked where this machine offers no shell), both ways, so
     // the chip and the stopped line with Restart follow an exit, or a return, while the page is open.
-    for (const k of /** @type {const} */ (["agentGone", "shellBlocked"])) if (typeof x[k] === "boolean" && a.about && (a.about[k] === true) !== x[k]) { if (x[k]) a.about[k] = true; else delete a.about[k]; moved = true; }
+    // A live read that hasn't caught up with the terminal's own "quit" (quitAgents) doesn't take the page back to a live state.
+    for (const k of /** @type {const} */ (["agentGone", "shellBlocked"])) if (typeof x[k] === "boolean" && a.about && (a.about[k] === true) !== x[k] && !(k === "agentGone" && !x[k] && quitAgents.has(a.id))) { if (x[k]) a.about[k] = true; else delete a.about[k]; moved = true; }
     // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
     if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
       moved = true;
     }
     if (moved) onState?.();
-    if (x.chat?.cursor) cursor = x.chat.cursor;
-    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a read with only upkeep keeps the line.
-    if (x.chat?.changed && Array.isArray(x.chat.messages)) { const s = saysOf(x.chat.messages).says; if (s) said = s; }
+    const was = cursor; if (x.chat?.cursor) cursor = x.chat.cursor;
+    // What it's doing for the person (saysOf: never its upkeep, a notice's answer or queue bookkeeping); a later read with only upkeep keeps
+    // the line. The same messages sent again with their notices marked (the server's `<cursor>.m`) are a correction of that very read: what
+    // it now says replaces the line, even nothing (a reply the marked notice folds is no longer what the agent is doing). It corrects only
+    // a line that read set (saidAt): a line kept from an earlier read isn't about the messages being corrected.
+    if (x.chat?.changed && Array.isArray(x.chat.messages)) {
+      const s = saysOf(x.chat.messages).says;
+      if (s) { said = s; saidAt = cursor; } else if (cursor === `${was}.m` && saidAt === was) { said = ""; saidAt = cursor; }
+    }
     // Core's working summary is the agent's latest line, upkeep included (the one line OpenRig's
     // notices ask for), which would show before the real reply. An upkeep line keeps what it last said for the person (saysOf's rule).
     const w = x.working?.summary;
@@ -268,14 +286,24 @@ export function followConversation(el, /** @type {any} */ a, /** @type {any} */ 
  *  needs a Conversation and waitForConversation stops at an offline state, so after a machine restart the page said "isn't running" until
  *  a reload. @param {any} a @param {any} ctx @param {AbortSignal} signal @param {() => void} onBack */
 export const RETURN_MS = 10_000;
+/** This machine's agents whose terminal socket said they quit (a shell in front: talk-front) before Core's reading (about.agentGone)
+ *  caught up. The page reads them as gone meanwhile; Core's reading, a return, or a Restart clears the mark. */
+export const quitAgents = new Set();
 export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: number, win?: any, busy?: () => boolean }} */ { everyMs = RETURN_MS, win = globalThis, busy = () => false } = {}) {
   // Stopped, or (no shell on this machine) dropped to its shell with Restart offered in place (about.shellBlocked): the page redraws once
   // it runs.
-  if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true) || signal.aborted) return;
+  // An agent dropped to its shell (about.agentGone, with or without noShell) reads Stopped too, so it's followed back the same way.
+  if (!(OFFLINE.has(a?.state) || a?.about?.shellBlocked === true || a?.about?.agentGone === true) || signal.aborted) return;
   // A page that opened stopped takes "running" as back (base's rule). One that opened shell-blocked was already "running" with a shell in
   // front, so only a confirmed reading is a return: running and Core's enrichment read it (agentGone false, never merely absent).
   const openedStopped = OFFLINE.has(a?.state);
-  const returned = (/** @type {any} */ cur) => (openedStopped ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
+  const byRoster = (/** @type {any} */ cur) => (openedStopped ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
+  // This page's own socket saw it quit (quitAgents) before Core's roster did: a roster that still reads it running may be from before the
+  // quit, so only the pane itself read now (front "agent": the agent in front again) is a return (CodeRabbit on #5770: a stale roster read
+  // cleared the quit and redrew the page while the pane was a shell). Never typing "on", which a machine with a shell gives unread; an
+  // unread pane isn't a return, and the page keeps following.
+  const paneBack = async () => (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.front === "agent";
+  const returned = async (/** @type {any} */ cur) => byRoster(cur) && (!quitAgents.has(a.id) || await paneBack());
   let timer = /** @type {any} */ (null), missing = 0, back = false;
   const read = async () => {
     timer = null;
@@ -290,7 +318,10 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
       // A failed start may leave it stopped but expose the actual sign-in requirement. Replace Restart with that action too.
       const signIn = (x) => ["claude", "codex"].includes(x?.about?.signinNeeded) ? x.about.signinNeeded : null;
       const changedSignIn = complete && cur?.about && Object.hasOwn(cur.about, "signinNeeded") && signIn(cur) !== signIn(a);
-      if (returned(cur) || changedSignIn) { back = true; if (!busy()) { onBack(); return; } }
+      // The quit mark goes only when it's really back (CodeRabbit on #5770): a sign-in-only redraw keeps it, so the next draw still knows it
+      // quit and never trusts a stale running roster.
+      const isBack = await returned(cur);
+      if (isBack || changedSignIn) { if (signal.aborted) return; back = true; if (isBack) quitAgents.delete(a.id); if (!busy()) { onBack(); return; } }
       // Three complete rosters without it: it left, so the page stops asking (waitForConversation's rule).
       missing = complete && !cur ? missing + 1 : 0;
       if (missing >= 3) return;
@@ -301,8 +332,8 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
   timer = setTimeout(read, everyMs);
 }
 
-/** Where Herdr opens for this viewer ('desktop', 'forwarded' or null), and whether this Studio lists the Herdr app (app: then
- *  "Open all terminals" opens it here, in Studio), read once per Studio and kept HERDR_KEEP_MS (every tab switch redrew the header and
+/** Where the real Herdr opens for this viewer ('desktop', 'forwarded' or null), whether this Studio lists the Herdr app, and show (both,
+ *  with Herdr running), read once per Studio and kept HERDR_KEEP_MS (every tab switch redrew the header and
  *  asked again, a status read of up to 3 s). A read that failed isn't kept. -> { at, app } @param {any} ctx */
 export const HERDR_KEEP_MS = 60_000;
 const herdrKept = new WeakMap();
@@ -311,41 +342,55 @@ export function herdrWhere(ctx) {
   if (k && Date.now() - k.at < HERDR_KEEP_MS) return k.p;
   const p = (async () => {
     const h = await ctx.api("/api/studio/terminal/herdr").catch(() => null);
-    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false }; }
-    const app = h.app === true;
-    if (h.herdr === "desktop") return { at: "desktop", app };
-    if (h.herdr !== "forwarded") return { at: null, app };
-    const place = await ctx.api("/api/studio/place").catch(() => null);
-    return { at: place?.team === "/team/" ? "forwarded" : null, app };
+    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false, show: false }; }
+    // show: "Open in Herdr" appears only when the real Herdr is installed AND running on this machine and the real Herdr opens from
+    // this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app; a Studio Herdr app isn't
+    // needed (current Studio Apps ship none: the Terminal app took its place), so app is reported but never decides.
+    const app = h.app === true, running = h.running === true;
+    const at = h.herdr === "desktop" ? "desktop"
+      : h.herdr === "forwarded" && (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" ? "forwarded" : null;
+    return { at, app, show: running && at !== null };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;
 }
-/** The Herdr app's address for a rig (and an agent in it): Studio's own page, so no new tab. */
-export const herdrAppHref = (/** @type {string} */ rig, /** @type {string} */ seat = "") =>
-  `/apps/herdr#${new URLSearchParams({ ...(rig ? { rig } : {}), ...(seat ? { seat } : {}) })}`;
-/** The header's Pop out and '<Rig> rig in Herdr' actions, into el. herdr words come from index.mjs. @param {HTMLElement | null} el */
-export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ label: string, tip: string, appTip: string, desktopTip: (w: string) => string, opened: (w: string) => string, openedSome: (w: string) => string, down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
+/**
+ * An agent's one "Open in" menu: Terminal (here, in Studio) and, where the real Herdr runs on this computer, Herdr on <computer> (that
+ * agent alone: focused where Herdr already shows it, else in a space of its own; never its pod or rig). Shown only when there's more than
+ * one place to open, so without Herdr the page keeps its Terminal tab and no menu. `here`: the Terminal tab itself.
+ * @param {any} a @param {any} ctx @param {{ where: string, here?: boolean, busy?: boolean, said?: string, go: () => void }} o
+ */
+export function openInTpl(a, ctx, { where, here = false, busy = false, said = "", go }) {
+  const name = String(a?.name || a?.id || ""), aria = OWORDS.aria(name);
+  return html`<or-menu label=${aria}><details class="or-menu" data-open-in><summary class="or-btn small" aria-label=${aria}>${OWORDS.label} ▾</summary><div class="or-menu-panel" role="menu" aria-label=${aria}><a role="menuitem" href=${ctx.href({ agent: a.id, tab: "term" })} aria-current=${here ? "page" : nothing} data-open-terminal>${OWORDS.terminal}<small>${OWORDS.terminalHint}</small></a><button role="menuitem" type="button" data-open-herdr aria-disabled=${busy ? "true" : nothing} @click=${() => { if (!busy) go(); }}>${OWORDS.herdr(where)}<small>${OWORDS.herdrHint(name)}</small></button></div></details></or-menu>${
+    said ? html`<span class="v2a-said" role="status">${said}</span>` : nothing}`;
+}
+/** What an agent's Herdr open did, in one line. @param {any} r Studio's answer @param {string} name @param {string} where @param {{ down: (w: string) => string, failed: (why: unknown) => string }} HW */
+export const openInSaid = (r, name, where, HW) => !r?.ok ? (r?.kind === "herdr_down" ? HW.down(where) : HW.failed(r?.why))
+  : r.focused === true ? OWORDS.focused(name, where) : r.opened > 0 ? OWORDS.opened(name, where) : OWORDS.notRunning(name);
+/** The body an agent's Herdr open sends: its rig and its seat (the page's agent id is its seat's session name). null without a rig. @param {any} a */
+export const herdrOpenBody = (a) => { const rig = a?.about?.rigName || a?.rig || ""; return rig && a?.id ? { rig, seat: String(a.id) } : null; };
+
+/** The header's Pop out and "Open in" actions, into el. The Herdr failure words come from index.mjs. `here`: the page is on its Terminal
+ *  tab, so the menu's Terminal is the current place. @param {HTMLElement | null} el */
+export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ down: (w: string) => string, failed: (why: unknown) => string }} */ HW, here = false) {
   if (!el) return;
   const pop = a?.capabilities?.terminal ? html`<a class="or-btn small" data-pop-out href=${ctx.href({ agent: a.id, tab: "term" })} target="_blank" rel="noopener">${PWORDS.popOut}</a>` : nothing;
   render(pop, el);
-  const rig = a?.about?.rigName || a?.rig || "";
-  if (!rig || !a?.capabilities?.terminal) return;
-  const { at, app } = await herdrWhere(ctx); if (signal.aborted) return;
+  const body = herdrOpenBody(a);
+  if (!body || !a?.capabilities?.terminal) return;
+  const { at, show } = await herdrWhere(ctx); if (signal.aborted) return;
   const where = ctx.workspace || "this computer";
-  // The Herdr app on this Studio: the rig's terminals here, on this agent. Herdr itself (the desktop or /team/) is no longer offered here.
-  if (app) { render(html`${pop}<a class="or-btn small" data-herdr-rig href=${herdrAppHref(rig, a.id)} title=${HW.appTip}>${PWORDS.herdrRig(rig)}</a>`, el); return; }
-  if (!at) return;
+  // Only when the real Herdr runs here, its app is here and Herdr opens from this browser (herdrWhere's show), and only on the owner's own
+  // computer: Core's open adds a space and focuses a pane, which a link through /team/ can't. Never Studio's app.
+  if (!show || at !== "desktop") return;
   let busy = false, said = "";
-  const draw = () => render(html`${pop}${at === "forwarded"
-    ? html`<a class="or-btn small" data-herdr-rig href="/team/" target="_blank" rel="noopener" title=${HW.tip}>${PWORDS.herdrRig(rig)}</a>`
-    : html`<button class="or-btn small" type="button" data-herdr-rig title=${HW.desktopTip(where)} ?disabled=${busy} @click=${go}>${PWORDS.herdrRig(rig)}</button>`}${
-    said ? html`<span class="v2a-said" role="status">${said}</span>` : nothing}`, el);
+  const draw = () => render(html`${pop}${openInTpl(a, ctx, { where, here, busy, said, go })}`, el);
   async function go() {
     busy = true; said = ""; draw();
-    const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body: { rig } }).catch(() => null);
+    const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body }).catch(() => null);
     busy = false; if (signal.aborted) return;
-    said = r?.ok ? (r.absent > 0 ? HW.openedSome(where) : HW.opened(where)) : r?.kind === "herdr_down" ? HW.down(where) : HW.failed(r?.why);
+    said = openInSaid(r, String(a?.name || a?.id || ""), where, HW);
     draw();
   }
   draw();
@@ -619,14 +664,19 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
         const d = await ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null);
         busy = false; if (signal.aborted) return;
         const cur = Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x.id === a.id) : null;
-        // Core reports a shell in front some seconds after the fact, so where this machine offers no shell the pane itself is read now
-        // too: an agent back in front there (typing "on") isn't stopped and started over.
+        // Core reports a shell in front some seconds after the fact, so the pane itself is read now too: an agent back in front (front
+        // "agent", on any machine) isn't stopped and started over. Unread, the Restart the person confirmed goes ahead.
         // A page opened stopped: a running row is back (base's rule; real evidence, such as another tab's Restart). A page opened
         // shell-blocked: back only from a confirmed reading, running and Core's enrichment read it (agentGone false, never merely absent); a
         // roster read that couldn't enrich the seat is unknown, and the Restart the person confirmed goes ahead (CodeRabbit 5031334649).
-        const confirmed = OFFLINE.has(a?.state) ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false;
-        const back = confirmed || (cur?.about?.shellBlocked === true
-          && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.typing === "on");
+        // The socket saw it quit (quitAgents): the roster may be from before that, so only the pane read now counts (CodeRabbit on #5770).
+        const sawQuit = quitAgents.has(a.id);
+        const confirmed = !sawQuit && (OFFLINE.has(a?.state) ? runsNow(cur) : runsNow(cur) && cur?.about?.agentGone === false);
+        // A row that runs but says the agent is gone (agentGone, no shell mark) is read too (CodeRabbit on #5770): without the pane's word it
+        // would restart an agent that's back.
+        const goneButRuns = cur?.about?.agentGone === true && ["running", "working", "waiting", "idle"].includes(cur?.state);
+        const back = confirmed || ((cur?.about?.shellBlocked === true || (sawQuit && runsNow(cur)) || goneButRuns)
+          && (await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/typing?fresh=1`, { signal, fresh: true }).catch(() => null))?.front === "agent");
         if (signal.aborted) return;
         if (back) { a.state = cur.state; if (a.about) { delete a.about.agentGone; delete a.about.shellBlocked; } ask = null; said = RWORDS.backAlready(a.name); onAgent?.(); draw(); return; }
       }
