@@ -34,7 +34,7 @@ import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of th
 import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
 import { FIT_WORDS, fitLease, fitSize, typingTakes, deviceLabel, fitFont } from "./term-fit-phone.mjs";
 import { SCROLL_WORDS, scrollBack, scrollGestures } from "./term-scroll.mjs";
-import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
+import { COMPOSER_WORDS, composerSender, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -1933,32 +1933,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // The agent's state now (not from when this view opened): the prompt may have come up since.
       const fresh = () => freshAgent(ctx, a);
       let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
-      let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
-      let lastSent = { words: "", picture: false };   // what the last Send took from the box, so words Core held back come back
+      // Send's own state and steps (term-composer.mjs composerSender): what it sends is what the box held when Send was pressed.
+      const sender = composerSender({ box, open: () => conn.state === "open", fresh, send: (f) => conn.send(f), live: () => back.live(), say: sayC, name: a.name });
       // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
       // back, and they come back to the box (unless the person has started writing something else).
-      composerHeld = (why) => {
-        // Joined by other text at the prompt: the words are there already (unsubmitted), so they don't come back to the box too.
-        if (why === "words_changed") { sayC(COMPOSER_WORDS.joinedWords(a.name)); return; }
-        if (why !== "choice_waiting" && why !== "draft_waiting") return;
-        if (!box.value && lastSent.words) box.value = lastSent.words;
-        pictureWaiting = pictureWaiting || lastSent.picture;
-        sayC(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(a.name) : COMPOSER_WORDS.waitingWords(a.name));
-      };
-      form.onsubmit = async (e) => {
-        e.preventDefault();
-        if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
-        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
-        // Words then Enter at a numbered menu: the menu ignores the words and Enter picks its highlighted option (a permission's "Yes").
-        // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
-        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waitingWords(a.name)); return; }
-        const frames = sendFrames(box.value, { pictureWaiting });
-        if (!frames.length) { sayC(COMPOSER_WORDS.empty); return; }
-        back.live();   // the words go, and this view goes back to live to see them land
-        for (const f of frames) conn.send(f);
-        lastSent = { words: box.value, picture: pictureWaiting };
-        pictureWaiting = false; box.value = ""; sayC("");
-      };
+      composerHeld = (why) => sender.held(why);
+      form.onsubmit = (e) => { e.preventDefault(); return sender.submit({ pictureBusy }); };
       const sendPicture = async (file) => {
         if (!file) return;
         // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
@@ -1968,7 +1948,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         try {
           const pic = await sendablePicture(file);
           const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
-          if (r2?.delivered) pictureWaiting = true;
+          if (r2?.delivered) sender.pictureDelivered();
           sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
         } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
         finally { pictureBusy = false; }

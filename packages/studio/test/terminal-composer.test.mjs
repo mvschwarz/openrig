@@ -2,7 +2,7 @@
 // picture Core can't take as it is (HEIC, over 9.5 MB) is redrawn first; base64 without a data: header.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sendFrames, needsRedraw, base64Of, COMPOSER_WORDS, waitingOnChoice, freshAgent } from "../web/places/agents/term-composer.mjs";
+import { sendFrames, needsRedraw, base64Of, COMPOSER_WORDS, waitingOnChoice, freshAgent, composerSender } from "../web/places/agents/term-composer.mjs";
 
 test("words become one text frame with submit (Enter tied to them); nothing for empty words; line endings normalised", () => {
   assert.deepEqual(sendFrames("yes, go ahead"), [{ type: "text", text: "yes, go ahead", submit: true }]);
@@ -40,8 +40,70 @@ test("the agent as the roster has it now; the view's copy when the roster can't 
   assert.equal(await freshAgent({ api: async () => { throw new Error("down"); } }, seen), seen);
 });
 
-test("a picture can go on its own: an empty Send with its path waiting at the prompt presses Enter alone; otherwise nothing", () => {
-  assert.deepEqual(sendFrames("", { pictureWaiting: true }), [{ type: "keys", keys: ["Enter"] }]);
+test("a picture can go on its own: an empty Send with its path waiting at the prompt submits no words (Core's checked Enter, never a bare Enter key); otherwise nothing", () => {
+  assert.deepEqual(sendFrames("", { pictureWaiting: true }), [{ type: "text", text: "", submit: true }]);
   assert.deepEqual(sendFrames("  ", { pictureWaiting: false }), []);
   assert.deepEqual(sendFrames("what's this?", { pictureWaiting: true }), [{ type: "text", text: "what's this?", submit: true }]);
+});
+
+/** A composer with a roster read the test lets go of, and what it sent and said. */
+function composer({ open = true, waiting = false } = {}) {
+  const box = { value: "" }, sent = [], said = [];
+  let reads = [];
+  const io = { box, open: () => open, send: (f) => sent.push(f), live: () => {}, say: (w) => said.push(w), name: "dev-coder",
+    fresh: () => new Promise((r) => reads.push(() => r({ state: waiting ? "waiting" : "running" }))) };
+  return { box, sent, said, sender: composerSender(io), answer: () => { const next = reads; reads = []; for (const r of next) r(); } };
+}
+
+test("Send sends what the box held when it was pressed: words written while the roster is read stay in the box", async () => {
+  const c = composer();
+  c.box.value = "first message";
+  const sending = c.sender.submit();
+  c.box.value = "second thought";   // the person keeps writing before the roster answers
+  c.answer(); await sending;
+  assert.deepEqual(c.sent, [{ type: "text", text: "first message", submit: true }]);
+  assert.equal(c.box.value, "second thought");
+  // Core holds the first back (a menu came up): the box already has the newer words, so they stay; the next Send sends those.
+  c.sender.held("choice_waiting");
+  assert.equal(c.box.value, "second thought");
+  assert.match(c.said.at(-1), /waiting on a choice/);
+});
+
+test("Send with the box unchanged clears it; a held-back Send puts its words back in an empty box", async () => {
+  const c = composer();
+  c.box.value = "go ahead";
+  const sending = c.sender.submit(); c.answer(); await sending;
+  assert.deepEqual(c.sent, [{ type: "text", text: "go ahead", submit: true }]);
+  assert.equal(c.box.value, "");
+  c.sender.held("draft_waiting");
+  assert.equal(c.box.value, "go ahead");
+});
+
+test("one Send at a time: a second tap while the first waits on the roster sends nothing more", async () => {
+  const c = composer();
+  c.box.value = "once";
+  const a = c.sender.submit(), b = c.sender.submit();
+  c.answer(); await Promise.all([a, b]);
+  assert.deepEqual(c.sent, [{ type: "text", text: "once", submit: true }]);
+});
+
+test("a picture's Send: the picture waiting when Send was pressed goes; one delivered while the roster is read stays waiting", async () => {
+  const c = composer();
+  c.sender.pictureDelivered();
+  const sending = c.sender.submit();
+  c.sender.pictureDelivered();   // another picture reached the prompt meanwhile
+  c.answer(); await sending;
+  assert.deepEqual(c.sent, [{ type: "text", text: "", submit: true }]);
+  assert.equal(c.sender.pictureWaiting, true);
+  const again = c.sender.submit(); c.answer(); await again;
+  assert.equal(c.sent.length, 2);
+  assert.equal(c.sender.pictureWaiting, false);
+});
+
+test("waiting on a choice: nothing is sent and the words stay in the box", async () => {
+  const c = composer({ waiting: true });
+  c.box.value = "hold on";
+  const sending = c.sender.submit(); c.answer(); await sending;
+  assert.deepEqual(c.sent, []);
+  assert.equal(c.box.value, "hold on");
 });

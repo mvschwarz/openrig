@@ -285,7 +285,9 @@ export class TerminalSessionBroker {
   private readonly pollMs: number;
   private readonly livenessMs: number;
   private readonly sizingOpt: "lease" | "latest" | (() => "lease" | "latest");
-  /** When the current fit began (seconds, as tmux counts client activity) and which native clients had focus then. */
+  /** The sizing setting as last read: kept while a read fails, and said once per run of failed reads. */
+  private sizingLast: "lease" | "latest" = "lease";
+  private sizingReadFailed = false;
   /** When the current fit began (tmux's seconds), which native clients had focus then, and which were attached (null: not read). */
   private fitSeen: { at: number; focused: Set<string>; present: Set<string> | null } | null = null;
   /** A native client the fit was handed to, named to viewers until it lets go (loses focus or leaves). */
@@ -584,9 +586,11 @@ export class TerminalSessionBroker {
       }
       if (msg.type === "keys") await this.leaveCopyMode();
       const write = async () => {
+        // Empty words with submit: the composer sending a picture whose path is already at the prompt. Nothing is pasted; only the
+        // guarded Enter below goes, after the same menu, draft and staged-input checks as words.
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
-          : await this.tmux.sendText(this.sessionName, msg.text);
+          : msg.text === "" && msg.submit === true ? { ok: true as const } : await this.tmux.sendText(this.sessionName, msg.text);
         if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code, inputIssued: result.inputIssued });
         // The composer's Enter belongs to its words: pressed in the same guarded write, and never when the words didn't land
         // (an Enter on its own would submit whatever else sits at the prompt).
@@ -1033,7 +1037,11 @@ export class TerminalSessionBroker {
         .hasSession(this.sessionName)
         .then((alive) => {
           if (!alive) void this.handleSessionDeath();
-          else { void this.refreshGeometry(); void this.watchSizing(); }
+          else {
+            void this.refreshGeometry();
+            // Nothing awaits this tick's sizing check, so its failure is said here instead of escaping as an unhandled rejection.
+            this.watchSizing().catch((error) => console.warn(`[terminal] ${this.sessionName}: the sizing check failed: ${error instanceof Error ? error.message : String(error)}`));
+          }
         })
         .catch(() => {
           void this.handleSessionDeath();
@@ -1193,10 +1201,14 @@ export class TerminalSessionBroker {
     if (this.fit && this.fit.window !== window) { await this.dropFit(); this.notifyFit(); }   // viewers hear it even if the new fit fails
     // An earlier tile's pin on it goes first (outside the window's queue, which it takes itself), so the fit starts from tmux's own sizing.
     if (!this.fit) await unpinTileWindow(this.tmux, window).catch(() => false);
+    // A holder this request recorded but never handed to this.fit (a newer request came while it was resizing): nothing else would
+    // release it, so its pin would hold the window at this size past every later give-back.
+    let orphan = null as { holder: string; before: { width: number; height: number } | null } | null;
     const held = await withWindowPin(window, async () => {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;
       let before = this.fit?.window === window ? this.fit.before : null;
+      const reused = holder !== null;
       if (!holder) {
         const sizing = await readPinSizing(this.tmux, window);
         if (!sizing) return false;
@@ -1222,13 +1234,18 @@ export class TerminalSessionBroker {
         await this.tmux.setWindowOption(window, "window-size", "manual").catch(() => {});
         if (before) await this.tmux.setWindowOption(window, FIT_BEFORE_OPTION, `${before.width}x${before.height}`).catch(() => {});
       }
-      if (gen !== this.fitGen) return false;
+      if (gen !== this.fitGen) {
+        // A reused holder still belongs to the current fit; only one this request recorded is left without an owner.
+        if (!reused) orphan = { holder, before };
+        return false;
+      }
       await this.tmux.resizeWindow(window, cols, rows).catch(() => {});
       if (this.fit?.timer) clearTimeout(this.fit.timer);
       this.fit = { sub, label: shown, gen, holder, window, before, size: { cols, rows }, timer: null, lastInputAt: Date.now() };
       this.armFit(gen);
       return true;
     });
+    if (orphan) await this.releaseOrphan(window, orphan, { cols, rows });
     if (!held) {
       if (gen === this.fitGen && !this.fit) throw Object.assign(new Error("This terminal's size is fixed here, so it can't be fitted."), { code: "fit_unavailable" });
       return false;
@@ -1248,7 +1265,21 @@ export class TerminalSessionBroker {
     return true;
   }
 
-  private sizingMode(): "lease" | "latest" { return typeof this.sizingOpt === "function" ? this.sizingOpt() : this.sizingOpt; }
+  /** The sizing setting. A live setting that can't be read (a malformed settings file) keeps the last one read, or the lease default,
+   *  rather than failing the liveness tick that asks. */
+  private sizingMode(): "lease" | "latest" {
+    if (typeof this.sizingOpt !== "function") return this.sizingOpt;
+    try {
+      this.sizingLast = this.sizingOpt();
+      this.sizingReadFailed = false;
+    } catch (error) {
+      if (!this.sizingReadFailed) {
+        console.warn(`[terminal] ${this.sessionName}: the terminal sizing setting couldn't be read, so it stays "${this.sizingLast}": ${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.sizingReadFailed = true;
+    }
+    return this.sizingLast;
+  }
 
   /** A fit just began: when (in tmux's seconds) and which native clients had focus then, so only a client that gains focus or types
    *  after it takes the size (a desktop tile still focused from before isn't a new driver). */
@@ -1354,6 +1385,16 @@ export class TerminalSessionBroker {
     this.fit = null;
     const result = await releasePin(this.tmux, f.window, f.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
     if (result === "failed") this.onCleanup?.(`window:${f.window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`));
+  }
+
+  /** Release a holder a superseded fit recorded (fitTo's orphan), outside the window's queue, which releasePin takes itself. While a newer
+   *  holder remains it only drops this one, and a newer fit that found the window already pinned learns the size from before both; as
+   *  the last holder it gives the window back as a fit's give-back does. */
+  private async releaseOrphan(window: string, o: { holder: string; before: { width: number; height: number } | null }, size: { cols: number; rows: number }): Promise<void> {
+    const f = { window, before: o.before, size };
+    const result = await releasePin(this.tmux, window, o.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    if (result === "failed") { this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`)); return; }
+    if (result === "kept-by-another-holder" && o.before && this.fit?.window === window && !this.fit.before) this.fit.before = o.before;
   }
 
   /** As the last holder, before the window gets its own sizing back: the record of the size from before the fit goes. */

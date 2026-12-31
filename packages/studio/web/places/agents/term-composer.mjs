@@ -45,10 +45,58 @@ export const needsRedraw = (/** @type {{ type: string, size: number }} */ f) => 
 /** The frame that puts words at the prompt and presses Enter after them (Core's text frame with submit: the Enter goes in the same
  *  guarded write, and never when the words didn't land). Control characters other than newline and tab are dropped: pasted from a
  *  terminal, an escape such as the end of a bracketed paste would otherwise arrive as keystrokes. Empty words: nothing, unless a picture's
- *  path is waiting at the prompt (pictureWaiting), when Send presses Enter alone so a picture can go without words. */
+ *  path is waiting at the prompt (pictureWaiting), when Send submits no words: Core presses Enter only after the same checks as for words
+ *  (no menu on the screen, nothing else at the prompt), never as a bare Enter key. */
 export function sendFrames(words, { pictureWaiting = false } = {}) {
   const t = String(words ?? "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trimEnd();
-  return t ? [{ type: "text", text: t, submit: true }] : pictureWaiting ? [{ type: "keys", keys: ["Enter"] }] : [];
+  return t ? [{ type: "text", text: t, submit: true }] : pictureWaiting ? [{ type: "text", text: "", submit: true }] : [];
+}
+
+/** Send's state and steps for one composer. What it sends is what the box held when Send was pressed: the box stays editable while
+ *  the roster is read, and words written meanwhile stay there for the next Send. One Send at a time; a picture delivered while one
+ *  waits stays waiting for the next. `held(why)` is Core holding a Send back: the words come back to an empty box.
+ *  @param {{ box: { value: string }, open: () => boolean, fresh: () => Promise<any>, send: (frame: any) => void, live: () => void,
+ *    say: (words: string) => void, name: string }} io */
+export function composerSender(io) {
+  let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
+  let pictures = 0;   // pictures delivered so far, so a Send knows whether another arrived while it waited
+  let lastSent = { words: "", picture: false };   // what the last Send took from the box, so words Core held back come back
+  let submitting = false;
+  return {
+    get pictureWaiting() { return pictureWaiting; },
+    pictureDelivered() { pictureWaiting = true; pictures++; },
+    /** @param {{ pictureBusy?: boolean }} [o] */
+    async submit({ pictureBusy = false } = {}) {
+      if (submitting) return;
+      if (!io.open()) { io.say(COMPOSER_WORDS.down); return; }
+      if (pictureBusy) { io.say(COMPOSER_WORDS.pictureBusy); return; }
+      const words = io.box.value, picture = pictureWaiting, picturesAt = pictures;
+      const frames = sendFrames(words, { pictureWaiting: picture });
+      if (!frames.length) { io.say(COMPOSER_WORDS.empty); return; }
+      submitting = true;
+      try {
+        // Words then Enter at a numbered menu: the menu ignores the words and Enter picks its highlighted option (a permission's "Yes").
+        // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
+        if (waitingOnChoice(await io.fresh())) { io.say(COMPOSER_WORDS.waitingWords(io.name)); return; }
+        if (!io.open()) { io.say(COMPOSER_WORDS.down); return; }
+        io.live();   // the words go, and the view goes back to live to see them land
+        for (const f of frames) io.send(f);
+        lastSent = { words, picture };
+        if (pictures === picturesAt) pictureWaiting = false;
+        if (io.box.value === words) io.box.value = "";
+        io.say("");
+      } finally { submitting = false; }
+    },
+    /** @param {string} why */
+    held(why) {
+      // Joined by other text at the prompt: the words are there already (unsubmitted), so they don't come back to the box too.
+      if (why === "words_changed") { io.say(COMPOSER_WORDS.joinedWords(io.name)); return; }
+      if (why !== "choice_waiting" && why !== "draft_waiting") return;
+      if (!io.box.value && lastSent.words) io.box.value = lastSent.words;
+      pictureWaiting = pictureWaiting || lastSent.picture;
+      io.say(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(io.name) : COMPOSER_WORDS.waitingWords(io.name));
+    },
+  };
 }
 
 /** A Blob as base64 (no data: header). */

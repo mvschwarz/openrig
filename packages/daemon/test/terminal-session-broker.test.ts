@@ -336,6 +336,52 @@ describe("TerminalSessionBroker", () => {
     await expect(broker.input({ type: "text", text: "more", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
   });
 
+  it("a picture sent without words gets the same checks as words: no Enter at a menu or beside a draft, and nothing pasted", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let shown: string | null = native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => shown }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A menu came up after the page read the roster: the picture's Send doesn't pick its highlighted option.
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);
+    await broker.input({ type: "keys", keys: ["Enter"] });   // a person's own Enter key still answers the menu
+    expect(calls).toEqual(["keys:Enter"]);
+    // Only the picture at the prompt: one Enter, and no paste of empty words.
+    for (const pic of ["[Image #1] ", "/home/a/.openrig/uploads/x/pasted-1.png "]) {
+      shown = box(pic); calls.length = 0;
+      await broker.input({ type: "text", text: "", submit: true });
+      expect(calls).toEqual(["keys:Enter"]);
+    }
+    // Other text beside the picture: it isn't sent with it.
+    shown = box("[Image #1] half a thought"); calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+  });
+
+  it("a sizing setting that can't be read keeps the one last read and says so once; the liveness tick doesn't reject", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let reads = 0;
+    const sizing = (): "lease" | "latest" => { reads += 1; if (reads > 1) throw new Error("the settings file isn't valid"); return "latest"; };
+    try {
+      const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ listSizingClients: async () => [] }), { pollMs: 10, livenessMs: 15, sizing }));
+      await broker.attach(makeSub());
+      await vi.waitFor(() => { expect(reads).toBeGreaterThan(4); }, { timeout: 2000 });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes("sizing setting couldn't be read"))).toHaveLength(1);
+      expect((broker as unknown as { sizingMode(): string }).sizingMode()).toBe("latest");
+    } finally { process.off("unhandledRejection", onUnhandled); warn.mockRestore(); }
+  });
+
   it("review S2: a batch is replayed key by key only when it was refused before typing, and a refused key doesn't stop the rest", async () => {
     const landed: string[] = [];
     let mode: "timeout" | "refuse" = "timeout";

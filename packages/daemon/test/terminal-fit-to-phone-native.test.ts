@@ -4,7 +4,7 @@
 // TmuxAdapter; a control-mode client stands in for a native client (Herdr, tmux attach) that sizes the window otherwise.
 // The cases that matter: (1) a stale holder never undoes a newer holder's width, and the give-back respects a newer
 // pin; (2) only an explicit fit takes over; (3) the others are told who holds it.
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -383,6 +383,55 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
         expect(await ownSizing(name).catch(() => ""), `${gap} ms: the window's own sizing is back (unset)`).toBe("");
       } finally { await again.dispose(); await first.dispose(); }
     }
+  });
+
+  it("a fit a newer one overtook while it was resizing leaves no holder behind: the newer fit's give-back restores the size", async () => {
+    // The older fit had recorded its pin holder but wasn't the broker's fit yet, so no give-back would have released it, and the
+    // window stayed at a phone's size after every later give-back.
+    await tmux("new-session", "-d", "-s", "fit-overtaken", "-x", "120", "-y", "40");
+    const adapter = new TmuxAdapter(exec);
+    const resize = adapter.resizeWindow.bind(adapter);
+    let release!: () => void, reached!: () => void;
+    let hold: Promise<void> | null = new Promise<void>((r) => { release = r; });
+    const atResize = new Promise<void>((r) => { reached = r; });
+    adapter.resizeWindow = async (...args: Parameters<TmuxAdapter["resizeWindow"]>) => {
+      if (hold) { const h = hold; hold = null; reached(); await h; }
+      return resize(...args);
+    };
+    const b = new TerminalSessionBroker("fit-overtaken", adapter, { pollMs: 20, livenessMs: 1000, fitLeaseMs: 60_000 }), first = viewer(), second = viewer();
+    try {
+      await b.attach(first.sub); await b.attach(second.sub);
+      const older = b.fitTo(first.sub, 50, 30, "first");
+      await atResize;                                               // its holder is recorded; its resize hasn't happened
+      const newer = b.fitTo(second.sub, 60, 28, "second");
+      release();
+      expect(await older).toBe(false);
+      expect(await newer).toBe(true);
+      expect(await size("fit-overtaken")).toBe("60x28");
+      expect((await record("fit-overtaken")).split(" ")).toHaveLength(2);   // the prior and one holder: the newer fit's
+      expect(await b.releaseFit(second.sub, "given-back")).toBe(true);
+      expect(await record("fit-overtaken")).toBe("");
+      expect(await size("fit-overtaken")).toBe("120x40");
+      expect(await ownSizing("fit-overtaken").catch(() => "")).toBe("");
+    } finally { await b.dispose(); }
+  });
+
+  it("a sizing setting that can't be read during a fit keeps the fit and its sizing: the liveness tick goes on", async () => {
+    await nativeSession("fit-badsetting");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let reads = 0;
+    const sizing = (): "lease" | "latest" => { reads += 1; if (reads > 1) throw new Error("the settings file isn't valid"); return "lease"; };
+    const b = broker("fit-badsetting", { livenessMs: 50, sizing }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 50, 30, "phone")).toBe(true);
+      await until(async () => reads > 4);
+      expect(await size("fit-badsetting")).toBe("50x30");
+      expect(phone.last()).toEqual({ holder: "phone", you: true });
+      expect(warn.mock.calls.filter(([m]) => String(m).includes("sizing setting couldn't be read"))).toHaveLength(1);
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      await until(async () => (await size("fit-badsetting")) === "150x45");
+    } finally { warn.mockRestore(); await b.dispose(); }
   });
 
   it("after a daemon crashed mid-fit, the next fit's give-back restores the size that fit recorded, not the phone's", async () => {
