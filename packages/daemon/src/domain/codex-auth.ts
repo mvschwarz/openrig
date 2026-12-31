@@ -21,7 +21,7 @@ function accountHome(): string {
   try { return userInfo().homedir ?? ""; } catch { return ""; }
 }
 import fs from "node:fs";
-import { windowsAuthFile } from "./windows-owned-text.js";
+import { windowsAuthFile, windowsLoginOwner } from "./windows-owned-text.js";
 import { createPrivateTextFile } from "./private-text-file.js";
 import { resolveCodexCommand } from "./windows-provider-command.js";
 import { readPlatformEnv } from "./platform-env.js";
@@ -136,6 +136,28 @@ function destReplaceable(p: string): boolean {
   return !st.isSymbolicLink() && st.isFile() && st.nlink === 1;
 }
 
+/** False for a dev/ino that a JavaScript number can't hold exactly, so it can't be compared on the handle. */
+function exactIdentity(expectSrc?: { dev: number | bigint; ino: number | bigint }): boolean {
+  return !expectSrc || ![expectSrc.dev, expectSrc.ino].some(value => typeof value === "number" && !Number.isSafeInteger(value));
+}
+
+/** copyOntoFresh for a login being saved; null when it's done. On Windows it also takes a login that the Administrators
+ *  group owns, as an elevated shell makes it, from such a shell of a member (#5798), and says why it refuses an owner. */
+function copyLogin(source: string, dest: string, expectSrc: { dev: number | bigint; ino: number | bigint }): { ok: false; reason: "not_owner" | "io_error"; detail?: string } | null {
+  if (process.platform !== "win32") return copyOntoFresh(source, dest, expectSrc) ? null : { ok: false, reason: "io_error" };
+  if (!exactIdentity(expectSrc)) return { ok: false, reason: "io_error" };
+  try { windowsAuthFile("auth-copy-login", source, dest, expectSrc); return null; } catch (error) {
+    const refused = windowsLoginOwner(error);
+    if (refused === null) return { ok: false, reason: "io_error" };
+    const { owner, user, administrators } = refused;
+    // icacls takes a SID, which is what an account without a name is shown as, only behind a *.
+    const command = `icacls "${source}" /setowner "${/^S-1-/.test(user) ? "*" : ""}${user}"`;
+    return { ok: false, reason: "not_owner", detail: `${source} belongs to ${owner}, not to this account (${user}). ` + (administrators
+      ? `A login that this group owns is saved only from an administrator shell. If the login is yours, run this again in one, or make this account the file's owner first: ${command}`
+      : `If it is ${owner}'s login, leave it and sign in with rig auth login. Only if it is yours, make this account the file's owner and try again: ${command}`) };
+  }
+}
+
 /** fd-first copy of `source` onto `dest` (OPR.0.4.3.23 secret-boundary B1 hardening). Closes the
  *  check-then-use gap that a path-based copy leaves open: an earlier lstat guard, then a copy that
  *  re-resolves the SOURCE PATH, can be redirected by an inode swap in the window (a crash, or a
@@ -162,7 +184,7 @@ export function copyOntoFresh(
   expectSrc?: { dev: number | bigint; ino: number | bigint },
 ): boolean {
   if (process.platform === "win32") {
-    if (expectSrc && [expectSrc.dev, expectSrc.ino].some(value => typeof value === "number" && !Number.isSafeInteger(value))) return false;
+    if (!exactIdentity(expectSrc)) return false;
     try { windowsAuthFile("auth-copy", source, dest, expectSrc); return true; } catch { return false; }
   }
   const tmp = `${dest}.tmp-${process.pid}`;
@@ -402,8 +424,9 @@ export type AuthSaveResult =
   /** `replaced`: a profile of that name was there before, and this save replaced it. `withoutLock`: it went ahead without
    *  the profile's lock, so another command saving the same profile may have been writing it too. */
   | { ok: true; name: string; path: string; mode: string; replaced: boolean; withoutLock?: true }
-  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
-  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error"; store?: string };
+  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file.
+   *  `detail`: for not_owner (Windows), who owns the login and how to fix it, in a sentence for the person. */
+  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "not_owner" | "io_error"; store?: string; detail?: string };
 
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
  *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. This is the one write path for
@@ -460,7 +483,8 @@ export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent
     // save, never "not_configured": a provider switch goes ahead on that one, without a copy to undo with.
     const srcStat = sourceStat(paths.activeAuth);
     if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "io_error" };
-    if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+    const failed = copyLogin(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino });
+    if (failed) return failed;
     return { ok: true, name, path: target, mode: "600", replaced, ...(locked ? {} : { withoutLock: true as const }) };
   });
 }
@@ -744,7 +768,7 @@ export type AuthLoginEvent =
   | { state: "heartbeat" }
   | { state: "signed_in" }
   /** An attempt an earlier run left, reconciled before this one signs in, so it's said before the code. */
-  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string };
+  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string; detail?: string };
 
 export type AuthLoginOutcome =
   | "saved"
@@ -770,10 +794,12 @@ export interface AuthLoginResult {
   storeNote?: string;
   /** The returned outcome is an earlier attempt's, reconciled before a new sign-in would have started. */
   fromEarlierAttempt?: boolean;
-  /** Refused: the name or a path was unsafe. Failed: codex could not be started. */
-  reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable";
+  /** Refused: the name or a path was unsafe. Failed: codex could not be started. Unknown: Windows gave the staged login to
+   *  an owner that authSave doesn't take; `detail` says whose it is and how to fix it. */
+  reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable" | "not_owner";
+  detail?: string;
   /** Earlier attempts reconciled first, other than the one returned. */
-  earlierAttempts?: Array<{ name: string | null; outcome: AuthLoginOutcome; attemptDir?: string }>;
+  earlierAttempts?: Array<{ name: string | null; outcome: AuthLoginOutcome; attemptDir?: string; detail?: string }>;
 }
 
 export interface AuthLoginOptions {
@@ -811,7 +837,7 @@ interface CodexExit {
   started: boolean;
 }
 
-type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir">;
+type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir" | "reason" | "detail">;
 
 function replacesNote(name: string): string {
   return `This replaces the existing profile ${name}. Any provider account that refers to this profile by name will use the replacement when it next reads it.`;
@@ -956,7 +982,7 @@ function reconcileAttempt(
     if (now === null || !sameProfileState(now, start)) return { outcome: "not_saved_profile_changed", attemptDir };
   }
   const saved = authSave({ ...paths, activeAuth: login }, name);
-  if (!saved.ok) return { outcome: "unknown", attemptDir };
+  if (!saved.ok) return { outcome: "unknown", attemptDir, ...(saved.reason === "not_owner" ? { reason: saved.reason, detail: saved.detail } : {}) };
   const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
   return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
 }
@@ -1101,7 +1127,7 @@ export async function authLogin(paths: CodexAuthPaths, name: string, options: Au
   if (loginRoot === null) return result({ outcome: "refused" }, { reason: "unsafe_path" });
   const earlier = reconcileLeftovers(paths, loginRoot);
   const same = earlier.find((r) => r.name === name && r.outcome === "saved");
-  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}) }));
+  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir, detail }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}), ...(detail ? { detail } : {}) }));
   const earlierAttempts = others.length > 0 ? { earlierAttempts: others } : {};
   for (const other of others) emit({ state: "earlier_attempt", ...other });
   if (same) {

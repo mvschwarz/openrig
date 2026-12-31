@@ -223,4 +223,19 @@ describe("SessionRegistry.latestClaudeLaunch", () => {
       expect(sessions.latestClaudeLaunch(other.id)).toBeNull();
     } finally { db.close(); }
   });
+
+  it("leaves out one session's record when asked, so a resume reads the launch before its own", () => {
+    const db = createFullTestDb();
+    try {
+      const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+      const node = rigs.addNode(rigs.createRig("r").id, "dev.claude", { runtime: "claude-code", cwd: "/work" });
+      const at = (recordedAt: string, launcher: string) => ({ pid: 1, startedAt: "s", launcher, launcherHow: "h", executable: launcher, version: null, by: "startup" as const, recordedAt });
+      const before = sessions.registerSession(node.id, "dev-claude@r");
+      sessions.recordClaudeLaunch(before.id, at("2026-12-01T00:00:00.000Z", "/before/claude"));
+      const resumed = sessions.registerSession(node.id, "dev-claude@r");
+      sessions.recordClaudeLaunch(resumed.id, at("2026-12-02T00:00:00.000Z", "/resumed/claude"));
+      expect(sessions.latestClaudeLaunch(node.id)?.launcher).toBe("/resumed/claude");
+      expect(sessions.latestClaudeLaunch(node.id, { excludeSessionId: resumed.id })?.launcher).toBe("/before/claude");
+    } finally { db.close(); }
+  });
 });

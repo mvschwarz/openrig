@@ -352,9 +352,11 @@ export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
     error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined);
 }
 
-/** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight): try
- *  again later, as for a connection that failed here. */
-const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed"]);
+/** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight), and for an
+ *  outside contact it can't reach just now (outside_unavailable: paused for recovery, the link not active yet, or the network
+ *  catching up; nothing was sent): try again later with the same id, as for a connection that failed here. An ended connection
+ *  (outside_ended) or a seat that isn't the contact's agent (outside_designated_agent) stays a refusal. */
+const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed", "outside_unavailable"]);
 
 /** The explanation in a refused call's text: a sentence as it is, or a JSON body's `message` (and its `error` as the code,
  *  when the call carried none). Anything else that looks like JSON gets a plain sentence; its raw text stays on the

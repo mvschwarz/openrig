@@ -78,7 +78,7 @@ console.log(JSON.stringify(out));
     return rel;
   };
   const posts = (date) => { const d = path.join(pressDir, date, "posts"); return fs.existsSync(d) ? fs.readdirSync(d).sort() : []; };
-  return { dir, fx, save, draft, write, post, oldPost, posts, pressDir };
+  return { dir, fx, save, draft, write, post, oldPost, posts, pressDir, bin, where, env, out };
 }
 
 test("two rigs' teams with the same pod name post side by side, each under its rig", { skip }, async (t) => {
@@ -270,4 +270,29 @@ test("writers whose addresses differ only in punctuation or case each keep their
   const got = authors.map((author) => keptDraft(records, { id: "starter--dev", date: D0, author, now: Date.parse(`${D0}T20:00:00Z`) })?.until);
   assert.deepEqual(got, authors.map((_, i) => `${D0}T1${i}:00:00.000Z`));
   assert.equal(new Set(fs.readdirSync(`${records}-drafts`).map((n) => n.toLowerCase())).size, authors.length, "distinct even where file names ignore case");
+});
+
+test("a same-named team's draft whose seat read is retried across midnight is the new day's, with its own window", { skip }, async (t) => {
+  const w = world(t), EDGE = `${D0}T05:00:00.000Z`, AFTER = `${D1}T00:00:20.000Z`;
+  await w.post("starter", EDGE);
+  await w.post("build", `${D0}T05:01:00.000Z`);
+  // The first seat read fails and leaves a mark; the retry reads. The script's clock is 23:59:50 until that mark, 00:00:20 after.
+  const marker = path.join(w.dir, "first-read-failed"), clock = path.join(w.dir, "clock.mjs");
+  fs.writeFileSync(w.bin, fs.readFileSync(w.bin, "utf8").replace('else if (a[0] === "ps")',
+    `else if (a[0] === "ps" && !fs.existsSync(${JSON.stringify(marker)})) { fs.writeFileSync(${JSON.stringify(marker)}, ""); process.stderr.write("timed out"); process.exit(1); }\nelse if (a[0] === "ps")`));
+  fs.writeFileSync(clock, `import fs from "node:fs";\nDate.now = () => Date.parse(fs.existsSync(${JSON.stringify(marker)}) ? "${AFTER}" : "${D0}T23:59:50.000Z");\n`);
+  const env = { ...w.env("starter", AFTER), DIGESTS_SEAT_RETRY_DELAYS_MS: "0" };
+  delete env.OPENRIG_DIGESTS_NOW;
+  await run$(process.execPath, ["--import", clock, script, "draft", "post", "--pod", "dev", ...w.where, "--out", w.out], { env });
+  assert.ok(fs.existsSync(marker), "the first seat read failed");
+  const d = JSON.parse(fs.readFileSync(w.out, "utf8"));
+  assert.deepEqual([d.id, d.date, d.since, d.daily?.until], ["starter--dev", D1, EDGE, AFTER]);
+  // Posted later without its daily block: the kept window is filed under the same new day.
+  delete d.daily;
+  delete d.since;
+  await w.write("starter", { ...d, title: "starter news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "Work finished.", links: [] }] }, `${D1}T09:00:00.000Z`);
+  assert.deepEqual(w.posts(D1), ["starter--dev.md"]);
+  // The same day again corrects that post (its start stays); the next day starts where it ended.
+  assert.equal((await w.draft("starter", `${D1}T13:00:00.000Z`)).since, EDGE);
+  assert.equal((await w.draft("starter", `2030-01-16T05:00:00.000Z`)).since, AFTER);
 });

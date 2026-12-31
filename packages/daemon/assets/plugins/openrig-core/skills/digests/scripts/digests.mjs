@@ -279,6 +279,33 @@ export function podSeats(run, pod, rig = null) {
   return { pod: want, seats: got.seats, me: me?.identity?.sessionName ?? null, rigId: got.rigId, ...(me?.identity?.rigName ? { myRig: me.identity.rigName } : {}) };
 }
 
+/** The longest wait Node's setTimeout honours (2^31 - 1 ms); a longer one runs after 1 ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** The team's seats, read again after a short, jittered wait when a read fails: at the 05:00 reminder every team drafts at once, and a
+ *  seat read that times out then works a minute or two later. The last failure is thrown as before, so the caller still says it
+ *  couldn't read. `delaysMs` is the wait before each retry (3 tries in all by default, about 90 s at most); `sleep` and `random` are
+ *  the test's. */
+export async function podSeatsWithRetries(read, { delaysMs = [20_000, 45_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  random = Math.random } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return read(); }
+    catch (e) {
+      if (attempt >= delaysMs.length) throw e;
+      // Jitter: each team waits its own share of the delay (75-125%), so a busy morning's retries don't all land together.
+      // Capped at Node's longest timer: past it, setTimeout waits 1 ms, and the retries would all go at once.
+      await sleep(Math.min(MAX_TIMER_MS, Math.round(delaysMs[attempt] * (0.75 + random() * 0.5))));
+    }
+  }
+}
+
+/** DIGESTS_SEAT_RETRY_DELAYS_MS as waits: comma-separated whole milliseconds, blanks and anything else dropped. Nothing left
+ *  (unset, empty, only spaces or commas) is the default backoff (undefined). */
+export function seatRetryDelaysFrom(value) {
+  const delays = String(value ?? "").split(",").map((t) => t.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+  return delays.length ? delays : undefined;
+}
+
 /** Every pod of a rig with its seats (in `rig ps` order) and its rig id: Map pod -> { seats, rigId }. The rig: `rig` by name (another rig
  *  on this machine, or one on another machine when run carries --host), else the writer's own. */
 export function podsOf(run, rig = null) {
@@ -327,13 +354,14 @@ export function urlLink(u) {
 }
 
 /** A code result as a change link: <repo>@<base>..<revision>. A hosted repo is written host/owner/name (Studio links it on GitHub and
- *  GitLab); a local one by its folder name. */
-export function changeLink(cr) {
+ *  GitLab); a local one by its folder name. `remote`: the change was made on another machine, so it isn't in any folder this Studio
+ *  reads: the link says so (`elsewhere`), and the page links the forge's compare page for a hosted repo, or nothing (SKILL.md). */
+export function changeLink(cr, { remote = false } = {}) {
   const r = String(cr.repo ?? "");
   // an https, ssh or scp-style remote (host, owner and name); never a local path.
   const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
   const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : (path.basename(r || "repo").replace(/\.git$/, "").replace(/[^\w.-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 80) || "repo");
-  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change" };
+  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change", ...(remote ? { elsewhere: true } : {}) };
 }
 
 /**
@@ -381,7 +409,7 @@ const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-chec
  * Reads, per run: one list per seat (at most LIST_LIMIT rows each), one full show per closed row (for its closing note), one history
  * read per open row (its latest progress), one artifact read per evidenceRef, and one stream read per named decision id.
  */
-export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null}) {
+export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null, remote = false}) {
   // places ({ roots }): Studio has the Press, so a line may link Studio's own places; the old team digest keeps the links it had.
   const reg = registry ?? { place: null, why: "Studio's workstreams weren't read, so no line has a workstream." };
   const rows = new Map();
@@ -449,7 +477,7 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
     const links = [], seen = new Set(), add = (l) => { if (l && !seen.has(l.target) && links.length < 12) { seen.add(l.target); links.push(l); } };
     if (full.evidenceRef) {
       if (/^https:\/\//.test(full.evidenceRef)) add(urlLink(full.evidenceRef));
-      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult)); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
+      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult, { remote })); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
     }
     const said = [full.resolution, full.summary].filter(Boolean).join("\n");
     for (const u of said.match(URLS) ?? []) add(urlLink(u));
@@ -789,7 +817,7 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     // No previous post: the band's start (a 25-hour day's band starts an hour before the last 24 hours do).
     const u = unpostedSince(pressDir, { team: id, own: ownPosts, now: until, timeZone, records }, press), since = u.from === "day" ? from : Math.max(u.since, from);
     if (since >= until) continue;
-    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? {} : { places, prefetched: local() }) }); }
+    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? { remote: true } : { places, prefetched: local() }) }); }
     catch { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length === seats.length) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length) couldnt.push(`part of the work of ${nameOf(t)} since its last post (${d.unread.join(", ")})`);
@@ -981,19 +1009,29 @@ export function settleFrontPage({ run, update, lead, tz = Intl.DateTimeFormat().
 /** Seconds to the next journal time (06:00) in the owner's zone: a journal reminder's first due (Studio's Press duties look for this
  *  skill's journalDue). */
 export const journalDue = (/** @type {string} */ tz, now = Date.now()) => secondsToLocal(tz, now, JOURNAL_AT.hh, JOURNAL_AT.mm);
+/** The next daily time, measured from this job's base. */
+function dailyDue(tz, now, base, { hh, mm }) {
+  let due = now + secondsToLocal(tz, now, hh, mm) * 1000;
+  // After a zone change, today's draft may run just before the new time: a same-day due would then repeat through the day,
+  // so it goes to the following local day. A late-evening settle keeps tomorrow's time, however soon it is.
+  if (dayIn(tz, new Date(due)) === dayIn(tz, new Date(base))) due += secondsToLocal(tz, due, hh, mm) * 1000;
+  return due;
+}
 /**
  * Keep this workstream's journal reminder for this lead at the next journal time (06:00) in the owner's zone, measured as rig watchdog update measures
- * (from its last evaluation, else its registration), as settlePost does for a post. update(jobId, intervalSeconds) runs rig.
+ * (from its last evaluation, else its registration), as settlePost does for a post. If that falls on the same local day as the base, use the following
+ * local day's journal time instead, so a zone change doesn't leave a reminder repeating through the day. update(jobId, intervalSeconds) runs rig.
  */
 export function settleJournal({ run, update, workstream, lead, tz, now = Date.now() }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = journalSpec(workstream);
-  const due = now + journalDue(tz, now) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, JOURNAL_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
@@ -1004,17 +1042,19 @@ export function settleJournal({ run, update, workstream, lead, tz, now = Date.no
 /**
  * Keep this pod's daily post reminder at the next post time (05:00) in the owner's zone: the interval measured from the job's last evaluation
  * (else its registration), as rig watchdog update measures, so a reminder registered at another time (14:00, say) moves there on its next post.
+ * If that falls on the same local day as the base, use the following local day's post time instead, so a zone change doesn't leave a reminder repeating through the day.
  * Only this pod's post reminders for this lead; a change under a minute is none. update(jobId, intervalSeconds) runs rig.
  */
 export function settlePost({ run, update, pod, lead, tz, now = Date.now(), rig = null, host = null }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = { test: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return !!t && t.kind === "post" && sameTeam(t, { pod, rig, host }); } };
-  const due = now + secondsToLocal(tz, now, POST_AT.hh, POST_AT.mm) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, POST_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
@@ -1143,7 +1183,10 @@ async function main(argv) {
       const run = runOn(rigRun, host);
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
-      let p; try { p = podSeats(run, flags.pod, rig); }
+      // DIGESTS_SEAT_RETRY_DELAYS_MS (comma-separated waits) replaces the default backoff: 0,0 in tests, longer on a slow machine.
+      // After the last retry, the last failure's cause is said on the second line.
+      const delaysMs = seatRetryDelaysFrom(process.env.DIGESTS_SEAT_RETRY_DELAYS_MS);
+      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs ? { delaysMs } : {}); }
       catch (e) {
         console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`);
         console.error(`digests: why: ${causeOf(e)}`);
@@ -1158,20 +1201,23 @@ async function main(argv) {
       const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamRig = other ? rig : p.myRig ?? rigOfSession(p.me);
       const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: postingTeams(rigRun), records });
       const own = filed.own, mine = (x) => x.slug === filed.id || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOfAuthor(x.author) === own.rig)));
+      // The post's day from the same clock its window ends at, read after the seat read (whose retries can cross midnight).
+      // An explicit --date keeps its day.
+      const postDate = flags.date || dayIn(tz, new Date(nowMs));
       // A correction on the day of the switch: while this team's post under the bare pod name is the one that day shows, correct that
       // one, never a second copy beside it.
-      const shown = own && !other && press && pf.dir ? readDay(pf.dir, date, "posts", press).pieces.filter(mine) : [];
+      const shown = own && !other && press && pf.dir ? readDay(pf.dir, postDate, "posts", press).pieces.filter(mine) : [];
       const teamId = shown.length && shown.every((x) => x.slug === own.slug) ? own.slug : filed.id;
       let since = null, others = null;
       if (!flags.date && press && pf.dir) {
-        since = unpostedSince(pf.dir, { team: filed.id, own, now: nowMs, timeZone: tz, records, date }, press).since;
+        since = unpostedSince(pf.dir, { team: filed.id, own, now: nowMs, timeZone: tz, records, date: postDate }, press).since;
         // Other agents' posts in the same window: this post links the ones that matter, so the team's day reads as one.
         const w = postsInWindow(pf.dir, { since, until: nowMs, timeZone: tz }, press);
         others = { posts: w.pieces.filter((x) => !mine(x)).map((x) => brief(x, press)), broken: w.broken };
       }
       // A team on another machine: its Work items, files and workstreams aren't this Studio's, so its lines link only what's outside any
       // Studio (a pull request, a preview); everything else stays words, never a link that opens nothing here or the wrong file.
-      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}) });
+      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date: postDate, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}), ...(host ? { remote: true } : {}) });
       // The pod's label is read from this machine's Core: another machine's rig isn't there, so its team goes by its pod and rig.
       const named = host || p.pod === WHOLE_RIG ? teamWords({ pod: p.pod, rig }) : await podLabel(daemonGet, p.rigId, p.pod);
       const label = own && !other ? `${named ?? p.pod} (${teamRig})` : named;
@@ -1189,7 +1235,7 @@ async function main(argv) {
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
-      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), date, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
+      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
@@ -1376,7 +1422,8 @@ async function main(argv) {
       for (const id of have.team) { execFileSync(RIG, ["watchdog", "stop", String(id)], { encoding: "utf8" }); say(`Stopped the reminder from before the Press: ${id}.`); }
     } else if (flags.register && journalLead) {
       // One journal reminder per workstream and lead: one Studio (or an earlier setup) registered is kept; another Studio's isn't this one's.
-      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? null });
+      // The effective Studio, named or found (`where`), so another Studio's reminder on this machine isn't taken for this one's.
+      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? where.config ?? null });
       if (!have) { console.error("digests: the watchdog list couldn't be read, so nothing was registered (a second reminder would ask for two journals a day)."); process.exit(1); }
       if (have.length) say(`A journal reminder for ${flags.workstream} already exists (${have.join(", ")}); nothing registered.`);
       else { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }

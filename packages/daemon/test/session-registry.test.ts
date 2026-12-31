@@ -649,7 +649,8 @@ describe("SessionRegistry — tenure mint failure with the ledger present", () =
   function registerWithProbeError(probe: string) {
     const prepare = db.prepare.bind(db);
     const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
-      if (sql.includes(probe) && !sql.includes("INSERT")) throw new Error("disk I/O error");
+      if (sql.includes(probe) && !sql.includes("INSERT")
+        && (probe !== "sqlite_master" || sql.includes("occupant_tenures"))) throw new Error("disk I/O error");
       return prepare(sql);
     }) as typeof db.prepare);
     try {

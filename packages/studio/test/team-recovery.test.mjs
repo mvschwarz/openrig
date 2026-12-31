@@ -364,11 +364,12 @@ test("Needs you doesn't wait on a cold recovery read: the kept conditions answer
 
 test("host recovery reads the paired machines' agents at most six at once, and takes them in the list's order", () => {
   const src = fs.readFileSync(new URL('../server/host.mjs', import.meta.url), 'utf8');
-  const fn = src.slice(src.indexOf('const recoveryFor = async'), src.indexOf('const cards = await conditionsOf(', src.indexOf('const recoveryFor = async')));
+  const fn = src.slice(src.indexOf('const recoveryRead = async'), src.indexOf('const cards = await conditionsOf(', src.indexOf('const recoveryRead = async')));
   assert.match(src, /const RECOVERY_AT_ONCE = 6;/);
   assert.match(fn, /await Promise\.all\(Array\.from\(\{ length: Math\.min\(RECOVERY_AT_ONCE, ms\.length\) \}/, 'a bounded pool, not one after another');
   assert.match(fn, /reads\[at\] = await Promise\.resolve\(machinesPlace\.agentsOf\?\.\(daemon, ms\[at\]\.id\)\)\.catch\(\(\) => null\);/, 'each by its index; a failure is null');
-  assert.match(fn, /ms\.forEach\(\(m, at\) => \{\n[^\n]*\n\s+const got = machineRead\(m, reads\[at\] \?\? null\);/, "in the list's order; a failed machine still gives its unknown keys");
+  // A machine proven gone from the registry is left out first (no cards, no unknown keys); every other one is read in the list's order.
+  assert.match(fn, /ms\.forEach\(\(m, at\) => \{\n\s+if \(gone\(m\.id\)\) return;\n[^\n]*\n\s+const got = machineRead\(m, reads\[at\] \?\? null\);/, "in the list's order; a failed machine still gives its unknown keys");
   assert.doesNotMatch(fn, /for \(const m of \(list\?\.machines \?\? \[\]\)\.slice\(0, 20\)\) \{\n[^}]*await machinesPlace\.agentsOf/);
 });
 
