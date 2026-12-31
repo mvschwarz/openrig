@@ -1831,7 +1831,8 @@ export class SeatLifecycleService {
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
           { selection, guard, ...(recheck || input.recheckBeforeEffect ? { prove: async (phase?: StopEffectPhase) => (await input.recheckBeforeEffect?.(phase)) ?? recheck?.(phase) ?? null } : {}),
-            ...(recheck ? { finalCheck: recheck } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
+            ...(recheck ? { finalCheck: recheck } : {}), ...(input.recheckBeforeEffect ? { finalProof: input.recheckBeforeEffect } : {}),
+            ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -3162,6 +3163,8 @@ export class SeatLifecycleService {
       prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
       /** The caller's last check, synchronously at the adapter's final point before each standby signal. */
       finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      /** The caller's awaited proof at that same point, just before finalCheck. */
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
       /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
       retryable?: boolean },
     stopScopes?: boolean,
@@ -3221,7 +3224,8 @@ export class SeatLifecycleService {
   private async stopManagedTmuxSeatSession(
     resolved: ResolvedSeat, session: LatestSessionRow, reason: string, operator: string | null | undefined, recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
-      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null; retryable?: boolean },
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean },
     beforeScopeEffect?: () => Promise<void>,
     onSessionStop?: (result: TmuxResult) => void,
     beforeStop?: () => SeatRefusal | null,
@@ -3277,7 +3281,7 @@ export class SeatLifecycleService {
       return { ...unavailable, message: `${unavailable.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
     }
     const kill = target && standbyPane
-      ? await this.stopStandbyPane(target, standbyPane, beforeEffect, checked?.finalCheck)
+      ? await this.stopStandbyPane(target, standbyPane, beforeEffect, checked?.finalCheck, checked?.finalProof)
       : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
@@ -3384,7 +3388,8 @@ export class SeatLifecycleService {
   }
 
   private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
-    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>, finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null): Promise<import("../adapters/tmux.js").TmuxResult> {
+    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>, finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null,
+    finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>): Promise<import("../adapters/tmux.js").TmuxResult> {
     // Whether a signal was attempted (the adapter's onAttempt, past its own last check): only that makes this stop's effect
     // partial. Passing a check before it, a signal the adapter refused, or setting the pane's remain-on-exit isn't one.
     let signalled = false;
@@ -3433,6 +3438,11 @@ export class SeatLifecycleService {
           // The caller's last check at the adapter's final point before each signal, after its awaited reads.
           ...(finalCheck ? { finalCheck: () => {
             const refusal = finalCheck(signalled ? "signalled" : "before_signal");
+            if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+          } } : {}),
+          // The caller's awaited proof (the seat's input box read again) at that same point, after the adapter's own reads.
+          ...(finalProof ? { finalProof: async () => {
+            const refusal = await finalProof(signalled ? "signalled" : "before_signal");
             if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
           } } : {}) },
           processesGone: async () => {
