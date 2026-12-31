@@ -604,6 +604,23 @@ const FIXED_ANSWER_RECEIPTS = new Set([
   "Direct answer recorded",
 ]);
 
+/** Where the JSON array `text` begins with ends (the index after its closing bracket), read in one pass that skips the brackets
+ *  inside its strings; -1 when it doesn't begin with one or never closes. */
+function jsonArrayEnd(text: string): number {
+  if (!text.startsWith("[")) return -1;
+  let depth = 0, inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === "[") depth++;
+    else if (c === "]" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
 /** Older transitions store supplied text and generated receipts in the same column. */
 function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
   if (transitionNote === "summary updated" || FIXED_ANSWER_RECEIPTS.has(transitionNote)
@@ -614,19 +631,21 @@ function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): b
     || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
 
   // A filing correction's own record (addTags with remove): its two lists exactly as that write prints them. A tag's text can itself
-  // hold "; added [", so each place the two lists could meet is tried until both read back exactly.
+  // hold "; added [", so the removed list ends where its JSON array closes (jsonArrayEnd, one pass with its strings), and each list is
+  // parsed once: trying each "; added [" in turn parsed a growing prefix at every one.
   const changedPrefix = "tags changed: removed ";
   if (transitionNote.startsWith(changedPrefix)) {
     const rest = transitionNote.slice(changedPrefix.length);
+    const end = jsonArrayEnd(rest);
+    if (end === -1 || !rest.startsWith("; added ", end)) return false;
     const tagList = (v: unknown): v is string[] => Array.isArray(v) && v.every(tag => typeof tag === "string");
-    for (let at = rest.indexOf("; added ["); at !== -1; at = rest.indexOf("; added [", at + 1)) {
-      try {
-        const removed: unknown = JSON.parse(rest.slice(0, at)), added: unknown = JSON.parse(rest.slice(at + "; added ".length));
-        if (tagList(removed) && removed.length > 0 && tagList(added)
-          && transitionNote === `${changedPrefix}${JSON.stringify(removed)}; added ${JSON.stringify(added)}`) return true;
-      } catch { /* not this split */ }
+    try {
+      const removed: unknown = JSON.parse(rest.slice(0, end)), added: unknown = JSON.parse(rest.slice(end + "; added ".length));
+      return tagList(removed) && removed.length > 0 && tagList(added)
+        && transitionNote === `${changedPrefix}${JSON.stringify(removed)}; added ${JSON.stringify(added)}`;
+    } catch {
+      return false;
     }
-    return false;
   }
   const tagsPrefix = "tags added: ";
   const answerPrefix = "human-answer-recorded: ";

@@ -1878,6 +1878,39 @@ describe("queue routes", () => {
       expect(read).not.toHaveProperty("latest");
     });
 
+    // Its lists are found where the removed one's JSON array closes, read once with its strings, not by trying each "; added [":
+    // a long tag holding many of them (with quotes and backslashes) is still read in a few parses, and still read exactly.
+    it("reads a filing correction's record whose tags hold many \"; added [\" in a few parses, and still exactly", async () => {
+      const many = `mission:x${'\\"; added ["y'.repeat(400)}`;
+      const note = `tags changed: removed ${JSON.stringify([many, "slice:a\\b"])}; added ${JSON.stringify([`mission:z; added ["q"]`])}`;
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      const item = queueRepo.getById(row.qitemId)!;
+      const parse = vi.spyOn(JSON, "parse");
+      let read: ReturnType<typeof queueRepo.notesSinceClaim>;
+      try {
+        read = queueRepo.notesSinceClaim(item);
+      } finally {
+        parse.mockRestore();
+      }
+      expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1 } });
+      // The note's own lists are parsed once each; one attempt per embedded "; added [" would be hundreds.
+      expect(parse.mock.calls.filter(([text]) => typeof text === "string" && text.includes("mission:x")).length).toBeLessThanOrEqual(2);
+    });
+
+    it.each([
+      ["a list that never closes", `tags changed: removed ["mission:a"; added ["mission:b"]`],
+      ["text after the added list", `tags changed: removed ["mission:a"]; added ["mission:b"] and more`],
+      ["lists not as the write prints them", `tags changed: removed [ "mission:a" ]; added ["mission:b"]`],
+      ["an empty removed list", `tags changed: removed []; added ["mission:b"]`],
+    ])("reads %s as someone's note, not a filing correction's record", async (_name, note) => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      expect(queueRepo.notesSinceClaim(queueRepo.getById(row.qitemId)!)).toMatchObject({ count: 1 });
+    });
+
     it.each([
       ["relay accepted", "relay-owner-notification-accepted "],
       ["relay failed", "relay-owner-notification-transport-failed "],
