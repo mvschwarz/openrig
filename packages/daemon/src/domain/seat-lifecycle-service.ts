@@ -180,6 +180,9 @@ interface ResolvedSeat {
 /** Setting writes can address either a legacy seat name or one immutable node ID. */
 export type SeatSettingTarget = { seatRef: string; nodeId?: never } | { nodeId: string; seatRef?: never };
 
+/** Where a stop is when its caller's own check runs: before any signal, or after this stop has signalled the seat's pane. */
+export type StopEffectPhase = "before_signal" | "signalled";
+
 export interface SeatRefusal {
   ok: false;
   code:
@@ -1646,7 +1649,7 @@ export class SeatLifecycleService {
    *  started: the seat is refused as before (`no_session`, or `session_not_live` for a session already gone), because a
    *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null; retryable?: boolean;
     recordBeforeFirstStart?: boolean; stopScopes?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
@@ -1740,7 +1743,7 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null; retryable?: boolean;
       recordBeforeFirstStart?: boolean; stopScopes?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
@@ -1794,7 +1797,7 @@ export class SeatLifecycleService {
         if (passed) return passed;
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
+          { selection, guard, ...(recheck ? { prove: async (phase?: StopEffectPhase) => recheck(phase) } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -3170,15 +3173,15 @@ export class SeatLifecycleService {
   private async stopManagedTmuxSeatSession(
     resolved: ResolvedSeat, session: LatestSessionRow, reason: string, operator: string | null | undefined, recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
-      prove?: () => Promise<SeatRefusal | null>; retryable?: boolean },
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean },
     beforeScopeEffect?: () => Promise<void>,
     onSessionStop?: (result: TmuxResult) => void,
     beforeStop?: () => SeatRefusal | null,
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
-    const beforeEffect = (checked || beforeScopeEffect || (beforeStop && this.tmuxAdapter.deliveryGuard)) ? (async () => {
-      const unproven = await checked?.prove?.();
+    const beforeEffect = (checked || beforeScopeEffect || (beforeStop && this.tmuxAdapter.deliveryGuard)) ? (async (phase?: StopEffectPhase) => {
+      const unproven = await checked?.prove?.(phase);
       if (unproven) refuse(unproven);
       const changed = checked?.selection();
       if (changed) refuse(changed);
@@ -3328,8 +3331,20 @@ export class SeatLifecycleService {
   }
 
   private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
-    beforeEffect?: () => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
-    let began = false;
+    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
+    // Whether a signal was sent: only that makes this stop's effect partial. Passing a check before it (or setting the
+    // pane's remain-on-exit) isn't one.
+    let signalled = false;
+    // The pane's own remain-on-exit before this stop sets it (undefined: tmux couldn't read it, so it can't be put back).
+    const priorRemain = await this.tmuxAdapter.getPaneLocalOption?.(target.pane, "remain-on-exit");
+    // A stop refused before any signal leaves the pane as it found it: its remain-on-exit goes back, only while the pane
+    // is still the one this stop read.
+    const undoBeforeSignal = async (): Promise<void> => {
+      if (signalled || priorRemain === undefined || await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return;
+      if (await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") !== priorRemain) {
+        await this.tmuxAdapter.restorePaneOption(target.pane, "remain-on-exit", priorRemain);
+      }
+    };
     try {
       const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
       if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
@@ -3342,19 +3357,23 @@ export class SeatLifecycleService {
           processesGone: async () => {
             for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
             return true;
-          }, beforeEffect: async () => {
+          }, onSignal: () => { signalled = true; }, beforeEffect: async () => {
           if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) {
             throw Object.assign(new Error("The standby pane changed before stop."), { code: "selection_changed" });
           }
-          await beforeEffect?.();
-          began = true;
+          // The caller's own check is told whether this stop has already signalled the pane: after TERM, KILL finishes an
+          // effect already under way (the pane's identity is still checked above).
+          await beforeEffect?.(signalled ? "signalled" : "before_signal");
         } });
       if (result.ok && await this.tmuxAdapter.standbyPaneIdentity(target, true) === identity) return { ok: true };
-      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message, stopPhase: "kill_attempted" };
+      if (!result.ok) await undoBeforeSignal().catch(() => {});
+      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message,
+        stopPhase: signalled ? "kill_attempted" : "none" };
     } catch (error) {
       if (!(error instanceof Error)) throw error;
+      await undoBeforeSignal().catch(() => {});
       return { ok: false, code: "code" in error && typeof error.code === "string" ? error.code : "standby_unconfirmed",
-        message: error.message, stopPhase: began ? "kill_attempted" : "none" };
+        message: error.message, stopPhase: signalled ? "kill_attempted" : "none" };
     }
   }
 

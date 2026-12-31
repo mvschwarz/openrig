@@ -245,7 +245,10 @@ export class SeatReaperService {
         // running and comes back as selection_changed with no effect: the seat started working again (or the daemon is
         // going down), not a failed stop.
         let recheckRefused = false;
-        const recheck = () => {
+        const recheck = (phase?: "before_signal" | "signalled") => {
+          // Once the stop has signalled the pane, its KILL finishes that effect: the stop's own identity checks still run,
+          // but neither moved activity (the agent exiting can move it) nor a shutdown, which waits for this pass, cancels it.
+          if (phase === "signalled") return null;
           const now = reapEligibility(this.deps.db, current, this.deps.activity.getSeatStateBySession(current.canonicalSessionName!));
           if (now.eligible && now.activitySeq === proof.activitySeq && !this.shuttingDown) return null;
           recheckRefused = true;

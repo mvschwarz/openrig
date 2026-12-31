@@ -59,7 +59,9 @@ export async function terminatePaneInPlace(
   label = "Retiree",
   inputTarget = paneId,
   occupant?: PaneOccupant,
-  standby?: { beforeEffect: () => Promise<void>; witness: StandbySignalWitness; processesGone: () => Promise<boolean> },
+  standby?: { beforeEffect: () => Promise<void>; witness: StandbySignalWitness; processesGone: () => Promise<boolean>;
+    /** Told just before a signal is sent, once every check before it has passed. */
+    onSignal?: () => void },
 ): Promise<PaneTerminationResult> {
   const failures: string[] = [];
   // The pane's terminal (null: unreadable), which the signals and typed input below are held to.
@@ -70,6 +72,7 @@ export async function terminatePaneInPlace(
       return { ok: false as const, code: "standby_process_unconfirmed", message: "The pane exited but its runner's exit is unconfirmed." };
     }
     await standby.beforeEffect();
+    standby.onSignal?.();
     return tmux.signalPaneProcess(inputTarget, signal, standby.witness);
   } : paneSignal(tmux, inputTarget, pin);
   const dead = standby ? { isPaneDead: async (pane: string) => await tmux.isPaneDead(pane) && await standby.processesGone() } : tmux;
