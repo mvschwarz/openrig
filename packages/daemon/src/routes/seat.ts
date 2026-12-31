@@ -11,7 +11,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { codexProcessArgv, observeClaudePaneStartedAt, observeCodexPaneProcess } from "../domain/native-process-lineage.js";
 import { lstartToMinTs } from "../domain/codex-thread-id.js";
 import { codexHookRanAt, declaresCodexToolHooks, readCodexToolHookStatus, type CodexToolHookStatusInput, type RunningCodexEvidence } from "../domain/codex-tool-hook-status.js";
-import { SeatStatusService } from "../domain/seat-status-service.js";
+import { SeatStatusService, seatCommandRef } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
 import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -56,7 +56,7 @@ seatRoutes.post("/set-input-route/:seatRef", async c => {
   const repo = c.get("rigRepo" as never) as RigRepository;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     await guard.custody([target.nodeId], async () => {
       const node = repo.db.prepare("SELECT rig_id,input_route FROM nodes WHERE id=?").get(target.nodeId) as { rig_id: string; input_route: "typed" | "native" };
       if (node.input_route === body.route) return;
@@ -86,7 +86,7 @@ seatRoutes.post("/command/:seatRef", async c => {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
     if (!channel || !guard) return c.json({ error: "Native cancellation unavailable." }, 503);
     try {
-      const target = guard.target(c.req.param("seatRef"));
+      const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
       const receipt = await guard.custody([target.nodeId], async () => {
         if (c.req.raw.signal.aborted && !channel.outbox.runnerReceipt(body.requestId as string))
           throw Object.assign(new Error("Caller cancelled before native admission."), { code: "caller_cancelled" });
@@ -103,7 +103,7 @@ seatRoutes.post("/command/:seatRef", async c => {
   const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
   if (!transport?.deliveryGuard) return c.json({ error: "Native transport unavailable." }, 503);
   try {
-    const target = transport.deliveryGuard.target(c.req.param("seatRef"));
+    const target = transport.deliveryGuard.target(seatCommandRef(transport.deliveryGuard, c.req.param("seatRef")));
     const result = await transport.sendNativeWake(target.session, body.question, body.requestId, transportSenderSession(c) ?? "unknown");
     return c.json(result, result.ok ? result.runnerReceipt?.stage === "completed" ? 200 : 202 : 409);
   } catch (error) { return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, 409); }
@@ -113,7 +113,7 @@ seatRoutes.get("/command/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const id = c.req.query("requestId");
     if (!id) return c.json({ error: "requestId required." }, 400);
     const receipt = new OutboxHandler(guard.db).runnerReceipt(id);
@@ -137,7 +137,7 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
   // the guard records it as unattributed. The body never names the actor.
   const actor = transportSenderSession(c) ?? null;
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const preference = await guard.set(target.nodeId, { mode: body.mode ?? (body.enabled ? "hold" : "off") }, actor, body.reason,
       undefined, () => {
         // Leaving hold: one notice follows the effective transition. Nothing held is typed.
@@ -157,7 +157,7 @@ seatRoutes.get("/wake-window/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     return c.json({ ok: true, session: target.session, ...readWakeWindow(guard.db, target.nodeId) });
   } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
@@ -174,7 +174,7 @@ seatRoutes.post("/wake-window/:seatRef", async c => {
   }
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   let target: ReturnType<typeof guard.target>;
-  try { target = guard.target(c.req.param("seatRef")); } catch (error) {
+  try { target = guard.target(seatCommandRef(guard, c.req.param("seatRef"))); } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
   }
   try {
@@ -189,7 +189,7 @@ seatRoutes.get("/held-messages/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const outbox = new OutboxHandler(guard.db);
     const guarded = (c.get("sessionTransport" as never) as SessionTransport | undefined)?.guardedDelivery;
     const id = c.req.query("id");
@@ -218,7 +218,7 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   if (typeof body.reason !== "string" || !body.reason.trim()) return c.json({ error: "Reason required" }, 400);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const outbox = new OutboxHandler(guard.db); const id = c.req.param("id");
     if (outbox.getById(id)?.guardBinding?.nodeId !== target.nodeId) return c.json({ error: "No held message for this node and ID" }, 404);
     const entry = outbox.retire(id, actor, body.reason);
@@ -250,7 +250,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(seatRef);
+    const target = guard?.maybeTarget(seatCommandRef(guard, seatRef));
     const node = rigRepo.db.prepare(`
       SELECT n.id, b.tmux_pane
       FROM nodes n JOIN rigs r ON r.id = n.rig_id
