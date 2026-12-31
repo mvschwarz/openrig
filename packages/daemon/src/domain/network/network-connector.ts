@@ -1264,16 +1264,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
       if (shown.state !== state || !sentResolution(shown.resolution, words, resolution, file ? file.name : null) || (shown.closureReason ?? null) !== closureReason) {
-        mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         // The seat that answered reads on its own item that the answer went nowhere (as for a file that didn't go, below),
         // in the hub's own words: an ended connection between networks cancels the request on the requester's side.
         const how = `${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}${shown.resolution ? `: ${shown.resolution.slice(0, 200)}` : ""}`;
-        try {
-          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE,
-            transitionNote: `Not delivered: the requester's hub item was already closed (${how}) before this answer reached it, so the requester didn't get this answer.` });
-        } catch (error) {
-          deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} that its answer wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
-        }
         // A note on a closed item wakes nobody, and the seat that answered may already have told its person the answer was
         // sent. One row to that seat, made once per receipt, puts the truth in its next turn.
         // "The close of", not "your answer": the item may have been ended by someone other than the seat it goes to.
@@ -1292,10 +1285,24 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             tags: [`network-binding:${binding.id}`, `network-undelivered:${end.qitemId}`],
           });
         } catch (error) {
+          // Made already (an earlier pass, or a restart after it): that's the notice. Anything else leaves the receipt open
+          // with the reason, so the next pass (or a restart) makes it, under the same id, before anything is settled.
           if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_id_reuse") {
-            deps.log?.(`network ${binding.id}: couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
+            const why = `couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered: ${error instanceof Error ? error.message : String(error)}`;
+            deps.log?.(`network ${binding.id}: ${why}`);
+            deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run(why.slice(0, 500), receipt.binding_id, receipt.hub_qitem_id);
+            continue;
           }
         }
+        try {
+          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE,
+            transitionNote: `Not delivered: the requester's hub item was already closed (${how}) before this answer reached it, so the requester didn't get this answer.` });
+        } catch (error) {
+          deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} that its answer wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        // Settled only now, with the notice made: settling first would leave a failed or interrupted notice with no pass
+        // to make it, since only open receipts are reported back.
+        mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
       }

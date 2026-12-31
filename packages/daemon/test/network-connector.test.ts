@@ -3109,6 +3109,44 @@ describe("network connector", () => {
     expect(repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`))).toHaveLength(1);
   });
 
+  it("a 'Not delivered' notice that fails to be made is made on the next pass, once, and the receipt settles only then", async () => {
+    const b = bind();
+    hub.add("hub-cut-2");
+    hub.items.get("hub-cut-2")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-2");
+    Object.assign(hub.items.get("hub-cut-2")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    // Making the notice fails once, before anything is stored (a full disk, say).
+    let failed = false;
+    const failingRepo = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        if (!failed && input.qitemId?.startsWith("qitem-net-undelivered-")) { failed = true; throw new Error("disk full"); }
+        return target.create(input as never);
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: failingRepo as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(failed).toBe(true);
+    expect(told()).toHaveLength(0);
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining("disk full") });
+    // The next pass makes it, once, and settles the receipt.
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(told()[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get()).toEqual({ outcome: "closed_on_hub" });
+    // A restart (a fresh connector over the same database): nothing more.
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    // The answer never goes to the closed hub item, and the answered item stays closed.
+    expect(hub.items.get("hub-cut-2")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+  });
+
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
     const add = db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, settled_at, outcome)
       VALUES (?, 'netb-order', ?, '2026-11-11T19:00:00.000Z', ?, 'closed_on_hub')`);
