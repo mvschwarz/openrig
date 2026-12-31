@@ -76,4 +76,30 @@ describe("transcript capture boot recovery", () => {
     expect(resumed).toBe(1);
     expect(capturePaneContent).toHaveBeenCalledWith("dev-impl@restart-rig", 1000);
   });
+
+  // Every home names its seats' sessions the same way: when the startup reconcile found another OpenRig home's session under
+  // a seat's name on this daemon's tmux server, recording that session would put the other home's lines in this home's file.
+  it("doesn't reattach capture to a session the startup reconcile found was another home's", async () => {
+    const rigRepo = new RigRepository(db);
+    const sessions = new SessionRegistry(db);
+    const rig = rigRepo.createRig("pair");
+    for (const id of ["alpha", "beta"]) {
+      const node = rigRepo.addNode(rig.id, `infra.${id}`, { runtime: "terminal" });
+      const session = sessions.registerSession(node.id, `infra-${id}@pair`);
+      sessions.updateStatus(session.id, "running");
+      sessions.updateBinding(node.id, { tmuxSession: `infra-${id}@pair` });
+    }
+
+    const capturePaneContent = vi.fn(async () => "a line\n");
+    const { resumeRunningTranscriptCaptures } = await import("../src/domain/transcript-capture.js");
+    const resume = resumeRunningTranscriptCaptures as (db: Database.Database, tmux: TmuxAdapter, store: TranscriptStore,
+      otherHomes?: ReadonlySet<string>) => Promise<number>;
+    const resumed = await resume(db, { capturePaneContent } as unknown as TmuxAdapter,
+      new TranscriptStore({ transcriptsRoot: tmpDir }), new Set(["infra-alpha@pair"]));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(resumed).toBe(1);
+    expect(capturePaneContent).toHaveBeenCalledWith("infra-beta@pair", 1000);
+    expect(capturePaneContent).not.toHaveBeenCalledWith("infra-alpha@pair", expect.anything());
+  });
 });
