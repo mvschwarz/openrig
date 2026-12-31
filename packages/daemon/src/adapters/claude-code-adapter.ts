@@ -1,12 +1,13 @@
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
-import { claudeMcpArgs } from "../domain/claude-mcp.js";
+import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
+import { ROLE_MCP_RESOURCE, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -27,7 +28,8 @@ import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../do
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
-import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { readWindowsConsoleProcesses } from "../domain/windows-process-facts.js";
+import { latchingConsoleReader, subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
@@ -165,6 +167,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   readonly runtime = "claude-code";
   private tmux: TmuxAdapter;
   private seatLaunchEnvironment?: SeatLaunchEnvironment;
+  private roleMcp?: RoleMcpReader;
   private fs: ClaudeAdapterFsOps;
   private sessionIdFactory: () => string;
   private sleep: (ms: number) => Promise<void>;
@@ -195,6 +198,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   constructor(deps: {
     tmux: TmuxAdapter;
     seatLaunchEnvironment?: SeatLaunchEnvironment;
+    roleMcp?: RoleMcpReader;
     fsOps: ClaudeAdapterFsOps;
     sessionIdFactory?: () => string;
     sleep?: (ms: number) => Promise<void>;
@@ -234,6 +238,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }) {
     this.tmux = deps.tmux;
     this.seatLaunchEnvironment = deps.seatLaunchEnvironment;
+    this.roleMcp = deps.roleMcp;
     this.fs = deps.fsOps;
     this.sessionIdFactory = deps.sessionIdFactory ?? randomUUID;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -275,6 +280,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const failed: Array<{ effectiveId: string; error: string }> = [];
     const subagentContents = this.distinctSubagentNames(plan.entries, warnings);
     for (const entry of plan.entries) {
+      if (entry.category === "runtime_resource" && entry.resourceType === ROLE_MCP_RESOURCE) {
+        // The native launch reads this selection; never merge it into a shared cwd/account.
+        skipped.push(entry.effectiveId);
+        continue;
+      }
       try {
         if (entry.classification === "no_op") {
           if (entry.category === "skill" && binding.seatSkillsRoot && !binding.seatSkillsRefused) {
@@ -493,6 +503,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    const mcpError = !binding.claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, error: mcpError };
     // #4488: a launch that names no executable starts through the seat's own recorded start path, so a move back, a
     // permission-mode change or a fresh relaunch runs the same Claude, through the same wrapper, as the seat's last launch.
     // With no usable record a seat keeps its route's lookup: a managed launch on OpenRig's PATH, a classic one in the pane's
@@ -681,7 +694,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     const advisor = binding.advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(binding.claudeMcp);
+    if (!binding.claudeMcp) tokenWarnings.push(...roleMcp.warnings);
+    if (binding.claudeMcp && roleMcp.args.length) tokenWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
+    const mcpArgs = [...claudeMcpArgs(binding.claudeMcp), ...(binding.claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.7.0.9: the seat's own additions, after the model, effort and Advisor and before the identity options.
     const additionArgs = seatLaunchAdditionArgs(binding.launchAdditions);
@@ -704,7 +719,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
-      const packetEnv = compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId });
+      const packetEnv = { ...compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId }),
+        ...claudeMcpLaunchEnv(binding.claudeMcp) };
       const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
       const cmd = managed ? managed.command(["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
@@ -743,17 +759,30 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const continuation = opts.resumeToken ? binding.claudeLaunch : undefined;
     const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = binding.claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
+    // The model captured arguments carry, and which evidence decided it: this launch's own kept model, the running
+    // --model, else the seat's saved one (binding.model), else none.
+    const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules, ...decisionsReaderRules(binding)] : [],
-      replacedRosterRules);
+      replacedRosterRules, modelChoice);
+    if (continuation?.args) {
+      const warning = legacyClaudeMcpOptOutWarning(continuation.args, binding.claudeMcp, continuation.openrigMcpOptOut);
+      if (warning) tokenWarnings.push(warning);
+      nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, binding.claudeMcp, continuation.openrigMcpOptOut);
+    }
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
-    if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
-    tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,
-      sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
+    // The captured arguments were what this launch sent; otherwise it sent its ordinary ones, which carry the seat's own
+    // choices, so the continuation's notes don't apply.
+    const sentContinuation = sentNative && !!continuation?.args;
+    if (seatPolicy && sentContinuation && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
+    if (sentContinuation) {
+      tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
+    }
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
-      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
+    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
+      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
+      ...claudeMcpLaunchEnv(binding.claudeMcp, continuation?.openrigMcpOptOut) };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
@@ -819,11 +848,21 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     };
   }
 
+  /** Read once per restart observation, before change detection and plan validation. */
+  restartRoleMcp(binding: NodeBinding): RoleMcpLaunch {
+    const roleMcp = this.roleMcp?.(binding.nodeId, "claude-code", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    return { args: roleMcp.args, warnings: !binding.claudeMcp ? roleMcp.warnings
+      : roleMcp.args.length ? ["Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none."] : [] };
+  }
+
   /** #3766: the in-place restart's command, built and not sent. It runs `executable` with `args` exactly (composed from
    *  the running launch, claude-restart-compose.ts) and `--resume`, through the seat's own launch shape: the managed
    *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
-   *  launch of this seat. No saved choice is laid over the arguments. */
+   *  launch of this seat. The arguments already carry the restart's model choice (resolveContinuationModel, applied where
+   *  the restart composes them), so no saved choice is laid over them here. MCP arguments and provenance come from the
+   *  validated observation, with no declaration re-read. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
     liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
@@ -853,14 +892,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
         const restoreContext = { openrigHome: this.stateDir, session, cwd: binding.cwd, nativeSessionId: opts.resumeToken, ...restorePolicy, userHome };
         const policy = composedSeatPermissionPolicy(withManagedRestoreReads(operationalLaunchArgs(this.runtime, binding), restoreContext));
+        // No model input: the composed arguments already carry the restart's model choice.
         const args = resumedClaudeArguments({ args: [...opts.args], warnings: [] }, [], opts.resumeToken, undefined,
           claudePostureFlag(process.env, binding.launchPosture), undefined, settingsSeat, policy,
           [...managedRestoreReadRules(restoreContext), ...teamRosterEditRules(binding, restorePolicy.workspaceRoot), ...decisionsReaderRules(binding)]);
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
-    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
-    const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
+    let composed = [...opts.args, "--resume", opts.resumeToken];
+    const packetEnv = { ...compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken }),
+      ...opts.mcpEnv };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
@@ -1101,7 +1142,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return current;
   }
 
-  private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions & { requireCurrentLaunch?: boolean }, listProcesses = this.listProcesses) {
+  private async assessManagedProbe(binding: NodeBinding, paneCommand: string | null, paneContent: string, options?: ReadinessOptions & { requireCurrentLaunch?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses }, listProcesses = this.listProcesses) {
     const input = { runtime: "claude-code", paneCommand, paneContent };
     let probe = assessNativeResumeProbe(input);
     // Headerless managed launches (including bypass mode) use the same readiness
@@ -1142,7 +1183,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (!await hasExpectedPane()) return probe;
       const observation = { target: tmuxPane, tmux: this.tmux,
         listProcesses: this.listProcesses, expectedToken: launch.token, selectedExecutable: launch.executable,
-        scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
+        scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses: options?.consoleProcesses };
       const first = await observeClaudePaneProcess(observation);
       if (!first) return probe;
       // Pin the first exact process for this launch; retries cannot adopt a replacement. It is also
@@ -1191,7 +1232,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** tmux names a shell for every OpenRig launch (the launch script is `sh`), so its word alone can't say
    *  Claude is gone. With a bound pane, the process tree must show the pane's shell holding the terminal with
    *  nothing under it; Claude, or a launch script about to start it, is a slow resume. */
-  private async paneReturnedToShell(binding: NodeBinding, paneCommand: string | null): Promise<boolean> {
+  private async paneReturnedToShell(binding: NodeBinding, paneCommand: string | null,
+    consoleProcesses?: typeof readWindowsConsoleProcesses): Promise<boolean> {
     if (!paneCommand) return false;
     const windowsShell = /^(?:powershell|pwsh|cmd)(?:\.exe)?$/i.test(paneCommand);
     if (!windowsShell && !SHELL_COMMANDS.has(paneCommand)) return false;
@@ -1202,7 +1244,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (binding.tmuxSession && this.tmux.stagedLaunchUnread?.(binding.tmuxSession)) return false;
     if (!binding.tmuxPane) return true;
     const observed = await observeClaudeDelivery({ target: binding.tmuxPane, tmux: this.tmux, listProcesses: this.listProcesses },
-      { unknownKeepsIdle: false });
+      { unknownKeepsIdle: false, consoleProcesses });
     return observed.state === "idle_shell";
   }
 
@@ -1210,17 +1252,30 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  start: a ready screen whose lineage failed the check (with a process list that could be read), a Claude naming
    *  another conversation, or a stable Codex. Waiting won't make any of them this launch's, and its token is not recorded
    *  as an attempt. "own": this launch's Claude. "unknown": nothing seen yet (the launch script is starting it) or a
-   *  process list that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
+   *  process list or required console that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
   private async paneOccupant(binding: NodeBinding, looksReady: boolean,
-    options: { positiveConflictOnly?: boolean } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
+    options: { positiveConflictOnly?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
     const launch = this.launchRecords(binding).get(binding.nodeId);
     if (!binding.tmuxPane || !launch) return looksReady ? "another" : "unknown";
     let rows: Awaited<ReturnType<NativeProcessLister>>;
     try { rows = await (this.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: launch.scriptLaunch === true, frozenExecutable: launch.executable })))(); } catch { return "unknown"; }
-    if (looksReady) return "another";
+    if (looksReady && !this.tmux.isNativeWindows) return "another";
+    let consoleUnavailable = false;
+    const consoleProcesses = async (pid: number) => {
+      const members = await (options.consoleProcesses ?? readWindowsConsoleProcesses)(pid).catch(() => null);
+      consoleUnavailable = members === null;
+      return members;
+    };
+    // The Codex checks below read the console through the same reader.
     const observation = { target: binding.tmuxPane, tmux: this.tmux, listProcesses: () => rows, selectedExecutable: launch.executable,
-      scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
-    if (await observeClaudePaneProcess({ ...observation, expectedToken: launch.token })) return "own";
+      scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript, consoleProcesses };
+    const own = await observeClaudePaneProcess({ ...observation, expectedToken: launch.token });
+    // A Claude naming this launch's conversation is its own occupant, as before #5577, whichever process it is: a changed
+    // process with the same conversation isn't treated as another. An actually different conversation, Codex, and the
+    // readiness and launch identity checks still decide the rest.
+    if (own) return "own";
+    if (consoleUnavailable) return "unknown";
+    if (looksReady) return "another";
     const native = await observeClaudePaneRuntime(observation);
     if (native) {
       if (!options.positiveConflictOnly) return "another";
@@ -1266,19 +1321,23 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const fork = opts?.fork;
     const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
       ? { claudeReopenRejected: true as const } : {};
+    // Every console read of this resume: after one slow failure it asks no more.
+    const consoleProcesses = latchingConsoleReader();
     const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
       if (!fork?.typedLine?.trim() || unread()) return { ok: true };
       const screen = outputAfterStagedLaunch(content, fork.typedLine);
       if (screen === null) return { ok: true };
-      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
+      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true, consoleProcesses });
       return current.status === "resumed" && !current.foregroundOnly
         ? { ok: true, claudeReopenReady: true } : { ok: true };
     };
 
+    const occupant = (ready: boolean) => this.paneOccupant(binding, ready, { consoleProcesses });
+    const assess = (command: string | null, content: string) => this.assessManagedProbe(binding, command, content, { consoleProcesses });
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-      let probe = await this.assessManagedProbe(binding, paneCommand, paneContent);
+      let probe = await assess(paneCommand, paneContent);
       const report = probe.code === "no_conversation_found" ? notFoundOwner(paneContent) : undefined;
 
       if (report?.owner === "this") {
@@ -1293,7 +1352,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const drawn = report?.owner === "earlier" ? report.since : undefined;
       const screen = drawn ?? paneContent;
-      if (drawn !== undefined) probe = await this.assessManagedProbe(binding, paneCommand, drawn);
+      if (drawn !== undefined) probe = await assess(paneCommand, drawn);
       const heldReport = probe.code === "no_conversation_found";
 
       // A foreground Claude alone is a running process, not a resumed conversation: keep polling for its screen or its
@@ -1319,7 +1378,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (this.autoDriveProviderPrompts && opts?.autoDrive !== false && probe.code === "trust_gate") {
         // In the longer wait the occupant has not been looked at since the window ended: press Enter only for this launch's
         // own Claude. Anything else keeps main's result, as if the loop had ended.
-        if (slowStart && await this.paneOccupant(binding, false) !== "own") {
+        if (slowStart && await occupant(false) !== "own") {
           slowStart = false;
           break;
         }
@@ -1330,6 +1389,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // that never reaches "Yes") gets no confirmation; in the longer wait it ends at once, as without the auto-drive.
         const focus = claudeTrustPromptFocus(screen);
         const key = focus === "yes" && !trustEntered ? "Enter" : focus === "no" && !trustMoved ? "Down" : null;
+        // On native Windows the occupant check can take seconds (a console read, up to 15 s). A screen that changed meanwhile
+        // gets its key from the next poll, not from the one read before it.
+        if (key && slowStart && this.tmux.isNativeWindows
+          && ((await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "") !== paneContent) {
+          await this.sleep(200);
+          continue;
+        }
         if (!key) {
           // A prompt still being drawn (its heading, no options yet) keeps the wait, as the gated-grants backstop's does.
           if (slowStart && !trustMoved && !trustEntered && !claudeTrustPromptDrawing(screen)) {
@@ -1364,7 +1430,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const looksReady = (attempt === windowAttempts - 1 || slowStart) && booting
         && assessNativeResumeProbe({ runtime: "claude-code", paneCommand, paneContent: screen,
           claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true }).status === "resumed";
-      if (slowStart && looksReady && await this.paneOccupant(binding, true) === "another") {
+      if (slowStart && looksReady && await occupant(true) === "another") {
         slowStart = false;
         break;
       }
@@ -1376,10 +1442,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // after the quick window. In the longer wait it sleeps and polls (above), as it does after a boot.
       const processOnly = probe.status === "resumed" && probe.foregroundOnly === true;
       if (windowEnd ? booting || processOnly : booting && slowStart && (attempt - windowAttempts + 1) % checkEvery === 0) {
-        if (await this.paneReturnedToShell(binding, await this.tmux.getPaneCommand(tmuxSession))) {
+        if (await this.paneReturnedToShell(binding, await this.tmux.getPaneCommand(tmuxSession), consoleProcesses)) {
           // Provably back at its shell: the final check reports it. If it isn't by then, the seat is kept.
           if (slowStart) { attempts = attempt + 1; break; }
-        } else if (await this.paneOccupant(binding, looksReady) === "another") {
+        } else if (await occupant(looksReady) === "another") {
           // Not this launch's start: keep main's result.
           slowStart = false;
           break;
@@ -1397,12 +1463,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     const finalCommand = await this.tmux.getPaneCommand(tmuxSession);
     const finalContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
-    let finalProbe = await this.assessManagedProbe(binding, finalCommand, finalContent);
+    let finalProbe = await assess(finalCommand, finalContent);
     // The last read places a missing-conversation report as the loop does.
     const finalReport = finalProbe.code === "no_conversation_found" ? notFoundOwner(finalContent) : undefined;
     const finalDrawn = finalReport?.owner === "earlier" ? finalReport.since : undefined;
     const finalScreen = finalDrawn ?? finalContent;
-    if (finalDrawn !== undefined) finalProbe = await this.assessManagedProbe(binding, finalCommand, finalDrawn);
+    if (finalDrawn !== undefined) finalProbe = await assess(finalCommand, finalDrawn);
 
     if (finalProbe.status === "resumed") {
       return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
@@ -1417,11 +1483,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // is up, and its person signs in. Its report names the refusal and leaves out the screen, whose refused turn may be the
     // seat's startup text.
     let returned: boolean | undefined;
-    const returnedToShell = async () => returned ??= await this.paneReturnedToShell(binding, finalCommand);
+    const returnedToShell = async () => returned ??= await this.paneReturnedToShell(binding, finalCommand, consoleProcesses);
     const signIn = finalProbe.code === "login_required";
     const gate = finalProbe.code === "trust_gate" || finalProbe.code === "mcp_gate" || signIn;
     if (finalProbe.status === "attention_required" || finalProbe.code === "claude_auto_identity_required"
-      || (gate && !await returnedToShell() && await this.paneOccupant(binding, false) !== "another")) {
+      || (gate && !await returnedToShell() && await occupant(false) !== "another")) {
       const evidence = signIn ? claudeResumeSignInEvidence(finalProbe) : finalContent.split("\n").slice(-12).join("\n");
       return {
         ok: false,
@@ -1463,7 +1529,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // judged as in the loop: a different occupant (or a ready-looking screen on a readable list) keeps main's result.
     // A report it couldn't place is judged as a start in progress, as in the loop.
     if (slowStart && (finalProbe.code === "no_conversation_found" || finalProbe.code === "awaiting_runtime" || finalProbe.code === "returned_to_shell")
-      && await this.paneOccupant(binding, assessNativeResumeProbe({ runtime: "claude-code", paneCommand: finalCommand, paneContent: finalScreen,
+      && await occupant(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: finalCommand, paneContent: finalScreen,
         claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true }).status === "resumed") !== "another") {
       // Claude, or the script about to start it, may still be coming up. Keep the launch and its resume token for
       // a person (or the reconciler) rather than failing a seat that may be running. Never `resumed` from this.

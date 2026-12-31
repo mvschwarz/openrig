@@ -156,7 +156,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
     // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; applied live, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
-    // + 1 studio.environment_file (a sign-in door's settings file; set, Studio stays off; default unset).
+    // + 1 studio.environment_file (the managed Studio's environment file: its door and settings; default unset).
     // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
     // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
     // + 1 daemon.queue_wait_max_seconds (#4456 queue reads; default 50).
@@ -165,8 +165,9 @@ describe("config routes (User Settings v0)", () => {
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
     // + 1 retention.exec_run_events_days (#4903 exec run events kept after the run ends; default 30, 0 = keep).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
+    // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
-    expect(Object.keys(body.settings).length).toBe(130); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app
+    expect(Object.keys(body.settings).length).toBe(131); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

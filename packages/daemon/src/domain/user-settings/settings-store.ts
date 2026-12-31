@@ -143,8 +143,11 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and the settings that go with it
+  // (studio-environment.ts), read and checked at every Studio start; one that fails a check keeps Studio off with the reason.
+  // Default unset: the local owner's Studio.
   "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
@@ -355,6 +358,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -497,6 +501,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -897,6 +902,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
     case "ui.enabled": return true;
+    case "press.enabled": return true;
     case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
@@ -1083,7 +1089,7 @@ function seatScaleRigListConstraint(raw: string): void {
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "studio.environment_file": (raw) => {
-    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    // The managed Studio's environment file: an absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {

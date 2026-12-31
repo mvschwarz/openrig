@@ -210,7 +210,6 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         hint: "POST body must include { sourceSession, rigId, pod, member }",
       }, 400);
     }
-    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : ".";
 
     // Resolve the source seat's launch shape so the successor mirrors it
     // (agent_ref / profile / cwd / codex profile). The native resume id is
@@ -222,6 +221,13 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         message: `Source session '${sourceSession}' not found. Run 'rig ps --nodes' to see what's running.`,
       }, 404);
     }
+
+    // Where the source seat's agent ref (local:agents/...) resolves: --rig-root when given, else its rig's own spec folder as
+    // its recorded launch recipe holds it (the root a launch of this seat from that recipe resolves against), else, as
+    // before, the daemon's working folder.
+    const recordedRoot = typeof body.rigRoot === "string" ? undefined : new RigRepository(db).getNodeLaunchRecipe(source.nodeId)?.rigRoot;
+    const rigRoot = typeof body.rigRoot === "string" ? body.rigRoot : recordedRoot ?? ".";
+    const rigRootUnknown = typeof body.rigRoot !== "string" && recordedRoot === undefined;
 
     // The rest of the source's stored launch settings, parsed as `rig export` reads them, from the source node alone so
     // another seat in its rig can't fail the fork: without them the successor launches on its agent spec's effort,
@@ -354,9 +360,19 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         : outcome.code === "member_conflict" ? 409
         : outcome.code === "edge_unresolved" || outcome.code === "validation_failed" || outcome.code === "preflight_failed" ? 400
         : 500;
+      // A local agent ref the preflight couldn't resolve from the daemon's working folder (the seat has no readable record
+      // of its spec folder) says how to name the folder. Any other refusal is left as it is: --rig-root wouldn't help it.
+      const refusedLocalRef = outcome.code === "preflight_failed" && rigRootUnknown && !!source.agentRef?.startsWith("local:")
+        && "errors" in outcome && Array.isArray(outcome.errors)
+        // The preflight's own failure for this member ("<pod>.<member>: agent_ref resolution failed: …"), not the phrase
+        // anywhere in an error: another refusal can quote a path that contains it.
+        && outcome.errors.some((error) => String(error).startsWith(`${pod}.${member}: agent_ref resolution failed: `));
+      const hint = refusedLocalRef
+        ? `OpenRig has no record of ${sourceSession}'s spec folder, so its agent ref was resolved from the daemon's working folder: pass --rig-root <the rig's spec folder>.`
+        : undefined;
       // A kept image is already pinned/protected even if launch failed — report
       // it honestly so the operator knows it was retained.
-      return c.json({ ...outcome, ...(keptImage ? { image: keptImage } : {}) }, status);
+      return c.json({ ...outcome, ...(hint ? { errors: [...("errors" in outcome && Array.isArray(outcome.errors) ? outcome.errors : []), hint], hint } : {}), ...(keptImage ? { image: keptImage } : {}) }, status);
     }
     const { launchAdditions: carry, ...result } = outcome.result;
     return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
