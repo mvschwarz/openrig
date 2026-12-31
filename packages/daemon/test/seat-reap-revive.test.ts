@@ -22,6 +22,7 @@ function wiring(f: ReturnType<typeof fixture>, processState: "gone" | "unknown" 
     if (command.includes("kill-session")) return "";
     if (command.includes("detach-client")) return "";
     if (command.includes("set-option")) return "";
+    if (command.includes("show-options")) return "";   // the pane sets no remain-on-exit of its own
     if (command === "kill -TERM -4300") return "";
     if (backgrounded && command === "kill -TERM -4242") { dead = true; return ""; }
     if (command === "kill -TERM 4242") { dead = true; return ""; }
@@ -158,6 +159,7 @@ it("does not record standby when a runner first appears in the second observatio
     if (command.includes("kill-session")) return "";
     if (command.includes("detach-client")) return "";
     if (command.includes("set-option")) return "";
+    if (command.includes("show-options")) return "";   // the pane sets no remain-on-exit of its own
     if (command === "kill -TERM -4300") { dead = true; return ""; }
     if (command.includes("#{session_windows}")) return `$7|4242|1700000000|%1|${Number(dead)}|worker@test|1|1`;
     if (command.includes("#{pane_pid}")) return "4242";

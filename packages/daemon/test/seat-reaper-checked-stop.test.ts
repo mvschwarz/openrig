@@ -136,3 +136,59 @@ it("B, control: a pane whose identity changed after TERM isn't sent KILL", async
   expect(s.signals()).toEqual(["kill -TERM -4343"]);
   expect(s.killed()).toBe(false);
 });
+
+it("C1: a TERM the adapter refuses before attempting it isn't a signal: when the seat then works again, no KILL is sent", async () => {
+  // The pane's pid can't be read for that TERM (the adapter refuses before its onAttempt), and the seat starts working
+  // while the stop waits; the pid reads again for KILL.
+  let setOn = false, refused = false;
+  const s = standbyStop({ on: command => {
+    if (command.includes("set-option") && command.includes("remain-on-exit on")) setOn = true;
+    if (setOn && !refused && command.includes("#{pane_pid}")) { refused = true; s.f.state.seq += 1; return ""; }
+    return undefined;
+  } });
+  await s.run();
+  expect(refused).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.f.events()).not.toContainEqual(expect.objectContaining({ phase: "effect" }));
+  expect(s.terminal()).toBe(null);
+});
+
+it("C2: a TERM that was attempted, then the seat's activity moving as it exits: KILL still finishes on the same pane", async () => {
+  let termed = false;
+  const s = standbyStop({ on: command => { if (command.startsWith("kill -TERM") && !termed) { termed = true; s.f.state.seq += 1; } return undefined; } });
+  await s.run();
+  expect(s.signals()).toEqual(["kill -TERM -4343", "kill -KILL -4343"]);
+  expect(s.f.events()).toContainEqual(expect.objectContaining({ phase: "effect", result: expect.objectContaining({ ok: true }) }));
+});
+
+it("C3: a refused stop whose pane option can't be put back says so, signals nothing, and leaves the seat running", async () => {
+  let release!: () => void; let held = false, restoreTried = false;
+  const s = standbyStop({ on: command => {
+    if (command.includes("set-option") && command.includes("remain-on-exit on") && !held) {
+      held = true; return new Promise<undefined>(resolve => { release = () => resolve(undefined); });
+    }
+    if (held && command.includes("set-option") && command.includes("remain-on-exit") && !command.includes("remain-on-exit on")) {
+      restoreTried = true; throw Object.assign(new Error("server exited unexpectedly"), { stderr: "server exited unexpectedly" });
+    }
+    return undefined;
+  } });
+  const passes = s.run();
+  await vi.waitFor(() => expect(held).toBe(true));
+  s.service.stop();
+  release();
+  await s.service.drain(); await passes;
+  expect(restoreTried).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.remain()).toBe("on");
+  expect(s.f.events()).toContainEqual(expect.objectContaining({ decision: "pane-option-unrestored" }));
+  expect(s.f.events()).not.toContainEqual(expect.objectContaining({ decision: "activity-moved" }));
+  expect(s.f.db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id='s'").get()).toEqual({ status: "running", intentionally_stopped: 0 });
+  expect(s.terminal()).toBe(null);
+});
+
+it("C4: a pane whose remain-on-exit can't be read is neither changed nor signalled", async () => {
+  const s = standbyStop({ on: command => { if (command.includes("show-options") && command.includes("remain-on-exit")) throw new Error("no server"); return undefined; } });
+  await s.run();
+  expect(s.commands.some(command => command.includes("set-option") && command.includes("remain-on-exit"))).toBe(false);
+  expect(s.signals()).toEqual([]);
+});
