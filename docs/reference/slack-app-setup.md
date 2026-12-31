@@ -215,9 +215,11 @@ permission prompt, OpenRig's own escalation to the person isn't an ask: it posts
 mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way: while the person is available it's an interrupt with a mention, but in
 focus or away it posts without a mention unless their delivery class is A, and off never mentions.
 
-That permission-prompt alert posts at once by default. A person whose team usually answers these prompts quickly can
-choose a short wait before it reaches them: `rig gateway human set <id> permission-alert-delay 10` waits 10 minutes
-(any whole number of minutes, 1 or more), and `unset` goes back to posting at once. The wait changes only the post to
+That permission-prompt alert normally posts at once, subject to existing delivery deferrals. A person whose team usually
+answers these prompts quickly can add a minimum wait: `rig gateway human set <id> permission-alert-delay 10` sets a
+10-minute minimum (any whole number of minutes, 1 or more). The longer of this setting and any existing deferral applies:
+an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10, or 45 minutes with a
+setting of 45. `unset` removes only the chosen minimum; existing deferrals still apply. The wait changes only the post to
 that person. The alert still reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
 
 - **Answered during the wait:** nothing is posted, and the alert's row records `delivery-deferral-dropped`.
