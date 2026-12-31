@@ -1,3 +1,4 @@
+import { readSeatWake } from "./standby-send.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -22,7 +23,7 @@ import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startu
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { isRunnerExit, type AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
@@ -53,7 +54,7 @@ import {
 import { readFreshOccupantRelations, readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
-import { communityHarnessOf } from "./built-in-runtimes.js";
+import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
@@ -126,6 +127,8 @@ interface InventoryRow {
   intentionally_stopped: number | null;
   stop_attempt: string | null;
   startup_status: string | null;
+  /** The session's origin: launched by OpenRig, or adopted (claimed). */
+  session_origin?: string | null;
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
@@ -426,11 +429,17 @@ function deriveNodeKind(runtime: string | null): "agent" | "infrastructure" {
  *  marks the session running on its default shell before the agent starts there. */
 function deriveAgentLiveness(
   runtime: string | null, sessionStatus: string | null, startupStatus: NodeInventoryEntry["startupStatus"],
-  verdict: SeatIdentityVerdict | null,
+  verdict: SeatIdentityVerdict | null, adopted = false,
 ): NodeInventoryEntry["agentLiveness"] {
   const command = verdict?.evidence.observedCommand?.trim().toLowerCase();
   if (!runtime || sessionStatus !== "running" || startupStatus === "pending" || deriveNodeKind(runtime) !== "agent"
     || !verdict || verdict.verdict === "verified" || !command || !isShellForeground(command)) return undefined;
+  // The identity poll's two-sample idle-shell proof: the agent exited into its shell.
+  if (verdict.reason === "agent_exited_to_shell") {
+    // An adopted seat says so: rig seat stop refuses it, so its steps are rig unclaim's.
+    return { state: "exited", reason: "agent_exited_to_shell", command: command.replace(/^-/, ""), observedAt: verdict.observedAt,
+      ...(adopted ? { adopted: true as const } : {}) };
+  }
   return { state: "not_verified", reason: "shell_foreground", command: command.replace(/^-/, ""), observedAt: verdict.observedAt };
 }
 
@@ -1120,6 +1129,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.intentionally_stopped,
       ${sessionStopAttemptSelect} as stop_attempt,
       s.startup_status,
+      s.origin as session_origin,
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
@@ -1285,7 +1295,10 @@ function buildInventoryItem(
   // a row recorded before attempts were kept has none), the session reads exited or superseded, and no binding is left.
   const stopConfirmed = row.intentionally_stopped === 1 && row.stop_attempt === null
     && (row.session_status === "exited" || row.session_status === "superseded") && row.binding_id === null;
-  const standbyStopped = row.intentionally_stopped === 1 && row.session_status === "exited" && readStandbyStop(db, row.node_id) !== null;
+  // Read only for a seat stopped and exited (as before), and once: the wake below uses the same reading. A schema without
+  // the columns it needs never reaches it for a running seat.
+  const standby = row.intentionally_stopped === 1 && row.session_status === "exited" ? readStandbyStop(db, row.node_id) : null;
+  const standbyStopped = standby !== null;
   // A stop recorded before the seat ever started. A shell still running from a failed start reads running.
   const stoppedBeforeStart = sessionStatus !== "running" ? stopBeforeStart(db, row.node_id) : null;
   const lifecycleState = keepAliveIncident?.exhausted && sessionStatus !== "running" ? "attention_required"
@@ -1300,8 +1313,11 @@ function buildInventoryItem(
     currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
   });
-  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict, row.session_origin === "claimed");
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
+  // This session's own startup failure, when it's the node's newest startup event: read once, for its stage and its error.
+  const ownFailure = (row.startup_status === "attention_required" || row.startup_status === "failed") && row.session_id
+    ? getLatestStartupFailedEvent(db, row.node_id, row.session_id) : null;
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
@@ -1329,6 +1345,8 @@ function buildInventoryItem(
     intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
     ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
+    // Wake on a send: a sleeping seat's wake (waking, or failed with its reason) and when it last woke (standby-send.ts).
+    ...(standby ? readSeatWake(db, row.node_id, standby) : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
     // recorded on a row already exited or superseded that no probe has proven absent: its attempt is still set).
     ...(row.intentionally_stopped === 1 && !stopConfirmed && !standbyStopped ? { stopRequested: true } : {}),
@@ -1368,8 +1386,11 @@ function buildInventoryItem(
     latestError: row.startup_status === "ready" ? null : getLatestError(db, row.rig_id, row.node_id),
     // The stage of this session's own startup failure, when it is the node's newest startup event: a later launch's
     // attention never inherits an earlier session's stage.
-    latestErrorStage: row.startup_status === "attention_required" && row.session_id
-      ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    latestErrorStage: row.startup_status === "attention_required" ? ownFailure?.stage ?? null : null,
+    // That failure's error, for a start that failed or ended needing attention: null when this session has none of its own (a
+    // restore's check can leave a start needing attention without one), so a reader never shows an earlier start's error as
+    // this one's. latestError stays the node's newest recorded error, whichever session wrote it.
+    startupError: typeof ownFailure?.error === "string" && ownFailure.error ? ownFailure.error : null,
     sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
     // The effective session status, as reported above: a stored running whose tmux session the identity check found
     // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
@@ -2027,12 +2048,15 @@ export function attachTerminalActivityAndWork(
     }
     // S19 — the arbitrated taxonomy state from the ONE oracle, display pre-derived
     // through the single bridge (consumers render, never re-arbitrate).
-    let activityState: NodeInventoryEntry["activityState"] = sessionMissing ? null : undefined;
+    // An agent proven exited to its shell has no activity to serve: its last hook state (working, a pending prompt) would
+    // read beside "exited" as current, so neither its state nor its needs-input count is served.
+    const agentExited = entry.agentLiveness?.state === "exited";
+    let activityState: NodeInventoryEntry["activityState"] = sessionMissing || agentExited ? null : undefined;
     // Capability-checked: a partial injected double without the S19 surface keeps the
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
-    const arb = !sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
+    const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
-    if (!sessionMissing && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
+    if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
             activity: arb.activity,
@@ -2055,7 +2079,7 @@ export function attachTerminalActivityAndWork(
     const arbitratedNeedsInput = arbitratedNeedsInputSignal(arb);
     const latest = !sessionMissing && entry.agentActivity == null && entry.canonicalSessionName
       ? deps.agentActivity?.getLatestForNode({ nodeId: entry.nodeId, sessionName: entry.canonicalSessionName, now,
-        order: entry.runtime === "claude-code" ? "source" : "arrival" }) ?? null : null;
+        order: hookReadOrder(entry.runtime) }) ?? null : null;
     const hook = !sessionMissing && entry.agentActivity == null
       ? retainedProviderFailure(deps.agentActivity, { nodeId: entry.nodeId, sessionName: entry.canonicalSessionName,
         runtime: entry.runtime, now }, latest) ?? latest : latest;
@@ -2250,6 +2274,12 @@ export function hookOrPaneActivity(
   idleYieldsToFrame = false,
   runtime?: string | null,
 ): { source: "hook" | "limit" | "pane"; activity: AgentActivity } | null {
+  // A verified process exit outranks a pane sample taken before that exit. A later pane observation can still win.
+  if (hookActivity?.rawEvent === "Stop" && isRunnerExit(hookActivity.rawSubtype, runtime ?? null)
+    && hookActivity.generationProvenance === "resolved" && hookActivity.stale !== true
+    && !(Date.parse(structural?.captureStartedAt ?? "") > Date.parse(hookActivity.eventAt ?? ""))) {
+    return { source: "hook", activity: hookActivity };
+  }
   // A current hook-review menu can follow Stop without posting another lifecycle hook. Only a capture begun after
   // that idle hook replaces it; running/needs_input hooks keep their meaning. The structural cache owns freshness.
   const newerHookReview = runtime === "codex" && structural?.state === "attention" && structural.reason === "hook_trust_gate"
@@ -2309,6 +2339,11 @@ function withCodexApprovalCommand(hook: AgentActivity, structural: StructuralObs
   return { ...hook, evidence: structural.evidence };
 }
 
+function hookReadOrder(runtime: string | null | undefined): "source" | "arrival" {
+  // A community preset's own exit hook can arrive after a newer working post.
+  return runtime === "claude-code" || isCommunityHarnessRuntime(runtime) ? "source" : "arrival";
+}
+
 /** A seat's activity now from a live hook, else the cached pane reading (hookOrPaneActivity), without terminal motion.
  *  Capture-free. Prompt wakes read it; readSeatActivityAsRigPs adds the motion rig ps applies. */
 export function readCurrentSeatActivity(sources: {
@@ -2319,7 +2354,7 @@ export function readCurrentSeatActivity(sources: {
   const runtime = sources.runtimeOf(sessionName);
   const structural = sources.structural.getStructuralActivity(sessionName);
   const resolved = hookOrPaneActivity(sources.hooks.getLatestForNode({ sessionName,
-    order: runtime === "claude-code" ? "source" : "arrival" }), structural, false, runtime);
+    order: hookReadOrder(runtime) }), structural, false, runtime);
   return { activity: resolved?.activity ?? null, runtime, structural };
 }
 
@@ -2337,7 +2372,7 @@ export function readSeatActivityAsRigPs(sources: {
 }, sessionName: string): AgentActivity {
   const now = sources.now?.() ?? new Date();
   const runtime = sources.runtimeOf(sessionName);
-  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: runtime === "claude-code" ? "source" : "arrival" });
+  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: hookReadOrder(runtime) });
   const { activity, withMotion } = capturelessSeatActivity({ sessionName, runtime, hookActivity,
     structural: sources.structural.getStructuralActivity(sessionName), motion: sources.motion.getSeatActivity(sessionName), now,
     providerFailure: retainedProviderFailure(sources.hooks, { sessionName, runtime, now }, hookActivity) });
@@ -2429,6 +2464,11 @@ export function capturelessSeatActivity(input: {
   const withMotion = (activity: AgentActivity, currentIdleFrame = false): AgentActivity => {
     if (!motionRunning || activity.reason === "unrecognized_client_version" || (currentIdleFrame && activity.state === "idle")) return activity;
     if (activity.state !== "idle" && activity.state !== "unknown") return activity;
+    // A confirmed exit is newer than output from before it. window_activity has second precision,
+    // so output in the exit's second cannot establish that the seat ran after the exit either.
+    if (activity.rawEvent === "Stop" && isRunnerExit(activity.rawSubtype, runtime ?? null)
+      && activity.generationProvenance === "resolved" && activity.stale !== true
+      && !(Math.floor(Date.parse(motion?.lastActivityAt ?? "") / 1000) > Math.floor(Date.parse(activity.eventAt ?? "") / 1000))) return activity;
     return {
       state: "running",
       reason: "window_activity_motion",
@@ -2523,9 +2563,9 @@ export async function attachAgentActivity(
   const sampledAt = deps.now ?? new Date();
   const captureFallback = deps.captureFallback ?? false;
   const attached = await Promise.all(entries.map(async (entry): Promise<NodeInventoryEntry> => {
-    // A cached hook, pane sample or motion cannot revive a confirmed absent executor.
-    // Preserve the applicable missing-session or exited-pane observation without probing.
-    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict)) {
+    // A cached hook, pane sample or motion cannot revive a confirmed absent executor, nor an agent the identity poll
+    // proved exited into its shell (agent_exited_to_shell). Preserve the applicable observation without probing.
+    if (identityVerdictConfirmsExecutorStopped(entry.identityVerdict) || entry.agentLiveness?.state === "exited") {
       return {
         ...entry,
         agentActivity: {
@@ -2546,7 +2586,7 @@ export async function attachAgentActivity(
       nodeId: entry.nodeId,
       sessionName: entry.canonicalSessionName,
       now: sampledAt,
-      order: entry.runtime === "claude-code" ? "source" : "arrival",
+      order: hookReadOrder(entry.runtime),
     }) : null;
     const structural = entry.canonicalSessionName
       ? deps.structuralActivity?.getStructuralActivity(entry.canonicalSessionName) ?? null

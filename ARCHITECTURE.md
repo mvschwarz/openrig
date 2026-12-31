@@ -312,7 +312,7 @@ packages.
   `allowed_context_substrings`, this does not exempt a line with added or substituted text;
   internal-path checks and the substance gate's human-review dispositions still apply.
 - **Hosted CI** (`.github/workflows/tests.yml`): `build-and-package`, `typecheck`, `repo-checks`,
-  `package-tests` (daemon and CLI suites on macOS from `macos-package-tests.yml`, for a head a
+  `package-tests` (the CLI suite on macOS from `macos-package-tests.yml`, for a head a
   maintainer approved; TUI and UI suites on Ubuntu on every push; each suite
   runs with a scrubbed environment and no provider credentials, and its external network is
   blocked: by a `sandbox-exec` profile on macOS, and on Ubuntu by a private network namespace
@@ -322,7 +322,8 @@ packages.
   that confinement and merged by `daemon-ubuntu`, which verifies pass integrity, exact partition
   completeness and recorded test-interval non-overlap for timing-isolated files via
   `scripts/ci-shard-completeness.mjs`, with a summary of the tests that failed or did not run and
-  the full JSON report as an artifact; macOS daemon coverage is unchanged), `linux-seat-environment` and
+  the full JSON report as an artifact; on macOS the daemon suite runs on main after merges, in
+  batches, from `macos-daemon-main.yml`), `linux-seat-environment` and
   `installed-scenario`.
 
 ## Pointers

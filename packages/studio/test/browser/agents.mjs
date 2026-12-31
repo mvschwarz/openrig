@@ -222,7 +222,7 @@ window.harness.run = async () => {
   check("v2: the line under the name is '<harness> · <rig> · <machine>' (this fixture names no machine; no pod, no 'answers to')", $("#main [data-subline]")?.textContent === "Claude Code · team", $("#main [data-subline]")?.textContent);
   check("Now: the newest thing it said, one plain line", $("#main [data-now]")?.textContent === "Now: Running the migration on staging", $("#main [data-now]")?.textContent);
   check("Pop out terminal opens its Terminal in a new tab", $("#main [data-pop-out]")?.getAttribute("href") === ctx.href({ agent: "asker@team", tab: "term" }) && $("#main [data-pop-out]")?.getAttribute("target") === "_blank");
-  check("no Herdr here, no rig-in-Herdr action", !$("#main [data-herdr-rig]"));
+  check("no Herdr here: no Open in menu (the Terminal tab is the one place)", !$("#main [data-open-in]"));
   ctrl.abort(); ctrl = new AbortController();
   await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal);
   check("About offers Open its folder in Files when Files can open it", $("#main [data-open-folder]")?.textContent === "Open its folder in Files");
