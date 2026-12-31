@@ -41,6 +41,7 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
+// ENTRIES: every host id Core lists, each with the entries it reaches (a Map of id to entry ids, in the registry's order).
 const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), ENTRIES = Symbol("every host id Core lists");
 // On a listed machine: the host id its entry declares, when that isn't an entry's own id (Core resolves an id to an entry by its own id first).
 const DECLARED = Symbol("declared host id");
@@ -223,7 +224,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // just forgotten) nor clears the read that replaced it.
   let listGen = 0;
   /** The registry as last read, less a machine just forgotten: stands in until the list is read again (handle.registered). */
-  let afterForget = /** @type {{ entries: Set<string>, from: number } | null} */ (null);
+  let afterForget = /** @type {{ entries: Map<string, string[]>, from: number } | null} */ (null);
   // Absence from a registry read proves a machine gone only when it was forgotten here, or when that read began after the machine was
   // first named (by the aggregate) while unlisted: a machine linked a moment ago is absent from the read before, and is only uncertain.
   // Which came first is kept as an order, not a time: a read and a naming in the same millisecond are still told apart.
@@ -251,6 +252,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // The answers read back from the file after a restart: each was written down up to ANSWERED_SAVE_MS before the machine's real last
   // answer, so it gets that much grace before it reads as not connected (until it answers again, and its time is exact).
   const restored = /** @type {Set<string>} */ (new Set());
+  // The entry each declared host id resolved to (Core's resolver: the first entry declaring it, where it isn't an entry's own id), as last
+  // read, and kept beside the answers: an answer written down under a declared id is that entry's. When the id comes to resolve to another
+  // entry, or to none, what was written down under it was the earlier entry's, never the new one's (notConnected reads it for the entry
+  // it's declared by), so it goes.
+  let resolved = /** @type {Map<string, string>} */ (new Map());
   const keptNames = () => {
     if (kept) return kept;
     kept = new Map();
@@ -259,6 +265,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       for (const [k, v] of Object.entries(j?.names ?? {})) if (HOST_ID.test(k) && typeof v === "string" && v.trim()) kept.set(k, v.trim().slice(0, 60));
       for (const k of Array.isArray(j?.fallback) ? j.fallback : []) if (kept.has(k)) fallback.add(k);
       for (const [k, v] of Object.entries(j?.answered ?? {})) { const t = typeof v === "string" ? Date.parse(v) : NaN; if (HOST_ID.test(k) && Number.isFinite(t) && t > (heard.get(k) ?? -Infinity)) { heard.set(k, t); restored.add(k); } }
+      for (const [k, v] of Object.entries(j?.answeredBy ?? {})) if (HOST_ID.test(k) && typeof v === "string" && HOST_ID.test(v) && !resolved.has(k)) resolved.set(k, v);
     } catch { /* none kept yet */ }
     return kept;
   };
@@ -267,8 +274,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     try {
       mkdirSync(path.dirname(keepPath), { recursive: true });
       const tmp = `${keepPath}.tmp`;
+      const by = [...heard.keys()].filter((k) => resolved.has(k)).map((k) => [k, resolved.get(k)]);
       writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}),
-        ...(heard.size ? { answered: Object.fromEntries([...heard].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}) }, null, 1)}\n`, { mode: 0o600 });
+        ...(heard.size ? { answered: Object.fromEntries([...heard].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}),
+        ...(by.length ? { answeredBy: Object.fromEntries(by) } : {}) }, null, 1)}\n`, { mode: 0o600 });
       renameSync(tmp, keepPath);
       for (const [k, t] of heard) answeredSaved.set(k, t);   // written down now (a failed write isn't: the next answer tries again)
     } catch { /* kept for this run only */ }
@@ -281,6 +290,23 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     for (const [id, t] of memAnswered) if (t > (heard.get(id) ?? -Infinity)) { heard.set(id, t); restored.delete(id); added = true; }
     if (added) saveKept();
   };
+  // An id's answers go: it may be another machine's next (linked, forgotten, or a declared id now another entry's). -> whether any was kept
+  const forgetAnswers = (/** @type {string} */ id) => {
+    changedAt.set(id, ++order);
+    const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id);
+    return had;
+  };
+  /** The declared ids as a registry read resolves them now: each one whose entry changed (or that's gone) keeps none of its answers.
+   *  @param {Map<string, string[]>} entries */
+  const resolveDeclared = (entries) => {
+    keptNames();   // what was written down before a restart, with the entries that answered
+    const now_ = new Map([...entries].filter(([id, by]) => !by.includes(id)).map(([id, by]) => [id, by[0]]));
+    let had = false;
+    for (const [id, by] of resolved) if (now_.get(id) !== by) had = forgetAnswers(id) || had;
+    resolved = now_;
+    if (had) saveKept();
+  };
+
   /** The machine's one name. keep: this read may fix it (a name Core or the entry note gave, or a fresh read of its agents). */
   const nameFor = (/** @type {{ id: string, name?: string, unnamed?: boolean }} */ m, /** @type {any[] | undefined} */ agentList, keep = false) => {
     if (given.has(m.id)) return m.id;
@@ -314,10 +340,15 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
       const seen = new Set(), seenAt = new Set(), out = [], own = new Set(r.body.hosts.map((h) => h?.id));
+      // Every id Core's registry holds, whatever its transport, and the host id an entry declares (Core resolves an entry by either), each
+      // with the entries it reaches in the registry's order: a feed subscription to an id not among them is to a machine that was forgotten.
       // Core resolves a declared host id to the FIRST registry entry declaring it, after every entry id (hosts-registry-reader.ts
       // resolveHost), so only that entry answers to it here: an older duplicate never marks the id off or heard for another.
-      const declaredBy = new Map();
-      for (const h of r.body.hosts) if (typeof h?.hostId === "string" && typeof h?.id === "string" && !declaredBy.has(h.hostId)) declaredBy.set(h.hostId, h.id);
+      const entries = /** @type {Map<string, string[]>} */ (new Map());
+      for (const h of r.body.hosts) {
+        if (typeof h?.id !== "string" || !h.id) continue;
+        for (const id of new Set([h.id, h.hostId])) if (typeof id === "string" && id) entries.set(id, [...(entries.get(id) ?? []), h.id]);
+      }
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
         if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
@@ -347,7 +378,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
           ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}),
-          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) && declaredBy.get(h.hostId) === h.id ? { [DECLARED]: h.hostId } : {}) });
+          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) && entries.get(h.hostId)?.[0] === h.id ? { [DECLARED]: h.hostId } : {}) });
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
@@ -370,12 +401,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      // Every id Core's registry holds, whatever its transport, and the host id an entry declares (Core resolves an entry by either): a feed
-      // subscription to an id not among them is to a machine that was forgotten.
-      const entries = new Set(r.body.hosts.flatMap((h) => [h?.id, h?.hostId]).filter((id) => typeof id === "string" && id));
       const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [ENTRIES]: entries };
       for (const id of forgotten) if (entries.has(id)) forgotten.delete(id);   // added again since
-      if (gen === listGen) list = { at: now(), from, value };
+      if (gen === listGen) { list = { at: now(), from, value }; resolveDeclared(entries); }
       return value;
     })().finally(() => { if (listFlight === flight) listFlight = null; }));
     return flight;
@@ -468,7 +496,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     return new Map((list?.value.machines ?? []).map((m) => [m.id, shownName(m, byMachine.get(m.id)?.value.agents)]));
   };
   handle.agents = agents;
-  /** The ids Core's registry holds, from the last good list WITHOUT waiting (names() refreshes it); null with no good list yet (unknown).
+  /** The ids Core's registry holds, from the last good list WITHOUT waiting (names() refreshes it); null with no good list yet and nothing
+   *  forgotten here (unknown).
    *  has(id) is false only for a machine proven gone (forgotten here, or unlisted by a read that began after it was first named).
    *  @returns {{ has: (id: string) => boolean } | null} */
   handle.registered = (daemon, /** @type {string[]} */ named = []) => {
@@ -479,7 +508,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Just after a Forget the list is cleared until Core is read again: the registry as last read, less what was forgotten, so the
     // forgotten machine's failed read never counts as "couldn't be checked" in between (the badge read 2+ for a few seconds).
     const entries = list?.value?.[ENTRIES] ?? afterForget?.entries, from = list ? list.from : afterForget?.from;
-    if (!entries || from === undefined) return null;
+    // Not read yet: only a machine forgotten here is proven gone; any other is unknown, never taken for gone.
+    if (!entries || from === undefined) return forgotten.size ? { has: (/** @type {string} */ id) => !forgotten.has(id) } : null;
     return { has: (/** @type {string} */ id) => {
       if (entries.has(id)) { unlistedSince.delete(id); return true; }
       if (forgotten.has(id)) return false;
@@ -560,10 +590,23 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   /** A machine left (Forget): it's gone at once, before the next list read. With no id, the list is only read again. */
   handle.drop = (/** @type {string | undefined} */ id) => {
     const known = list?.value?.[ENTRIES] ?? afterForget?.entries, knownFrom = list ? list.from : afterForget?.from;
-    afterForget = id && known && knownFrom !== undefined ? { entries: new Set([...known].filter((x) => x !== id)), from: knownFrom } : null;
-    if (id) { forgotten.add(id); changedAt.set(id, ++order); } else unlistedSince.clear();   // a machine linked: earlier absences prove nothing
+    // The registry as last read, less the entry forgotten: a host id only it declared goes with it (nothing resolves it now), and one
+    // another entry still declares stays, now that entry's.
+    const after = id && known && knownFrom !== undefined ? /** @type {Map<string, string[]>} */ (new Map()) : null, alone = [];
+    for (const [x, by] of after ? known : []) {
+      if (x === id) continue;
+      const left = by.filter((/** @type {string} */ e) => e !== id);
+      if (left.length) after?.set(x, left); else alone.push(x);
+    }
+    afterForget = after ? { entries: after, from: knownFrom } : null;
+    if (id) { forgotten.add(id); for (const x of alone) forgotten.add(x); } else unlistedSince.clear();   // a machine linked: earlier absences prove nothing
     list = null; listFlight = null; listGen += 1;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id); if (keptNames().delete(id) || had) saveKept(); }
+    if (id) {
+      byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      // A host id it declared is cleared by the next list read, which sees it resolve to another entry or to none (resolveDeclared).
+      const had = forgetAnswers(id);
+      if (keptNames().delete(id) || had) saveKept();
+    }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.

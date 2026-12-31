@@ -101,9 +101,18 @@ test("a machine not heard from for a day is off: said once with when it was last
   assert.equal(r.body.machinesOff.find((/** @type {any} */ m) => m.name === "Lab").since, twoDays);
   assert.match(r.body.partial ?? "", /^NAS couldn't be checked just now/, "heard from an hour ago: a failure, not off");
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1, partial: true }, "NAS still makes it uncertain");
-  const day = new Date(twoDays).toLocaleDateString("en-GB", { day: "numeric", month: "short" }).replace(" ", "\u00a0");   // kept together
-  assert.equal(NWORDS.notConnected([{ name: "Lab", since: twoDays }]), `Lab hasn't been connected since ${day}, so questions from its teams show here once it's back.`);
+  // One reference time for both the words and the expectation: two days back on 1 or 2 January is last year, and says so.
+  const now = Date.parse(twoDays) + 2 * 86_400_000, then = new Date(twoDays);
+  const day = then.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(then.getFullYear() !== new Date(now).getFullYear() ? { year: "numeric" } : {}) }).replace(/ /g, "\u00a0");   // kept together
+  assert.equal(NWORDS.notConnected([{ name: "Lab", since: twoDays }], now), `Lab hasn't been connected since ${day}, so questions from its teams show here once it's back.`);
   assert.ok(OFF_MS === 86_400_000);
+});
+
+test("the not-connected day says its year when it isn't this one (a fixed New Year's Day)", () => {
+  const now = Date.parse("2027-01-01T12:00:00Z"), since = "2026-12-30T12:00:00Z";
+  assert.equal(NWORDS.notConnected([{ name: "Lab", since }], now), "Lab hasn't been connected since 30\u00a0Dec\u00a02026, so questions from its teams show here once it's back.");
+  assert.equal(NWORDS.notConnected([{ name: "Lab", since: "2026-12-30T12:00:00Z" }], Date.parse("2026-12-31T12:00:00Z")),
+    "Lab hasn't been connected since 30\u00a0Dec, so questions from its teams show here once it's back.", "the same year: no year");
 });
 
 test("a machine Studio knows nothing about (reached directly, never answered here) stays a failure to check: never guessed off", async () => {
@@ -369,4 +378,66 @@ test("an aggregate read on its way when a different machine is linked under the 
   assert.deepEqual((await call(d, cfg, "badge")).body, { count: 1 }, "the new machine isn't connected yet: said once, and the count stands");
   const r = await call(d, cfg, "items");
   assert.deepEqual(r.body.machinesOff.map((/** @type {any} */ m) => m.since), [null], "not connected yet, never heard from");
+});
+
+test("a Forget before the registry was first read: that machine is gone at once, and any other stays unproven", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const daemon = async () => ({ status: 503, body: null });   // no good list yet
+  const m = createMachines({ now: () => Date.parse("2026-12-01T00:00:00Z") });
+  assert.equal(m.registered(daemon), null, "nothing read and nothing forgotten: not known");
+  m.drop("early-box");
+  const reg = m.registered(daemon, ["early-box", "other-box"]);
+  assert.equal(reg?.has("early-box"), false, "forgotten here: gone");
+  assert.equal(reg?.has("other-box"), true, "the registry wasn't read: not proven gone");
+});
+
+test("Forget of an entry that declares a host id: that id goes with it at once; one another entry still declares stays", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const entry = (/** @type {string} */ id, /** @type {string} */ hostId) => ({ id, hostId, name: id, transport: "http", url: `http://${id}.example.test`, status: "unreachable" });
+  let hosts = [entry("alias-box", "self-box"), entry("first-twin", "twin-box"), entry("second-twin", "twin-box")];
+  const daemon = async () => ({ status: 200, body: { hosts } });
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);
+  t += 1000;
+  assert.equal(m.registered(daemon, ["self-box"])?.has("self-box"), true, "declared by a listed entry");
+  hosts = hosts.filter((h) => h.id !== "alias-box"); m.drop("alias-box");   // Forget: Core's entry is gone
+  assert.equal(m.registered(daemon, ["self-box"])?.has("self-box"), false, "only the forgotten entry declared it: gone at once, before the list is read again");
+  await m.machinesOf(daemon); t += 1000;
+  assert.equal(m.registered(daemon, ["self-box"])?.has("self-box"), false, "and after it");
+  hosts = hosts.filter((h) => h.id !== "first-twin"); m.drop("first-twin");
+  assert.equal(m.registered(daemon, ["twin-box"])?.has("twin-box"), true, "second-twin still declares twin-box, so Core still resolves it");
+});
+
+test("a host id that comes to resolve to another entry: the answers its earlier entry gave under it aren't the new one's", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const entry = (/** @type {string} */ id) => ({ id, hostId: "moved-box", name: id, transport: "reverse", status: "unreachable", link: { state: "down" } });
+  const t0 = Date.parse("2026-12-01T00:00:00Z");
+  // The first entry declaring moved-box answers under it; then it leaves: Forgotten here, or removed from Core's registry some other way
+  // (the next list read sees moved-box resolve to the other entry), or forgotten while this Studio was stopped (a restart, its answers read
+  // back from the file).
+  const offAfter = /** @type {Record<string, boolean>} */ ({});
+  for (const how of ["forget", "registry", "restart"]) {
+    let t = t0, hosts = [entry("first-owner"), entry("second-owner")];
+    const daemon = async () => ({ status: 200, body: { hosts } });
+    const x = fs.mkdtempSync(path.join(os.tmpdir(), "needs-moved-")); dirs.push(x);
+    const keepFile = path.join(x, "machine-names.json");
+    let m = createMachines({ now: () => t, keepFile });
+    await m.machinesOf(daemon);
+    m.noteAnswered(["moved-box"]);   // first-owner answers: Core resolves moved-box to the first entry declaring it
+    hosts = [entry("second-owner")];
+    if (how === "forget") m.drop("first-owner");
+    if (how === "restart") m = createMachines({ now: () => t, keepFile });
+    t += 2 * OFF_MS; await m.machinesOf(daemon);
+    offAfter[how] = m.notConnected(daemon).has("second-owner");
+  }
+  assert.deepEqual(offAfter, { forget: false, registry: false, restart: false }, "second-owner never answered, so its failed read is a failure, never 'off' since first-owner's answer");
+  // A host id whose entry stays keeps its answers: off a day later, since that answer.
+  let t = t0;
+  const daemon = async () => ({ status: 200, body: { hosts: [entry("only-owner")] } });
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);
+  m.noteAnswered(["moved-box"]);
+  t += 2 * OFF_MS; await m.machinesOf(daemon);
+  assert.deepEqual(m.notConnected(daemon).get("only-owner"), { since: new Date(t0).toISOString() });
 });

@@ -2935,13 +2935,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
       // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
       const off = offNow(), excused = [], excusable = leftOut(off);
-      // A machine forgotten while its read was on its way (proven gone from the registry now, with no off map) adds no cards, as Needs you
-      // leaves it out. An unreadable registry proves nothing, so a still-listed or unknown machine's read counts as before.
+      // A machine forgotten while its read was on its way (proven gone from the registry now, with no off map) is left out, as Needs you
+      // leaves it out: its read adds no cards, keeps none as they were (no unknown keys), and leaves nothing uncertain. An unreadable
+      // registry proves nothing, so a still-listed or unknown machine's read counts as before.
       const gone = leftOut(new Map());
       ms.forEach((m, at) => {
+        if (gone(m.id)) return;
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
-        if (got.machine && !gone(m.id)) machines.push(got.machine);
+        if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
         if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
@@ -2966,8 +2968,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // An answer, checked now: a machine its read excused as off that has been heard from since isn't off any more, so its failed read makes the
   // answer unread (the badge n+), never a sure count; one forgotten since stays left out. When that can't be told, it's unread too. Run on
   // every answer handed out, fresh or kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
+  // A card's machine, from its id (recovery.mjs conditionsOf: recovery:<kind>:<machine id>:…, "here" for this machine), else none.
+  const cardMachine = (/** @type {any} */ c) => { const m = /^recovery:(?:prompt|signin):([^:]+):/.exec(String(c?.id ?? "")); return m && m[1] !== "here" ? m[1] : null; };
   const recoveryCheck = (/** @type {any} */ value) => {
     const ex = value?.[EXCUSED];
+    // A machine forgotten since this answer was read (proven gone from the registry now) is left out at once: its cards go with it.
+    if (Array.isArray(value?.current) && value.current.some(cardMachine)) {
+      const gone = leftOut(new Map()), current = value.current.filter((/** @type {any} */ c) => { const m = cardMachine(c); return !m || !gone(m); });
+      if (current.length < value.current.length) { value = { ...value, current }; if (ex) Object.defineProperty(value, EXCUSED, { value: ex }); }
+    }
     if (!ex?.length || value.unread === true) return value;
     const off = offNow(null);
     return off && ex.every(leftOut(off)) ? value : { ...value, unread: true };
