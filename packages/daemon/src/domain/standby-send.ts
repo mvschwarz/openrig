@@ -242,8 +242,8 @@ export class StandbySends {
     return { ok: true, sessionName, outcome: "retained", sent: false, verified: false, inputPhase: "not_reached", outboxIds: [outboxId],
       reason: failed ? "seat_wake_failed" : "seat_waking", standbyStopped: true, ...wake,
       warning: failed
-        ? `${sessionName} is asleep and couldn't be woken: ${wake.wakeReason}. Your message is kept and is typed once when the seat next runs (start it with rig launch)${kept(count)}.`
-        : `${sessionName} is asleep; OpenRig is waking it. Your message is kept and is typed once when it's awake${kept(count)}. Its state: rig ps --nodes` };
+        ? `${sessionName} is asleep and couldn't be woken: ${wake.wakeReason}. Your message is kept for later delivery, but this attempt hasn't delivered it${kept(count)}. The seat may need recovery: start it with rig launch, and see the kept message with rig seat held-messages ${sessionName}. Don't resend it.`
+        : `${sessionName} is asleep; OpenRig is waking it. Your message is kept for delivery once it's awake, but this attempt hasn't delivered it${kept(count)}. Its state: rig ps --nodes` };
   }
 
   /** Type the seat's kept messages once it runs, through the one held-message pass. Safe on any activity reading. */

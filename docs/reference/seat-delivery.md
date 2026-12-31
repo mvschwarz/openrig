@@ -302,6 +302,8 @@ still exits 0 for it. The reasons are:
 - `typing_guard_enabled`: the seat's mode holds this send (`hold`, or a level that
   holds this kind of message).
 - `runtime_switch_in_progress`: the seat is switching runtime.
+- `seat_waking`: the idle reaper put the seat in standby and OpenRig is waking it.
+- `seat_wake_failed`: the seat is in standby and its wake failed or can't start.
 - In `draft-aware` mode, a refusal before any input was written:
   `draft_input_busy` (the input holds unsubmitted text), `draft_input_unknown` (the
   input can't be read), `draft_input_changed` (the input or its target changed during
@@ -313,6 +315,14 @@ still exits 0 for it. The reasons are:
   `tmux_unavailable`. Each explicit draft-aware request is a new attempt, including
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
+
+A message kept while the seat wakes, or after its wake fails, also exits 1. It is
+saved for later delivery, but this attempt has not delivered it. A failed wake may
+need recovery. Do not resend just because of the exit status: read the returned
+reason and inspect the original held message (`rig seat held-messages <seat>`). In
+JSON, `ok: true` means the request was accepted; `outcome: retained` and
+`sent: false` mean it has not been delivered. Sends to several seats and
+`rig broadcast` count such a recipient as held, as above.
 
 An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
 with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
