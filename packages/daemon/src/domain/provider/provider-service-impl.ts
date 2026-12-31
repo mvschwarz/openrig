@@ -56,7 +56,7 @@ import { operatorShellWord } from "../../adapters/shell-quote.js";
 export interface CodexHomeLogins {
   list(home: string): string[];
   /** Saves the home's active login under a new name; never replaces a saved login. */
-  save(home: string, name: string): { ok: true; name: string } | { ok: false; reason: string };
+  save(home: string, name: string): { ok: true; name: string } | { ok: false; reason: string; detail?: string };
   activate(home: string, name: string): { ok: true } | { ok: false; reason: string };
 }
 
@@ -678,7 +678,7 @@ export class ProviderServiceImpl implements ProviderService {
     const saved = logins.save(home, `before-switch-${stamp}`);
     if (!saved.ok && saved.reason !== "not_configured") {
       return { outcome: "failed_safely", reasons: ["outgoing_login_not_saved"],
-        message: `The login active in ${home} couldn't be saved first (${saved.reason}), so nothing changed: no login was activated and the seat wasn't restarted.` };
+        message: `The login active in ${home} couldn't be saved first (${saved.reason}${saved.detail ? `: ${saved.detail}` : ""}), so nothing changed: no login was activated and the seat wasn't restarted.` };
     }
     const savedBefore = saved.ok ? saved.name : null;
     const report: SeatSwitchReport = { seat: input.seat, home, account: input.toAccount, loginChanged: false, savedBefore,
