@@ -305,6 +305,8 @@ export class PluginVendorService {
       if (typeof kept?.sha256 === "string" && older(kept.version)) evidence.set(rel, { sha256: kept.sha256, version: kept.version });
     }
     const moved = new Set<string>();
+    // Whether the copy was read through to the end: a scan that failed proves nothing about what's there.
+    let scanned = false;
     try {
       const historyFile = this.readJson<Record<string, unknown>>(nodePath.join(this.shippedHistoryDir, `${pluginName}${SHIPPED_HISTORY_SUFFIX}`)) ?? {};
       // Only the history's own entries that are lists of hashes: a file named like an object property (constructor) isn't one.
@@ -374,13 +376,16 @@ export class PluginVendorService {
         }
         if (moved.size > 0) this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${moved.size} file(s) here, unchanged since OpenRig wrote them: moved them to ${backupDir}: ${[...moved].join(", ")}`);
       }
+      scanned = true;
     } catch (error) {
       this.logger(`[plugin-vendor] couldn't check '${pluginName}' for files it no longer ships (${(error as Error).message}); left as they are, and a later start tries again`);
     }
     // The record: what this version ships here, and the evidence for OpenRig's retired files still here. Written only when it changes.
+    // After a scan that failed, every unmoved file's evidence is kept: a path that then reads as absent may only be unreadable.
     const unresolved: Record<string, { sha256: string; version: string }> = {};
     for (const [rel, kept] of evidence) {
-      try { if (!shipped.has(rel) && !moved.has(rel) && this.fs.exists(nodePath.join(targetDir, rel))) unresolved[rel] = kept; } catch { unresolved[rel] = kept; }
+      if (shipped.has(rel) || moved.has(rel)) continue;
+      try { if (!scanned || this.fs.exists(nodePath.join(targetDir, rel))) unresolved[rel] = kept; } catch { unresolved[rel] = kept; }
     }
     const record = `${JSON.stringify({ version, files: Object.fromEntries(updates.map(([rel, content]) => [slash(rel), hashContent(content)])),
       ...(Object.keys(unresolved).length > 0 ? { unresolved } : {}) }, null, 1)}\n`;

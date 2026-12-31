@@ -881,6 +881,25 @@ describe("PluginVendorService — files OpenRig no longer ships", () => {
     }
   });
 
+  // A scan of the copy that fails (an unreadable folder) proves nothing about what's there, so the evidence for OpenRig's files that
+  // weren't moved is kept, even where a check then says the file is absent: once the copy can be read again, an unchanged dropped file goes.
+  it("a failed scan keeps the record's evidence, and the next readable start removes the unchanged dropped file", async () => {
+    const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
+    await svc(fs).ensureVendored("openrig-core");
+    release(fs, bundled("0.2.0"));
+    const listFiles = fs.listFiles, exists = fs.exists, gone = `${TARGET}/skills/openrig-operator/SKILL.md`;
+    fs.listFiles = (dir: string) => { if (dir === TARGET) throw new Error("EACCES"); return listFiles(dir); };
+    fs.exists = (p: string) => (p === gone ? false : exists(p));
+    const first = vi.fn();
+    await svc(fs, first).ensureVendored("openrig-core");
+    expect(said(first)).toMatch(/couldn't check 'openrig-core' for files it no longer ships \(EACCES\)/);
+    expect(JSON.parse(fs._store[RECORD]!).unresolved?.["skills/openrig-operator/SKILL.md"]).toMatchObject({ version: "0.1.0" });
+    fs.listFiles = listFiles; fs.exists = exists;
+    await svc(fs).ensureVendored("openrig-core");
+    expect(fs._store[gone]).toBeUndefined();
+    expect(backedUp(fs).some((k) => k.endsWith("/skills/openrig-operator/SKILL.md"))).toBe(true);
+  });
+
   it("a record that can't be read is kept, nothing is removed that start, and the next start finishes", async () => {
     const fs = moveFs(bundled("0.1.0", { "skills/openrig-operator/SKILL.md": "# operator" }));
     await svc(fs).ensureVendored("openrig-core");
