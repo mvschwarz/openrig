@@ -27,6 +27,7 @@ import type { SettingsStore } from "../src/domain/user-settings/settings-store.j
 import { assessNativeResumeProbe } from "../src/domain/native-resume-probe.js";
 import { createHash } from "node:crypto";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
@@ -2945,6 +2946,55 @@ describe("StartupOrchestrator", () => {
         // It begins a turn, so the ready event says input was sent (the hook bridge then waits for that turn).
         expect(lastReady(seed.nodeId).inputSent).toBe(true);
       } finally { send.mockRestore(); }
+    });
+
+    // An OMP seat types the notice through its own acknowledged input. An input it couldn't prepare (the acknowledgement
+    // unavailable, or its request file not written) stopped before any paste: the resume still goes ahead with a warning, the
+    // notice stays untold, and the ready event says no input was sent. A paste that went, or may have, still counts.
+    const ompResume = (seed: ReturnType<typeof seedSession>, prepareInput: RuntimeAdapter["prepareInput"]) => {
+      db.prepare("UPDATE nodes SET runtime = 'omp-tui' WHERE id = ?").run(seed.nodeId);
+      return makeInput(seed, { adapter: mockAdapter({ runtime: "omp-tui", prepareInput, launchHarness: vi.fn(async () => ({ ok: true })) }),
+        isRestore: true, resumeToken: "native-1" });
+    };
+    /** The real adapter's preparation, with OMP ready and its input request file failing to write. */
+    const unwritableRequest = () => {
+      const fsOps = { readFile: () => { throw new Error("ENOENT"); }, writeFile: () => { throw new Error("EACCES: input request not written"); } };
+      const launcher = { readState: () => ({ ready: true, launchId: "launch-1", inputProtocol: 1 }), paths: () => ({ statePath: "/state/r01-impl" }) };
+      const real = new OmpTuiRuntimeAdapter({ tmux: mockTmux() as never, fsOps: fsOps as never, launcher: launcher as never });
+      return (session: string, text: string) => real.prepareInput(session, text);
+    };
+    it.each([
+      ["the acknowledgement unavailable", () => () => { throw new Error("OMP input acknowledgement unavailable; no text was sent."); }],
+      ["its input request not written (the real adapter)", unwritableRequest],
+    ] as const)("an exact OMP resume whose notice couldn't be prepared (%s) types nothing and says inputSent: false", async (_case, make) => {
+      const seed = seedSession();
+      event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const tmux = mockTmux();
+      const prepareInput = vi.fn(make());
+      const result = await createOrchestrator({ tmux }).startNode(ompResume(seed, prepareInput));
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed",
+        warnings: expect.arrayContaining([expect.stringContaining("Resume notice submission unconfirmed")]) });
+      expect(prepareInput).toHaveBeenCalledOnce();
+      expect(prepareInput.mock.calls[0]![1].startsWith(NOTICE)).toBe(true);
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(notices(seed.nodeId)).toEqual([]);
+      expect(lastReady(seed.nodeId).inputSent).toBe(false);
+    });
+    it.each([true, false])("an exact OMP resume whose notice was pasted counts it as sent (acknowledged=%s)", async (acknowledged) => {
+      const seed = seedSession();
+      event(seed.nodeId, "node.startup_ready", {}, "-20 days");
+      event(seed.nodeId, "session.stopped", { reason: "rig down" }, "-16 days");
+      const tmux = mockTmux();
+      const received = Object.assign(vi.fn(async () => { if (!acknowledged) throw new Error("notice receipt timed out"); }), { cancel: vi.fn() });
+      const result = await createOrchestrator({ tmux }).startNode(ompResume(seed, vi.fn(() => received)));
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(acknowledged ? 1 : 0);
+      // Told only when the notice began its turn; a paste whose receipt didn't come may be at the prompt, so it isn't "no input".
+      expect(notices(seed.nodeId)).toHaveLength(acknowledged ? 1 : 0);
+      expect(lastReady(seed.nodeId).inputSent).toBe(true);
     });
 
     it("leads the held-message line in that one input", async () => {

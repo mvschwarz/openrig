@@ -317,6 +317,9 @@ type StartupDeliveryInput = StartupInput & {
   oneShotSent?: boolean;
   /** Later startup actions must not paste over unconfirmed input or press Enter. */
   inputDeliveryFailure?: string;
+  /** A paste this start made reached the pane, or may have. `sendOrder` counts every send attempt, including one that stopped
+   *  before any paste (an OMP input that couldn't be prepared), so the ready event's `inputSent` reads this instead. */
+  inputIssued?: boolean;
   /** Input was held because the agent had exited to its shell; `emptyShell`: nothing else runs under that shell. */
   agentExited?: { emptyShell: boolean };
   /** A resumed conversation's notice: it leads the first text this start types (sendLed), and is `told` once that is typed. */
@@ -1545,9 +1548,10 @@ export class StartupOrchestrator {
           ...(deliveryInput.submissionDiagnostics.length ? { diagnostics: deliveryInput.submissionDiagnostics } : {}),
           ...(deliveryInput.stagedSubmissionWarning ? { warning: deliveryInput.stagedSubmissionWarning } : {}) }
       : undefined;
-    // Whether this startup typed anything (each typed input counts in sendOrder) or passed it at launch: a seat that got no
-    // input begins no turn, so the hook bridge needn't wait for one.
-    const inputSent = deliveryInput.sendOrder > 0 || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
+    // Whether this startup typed anything (a paste that reached the pane, or may have: inputIssued) or passed it at launch: a
+    // seat that got no input begins no turn, so the hook bridge needn't wait for one. Not sendOrder: an OMP input whose
+    // preparation failed counted as a send but typed nothing.
+    const inputSent = !!deliveryInput.inputIssued || !!input.firstInputPassed || !!deliveryInput.firstInputPassed || noticeTyped;
     this.eventBus.emit({ type: "node.startup_ready", rigId: input.rigId, nodeId: input.nodeId, inputSent, ...(submission ? { submission } : {}) });
 
     return { ok: true, startupStatus: "ready", continuityOutcome, ...(submission ? { submission } : {}), ...(routerLine ? { routerLine } : {}), ...(resumedProcess ? { resumedProcess } : {}) };
@@ -2161,6 +2165,7 @@ export class StartupOrchestrator {
       const textResult = beforePaste
         ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
         : await this.tmuxAdapter.sendText(tmuxSession, text);
+      if (textResult.ok || textResult.inputIssued === true) input.inputIssued = true;
       // A new paste of startup's own that went in, or may have: text it left staged before is no longer the box's only text
       // (#14). One refused or failed before any input (its temp file or tmux buffer, say) leaves that text, and its record.
       if (input.adapter.runtime === "claude-code" && (textResult.ok || textResult.inputIssued === true)) {
@@ -2178,6 +2183,8 @@ export class StartupOrchestrator {
         if (warning) input.warnings.push(warning);
       } else await this.sleep(200);
     } catch (error) {
+      // A throw once the paste began may have left text at the prompt; only the continuation's own stop before it pasted didn't.
+      if (!input.continuationDeferred) input.inputIssued = true;
       if (!received && !windowsCodex) throw error;
       input.inputDeliveryFailure = `${(error as Error).message} Enter was not sent; input may be staged. Inspect it before retrying.`;
       input.lastSubmissionUnconfirmedReason = input.inputDeliveryFailure;
