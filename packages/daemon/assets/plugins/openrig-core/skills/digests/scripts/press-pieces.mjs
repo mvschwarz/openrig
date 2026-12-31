@@ -429,6 +429,39 @@ export function recordDaily(records, rel, { team, since, until }) {
   return file;
 }
 
+// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/), so a daily post still records its window when the writer
+// rewrote the draft file and lost its `daily` block.
+const draftsOf = (records) => `${records}-drafts`;
+function draftsKept(records) {
+  let names = []; try { names = fs.readdirSync(draftsOf(records)).filter((n) => n.endsWith(".json")); } catch { return []; }
+  return names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(draftsOf(records), n), "utf8")); } catch { return null; } })
+    .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")));
+}
+
+/** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped. */
+export function keepDraft(records, { team, pod, date, author, since, until }) {
+  const who = String(author ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  if (!records || !who || typeof team !== "string" || !TEAM.test(team)) return;
+  const file = path.join(draftsOf(records), `${team}.${who}.json`);
+  const had = draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
+  fs.mkdirSync(draftsOf(records), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ team, pod, date, author, since: had?.since ?? since, until: had?.until ?? until }) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+/** The kept draft a post with no `daily` block is: this writer's, under the team's id (or its bare pod name, when only one team fits), of
+ *  the post's day when it says one, gathered in the last 7 days. null: it's some other post. */
+export function keptDraft(records, { id, date, author, now }) {
+  if (!records || !id) return null;
+  const mine = draftsKept(records).filter((d) => d.author === author && (!date || d.date === date) && Date.parse(d.until) > now - 7 * DAY_MS)
+    .sort((a, b) => Date.parse(b.until) - Date.parse(a.until));
+  const exact = mine.find((d) => d.team === id);
+  if (exact) return exact;
+  const bare = mine.filter((d) => d.pod === id);
+  return new Set(bare.map((d) => d.team)).size === 1 ? bare[0] : null;
+}
+
 /** The daily posts' records in a window (since, until] of their own `until`, each whose post is still in the Press: [{ team, post, since,
  *  until }], oldest first. No records folder, or none readable: []. */
 export function dailyPosts(pressDir, { since, until, records = null }) {
@@ -458,7 +491,9 @@ function rigOfPost(pressDir, rel, press) {
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
  * Press path, or null), from: "daily" | "post" | "day" }. `own` ({ slug, rig }), for a team whose id names its rig: what was filed under
  * its bare pod name by a seat of that rig is this team's too, never the same-named pod's in another rig
- * (every revision is read, so one hidden behind the other rig's still counts); and what was filed under `own.also`.
+ * (every revision is read, so one hidden behind the other rig's still counts); and what was filed under `own.also`. With `own.shared`
+ * (another rig has a team of this name) and a last post with no record, the window starts a day before that post was written: it may
+ * have waited hours after its draft, and no other team's record covers that time now, so work is told twice rather than never.
  */
 export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, own = null }, press) {
   const week = now - 7 * DAY_MS;
@@ -473,7 +508,7 @@ export function unpostedSince(pressDir, { team, now, timeZone, records = null, d
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
   const prev = postsInWindow(pressDir, { since: week, until: now, timeZone, all: !!own }, press).pieces.filter((x) => (x.slug === team || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOf(x.author) === own.rig)))) && !sameDay(x.rel)).at(-1);
-  return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
+  return prev ? { since: Date.parse(prev.at) - (records && own?.shared ? DAY_MS : 0), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 
 /** The addresses a post's words link to (its Markdown links and bare https addresses). */

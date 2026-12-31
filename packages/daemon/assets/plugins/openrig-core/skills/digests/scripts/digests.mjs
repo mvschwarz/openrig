@@ -26,7 +26,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf, readDay, rigOf as rigOfAuthor } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft, rigOf as rigOfAuthor } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -626,7 +626,7 @@ export function filedAs(t, { rig, teams = null, records = null }) {
   const kept = !!records && fs.existsSync(path.join(records, `${named}.json`));
   // A pod of this rig literally named <rig>-<pod> owns that id: its posts are never this team's.
   const also = t.rig && !local.some((x) => x.rig === rig && slugOf(x.pod) === id) ? id : null;
-  const own = { slug: bare, rig, also };
+  const own = { slug: bare, rig, also, shared: shared || kept };
   if (shared || kept) return { id: named, own };
   return { id: t.rig ? id : bare, own: t.rig ? own : null };
 }
@@ -1189,6 +1189,7 @@ async function main(argv) {
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
+      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), date, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
@@ -1206,6 +1207,15 @@ async function main(argv) {
       const draft = JSON.parse(fs.readFileSync(arg, "utf8"));
       // Any other post (no draft post behind it) gives its words only. Its day is today in the owner's zone, its author is the seat writing
       // it, and its id comes from its title, so a second post the same day is a post of its own, never a new version of the first.
+      // A daily draft rewritten without its `daily` block: the window draft post kept is its window, under its team's id and day.
+      if (!draft.daily) {
+        const raw = press && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id) ?? slugOf(draft.team);
+        const kept = raw ? keptDraft(records, { id: raw, date: String(draft.date ?? "").trim() || null, author: String(draft.author ?? "").trim() || me(), now: nowOf() }) : null;
+        if (kept) {
+          Object.assign(draft, { daily: { since: kept.since, until: kept.until }, id: kept.team, date: kept.date, author: kept.author });
+          console.error(`digests: this draft had no "daily" block; using the window its draft gathered, ${kept.since} to ${kept.until}.`);
+        }
+      }
       if (!draft.daily) {
         if (!String(draft.date ?? "").trim()) draft.date = date;
         if (!String(draft.author ?? "").trim()) draft.author = me();

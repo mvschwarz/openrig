@@ -58,10 +58,13 @@ console.log(JSON.stringify(out));
     await run$(process.execPath, [script, "draft", kind, ...(kind === "post" ? ["--pod", "dev"] : []), ...where, "--out", out], { env: env(rig, now) });
     return JSON.parse(fs.readFileSync(out, "utf8"));
   };
+  const write = async (rig, d, now) => {
+    fs.writeFileSync(out, JSON.stringify(d));
+    await run$(process.execPath, [script, "write", "post", out, ...where], { env: env(rig, now) });
+  };
   const post = async (rig, now) => {
     const d = await draft(rig, now);
-    fs.writeFileSync(out, JSON.stringify({ ...d, title: `${rig} news`, summary: "Done.", lines: [{ who: `dev-lead@${rig}`, what: `The ${rig} team finished work.`, links: [] }] }));
-    await run$(process.execPath, [script, "write", "post", out, ...where], { env: env(rig, now) });
+    await write(rig, { ...d, title: `${rig} news`, summary: "Done.", lines: [{ who: `dev-lead@${rig}`, what: `The ${rig} team finished work.`, links: [] }] }, now);
     return d;
   };
   /** A post as the earlier skill filed it: under the bare pod name, with its daily record. */
@@ -75,7 +78,7 @@ console.log(JSON.stringify(out));
     return rel;
   };
   const posts = (date) => { const d = path.join(pressDir, date, "posts"); return fs.existsSync(d) ? fs.readdirSync(d).sort() : []; };
-  return { dir, fx, save, draft, post, oldPost, posts, pressDir };
+  return { dir, fx, save, draft, write, post, oldPost, posts, pressDir };
 }
 
 test("two rigs' teams with the same pod name post side by side, each under its rig", { skip }, async (t) => {
@@ -161,13 +164,13 @@ test("another rig's view of a same-named team uses the same id, and still counts
   assert.equal(u.since, Date.parse(`${D0}T05:00:00Z`));
 });
 
-test("with no daily records, a team's window still starts at its own post hidden behind the other's", { skip }, async (t) => {
+test("with no daily records, a team's window starts a day before its own post hidden behind the other's", { skip }, async (t) => {
   const w = world(t);
   w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
   w.oldPost("build", D0, "2030-01-13T06:00:00.000Z", `${D0}T06:00:00.000Z`);
   fs.rmSync(path.join(w.dir, "data", "press-daily"), { recursive: true });
   const a = await w.draft("starter", `${D1}T07:00:00Z`);
-  assert.equal(a.since, `${D0}T05:00:00.000Z`);
+  assert.equal(a.since, "2030-01-13T05:00:00.000Z");
 });
 
 test("rig names that shorten or fold to the same words still get ids of their own", { skip }, () => {
@@ -197,4 +200,52 @@ test("no two teams get one id, even when names are built from other teams' ids",
   for (const rig of all) for (const pod of all) claim(idOf(rig, pod), JSON.stringify([rig, pod]));
   // A pod filed under its bare name never reads as a rig-named id.
   for (const pod of all) assert.ok(!(filedAs({ pod }, { rig: "solo" }).id ?? "").includes("--"), pod);
+});
+
+// A writer may rewrite the draft file and lose its `daily` block, then post hours later (it waited on a permission prompt).
+const GATHERED = `${D0}T23:50:00.000Z`, WRITTEN = `${D1}T09:37:00Z`, NEXT = `${D1}T13:00:00Z`;
+async function lostDaily(w, rig, drop = []) {
+  const d = await w.draft(rig, GATHERED);
+  for (const k of ["daily", "since", ...drop]) delete d[k];
+  await w.write(rig, { ...d, title: `${rig} news`, summary: "Done.", lines: [{ who: `dev-lead@${rig}`, what: "Work finished.", links: [] }] }, WRITTEN);
+}
+
+for (const rigs of [["starter", "build"], ["starter"]]) {
+  test(`a draft that lost "daily" still ends its window where the draft gathered the work (${rigs.length} rig)`, { skip }, async (t) => {
+    const w = world(t, { rigs });
+    await lostDaily(w, "starter");
+    assert.equal((await w.draft("starter", NEXT)).since, GATHERED);
+  });
+}
+
+test(`a draft that lost "daily", "id" and "date" still files in its team's slot and keeps its window`, { skip }, async (t) => {
+  const w = world(t);
+  await lostDaily(w, "starter", ["id", "date"]);
+  await w.post("build", `${D1}T09:40:00Z`);
+  assert.deepEqual(w.posts(D0), ["starter--dev.md"], "the draft's day and the team's id, not the writing day and the bare name");
+  assert.equal((await w.draft("starter", NEXT)).since, GATHERED);
+});
+
+test("another post by the same writer is not taken for the daily post", { skip }, async (t) => {
+  const w = world(t);
+  await w.draft("starter", GATHERED);
+  await w.write("starter", { title: "A story", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "One piece finished.", links: [] }] }, WRITTEN);
+  assert.deepEqual(w.posts(D1), ["a-story.md"]);
+  assert.ok(!fs.existsSync(path.join(w.dir, "data", "press-daily", "starter--dev.json")));
+});
+
+test("a same-named team's post already filed with no record repeats a day rather than leave a gap", { skip }, async (t) => {
+  const w = world(t);
+  fileNext(w.pressDir, { kind: "post", date: D0, slug: "dev" }, `---\nkind: post\ndate: ${D0}\nauthor: dev-lead@starter\ntitle: starter news\nsummary: Done.\nat: ${D0}T22:47:00Z\n---\nThe starter team.\n`, press);
+  const d = await w.draft("starter", `${D1}T13:00:00Z`);
+  assert.equal(d.since, "2030-01-13T22:47:00.000Z");
+});
+
+test("posting the first of two same-day drafts without its daily block skips nothing", { skip }, async (t) => {
+  const w = world(t);
+  const first = await w.draft("starter", GATHERED);
+  await w.draft("starter", `${D0}T23:55:00.000Z`);
+  delete first.daily;
+  await w.write("starter", { ...first, title: "starter news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "Work finished.", links: [] }] }, WRITTEN);
+  assert.equal((await w.draft("starter", NEXT)).since, GATHERED);
 });
