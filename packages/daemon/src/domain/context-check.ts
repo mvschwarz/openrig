@@ -98,6 +98,12 @@ export interface CheckEnv {
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const shortId = (...parts: string[]) => sha(parts.join("\u0000")).slice(0, 16);
 const PLACEHOLDER = /[<>{}$…]|\.\.\.|\*/;
+// Colon lists are a property of these assignments, never a guess from a filename or a PATH suffix.
+const SEARCH_PATH_VARIABLES = new Set([
+  "PATH", "CDPATH", "MANPATH", "INFOPATH", "PYTHONPATH", "NODE_PATH", "CLASSPATH",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBRARY_PATH",
+  "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+]);
 
 function defaultExists(p: string): boolean { try { fs.statSync(p); return true; } catch { return false; } }
 function defaultRead(p: string): string | null { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }
@@ -166,11 +172,13 @@ export function pathsIn(text: string): Array<{ path: string; line: number }> {
     return `${line.slice(start)} ${nextEnd === -1 ? next : next.slice(0, nextEnd)}`;
   };
   lines.forEach((line, i) => {
-    for (const m of line.matchAll(re)) {
+    // Blank only known assignment separators, preserving offsets and the original text for diagnostics.
+    // The ordinary path matcher then sees every absolute entry, including after relative or empty entries.
+    const references = line.replace(/(^|[\s`])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s`"';&|]*)/g,
+      (assignment: string, _prefix: string, name: string) => SEARCH_PATH_VARIABLES.has(name) ? assignment.replace(/:/g, " ") : assignment);
+    for (const m of references.matchAll(re)) {
       if (CREATES.test(sentenceAround(i, m.index ?? 0, (m.index ?? 0) + m[0].length))) continue;
       let p = m[0].replace(/[.,;:)]+$/, "").replace(/#.*$/, "");
-      // PATH values are lists even before a relative entry; ordinary namespaced filenames keep their colons.
-      if (/(?:^|[\s`])PATH=["']?$/.test(line.slice(0, m.index))) p = p.replace(/:.*/, "");
       const after = line.slice((m.index ?? 0) + m[0].length);
       if (PLACEHOLDER.test(after.slice(0, 1)) || /^[<{]/.test(after)) continue; // ~/work/wt/<name>: the path goes on as a placeholder
       if (p === "/" || p === "~/" || p.length < 3 || !/[A-Za-z]/.test(p)) continue;

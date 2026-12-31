@@ -87,6 +87,34 @@ describe("reading references in text", () => {
   ])("keeps colon-separated expressions from becoming a filename: %s", (text, expected) => {
     expect(pathsIn(text)).toEqual([{ path: expected, line: 1 }]);
   });
+  it.each([
+    "PYTHONPATH=/home/me/lib:vendor", "export PYTHONPATH=/home/me/lib:vendor",
+    'PYTHONPATH="/home/me/lib:vendor"', "export PYTHONPATH='/home/me/lib:vendor'",
+    "LD_LIBRARY_PATH=/home/me/lib:vendor", "export LD_LIBRARY_PATH=/home/me/lib:vendor",
+    "LD_LIBRARY_PATH='/home/me/lib:vendor'", 'export LD_LIBRARY_PATH="/home/me/lib:vendor"',
+    "NODE_PATH=/home/me/lib:vendor", "CPATH=/home/me/lib:vendor",
+  ])("reads a search-path assignment as entries: %s", (text) => {
+    expect(pathsIn(text)).toEqual([{ path: "/home/me/lib", line: 1 }]);
+  });
+  it("finds every absolute and home-relative entry in quoted and unquoted search-path lists", () => {
+    expect(pathsIn('export LD_LIBRARY_PATH="/home/me/one:vendor:/home/me/two:~/lib/three"\nPYTHONPATH=vendor:/home/me/four::/home/me/five')).toEqual([
+      { path: "/home/me/one", line: 1 }, { path: "/home/me/two", line: 1 }, { path: "~/lib/three", line: 1 },
+      { path: "/home/me/four", line: 2 }, { path: "/home/me/five", line: 2 },
+    ]);
+  });
+  it("reports a missing absolute search-path entry while retaining existing entries", () => {
+    const s = seat(({ home }) => `export PYTHONPATH="${home}/lib:vendor:${home}/missing:${home}/other"`);
+    fs.mkdirSync(path.join(s.home, "lib")); fs.mkdirSync(path.join(s.home, "other"));
+    expect(checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/`)).map((f) => [f.severity, f.ref]))
+      .toEqual([["gap", `${s.home}/missing`]]);
+  });
+  it("preserves namespaced filenames outside known search-path assignments on the same line", () => {
+    expect(pathsIn('PYTHONPATH=/home/me/lib:vendor; FILE=/skills/provider:skill Read /skills/provider:skill')).toEqual([
+      { path: "/home/me/lib", line: 1 }, { path: "/skills/provider:skill", line: 1 }, { path: "/skills/provider:skill", line: 1 },
+    ]);
+    expect(pathsIn('OUTPUT_PATH="/skills/provider:skill"')).toEqual([{ path: "/skills/provider:skill", line: 1 }]);
+  });
   it("offers no destructive path repair for existing colon-separated files or a line range", () => {
     const s = seat(({ home }) => `Read ${home}/a.md:${home}/b.md before you start.\nRead ${home}/a.md:12-20.`);
     write(path.join(s.home, "a.md"), "a");
