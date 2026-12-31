@@ -3502,6 +3502,47 @@ describe("draft-held retry integration", () => {
     expect(f.submissions.filter(s => s.includes("handed back, then tmux froze"))).toHaveLength(1);
   });
 
+  // The same for a prompt or dialog: a plain message handed back for typing meets a permission prompt the agent reports, and
+  // types nothing. It's held for the held-message pass, which types nothing while the prompt is open and types it once after
+  // the prompt is gone. Before, it was held with no retry, so clearing the prompt didn't deliver it.
+  it("holds a handed-back message refused at a prompt for the held-message pass, which delivers it once after the prompt is gone", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    let clock = Date.now();
+    const bridge = new HookBridge(f.db, { now: () => clock, lease: (node, fn) => f.guard.exclusive(node, fn), drained: name => f.repo.deliveryDrains.holds(name) });
+    (f.transport as unknown as { hookBridge: unknown }).hookBridge = bridge;
+    bridge.setPreference("a", true, "human@test", "wake at turn boundaries");
+    const { armId } = bridge.arm({ nodeId: "a", sessionName: "worker@test", generation: "g1", hookEvent: "SessionStart" });
+    const queued = await f.transport.send("worker@test", "handed back at a prompt", { actorSession: "pm@test" });
+    expect(queued.outcome).toBe("bridged");
+    const id = queued.outboxIds![0]!;
+    bridge.expired("a", "worker@test", armId);
+    clock += HOOK_BRIDGE_LIVE_BOUND_MS;
+    // The agent reports a permission prompt; the input box itself reads clear.
+    let prompt = true;
+    const transport = f.transport as unknown as { classifySendReadiness: (...args: unknown[]) => Promise<unknown> };
+    const read = transport.classifySendReadiness.bind(f.transport);
+    vi.spyOn(transport, "classifySendReadiness").mockImplementation(async (...args) => prompt
+      ? { state: "needs_input", reason: "permission_prompt", evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), evidence: null }
+      : read(...args));
+    const [typed] = await f.transport.sweepHookBridge();
+    expect(typed!.result).toMatchObject({ reason: "target_needs_input", sent: false, inputPhase: "not_reached", outcome: "retained" });
+    expect(f.writes).toEqual([]);
+    expect(stateOf(f, id)).toBe("retained");
+    // While the prompt is open, neither the pass nor another sweep types it.
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    await f.transport.sweepHookBridge();
+    expect(f.writes).toEqual([]);
+    expect(stateOf(f, id)).toBe("retained");
+    // The prompt is gone: the pass delivers it once, and nothing types it again.
+    prompt = false;
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(stateOf(f, id)).toBe("delivered");
+    await f.transport.sweepHookBridge();
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(f.submissions.filter(s => s.includes("handed back at a prompt"))).toHaveLength(1);
+    expect(typed!.result.warning).toContain("the seat is at a prompt or dialog, so nothing was typed");
+  });
+
   // #3991 r5: an activity read that fails is uncertainty, not a draft the guard saw, so it never stops the periodic offer.
   it("two failed activity reads on an unchanged pane don't stop the offers: once the reader recovers, the next offer delivers once", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
