@@ -987,6 +987,18 @@ describe("SuccessorSessionLauncher", () => {
       expect(launchHarness).not.toHaveBeenCalled();
     });
 
+    // The budget bounds the first reads too: with 40 ms reads and a 50 ms budget, a shell that only shows on the second read (about 80 ms in)
+    // comes after the budget, so it isn't taken as the blank shell; the refusal comes within the budget's reach.
+    it("the first pane reads are bounded by the profile budget too, and a shell seen after it isn't accepted", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(++reads === 1 ? "nix-shell" : "zsh"), 40)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(Date.now() - started).toBeLessThan(200);
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
     it("r2 B1 regression: a configured NON-listed default shell (tcsh) is a VALID blank — never a false successor_pane_not_blank after the retiree is gone", async () => {
       // r2's behavioral proof (tmux 3.6a): default-shell /bin/tcsh → pane_current_command "tcsh".
       // The verifier must accept the basename of the shell the launcher ITSELF selected — a

@@ -825,23 +825,32 @@ export class SuccessorSessionLauncher {
     const processRead = fresh && this.tmuxAdapter.isNativeWindows;
     const named = (name: string | null) => !!name && isShellForeground(name, expectedShell)
       && !(processRead && name.toLowerCase() === "powershell");
-    let observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (named(observed)) return { ok: true };
-    await this.sleep(this.exitPollMs);
-    observed = await this.tmuxAdapter.getPaneCommand(paneId);
-    if (named(observed)) return { ok: true };
-    while (startupBudgetMs > 0) {
-      let left = deadline - Date.now();
-      if (left <= 0) break;
-      await this.sleep(Math.min(this.exitPollMs, left));
-      left = deadline - Date.now();
-      if (left <= 0) break;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const read = await Promise.race([this.tmuxAdapter.getPaneCommand(paneId),
-        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), left); })]).finally(() => clearTimeout(timer));
-      if (read === undefined) break;   // the budget ran out during this read: the last answer stands
-      observed = read;
+    let observed: string | null = null;
+    if (startupBudgetMs <= 0) {
+      // The plain check: two reads, one poll apart.
+      observed = await this.tmuxAdapter.getPaneCommand(paneId);
       if (named(observed)) return { ok: true };
+      await this.sleep(this.exitPollMs);
+      observed = await this.tmuxAdapter.getPaneCommand(paneId);
+      if (named(observed)) return { ok: true };
+    } else {
+      // With a budget, every read and every wait is bounded by the time left; a read the budget cuts off, or one that answers after it,
+      // isn't taken: the last answer within it stands.
+      for (let first = true; ; first = false) {
+        let left = deadline - Date.now();
+        if (left <= 0) break;
+        if (!first) {
+          await this.sleep(Math.min(this.exitPollMs, left));
+          left = deadline - Date.now();
+          if (left <= 0) break;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const read = await Promise.race([this.tmuxAdapter.getPaneCommand(paneId),
+          new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), left); })]).finally(() => clearTimeout(timer));
+        if (read === undefined || Date.now() > deadline) break;
+        observed = read;
+        if (named(observed)) return { ok: true };
+      }
     }
     if (processRead) return this.verifyWindowsPaneIsBlankShell(paneId, observed);
     return { ok: false, observed };
