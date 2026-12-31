@@ -2151,7 +2151,7 @@ export class QueueRepository {
   /** Startup wires this after queue/watchdog composition. Tests may also call
    * it after reconstruction; it only reconciles queue-owned repeating timers. */
   reconcileWaitReminders(changedQitem?: string, proofChanged = false): void {
-    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged);
+    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged, id => this.isPersonAddress(id));
   }
 
   /** Observe committed queue changes; callbacks should schedule work, not perform it inline. */
@@ -7341,7 +7341,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         evidence: input.wakeProgressEvidence,
         initialSeconds: input.wakeAfterSeconds, maxSeconds: input.wakeMaxSeconds,
         message: input.wakeMessage ?? `Resume parked qitem ${input.qitemId} and inspect current evidence.`,
-        owner: qitem.destinationSession, actor: input.actorSession,
+        owner: qitem.destinationSession, actor: input.actorSession, isPersonAddress: id => this.isPersonAddress(id),
       });
       parkWake = { kind: "timer", ref: job.jobId };
     } else if (input.wakeAfterSeconds != null) {
@@ -7888,7 +7888,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       // A queue-wait timer (--wake-after with --wake-max) follows the blocker to its successor. A plain --wake-after reminder is about
       // this row, not its blocker: while it's live it stays as it is, due when the person asked for it.
       const timerJob = oldWake?.kind === "timer" ? jobs.getById(oldWake.ref) : null;
-      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo)
+      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo, id => this.isPersonAddress(id))
         || (timerJob.state === "active" && !isQueueWait(timerJob.specYaml)));
       if (!input.keepBackstop) {
         if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
