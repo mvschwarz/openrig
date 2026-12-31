@@ -85,6 +85,10 @@ process.exit(1); // Refuse GC after the delay: even failed housekeeping must not
     chmodSync(hook, 0o755);
     const legacySteps: string[] = [];
     vi.mocked(childProcess.execFileSync).mockImplementation(((file, args, options) => {
+      if (file === "git" && args?.includes("--list-cmds=main,others") && step === "legacy gc") {
+        // Capability list of a pre-maintenance Git; all repository operations stay real.
+        return "fetch\ngc\nmerge\n";
+      }
       const updating = file === "git" && (args?.includes("fetch") || args?.includes("merge"));
       // Isolate merge's own maintenance from fetch's in the second regression.
       const argv = step === "merge" && args?.includes("fetch") ? ["-c", "maintenance.auto=false", ...args] : args;
@@ -114,16 +118,35 @@ process.exit(1); // Refuse GC after the delay: even failed housekeeping must not
     } finally { writeFileSync(release, "release"); }
     await vi.waitFor(() => expect(existsSync(finished)).toBe(true), { timeout: 5_000 });
     expect(existsSync(`${f.target}.update-lock`)).toBe(false);
+    // The refusing hook above must never trigger a second command as a fallback.
+    expect(childProcess.spawn).toHaveBeenCalledExactlyOnceWith("git",
+      ["-C", f.checkout, ...(step === "legacy gc" ? ["gc", "--auto"] : ["maintenance", "run", "--auto"])],
+      expect.objectContaining({ detached: true, stdio: "ignore" }));
   }, 60_000);
 
-  it("respects a repository that disables automatic maintenance", () => {
+  it.each(["gc", "maintenance"])("respects the automatic maintenance opt-out with %s available", (command) => {
     const f = fixture();
     git(f.checkout, "config", "maintenance.auto", "false");
+    vi.mocked(childProcess.execFileSync).mockImplementation((file, args, options) => {
+      if (file === "git" && Array.isArray(args) && args.includes("--list-cmds=main,others")) return `${command}\n`;
+      return realExecFileSync(file, args, options);
+    });
     writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
     const spawn = vi.mocked(childProcess.spawn);
     expect(updateGitContext(f.target).served.revision).toBe(git(f.upstream, "rev-parse", "HEAD"));
     expect(spawn).not.toHaveBeenCalled();
     expect(git(f.checkout, "config", "--bool", "--get", "maintenance.auto")).toBe("false");
+  });
+
+  it("keeps selection without housekeeping when capability discovery fails", () => {
+    const f = fixture();
+    writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
+    vi.mocked(childProcess.execFileSync).mockImplementation((file, args, options) => {
+      if (file === "git" && Array.isArray(args) && args.includes("--list-cmds=main,others")) throw new Error("probe unavailable");
+      return realExecFileSync(file, args, options);
+    });
+    expect(updateGitContext(f.target).served.revision).toBe(git(f.upstream, "rev-parse", "HEAD"));
+    expect(childProcess.spawn).not.toHaveBeenCalled();
   });
 
   it("keeps a successful selection when background maintenance cannot start", () => {

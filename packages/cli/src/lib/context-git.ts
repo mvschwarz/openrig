@@ -275,8 +275,13 @@ export function updateGitContext(target: string) {
     // Keep Git's thresholds and opt-out, but let even its foreground preparation
     // finish independently of the bounded fetch/merge and the successful selection.
     if (optionalGit(checkout, ["config", "--bool", "--default", "true", "--get", "maintenance.auto"]) === "true") {
-      try {
-        const maintenance = spawn("git", ["-C", checkout, "maintenance", "run", "--auto"], {
+      // Query capabilities before starting work, including on pre-2.29 Git.
+      // A failed probe or refused maintenance is never a reason to try another command.
+      const commands = optionalGit(checkout, ["--list-cmds=main,others"])?.split(/\r?\n/);
+      const command = commands?.includes("maintenance") ? ["maintenance", "run", "--auto"]
+        : commands?.includes("gc") ? ["gc", "--auto"] : null;
+      if (command) try {
+        const maintenance = spawn("git", ["-C", checkout, ...command], {
           detached: true, stdio: "ignore", windowsHide: true,
           env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
         });
