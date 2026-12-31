@@ -211,3 +211,22 @@ test("the cards document passes the same rules: no _top except Studio places, ev
     for (const m of h.matchAll(/<a(?=[\t\n\f\r />])/gi)) { const t = readTag(h, m.index); if (attr(t, "target") === "_top") assert.match(decodeRefs(attr(t, "href") ?? ""), /^\/home\//, c); }
   }
 });
+
+// A journal written as plain HTML showed in the browser's default serif at full width with default blue links. The frame route gives a
+// page with no styling of its own a reading style; a page with any CSS of its own is shown exactly as written.
+test("an unstyled page gets the reading style first; a styled page is untouched", async () => {
+  const { withReader, READER_CSS, frameHtml: fh } = await import("../server/places/lib/press-read.mjs");
+  const plain = "<!doctype html><html><body><h1>Day</h1><p>Words.</p></body></html>";
+  const out = withReader(fh(plain), plain);
+  assert.ok(out.startsWith(`<!doctype html><style>${READER_CSS}</style>`), out.slice(0, 120));
+  for (const own of ["<style>body{color:red}</style><p>x</p>", '<p style="color:red">x</p>']) assert.equal(withReader(fh(own), own), fh(own));
+  assert.doesNotMatch(READER_CSS, /<|url\(|@import/i, "nothing that loads or escapes the style element");
+});
+test("Studio's own workstreams.json in the Press folder is never a stray", async () => {
+  const { listDays } = await import("../server/places/lib/press-read.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "press-strays-"));
+  fs.mkdirSync(path.join(dir, "2026-12-16")); fs.writeFileSync(path.join(dir, "workstreams.json"), "{}"); fs.writeFileSync(path.join(dir, "notes.txt"), "x");
+  const r = listDays(dir);
+  assert.deepEqual(r.days, ["2026-12-16"]); assert.deepEqual(r.strays.map((x) => x.rel), ["notes.txt"]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

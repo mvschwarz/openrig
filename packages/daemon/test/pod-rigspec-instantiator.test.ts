@@ -1476,6 +1476,25 @@ profiles:
     } finally { db.close(); }
   });
 
+  it.each([["agy", true], ["claude-code", false]] as const)("points a %s seat at its notes only where startup guidance isn't delivered", async (runtime, pointed) => {
+    const presets = nodePath.join(process.env["OPENRIG_HOME"]!, "community-harnesses");
+    const preset = nodePath.join(presets, "agy.yaml");
+    fs.mkdirSync(presets, { recursive: true });
+    fs.writeFileSync(preset,"format: 1\nname: agy\ncommand: agy\nmaintainer: Example\nlimits: []\n");
+    const { db, inst, tmux } = setup(undefined, { agy: mockAdapter("agy") });
+    try {
+      const spec = makeRigSpec();
+      spec.pods[0]!.members[0]!.runtime = runtime;
+      const result = await inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+
+      const identity = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map(([, text]) => String(text))
+        .find((text) => text.includes("OpenRig session identity:"));
+      expect(identity).toBeDefined();
+      expect(identity!.includes("rig context trace --rig test-rig --seat dev-impl --name LEARNED.md")).toBe(pointed);
+    } finally { db.close(); fs.rmSync(preset, { force: true }); }
+  });
+
   it("injects rig identity context into launched agent startup actions", async () => {
     const { db, inst, tmux } = setup();
     const yaml = RigSpecCodec.serialize(makeRigSpec());

@@ -124,6 +124,8 @@ jobs:
       - if: matrix.package != 'none'
         name: Run the suite without ambient credentials or external network
         run: |
+          # The crash reports step below prints only reports written after this point.
+          touch "$RUNNER_TEMP/suite-started"
           suite_root=$(mktemp -d "$RUNNER_TEMP/opr-test.XXXXXX")
           suite_root=$(cd "$suite_root" && pwd -P)
           mkdir -p "$suite_root/home" "$suite_root/bin"
@@ -144,3 +146,13 @@ jobs:
           test "$(command -v ps)" = "$TMPDIR/bin/ps"
           exec npm run test -w "packages/$1"
           SUITE
+      - if: ${{ failure() && matrix.package != 'none' }}
+        name: Print the crash reports of a failed run
+        # A process that dies of a native abort (SIGABRT) leaves its native stack in a macOS crash report, not in this
+        # log. Only reports written while the suite ran are printed.
+        run: |
+          for dir in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            if [ -d "$dir" ]; then
+              find "$dir" -maxdepth 1 -type f \( -name '*.ips' -o -name '*.crash' \) -newer "$RUNNER_TEMP/suite-started" -print -exec cat {} \; || true
+            fi
+          done

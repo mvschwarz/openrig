@@ -160,6 +160,18 @@ describe("RECENT queue transition projection", () => {
     expect(await response.json()).toEqual(rows);
   });
 
+  it("targets a row's newest slice, else its newest mission: a handoff naming a new one keeps the older tags before it", () => {
+    item("q-slices", "rig-a", "in-progress", ["mission:a", "slice:s1", "mission:b", "slice:s2"]);
+    transition("q-slices", "pending");
+    transition("q-slices", "in-progress");
+    item("q-missions", "rig-a", "in-progress", ["mission:a", "mission:b", "mission:c", "gate:review"]);
+    transition("q-missions", "pending");
+    transition("q-missions", "in-progress");
+    const rows = repo.listRecentTransitions("rig-a", 20);
+    expect(rows.find((row) => row.qitemId === "q-slices")).toMatchObject({ targetKind: "slice", target: "s2" });
+    expect(rows.find((row) => row.qitemId === "q-missions")).toMatchObject({ targetKind: "mission", target: "c" });
+  });
+
   describe("a row with no summary", () => {
     function claimed(id: string, extra: Parameters<typeof item>[4]): void {
       item(id, "rig-a", "in-progress", [], extra);

@@ -1,4 +1,6 @@
 import { html } from "hono/html";
+import * as appSkillsModule from "./domain/studio-app-skills.js";
+import * as appAgentModule from "./domain/studio-app-agent.js";
 import { studioEntryLocation } from "./domain/studio-startup.js";
 import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
@@ -103,6 +105,7 @@ import { configRoutes } from "./routes/config.js";
 import { hostsRoutes } from "./routes/hosts.js";
 import { networkRoutes } from "./routes/network.js";
 import { networkMessagesRoutes } from "./routes/network-messages.js";
+import { networkRequestsRoutes } from "./routes/network-requests.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
 import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
@@ -413,6 +416,8 @@ export interface AppDeps {
   enableStudioApp?: (id: string, opts?: { startAfterMs?: number }) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
   /** Add an app to the running Studio (domain/studio-install-app.ts): its own SDK installer, then the runtime's report. */
   installStudioApp?: (source: string, opts?: { provider?: string; replace?: boolean }) => Promise<import("./domain/studio-install-app.js").StudioAppInstall>;
+  /** An installed app's own skills (the app skills contract), read from this Studio's workspace now; null when the app isn't here. */
+  appSkills?: (appId: string) => import("./domain/studio-app-skills.js").AppSkills | null;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
   selfNameDiscovery?: () => Promise<string[]>;
@@ -1081,6 +1086,32 @@ export function createApp(deps: AppDeps): Hono {
       }
     });
 
+  // Each app's agent (the app skills contract): the seat that gets the app's skills. Any admitted person may pick or change it (the Studio
+  // host asks with this daemon's token, as install); `by` is attribution only. POST { seat: <session> | null, by? }: the old seat loses the
+  // app's skills, the new one gets them; no pick, no skill.
+  const appAgentDeps = () => appAgentModule.appAgentDepsOf({ db: deps.rigRepo.db, appSkills: deps.appSkills!, sessionRegistry: deps.sessionRegistry,
+    ...(deps.settingsStore ? { settingsStore: deps.settingsStore } : {}), ...(deps.sessionTransport ? { sessionTransport: deps.sessionTransport as never } : {}) });
+  app.get("/api/studio/app-agents",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), c => {
+      const { AppAgentStore } = appSkillsModule;
+      const agents = new AppAgentStore(deps.rigRepo.db).list().map((a) => {
+        const seat = appAgentModule.seatOf(deps.rigRepo.db, a.rigId, a.logicalId);
+        return { app: a.appId, seat: seat?.sessionName ?? null, runtime: seat?.runtime ?? null, setAt: a.setAt, setBy: a.setBy };
+      });
+      return c.json({ agents });
+    });
+  app.post("/api/studio/app-agents/:app",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const appId = c.req.param("app");
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(appId)) return c.json({ error: "invalid_app_id", message: "Give the app's id." }, 400);
+      const body = await c.req.json().catch(() => null) as { seat?: unknown; by?: unknown } | null;
+      if (!body || typeof body !== "object" || Array.isArray(body) || !("seat" in body) || (body.seat !== null && (typeof body.seat !== "string" || !body.seat.trim())))
+        return c.json({ error: "invalid_request", message: "Give { seat: <session> } to pick an agent, or { seat: null } to have none." }, 400);
+      if (!deps.appSkills) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      const r = await appAgentModule.setAppAgent(appAgentDeps(), appId, body.seat === null ? null : String(body.seat).trim(), typeof body.by === "string" ? body.by : "");
+      return r.ok ? c.json(r) : c.json({ error: r.error, message: r.message }, r.status);
+    });
+
   // The apps this Studio's installed release ships, each on or off. The owner's own token, as install.
   app.get("/api/studio/apps/shipped",
     authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), c => {
@@ -1226,6 +1257,8 @@ export function createApp(deps: AppDeps): Hono {
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
   // One network agent's direct messages, read through an enrolled account for Studio's view of that agent.
   app.route("/api/network/messages", networkMessagesRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
+  // Its requests with anyone, read the same way.
+  app.route("/api/network/requests", networkRequestsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/network", networkRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   // Slice Story View v0 — slice indexer + per-tab payload routes.
   app.route("/api/slices", slicesRoutes());

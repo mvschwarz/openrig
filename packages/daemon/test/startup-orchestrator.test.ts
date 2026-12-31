@@ -1584,7 +1584,8 @@ describe("StartupOrchestrator", () => {
       const notice = "1 held message was kept for this seat and not delivered: read it with rig seat held-messages r01-impl.";
       expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
       expect(result.warnings).toContain(notice);
-      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true }]]);
+      expect(send.mock.calls.filter(([, text]) => text === notice)).toEqual([["r01-impl", notice, { openrigNotice: true,
+        wake: { decider: "startup-held-notice", kind: "notice", subject: "r01-impl", evidenceKey: expect.any(String) } }]]);
     } finally { send.mockRestore(); }
   });
 
@@ -1605,6 +1606,84 @@ describe("StartupOrchestrator", () => {
     expect(tmux.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("rig queue list --destination r01-impl --state pending,in-progress,blocked"));
     expect(tmux.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining(makeIdentityAction().value));
     expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
+  });
+
+  // Through the real producer: a Claude resume whose launch the pane's shell hasn't read by the end of the
+  // wait is kept as Claude may still be starting. That's no gate and no other occupant, so startup records it as unproven.
+  it("records a real Claude launch kept while Claude may still be starting as an unproven resume", async () => {
+    const seed = seedSession();
+    const pane = { pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: "-zsh", executableName: "zsh", startedAt: "Fri Oct 16 15:00:00 2026" };
+    const tmux = mockTmux({ getPaneCommand: vi.fn(async () => "zsh"), capturePaneContent: vi.fn(async () => "") });
+    Object.assign(tmux, { sendShellCommand: vi.fn(async () => ({ ok: true as const })), stagedLaunchUnread: vi.fn(() => true),
+      stagedLaunchTypedLine: vi.fn(() => "( . '/tmp/openrig-tmux-send-fixture.txt' )"), getPanePid: vi.fn(async () => 10) });
+    const adapter = new ClaudeCodeAdapter({ tmux, sleep: async () => {}, readinessTimeoutMs: 6_000, listProcesses: () => [pane] as never,
+      seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+      fsOps: { readFile: () => { throw new Error("fixture file missing"); }, writeFile: () => {}, exists: () => false, mkdirp: () => {},
+        copyFile: () => {}, listFiles: () => [] } });
+    const result = await createOrchestrator(tmux).startNode(makeInput(seed, {
+      adapter, binding: { ...makeBinding(), tmuxPane: "%1", cwd: "/project" },
+      isRestore: true, resumeToken: "saved-conversation", resumeType: "claude_id", allowFreshFallback: false,
+    }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", resumeUnproven: true });
+    expect((result as { errors?: string[] }).errors?.join(" ")).toContain("Claude may still be starting, so the launch was kept");
+    const event = JSON.parse((db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").get() as { payload: string }).payload);
+    expect(event).toMatchObject({ stage: "harness_launch", requestedResumeToken: "saved-conversation", resumeUnproven: true });
+  });
+
+  // The real producer followed by its late proof: a managed Claude launch kept before Claude
+  // started records no launch process, so a Claude that starts after the failure record settles only under the pane's own
+  // shell that was already running at that record. Without the shell's start time, nothing settles (fail open).
+  it.each([
+    ["under the pane's shell that ran before the failure record", true],
+    ["without the shell's start time", false],
+  ] as const)("settles a late Claude proof of a launch kept while starting only %s", async (_case, withShell) => {
+    const seed = seedSession();
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'saved-conversation' WHERE id = ?").run(seed.sessionId);
+    const paneStart = "Fri Oct 16 15:00:00 2026";
+    const pane = { pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: "-zsh", executableName: "zsh", startedAt: paneStart };
+    const tmux = mockTmux({ getPaneCommand: vi.fn(async () => "zsh"), capturePaneContent: vi.fn(async () => "") });
+    Object.assign(tmux, { sendShellCommand: vi.fn(async () => ({ ok: true as const })), stagedLaunchUnread: vi.fn(() => true),
+      stagedLaunchTypedLine: vi.fn(() => "( . '/tmp/openrig-tmux-send-fixture.txt' )"), getPanePid: vi.fn(async () => 10) });
+    const adapter = new ClaudeCodeAdapter({ tmux, sleep: async () => {}, readinessTimeoutMs: 6_000, listProcesses: () => [pane] as never,
+      seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+      fsOps: { readFile: () => { throw new Error("fixture file missing"); }, writeFile: () => {}, exists: () => false, mkdirp: () => {},
+        copyFile: () => {}, listFiles: () => [] } });
+    const result = await createOrchestrator(tmux).startNode(makeInput(seed, {
+      adapter, binding: { ...makeBinding(), tmuxPane: "%1", cwd: "/project" },
+      isRestore: true, resumeToken: "saved-conversation", resumeType: "claude_id", allowFreshFallback: false,
+    }));
+    expect(result).toMatchObject({ ok: false, resumeUnproven: true });
+    // The launch recorded no process: none was observed while it was still starting.
+    expect((db.prepare("SELECT resume_launch_process AS p FROM sessions WHERE id = ?").get(seed.sessionId) as { p: string | null }).p).toBeNull();
+    // The restore's receipt for this seat, as the restore records the startup result.
+    const start = eventBus.emit({ type: "restore.started", rigId: seed.rigId, snapshotId: "s1", intendedRoster: [{ nodeId: seed.nodeId, logicalId: "impl" }] } as never) as { seq: number };
+    eventBus.emit({ type: "restore.completed", rigId: seed.rigId, snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: null, rigResult: "partially_restored",
+      warnings: [], nodes: [{ nodeId: seed.nodeId, logicalId: "impl", status: "attention_required", resumeUnproven: true }] } } as never);
+    // Later, Claude has started in that pane: its process is newer than the failure record; the pane's shell is not.
+    const { RestoreOrchestrator } = await import("../src/domain/restore-orchestrator.js");
+    const restore = Object.create(RestoreOrchestrator.prototype) as InstanceType<typeof RestoreOrchestrator>;
+    Object.assign(restore, { db, sessionRegistry, eventBus });
+    const late = new Date(Date.now() + 60_000).toISOString();
+    const settled = restore.settleUnprovenResume(seed.sessionId, { pid: 12, startedAt: late, token: "saved-conversation", ...(withShell ? { shellStartedAt: paneStart } : {}) });
+    expect(settled).toBe(withShell);
+    const reconciled = db.prepare("SELECT payload FROM events WHERE type = 'restore.outcome_reconciled'").all() as { payload: string }[];
+    expect(reconciled.map((r) => JSON.parse(r.payload).to)).toEqual(withShell ? ["resumed"] : []);
+    expect(start.seq).toBeGreaterThan(0);
+  });
+
+  // A resume's harness-launch attention records whether it was only unproven, so status can call it unverified and a
+  // later proof can settle it. The adapter's own report decides; a gate or a proven other conversation records false.
+  it.each([
+    ["an unproven resume", { resumeUnproven: true as const }, true],
+    ["a gate", {}, false],
+  ] as const)("records whether a resume's attention was only unproven: %s", async (_case, report, marked) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({ launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Codex resume could not be proven", ...report })) });
+    const result = await orch.startNode(makeInput(seed, { adapter, isRestore: true, resumeToken: "saved-thread", resumeType: "codex_id" }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect((result as { resumeUnproven?: true }).resumeUnproven).toBe(marked ? true : undefined);
+    const event = JSON.parse((db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").get() as { payload: string }).payload);
+    expect(event).toMatchObject({ stage: "harness_launch", requestedResumeToken: "saved-thread", resumeUnproven: marked });
   });
 
   it("persists the authored context before a native gate and exposes only the matching continuation", async () => {
@@ -2747,6 +2826,28 @@ describe("StartupOrchestrator", () => {
     expect(result.startupStatus).toBe("attention_required");
     expect(adapter.checkReady).toHaveBeenCalledTimes(1);
     expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it("Claude additional-directory trust withholds startup text and stops at attention immediately", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({
+      checkReady: vi.fn(async () => ({ ready: false, code: "claude_additional_directory_gate",
+        reason: "Claude is asking whether to add a working directory." })),
+    });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter, readinessTimeoutMs: 1500,
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }],
+      startupActions: [makeAction({ type: "send_text", value: "Start the assigned task" })],
+    }));
+    expect(result.ok).toBe(false);
+    expect(result.startupStatus).toBe("attention_required");
+    expect(adapter.checkReady).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files)).toEqual([]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(seed.sessionId))
+      .toMatchObject({ startup_status: "attention_required" });
   });
 
   it("Claude MCP approval blockers become attention_required", async () => {

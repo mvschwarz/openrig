@@ -73,8 +73,10 @@ else if (a[0] === "watchdog" && a[1] === "list") out = fx.jobs ?? [];
 else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { const tries = fs.readFileSync(process.env.TEST_RIG_LOG, "utf8").split("\\n").filter((l) => l.startsWith("queue list") && l.includes(" -A")).length;
   if (!fx.batch || (fx.batch === "flaky" && tries <= 1)) { process.stderr.write("no cross-rig read here"); process.exit(1); } out = all; }
 else if (a[0] === "queue" && a[1] === "list") out = fx.rows?.[val("--destination")] ?? [];
-else if (a[0] === "queue" && a[1] === "show") out = all.find((r) => r.qitemId === a[2]) ?? {};
+else if (a[0] === "queue" && a[1] === "show") { if (fx.shown?.[a[2]] === "fail") { process.stderr.write("no such row"); process.exit(1); } out = fx.shown?.[a[2]] ?? all.find((r) => r.qitemId === a[2]) ?? {}; }
 else if (a[0] === "queue" && a[1] === "transitions") out = [];
+else if (a[0] === "network" && a[1] === "status" && fx.network) out = { bindings: [{ id: "b1", state: "active" }] };
+else if (a[0] === "network" && a[1] === "peers" && fx.network) out = { team: { you: { defaultAdvisor: true } } };
 else { process.stderr.write("unexpected " + a.join(" ")); process.exit(1); }
 console.log(JSON.stringify(out));
 `, { mode: 0o700 });
@@ -291,6 +293,31 @@ test("draft post on a Studio with pressDuties: false registers no front page", {
 });
 
 // ---- the proof: draft front-page at 07:00 --------------------------------------------------------------------------------------
+// The band's list names who answered a network request: the list read carries no closing note, so the draft reads that row on its own
+// (only the network answers the page shows); a row it can't read is listed with no name, never the daemon's.
+test("the front page's list credits a network answer to who answered it, read from its own row; unreadable, no name", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  post(pressDir, { slug: "shop", at: Z("2026-12-07T22:00:00"), daily: { since: Z("2026-12-06T22:00:00"), until: Z("2026-12-07T22:00:00") }, records: path.join(dir, "data", "press-daily") });
+  const answered = (id, h, words) => row(id, Z(`2026-12-07T${h}:00:00`), { destinationSession: "daemon@kernel", summary: `Answered: To requester of qitem-9 via network hub: ${words}` });
+  const rows = { "daemon@kernel": [answered("n1", "09", "Check the oven timer"), answered("n2", "10", "Price the new loaf")],
+    "builder@demo": [row("r1", Z("2026-12-07T11:00:00"), { summary: "Bake the rye" })] };
+  const shown = { n1: { ...rows["daemon@kernel"][0], closingTransition: { transitionNote: "Answered by baker@shop via network hub https://hub.example (hub item qitem-h1)." } }, n2: "fail" };
+  const fx = { whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows, shown, batch: true, jobs: [postJob("shop")] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  const byWhat = Object.fromEntries(fp.figures.list.map((x) => [x.what, x.who]));
+  assert.equal(byWhat["Check the oven timer"], "baker", "the answerer, from the row's own closing note");
+  assert.equal(byWhat["Price the new loaf"], null, "unreadable: no name, and the work is still listed");
+  assert.equal(byWhat["Bake the rye"], "builder");
+  assert.ok(!Object.values(byWhat).includes("daemon"), JSON.stringify(byWhat));
+  const shows = rig.calls().filter((c) => c.startsWith("queue show"));
+  assert.ok(shows.some((c) => c.includes(" n1 ")) && shows.some((c) => c.includes(" n2 ")), shows.join(" | "));
+  // A local row keeps its seat with no read of its own for the band (the team's work since its post reads closed rows once, for its lines).
+  assert.ok(shows.filter((c) => c.includes(" r1 ")).length <= 1, `a local row isn't read again for the band: ${shows.join(" | ")}`);
+});
+
 test("the proof: work finished at 23:30, after the team's last post (22:00), is on the 07:00 front page; work in the post isn't repeated; the edge lands once", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
   const evening = Z("2026-12-07T22:00:00");
@@ -757,4 +784,26 @@ test("a brief draft leaves out canceled work: neither counted nor taking a slot,
   // The list row's closure drops it before counting; the full read's drops it from the lines, and listed says what was written.
   assert.deepEqual([d.counts.total, d.counts.listed, d.lines.length], [41, 39, 39]);
   assert.match(d.notes.join(" "), /Only the 39 most telling of the 41 items are listed/);
+});
+
+// A machine whose Advisor is its network's default Advisor writes no front page here, yet the network's check doesn't carry this
+// machine's band: so the stand-down answer carries the draft, for the Advisor to write the network's page from.
+test("a network's default Advisor gets the stand-down with this machine's draft, and its front-page reminder stays daily", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  const rows = { "builder@demo": [row("row-2330", Z("2026-12-07T23:30:00"))] };
+  const fx = { network: true, whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", intervalSeconds: 600, lastFireAt: "2026-12-08T07:00:00.000Z", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(fp.standDown, true); assert.match(fp.why, /network's daily check/);
+  assert.equal(fp.band.to, "2026-12-08T07:00:00.000Z", "the band, as a local draft has it");
+  assert.ok(typeof fp.page === "string" && fp.page.includes("data-band"), "the starter page");
+  assert.ok(Array.isArray(fp.sinceLastPost), "the work since each team's last post");
+  // Its reminder stays daily: each morning it brings this draft (a new reminder's first interval only reaches the first 07:00).
+  const kept = rig.calls().find((c) => c.startsWith("watchdog update f "));
+  const secs = Number(kept?.match(/--interval-seconds (\d+)/)?.[1]);
+  assert.equal(secs, 24 * 3600, `the reminder kept to the next 07:00, a day on: ${kept}`);
+  assert.equal(fs.existsSync(path.join(pressDir, D, "front-page.html")), false, "nothing written here");
 });
