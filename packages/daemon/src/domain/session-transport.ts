@@ -1510,6 +1510,27 @@ function draftJoinedAdvisory(sessionName: string): string {
   return `'${sessionName}' had a draft at its prompt, so this message was added to the draft at the cursor (normally its end), to be submitted with it. Joining a draft is normal: transport.draft_delivery is deliver, and the joining needs no fixing or follow-up. A person who'd rather agents didn't add to their drafts can run rig config set transport.draft_delivery refuse. Check the delivery result for whether the combined input was submitted: if it reports a failure or an unconfirmed submission, follow what it says.`;
 }
 
+/** A draft OpenRig identified as a person's at a seat: text in its input box, with a person's input observed at the seat
+ *  (keys at a writable terminal attached to it, or through OpenRig's own terminal) after OpenRig last typed into that
+ *  occupant's input or last read it clear, and no record of OpenRig's own text possibly there. What the box shows alone
+ *  never identifies one. `inputAt`: the person's input as observed (tmux reports whole seconds); `since`: OpenRig's
+ *  last touch it came after. */
+export interface PersonDraft { via: "terminal_client" | "openrig_terminal"; inputAt: string; since: string }
+
+/** Who wrote the text a send found in a seat's input box, as far as OpenRig can establish (SessionTransport.draftAuthor). */
+type DraftAuthor = { author: "person"; draft: PersonDraft } | { author: "unknown"; why: string };
+
+/** What a send kept out of a person's draft says. */
+function personDraftNotice(sessionName: string, draft: PersonDraft): string {
+  const how = draft.via === "openrig_terminal" ? "someone typed into it through OpenRig's terminal" : "someone typed at a terminal attached to it";
+  return `'${sessionName}' has a draft a person is writing in its input box: ${how} (${draft.inputAt}) after OpenRig last typed into that input or read it clear (${draft.since}). Nothing was typed into it, so the draft and its cursor are as they were.`;
+}
+
+/** What a send that joined a draft says when OpenRig couldn't tell it was a person's. */
+function unknownAuthorNote(why: string): string {
+  return `OpenRig couldn't tell whether a person wrote that draft (${why}), so this message was added to it as before; a draft OpenRig can tell is a person's keeps incoming messages out.`;
+}
+
 /** transport.draft_delivery as the daemon reads it. deliver is the product default, so only a readable `refuse` opts out:
  *  an unset, unreadable or invalid value follows the default, as other settings fall back to theirs. */
 export function draftDeliveryAllows(read: () => unknown): boolean {
@@ -2640,6 +2661,9 @@ export interface SendResult {
   ownPasteSubmitted?: true;
   /** The draft-aware guard withheld this paste's Enter: its facts (never its text), kept in the delivery receipt. */
   withheldPaste?: import("./seat-delivery-guard.js").WithheldPaste;
+  /** This send met a draft OpenRig identified as a person's (PersonDraft) and kept out of it: nothing was typed into it
+   *  (`sent: false`), or, when the person started typing during this send, its Enter was held back (`sent: true`). */
+  personDraft?: PersonDraft;
   /** #14, a typed message to a Claude seat: `reported` when Claude reported taking it (after one more Enter on OpenRig's
    *  own text, if its first was lost; `warning` says so), `unconfirmed` when that isn't established (`warning` says why,
    *  and whether the text is still in the input box). `reported` comes with `verified: true`, except on a `verify` send
@@ -2888,6 +2912,11 @@ export class SessionTransport {
    *  and what it leaves staged is submitted ahead of the next send on any other. Process memory only: after a daemon
    *  restart, such text is unattributed. */
   private readonly ownLeftovers: Map<string, OwnLeftover>;
+  /** OpenRig's last touch of each seat's input box, per node, for its occupant then: when a send last typed there (a
+   *  paste or a key) or last read the box clear, and the text it last pasted there since that clear reading (`text`). A
+   *  person's input after it, with text in the box other than that paste, makes a person's draft (draftAuthor). In memory
+   *  only: after a restart a seat has none until a send touches it, and authorship is unknown. */
+  private readonly inputMarks = new Map<string, { occupant: string | null; at: number; text: string | null }>();
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
@@ -3276,6 +3305,64 @@ export class SessionTransport {
     if (input) return guard.deliversDraftAware(target.nodeId, input) ? target : null;
     const policy = guard.configuration(target.nodeId);
     return policy.desired.mode === "draft-aware" || policy.effective.mode === "draft-aware" ? target : null;
+  }
+
+  /** Where a message held for a person's draft (PERSON_DRAFT_HELD_TAG) is tried again through ordinary delivery, which
+   *  holds it again while a person's draft is still there: the seat's typing protection admits this input without the
+   *  draft-aware checks (those seats have their own pass), and transport.draft_delivery is deliver. Null otherwise. */
+  personDraftTarget(sessionName: string, input: AdmissionInput) {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    const target = guard?.maybeTarget(sessionName);
+    if (!guard || !target || guard.holdsInput(target.nodeId, input) || guard.deliversDraftAware(target.nodeId, input)) return null;
+    return this.draftDeliveryChoice() === "deliver" ? target : null;
+  }
+
+  /** A send typed into this seat's input, or read it clear, at `at`: OpenRig's last touch of it. `text`: what it pasted
+   *  (a paste), null for a clear reading, undefined for a key (the paste before it may still be there). */
+  private noteOwnInput(nodeId: string | null | undefined, at: number = this.now().getTime(), text?: string | null): void {
+    if (!nodeId) return;
+    const occupant = this.currentOccupant(nodeId);
+    const mark = this.inputMarks.get(nodeId);
+    const same = mark?.occupant === occupant;
+    if (same && mark!.at > at) return;
+    this.inputMarks.set(nodeId, { occupant, at, text: text === undefined ? (same ? mark!.text : null) : text });
+  }
+
+  /** Who wrote the text a send found in this seat's input box. A person when OpenRig keeps no record of its own text
+   *  possibly there (#14's leftover, or the draft-aware guard's withheld paste), the box doesn't show just the text OpenRig
+   *  last pasted there (or a collapsed label that may be it), and a person's input reached the seat after OpenRig last
+   *  typed into this occupant's input or last read it clear (SeatDeliveryGuard.personInputSince). Anything else is
+   *  unknown, and says why: the box's own look (cursor, styling) is never enough. `shown`: the input-box reading the send
+   *  already has; without it the box is read here, only when OpenRig's last paste could be what it holds. */
+  private async draftAuthor(sessionName: string, nodeId: string | null, box: { target: string; runtime: "claude-code" | "codex" | null },
+    shown?: InputBoxAnnotation): Promise<DraftAuthor> {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!guard || !nodeId) return { author: "unknown", why: "OpenRig can't observe this seat's terminal input" };
+    if (this.ownLeftovers.has(nodeId) || guard.withheldRecord(nodeId)) return { author: "unknown", why: "OpenRig's own earlier message may be in it" };
+    const mark = this.inputMarks.get(nodeId);
+    if (!mark || mark.occupant !== this.currentOccupant(nodeId)) {
+      return { author: "unknown", why: "OpenRig hasn't typed into this seat's input or read it clear since the daemon started, so it can't tell when that text arrived" };
+    }
+    if (mark.text !== null) {
+      // The text OpenRig last pasted may still be there, unsubmitted, with no record left of it (#14 lets a record go once
+      // someone was active at the terminal since). A box showing just that text, or only a collapsed paste label, may be it.
+      const reading = shown ?? (box.runtime ? await this.captureInputBox(box.target, box.runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, box.target !== sessionName) : undefined);
+      const flat = (value: string) => value.replace(/\s+/g, "");
+      const inBox = reading?.input ? flat(reading.input.text) : null;
+      if (inBox === null || inBox === flat(mark.text) || COMPOSER_COLLAPSED_PASTE_PATTERN.test(reading!.input!.text.trim()) || CODEX_COLLAPSED_PASTE.test(inBox)) {
+        return { author: "unknown", why: inBox === null ? "its input box couldn't be read"
+          : "its input box shows what may be OpenRig's own earlier message, so OpenRig can't tell who left it there" };
+      }
+    }
+    const seen = await guard.personInputSince(sessionName, mark.at).catch(() => ({ seen: false as const, why: "activity_unreadable" as const }));
+    if (seen.seen) return { author: "person", draft: { via: seen.via, inputAt: seen.at, since: new Date(mark.at).toISOString() } };
+    const why = {
+      no_input_since: "nobody typed at its terminal since OpenRig last typed into its input or read it clear",
+      no_writable_client: "no terminal a person can type in is attached to it",
+      activity_unreadable: "its terminal's recent activity couldn't be read",
+      not_observed: "OpenRig can't observe this seat's terminal input",
+    }[seen.why];
+    return { author: "unknown", why };
   }
 
   /** The paste the draft-aware guard holds as left unsubmitted at this seat, if any. */
@@ -4082,8 +4169,9 @@ export class SessionTransport {
           return this.admitNative(sessionName, memberText, memberOpts, currentIds);
         }
         // Same-sender order before the hook bridge can take this send: while the sender's earlier message is still owed to
-        // the draft, this one goes through the guarded delivery, which records it and holds it behind that one.
-        if (this.guardedDelivery && !memberOpts?.submitOnly && !memberOpts?.dangerouslyInteract && guard.needsInputCheck(sessionName)) {
+        // the draft, this one goes through the guarded delivery, which records it and holds it behind that one. At a seat
+        // without the draft-aware checks, only a message held for a person's draft is owed so (holdsBehindEarlier).
+        if (this.guardedDelivery && !memberOpts?.submitOnly && !memberOpts?.dangerouslyInteract) {
           const guardIds = memberOpts?.committedOutboxIds ?? [memberOpts?.expectedIdentity && memberOpts.deliveryId ? memberOpts.deliveryId : `guard-send-${randomUUID()}`];
           if (this.guardedDelivery.holdsBehindEarlier(guard.target(sessionName), memberText, memberOpts ?? {}, guardIds)) {
             if (callerSignal(memberOpts)?.aborted) return callerCancelled(sessionName);
@@ -4152,7 +4240,16 @@ export class SessionTransport {
             || memberOpts.activityDeliveryClaims?.get(id) === "retained" || state === "retained"
             || state === "sending" && !memberOpts.activityDeliveryClaims?.has(id);
         })) return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
-        return this.sendUnguarded(sessionName, memberText, memberOpts);
+        const sent = await this.sendUnguarded(sessionName, memberText, memberOpts);
+        // A draft identified as a person's kept this message out of the input, with nothing typed (sendUnguarded). It's held
+        // as a draft-aware seat holds a message for a draft, through the same guarded delivery's records and wording, and
+        // the held-message passes try it again once the draft has ended. A send that must go now or not at all isn't held.
+        if (sent.personDraft && sent.sent === false && this.guardedDelivery && !memberOpts?.deliverNowOrNotAtAll) {
+          if (callerSignal(memberOpts)?.aborted) return callerCancelled(sessionName);
+          return this.guardedDelivery.send(sessionName, memberText, memberOpts ?? {}, memberOpts?.committedOutboxIds
+            ?? [memberOpts?.expectedIdentity && memberOpts.deliveryId ? memberOpts.deliveryId : `guard-send-${randomUUID()}`], false, sent);
+        }
+        return sent;
       }), whileLeased(async target => {
         if (opts?.submitOnly) return { ok: false, sessionName, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." };
         if (opts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
@@ -4515,6 +4612,7 @@ export class SessionTransport {
           ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(beforeOriginalInput), { beforeKeys: checkOriginal })
           : opts?.beforeWrite ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(opts.beforeWrite)) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last()),
         (result) => result.ok ? "ok" : "failed");
+        this.noteOwnInput(sessionMeta.nodeId);
         return entered.ok ? { ok: true } : { ok: false, detail: entered.message ?? "Enter reported a failure" };
       } catch (error) {
         return { ok: false, detail: error instanceof Error ? error.message : String(error) };
@@ -4778,9 +4876,11 @@ export class SessionTransport {
         // Unguarded, the adapter's pre-key check throws instead of returning a result; no key was sent.
         if (!enterIssued && error instanceof DeliveryGuardError && error.code === CALLER_CANCELLED && cancel?.aborted) return callerCancelled(sessionName);
         if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return changedRecipient();
+        if (enterIssued) this.noteOwnInput(sessionMeta.nodeId);
         if (enterIssued && error && typeof error === "object") Object.assign(error, { inputAttempted: true });
         throw error;
       }
+      if (enterIssued) this.noteOwnInput(sessionMeta.nodeId);
       if (!submitResult.ok && !enterIssued && submitResult.code === CALLER_CANCELLED && cancel?.aborted) return callerCancelled(sessionName);
       if (!submitResult.ok) {
         return { ok: false, sessionName, ...(submitResult.inputReadFailure ? { inputReadFailure: submitResult.inputReadFailure } : {}), inputPhase: enterIssued ? "attempted" : "not_reached", ...(!enterIssued ? { sent: false } : {}), reason: submitResult.code?.startsWith("expected_identity_") || submitResult.code === EXPECTED_ACTIVITY_SUPERSEDED ? submitResult.code : "submit_failed", outcome: "failed", error: enterIssued
@@ -4947,6 +5047,12 @@ export class SessionTransport {
     let sendAdvisory: string | undefined;
     // Set once this send's result says it joined a person's draft, so the input-box read below doesn't say it twice.
     let draftAdvised = false;
+    // Under transport.draft_delivery deliver, a draft this send would join is checked for a person's (draftAuthor) and kept
+    // out of when it is one. Managed compaction's own input keeps its rule (it joins a draft only when its caller allows),
+    // and a seat whose typing protection runs the draft-aware checks has them: they never type over any draft.
+    const checksAuthor = !opts?.allowDraftWhileIdle && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName);
+    const keptOutOfDraft = (draft: PersonDraft): SendResult => observe({ ok: false, sessionName, reason: "draft_input_busy", sent: false,
+      inputPhase: "not_reached", ...(waitMode ? waitEvidence : {}), personDraft: draft, error: personDraftNotice(sessionName, draft) });
     // Broadcast can carry wait + override: after waiting, it still uses the same deliberate-input boundary.
     const promptOverride = Boolean(opts?.dangerouslyInteract);
     // An OMP menu distinguishes a terminal arrow key from its escape bytes pasted into the editor.
@@ -5035,7 +5141,10 @@ export class SessionTransport {
         if (!promptOverride && !opts?.preserveInput && draft && (guardOwnLeftover || await submitOwnLeftover())) {
           // Our earlier message is either submitted (#14), or the guard will recheck and submit it before this paste (#4887).
         } else if (!promptOverride && this.deliversOverDraft(readiness, opts)) {
-          sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined()].filter(Boolean).join(" ");
+          const author = checksAuthor ? await this.draftAuthor(sessionName, sessionMeta.nodeId, { target: readTarget, runtime: runtime === "claude-code" || runtime === "codex" ? runtime : null }) : null;
+          if (author?.author === "person") return keptOutOfDraft(author.draft);
+          sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined(),
+            author?.author === "unknown" ? unknownAuthorNote(author.why) : undefined].filter(Boolean).join(" ");
           draftAdvised = true;
         } else if (!promptOverride) {
           return {
@@ -5139,7 +5248,14 @@ export class SessionTransport {
       }
       boxReadClear = box.status === "empty" || (box.status === "likely-suggestion" && box.confidence === "high");
       boxReadNotClear = !boxReadClear;
-      if (box.status === "typed" || box.status === "typed-with-suggestion") {
+      if (boxReadClear) this.noteOwnInput(sessionMeta.nodeId, boxReadAt, null);
+      const holdsText = box.status === "typed" || box.status === "typed-with-suggestion";
+      // Under deliver, a draft a person is writing keeps this message out of it (draftAuthor). Text the reader couldn't
+      // classify (its cursor moved during the read, as when someone types right then) is checked the same way.
+      const author = draftChoice === "deliver" && checksAuthor && (holdsText || (box.status === "unknown" && !!box.input))
+        ? await this.draftAuthor(sessionName, sessionMeta.nodeId, { target: readTarget, runtime: boxRuntime }, box) : null;
+      if (author?.author === "person") return keptOutOfDraft(author.draft);
+      if (holdsText) {
         if (draftChoice === "refuse") {
           heldInputBox = box.status;
           const { status, confidence, evidence, cursor } = box;
@@ -5151,7 +5267,8 @@ export class SessionTransport {
             ...(waitMode ? waitEvidence : {}), activity,
             error: `Refused: '${sessionName}' is at an interactive prompt (prompt_draft): its input box holds a draft and transport.draft_delivery is refuse.${draftHint()} No text was sent.` });
         }
-        sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined()].filter(Boolean).join(" ");
+        sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined(),
+          author?.author === "unknown" ? unknownAuthorNote(author.why) : undefined].filter(Boolean).join(" ");
       }
     }
 
@@ -5166,6 +5283,7 @@ export class SessionTransport {
       const after = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       boxReadClear = after.status === "empty" || (after.status === "likely-suggestion" && after.confidence === "high");
       boxReadNotClear = !boxReadClear;
+      if (boxReadClear) this.noteOwnInput(sessionMeta.nodeId, boxReadAt, null);
     }
 
     // A known owned message that survived its bounded submission attempts must not absorb this message, even when
@@ -5252,6 +5370,24 @@ export class SessionTransport {
       }
       if (!clear) pastedOverInputBox = box?.status ?? "unknown";
     } : undefined;
+    // A person can start a draft, or go on with one, between the reads above and this paste. Once a person's input is seen
+    // at the seat since then, the box is read again in the adapter's last step before the paste, and text there that
+    // draftAuthor finds a person's keeps this message out of it, with nothing typed. Before the Enter, the box is checked
+    // again (below). Only where the draft rule above ran: transport.draft_delivery deliver, a Claude Code or Codex box.
+    // Assigned in draftBeforePaste (a closure), so its type is stated rather than narrowed from undefined.
+    let draftSinceRead = undefined as PersonDraft | undefined;
+    const personGuard = boxRuntime && checksAuthor && !promptOverride && !opts?.preserveInput && this.draftDeliveryChoice() === "deliver"
+      ? this.tmuxAdapter.deliveryGuard : undefined;
+    const draftBeforePaste = personGuard ? async () => {
+      const seen = await personGuard.personInputSince(sessionName, boxReadAt).catch(() => null);
+      if (!seen?.seen) return;
+      const box = await this.captureInputBox(readTarget, boxRuntime!, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
+      if (box.status !== "typed" && box.status !== "typed-with-suggestion" && !(box.status === "unknown" && box.input)) return;
+      const author = await this.draftAuthor(sessionName, sessionMeta.nodeId, { target: readTarget, runtime: boxRuntime }, box);
+      if (author.author !== "person") return;
+      draftSinceRead = author.draft;
+      throw new DeliveryGuardError("draft_input_busy", personDraftNotice(sessionName, author.draft));
+    } : undefined;
     // Set once the text write has been handed to the adapter: from then on a throw is not "nothing sent".
     let writeIssued = false;
     // #14: when OpenRig's paste went in, so a writable client active since then rules a collapsed label out as its own.
@@ -5301,11 +5437,12 @@ export class SessionTransport {
         }, { beforeKeys: async () => { await checkOriginal?.(); await preserveInput?.(); } });
         if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, {
           ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll ? { noAutomaticResubmit: true } : {}),
-          beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
+          beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); await draftBeforePaste?.(); },
         });
         if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { bracketed: false,
           beforePaste: preserveInput ? async () => { await overrideBeforePaste?.(); await preserveInput(); } : overrideBeforePaste });
         if (preserveInput) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { beforePaste: preserveInput });
+        if (draftBeforePaste) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { beforePaste: draftBeforePaste });
         return beforePaste ? this.tmuxAdapter.sendText(sessionName, text, beforePaste) : this.tmuxAdapter.sendText(sessionName, text);
       },
       (result) => result.ok ? "ok" : "failed",
@@ -5313,6 +5450,8 @@ export class SessionTransport {
       if (opts?.deliverNowOrNotAtAll && writeIssued) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
       inputReceived?.cancel?.(); return tagIssued(error);
     });
+    // OpenRig's own text may now be in the input (a paste that went in, or one whose result was lost).
+    if (textResult.ok || textResult.inputIssued === true) this.noteOwnInput(sessionMeta.nodeId, pastedAt, arrowKey ? undefined : text);
     if (textResult.ok && opts?.deliverNowOrNotAtAll) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
     if (!textResult.ok) inputReceived?.cancel?.();
     // Ended before any input (refused, cancelled, or the server stopped answering at the buffer step): the earlier record
@@ -5326,6 +5465,8 @@ export class SessionTransport {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
     if (!textResult.ok && textResult.code === "recipient_binding_changed") return observe({ ...changedRecipient(), ...(waitMode ? waitEvidence : {}) });
+    // The check right before the paste found a person's draft begun since the box read clear: nothing was typed.
+    if (!textResult.ok && draftSinceRead && textResult.code === "draft_input_busy") return keptOutOfDraft(draftSinceRead);
     if (!textResult.ok) {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
       const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_")
@@ -5443,6 +5584,25 @@ export class SessionTransport {
           return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
             ...(waitMode ? waitEvidence : {}), activity: dialog, ...(withheldPaste ? { withheldPaste } : {}),
             error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
+        }
+      }
+
+      // A person who starts typing between this paste and its Enter would have their first words submitted with it. Once a
+      // person's input is seen at the seat since the paste, the box is read again, and when it holds more than this message
+      // the Enter is held back. Both stay in the box: nothing is submitted or removed, and the paste isn't recorded as
+      // OpenRig's own (it sits beside a person's words). Any other reading, an unreadable one included, sends as before.
+      if (personGuard) {
+        const seen = await personGuard.personInputSince(sessionName, pastedAt).catch(() => null);
+        if (seen?.seen) {
+          const pane = await this.tmuxAdapter.capturePaneContent(readTarget, 30).catch(() => null);
+          if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
+          if (readInputBox(pane, boxRuntime!, text) === "other") {
+            const draft: PersonDraft = { via: seen.via, inputAt: seen.at, since: new Date(pastedAt).toISOString() };
+            const how = draft.via === "openrig_terminal" ? "someone typed into it through OpenRig's terminal" : "someone typed at a terminal attached to it";
+            return observe({ ok: false, sessionName, reason: "draft_input_changed", outcome: "failed", inputPhase: "written", sent: true,
+              ...(waitMode ? waitEvidence : {}), personDraft: draft,
+              error: `Text was pasted into '${sessionName}', but Enter was not sent: ${how} (${draft.inputAt}) after the paste, and its input box now holds more than this message. Nothing was submitted or removed: the person's words and this message are both in the input box.` });
+          }
         }
       }
 

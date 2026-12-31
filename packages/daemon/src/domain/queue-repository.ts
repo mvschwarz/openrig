@@ -99,7 +99,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, standingWithheldPaste, WITHHELD_INPUT_NOTICE_START, type DraftHeldPassEnd, type HeldPassEnd, type OutboxHandler, type OutboxEntry, type StandingWithheldPaste } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, PERSON_DRAFT_HELD_TAG, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, standingWithheldPaste, WITHHELD_INPUT_NOTICE_START, type DraftHeldPassEnd, type HeldPassEnd, type OutboxHandler, type OutboxEntry, type StandingWithheldPaste } from "./outbox-handler.js";
 import type { LeftoverReading } from "./seat-delivery-guard.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { keptMessageWake } from "./standby-send.js";
@@ -925,6 +925,9 @@ export interface QueueNudgeTransport {
   retentionTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
   /** With an input, whether that input is delivered with the draft-aware checks at the seat; without one, its mode. */
   draftAwareTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
+  /** Where a message held for a person's draft (PERSON_DRAFT_HELD_TAG) is tried again through ordinary delivery: the seat
+   *  admits this input without the draft-aware checks, under transport.draft_delivery deliver (SessionTransport). */
+  personDraftTarget?(session: string, input: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
   /** The paste the draft-aware guard holds as left unsubmitted at this seat, if any. */
   withheldPasteRecord?(session: string): import("./seat-delivery-guard.js").WithheldRecord | null;
   /** Every such paste, for the bounded follow-up. */
@@ -3635,9 +3638,14 @@ export class QueueRepository {
    *  ladder's attempts, so the existing wake retry cap bounds them; the ladder's one held notice comes past that cap or
    *  the unconfirmed window. */
   async retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> {
-    if (state !== "idle" || !this.outbox || !this.transport?.draftAwareTarget?.(sessionName)) return "skipped";
+    if (state !== "idle" || !this.outbox) return "skipped";
+    // A seat without the draft-aware checks has this pass only for wakes held for a person's draft (PERSON_DRAFT_HELD_TAG),
+    // tried through ordinary delivery, which holds them again while that draft is still there.
+    const aware = !!this.transport?.draftAwareTarget?.(sessionName);
+    if (!aware && !this.personDraftRetried(sessionName)) return "skipped";
     const addresses = this.resolveSessionAddresses(sessionName);
     if (!addresses.length) return "skipped";
+    if (!aware && !this.outbox.personDraftHeldAt(addresses, true)) return "skipped";
     if (addresses.some(address => this.deliveryDrains.holds(address))) return "paused";
     // As for a prompt clear (#2575): while a compaction's restore is owed, the wake would reach the agent before it.
     if ([sessionName, ...addresses].some(address => this.hasPendingPostCompactStage?.(address))) return "paused";
@@ -3658,7 +3666,8 @@ export class QueueRepository {
       if (tries >= cap) { held = true; continue; }
       // The row's held wake, whichever intent holds it: its own, an unpark's or a reroute's, as the ladder's retry selects.
       const intents = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
-        AND delivery_state = 'retained' ORDER BY rowid`).all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as Array<{ outbox_id: string }>;
+        AND delivery_state = 'retained' ${aware ? "" : "AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)"} ORDER BY rowid`)
+        .all(qitem_id, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, ...(aware ? [] : [PERSON_DRAFT_HELD_TAG])) as Array<{ outbox_id: string }>;
       for (const { outbox_id: intent } of intents) {
         if (!this.outbox.reopenHeld(intent)) continue;
         const outcome = await this.deliverWakeIntent(intent);
@@ -3687,7 +3696,17 @@ export class QueueRepository {
   /** Whether this seat's idle report and the periodic offer can retry its draft-held queue wakes: it's in draft-aware
    *  mode. While it is, a draft-held handoff successor's retries are theirs; otherwise the wake ladder keeps them (#344). */
   draftHeldIdleRetryOwns(sessionName: string): boolean {
-    return !!this.outbox && !!this.transport?.draftAwareTarget?.(sessionName);
+    if (!this.outbox) return false;
+    if (this.transport?.draftAwareTarget?.(sessionName)) return true;
+    // A wake held for a person's draft at a seat without the draft-aware checks, which that pass tries there too.
+    try { return this.personDraftRetried(sessionName) && this.outbox.personDraftHeldAt(this.resolveSessionAddresses(sessionName), true); }
+    catch { return false; }
+  }
+
+  /** Whether this seat takes what's held for a person's draft (PERSON_DRAFT_HELD_TAG) through ordinary delivery now, for a
+   *  routine agent's input (SessionTransport.personDraftTarget): the draft-held passes try it there. */
+  private personDraftRetried(sessionName: string, input: import("./seat-delivery-guard.js").AdmissionInput = { source: "agent", urgent: false }): boolean {
+    try { return !!this.transport?.personDraftTarget?.(sessionName, input); } catch { return false; }
   }
 
   /** Seats with draft-held queue wakes, each with its newest try's time, or for a wake not tried yet the time it was held:
@@ -3758,10 +3777,15 @@ export class QueueRepository {
     // one only, at the urgent levels), which promised it's typed once the input is clear.
     const admission = (urgent: boolean) => ({ source: "agent" as const, urgent });
     const draftAware = () => !!this.transport?.draftAwareTarget?.(sessionName, admission(false)) || !!this.transport?.draftAwareTarget?.(sessionName, admission(true));
+    // At a seat without the draft-aware checks, a message held for a person's draft (PERSON_DRAFT_HELD_TAG) goes once
+    // that draft has ended, through ordinary delivery, which holds it again while a person's draft is still there.
+    const personRetried = () => this.personDraftRetried(sessionName, admission(false)) || this.personDraftRetried(sessionName, admission(true));
     if (!this.outbox || !this.transport) return "skipped";
-    if (!standby && (state !== "idle" || !draftAware())) return "skipped";
+    const aware = !standby && state === "idle" && draftAware();
+    if (!standby && (state !== "idle" || (!aware && !personRetried()))) return "skipped";
     const addresses = this.resolveSessionAddresses(sessionName);
     if (!addresses.length) return "skipped";
+    if (!standby && !aware && !this.outbox.personDraftHeldAt(addresses)) return "skipped";
     const nodeId = standby ? this.nodeForAddresses(addresses) : null;
     if (standby && !nodeId) return "skipped";
     if (nodeId && readStandbyStop(this.db, nodeId)) return "asleep";
@@ -3816,8 +3840,12 @@ export class QueueRepository {
           if (this.transport.deliveryTargetLive && !await this.transport.deliveryTargetLive(entry.destinationSession)) return "held";
         }
         const input = admission(urgentBy !== null);
+        // Held for a person's draft at a seat that now takes it through ordinary delivery (personDraftTarget).
+        const personHeld = !standby && !!entry.tags?.includes(PERSON_DRAFT_HELD_TAG);
+        const viaDraftAware = () => this.transport?.draftAwareTarget?.(sessionName, input) ?? null;
+        const viaOrdinary = () => personHeld ? this.transport?.personDraftTarget?.(sessionName, input) ?? null : null;
         if (!standby) {
-          const target = this.transport.draftAwareTarget?.(sessionName, input);
+          const target = viaDraftAware() ?? viaOrdinary();
           // Match the same complete binding as the transport guard, first: earlier-occupant custody remains held and listed,
           // without being claimed or holding back a message for the current occupant.
           const current = target ?? this.transport.deliveryTarget?.(sessionName) ?? null;
@@ -3841,7 +3869,7 @@ export class QueueRepository {
             // that finished while the send waited keeps it (and the ones after it) kept, nothing written.
             ...(standby ? { retryAdmission: () => !readStandbyStop(this.db, nodeId!),
               ...(this.transport.deliveryTargetLive ? { retryAdmissionAsync: async () => !!await this.transport?.deliveryTargetLive?.(entry.destinationSession) } : {}) }
-              : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
+              : { retryAdmission: () => !paused() && !!(viaDraftAware() ?? viaOrdinary()) }),
           });
           heldFor = result.reason;
           if ((result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true

@@ -437,6 +437,52 @@ its result says it goes once the input is clear.
   effect: a daemon restart before then, or the notice itself being held, leaves no
   notice. `rig seat held-messages` always lists what's held.
 
+**A person's draft at a seat without draft-aware checks.** At `off` (the default) and
+`sends-only`, under `transport.draft_delivery` `deliver` (the default), a send that meets
+text in a Claude Code or Codex seat's input box first asks whether a person is writing it.
+Neither runtime says who typed what is in its box, and a short paste looks the same as
+typing, so OpenRig doesn't decide from the screen. It counts the text as a person's draft
+only when all of these hold:
+
+- a person's input reached the seat after OpenRig last typed into that input box or last
+  read it empty: keys, a paste or a click at a writable terminal attached to the seat's
+  tmux session (tmux reports this to the second, for the whole session), or typing through
+  OpenRig's own terminal;
+- OpenRig keeps no record that its own earlier message may still be in the box;
+- the box doesn't show just the text OpenRig last pasted there, or only a collapsed paste
+  label that may be it.
+
+Then nothing is typed: the draft and its cursor stay as they were.
+
+- A plain message from an agent or a person is held, as `draft-aware` holds one for a
+  draft: marked, listed by `rig seat held-messages`, and the sender's result says it was
+  held (`outcome: retained`, `sent: false`, `reason: draft_input_busy`, with `personDraft`
+  saying how the person's input was seen). When the seat is idle and its input reads
+  empty, held messages are typed oldest first, each once, by the same pass and offers as
+  above; one that still meets the person's draft is held again. While one is held, the
+  same sender's later messages wait behind it. A queue row's wake is held the same way, so
+  the row stays waiting and isn't typed into the draft; the seat's idle report and the
+  periodic offer try it again, and the wake ladder takes over past its retry cap.
+- A person who starts typing after OpenRig read the box, before the paste, keeps the
+  message out the same way. One who starts between the paste and the Enter gets no Enter:
+  both texts stay in the box, nothing is submitted or removed, and the result says so
+  (`reason: draft_input_changed`, `sent: true`).
+- When OpenRig can't establish who wrote the text (no writable terminal attached, nobody
+  typed since OpenRig last touched the box, the box may hold OpenRig's own message, or the
+  daemon restarted since it last touched that seat), it delivers as before, joining the
+  draft, and the result says it couldn't tell and why.
+- Unchanged: `transport.draft_delivery` `refuse` refuses any draft; seats at `draft-aware`
+  and the middle levels keep their own checks; managed compaction keeps its own draft
+  rule; menus, permission prompts and `--dangerously-interact` keep theirs; an empty box
+  takes the message as before. `rig send --wait-for-idle` waits for the seat's activity,
+  not for an empty box: on a seat whose last hook reports idle the wait ends at once, and
+  the draft rule above decides.
+- Limits: OpenRig's record of touching each seat's input is kept in memory, so after a
+  daemon restart a draft at a seat it hasn't touched since reads as unknown and is joined.
+  A collapsed paste label in the box always reads as unknown. tmux counts any key, a click
+  or an attach anywhere in the seat's session as input. A message held for a person's
+  draft is typed once the box reads empty, however long that takes.
+
 ### Claude hook bridge (opt-in)
 
 A Claude seat can opt in to receiving messages through its own launch-owned hooks instead of typed input. OpenRig then
@@ -669,8 +715,9 @@ message tells its recipient that delivery may repeat after an unconfirmed attemp
 current transport result; an unknown write is not proof that nothing arrived.
 
 The transport still protects approval/question prompts and recipient identity. Under the default
-`transport.draft_delivery` (`deliver`), an ordinary send or work notice that meets a person's draft at a Claude Code or
-Codex prompt is pasted into it and the combined input is submitted, unless the seat's typing guard holds input
+`transport.draft_delivery` (`deliver`), an ordinary send or work notice that meets a draft at a Claude Code or Codex
+prompt is held when OpenRig can tell a person is writing it, and otherwise pasted into it with the combined input
+submitted ([a person's draft](#terminal-delivery), above), unless the seat's typing guard holds input
 (`draft-aware`, `openrig-urgent`, `urgent-only`, `queue-only` or `hold`). With `refuse`, a draft refuses the send. Scheduler timing,
 current parked-row eligibility and stop checks still apply. This changes message retries, not the idempotence of
 structured continuity actions such as creating a cutover baton.

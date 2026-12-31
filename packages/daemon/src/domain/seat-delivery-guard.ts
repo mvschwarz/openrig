@@ -193,6 +193,11 @@ const TERMINAL_DEFAULT: TypingGuardConfig = { mode: "off", level: "sends-only", 
  *  An explicit value, never a seat name: nothing derives an identity in its place. */
 export const UNATTRIBUTED_GUARD_ACTOR = "unattributed (no seat identity)";
 
+/** A person's input at a seat since a moment (SeatDeliveryGuard.personInputSince): seen, at a writable terminal client
+ *  attached to the seat (`at` is the second tmux reports) or through OpenRig's own terminal; or not, and why. */
+export type PersonInput = { seen: true; via: "terminal_client" | "openrig_terminal"; at: string }
+  | { seen: false; why: "no_input_since" | "no_writable_client" | "activity_unreadable" | "not_observed" };
+
 /** What automatic input is, for the level: OpenRig's own (a watchdog, a scheduler wake, a notice) or anyone else's. */
 export interface AdmissionInput { source: "openrig" | "agent"; urgent: boolean; override?: boolean }
 
@@ -264,6 +269,8 @@ export class SeatDeliveryGuard {
   private readonly scope = new AsyncLocalStorage<Map<string, Lease>>();
   private readonly humanLeases = new Set<Lease>();
   private readonly humanEpochs = new Map<string, number>();
+  /** When a person's input last went to a seat through OpenRig's own terminal (humanInput), epoch ms, per node. */
+  private readonly humanInputAt = new Map<string, number>();
   /** A paste this guard kept from being submitted, per node: it couldn't read the input (#2429), or the input didn't
    *  hold only that paste when its Enter was due; and one whose later Enter from OpenRig wasn't seen to be taken. */
   private readonly leftovers = new Map<string, Leftover>();
@@ -431,6 +438,24 @@ export class SeatDeliveryGuard {
    *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
    *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no
    *  wait (the guard still decides at the paste). */
+  /** Whether a person's input reached the seat at or after `since` (epoch ms), from what OpenRig observes of input, never
+   *  from what the screen shows: keys (a paste or a click too) at a writable tmux client attached to the seat's session,
+   *  or input through OpenRig's own terminal (humanInput). tmux reports a client's last activity in whole seconds,
+   *  session-wide, and counts an attach, so activity in the second of `since` counts. A read-only client doesn't. A tmux
+   *  failure or an unreadable client row is no observation (`activity_unreadable`), never "no input". */
+  async personInputSince(name: string, since: number): Promise<PersonInput> {
+    const target = this.resolve(name);
+    if (!target) return { seen: false, why: "not_observed" };
+    const viaOpenRig = this.humanInputAt.get(target.nodeId);
+    if (viaOpenRig !== undefined && viaOpenRig >= since) return { seen: true, via: "openrig_terminal", at: new Date(viaOpenRig).toISOString() };
+    if (!this.inputActivity) return { seen: false, why: "not_observed" };
+    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
+    if (!last) return { seen: false, why: "activity_unreadable" };
+    if (last.at === null) return { seen: false, why: "no_writable_client" };
+    return last.at + CLIENT_ACTIVITY_PRECISION_MS >= since ? { seen: true, via: "terminal_client", at: new Date(last.at).toISOString() }
+      : { seen: false, why: "no_input_since" };
+  }
+
   async inputQuietUntil(name: string): Promise<number | null | undefined> {
     const target = this.resolve(name);
     if (!target || !this.inputActivity) return null;
@@ -1150,6 +1175,7 @@ export class SeatDeliveryGuard {
     const target = this.target(name);
     const humanEpoch = (this.humanEpochs.get(target.nodeId) ?? 0) + 1;
     this.humanEpochs.set(target.nodeId, humanEpoch);
+    this.humanInputAt.set(target.nodeId, Date.now());
     const inherited = this.scope.getStore()?.get(target.nodeId);
     const lease: Lease = { target, active: true, serialOwner: inherited?.active ? inherited.serialOwner : undefined, origin: "human", humanEpoch };
     this.humanLeases.add(lease);

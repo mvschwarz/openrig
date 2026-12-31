@@ -193,9 +193,14 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `caller_cancelled` and never types later. **`--urgent`** marks a message urgent, as does a row
   at priority `urgent` or `critical`: its wake starts `Urgent (marked by …):`, and it gets through a
   seat whose typing guard lets only urgent input type (`openrig-urgent` or `urgent-only`, below).
-  **A seat whose prompt holds a person's typed draft gets the message joined to it** by default
-  (`transport.draft_delivery` `deliver`): the message is pasted at the cursor and the combined input
-  submitted as one prompt, and the result says when it joined a draft OpenRig saw. That's normal and needs no follow-up.
+  **A seat whose prompt holds a draft a person is writing keeps it**: when OpenRig can tell a person
+  typed there (at a terminal attached to the seat, or through OpenRig's own terminal) since it last
+  typed into or read that input, nothing is typed into the draft, the message is held (`outcome:
+  retained`, listed by `rig seat held-messages`) and it's typed once the input is clear. A queue row's
+  wake is held the same way. When OpenRig can't tell who wrote a draft, the default
+  (`transport.draft_delivery` `deliver`) joins the message to it as before: it's pasted at the cursor,
+  the combined input is submitted as one prompt, and the result says it joined a draft and why
+  OpenRig couldn't tell whose it was.
   `rig config set transport.draft_delivery refuse` brings back the refusal (`prompt_draft`) from the
   next send. Menus and permission prompts still refuse ordinary input under either value.
   A seat's typing guard and `--wait-for-idle` retain their checks. Managed compaction follows the

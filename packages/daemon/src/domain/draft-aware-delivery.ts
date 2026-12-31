@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { DRAFT_HELD_BEHIND_EARLIER, DRAFT_HELD_ELIGIBLE_TAG, DRAFT_HELD_PER_SENDER, DRAFT_HELD_REASONS, HELD_QUOTA_BYTES, HELD_QUOTA_COUNT, HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_BEHIND_EARLIER, DRAFT_HELD_ELIGIBLE_TAG, DRAFT_HELD_PER_SENDER, DRAFT_HELD_REASONS, HELD_QUOTA_BYTES, HELD_QUOTA_COUNT, HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, PERSON_DRAFT_HELD_TAG, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, type OutboxEntry } from "./outbox-handler.js";
 import { isOpenRigSender } from "../lib/pane-envelope.js";
 import { HOOK_BRIDGE_CHANNEL } from "./hook-bridge.js";
 
@@ -186,17 +186,19 @@ export class DraftAwareDelivery {
     return { ...digest, withheldPaste: previous.withheldPaste, ...(resolved ? { withheldResolved: resolved } : {}) };
   }
 
-  /** The existing per-seat lease serializes requests. Each current request gets an attempt, not an old result. */
-  async send(session: string, text: string, opts: SendOpts, ids: string[], checkInput = true): Promise<SendResult> {
+  /** The existing per-seat lease serializes requests. Each current request gets an attempt, not an old result. `held`: the
+   *  transport already kept this request out of a person's draft under this same lease, with nothing typed (its pre-input
+   *  refusal): the attempt records that result instead of delivering, so the message is held as any held for a draft. */
+  async send(session: string, text: string, opts: SendOpts, ids: string[], checkInput = true, held?: SendResult): Promise<SendResult> {
     if (!ids.length || new Set(ids).size !== ids.length) throw new DeliveryGuardError("invalid_delivery_ids", "Distinct delivery IDs are required.");
     const pending = this.attempt(session, text, opts, { ids, inputRoute: "typed", ...(opts.expectedIdentity ? { expectedIdentity: opts.expectedIdentity } : {}),
-      ...(opts.expectedActivity !== undefined ? { expectedActivity: opts.expectedActivity } : {}) }, checkInput);
+      ...(opts.expectedActivity !== undefined ? { expectedActivity: opts.expectedActivity } : {}) }, checkInput, held);
     this.sends.add(pending);
     try { return await pending; }
     finally { this.sends.delete(pending); }
   }
 
-  private async attempt(session: string, text: string, opts: SendOpts, receipt: Receipt, checkInput: boolean): Promise<SendResult> {
+  private async attempt(session: string, text: string, opts: SendOpts, receipt: Receipt, checkInput: boolean, held?: SendResult): Promise<SendResult> {
     let result: SendResult;
     let inputWritten = false;
     const target = this.guard.target(session);
@@ -271,7 +273,7 @@ export class DraftAwareDelivery {
       // delivery needs an idle seat: submitting it starts a turn, so that delivery is held as before.
       if (checkInput) await this.guard.beforeInput(session, false, undefined,
         opts.waitForIdleMs === undefined && !opts.preserveInput && opts.expectedActivity === undefined && !opts.deliverNowOrNotAtAll ? "recognize" : undefined);
-      result = await this.deliver(session, text, { ...opts,
+      result = held ?? await this.deliver(session, text, { ...opts,
         onInputEffect: (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); },
         beforeWrite: () => {
           if (opts.queueWake && !this.wakeApplicable?.(entries)) throw new DeliveryGuardError("draft_wake_superseded", "The queue wake is no longer applicable; no further input was written.");
@@ -343,9 +345,18 @@ export class DraftAwareDelivery {
     const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && DRAFT_HELD_REASONS.has(result.reason ?? "")
       && !result.inputReadFailure?.reason.startsWith("paste_")
       && !!target.nodeId && this.outbox.fitsWithoutCoalescing(target.nodeId, text);
+    // Held for a person's draft at a seat without the draft-aware checks: the transport kept it out of that draft, or this
+    // sender's earlier message is held for it. Marked (PERSON_DRAFT_HELD_TAG) so the held-message passes try it at that
+    // seat, through ordinary delivery, once the draft has ended.
+    const personHold = noWrite && (!!result.personDraft
+      || (result.reason === DRAFT_HELD_BEHIND_EARLIER && !!target.nodeId && !draftAwareOn(this.guard, target.nodeId, opts)));
     if (noWrite) result = { ...result, ok: true, sent: false, verified: false, outcome: "retained",
       warning: ownPasteRefused
         ? "Held, not delivered: this message can't be typed as it is (the error says why). Send it again changed; this one won't be typed later."
+        : draftHeld && personHold && result.reason === DRAFT_HELD_BEHIND_EARLIER
+        ? "Held, not delivered yet: an earlier message of yours is held for a person's draft at this seat. This one is typed right after it once that draft has ended and the input is clear; nothing else is replayed."
+        : draftHeld && personHold
+        ? "Held, not delivered yet: a person is writing a draft in this seat's input, so nothing was typed into it. This message is typed once the input is clear, after any earlier held message; nothing else is replayed."
         : draftHeld && result.reason === DRAFT_HELD_BEHIND_EARLIER
         ? "Held, not delivered yet: an earlier message of yours is held for this seat's draft. This one is typed right after it once the input is clear, while draft-aware delivery stays on; nothing else is replayed."
         : draftHeld
@@ -382,10 +393,11 @@ export class DraftAwareDelivery {
           for (const id of receipt.ids) {
             this.outbox.finalizeDelivery(id, state);
             if (ownPasteRefused) this.outbox.withdrawDraftHeld(id, { pasteRefused: true });
+            const tag = (value: string) => this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?)
+                WHERE outbox_id=? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(value, id, value);
+            if (personHold && (draftHeld || heldWakes)) tag(PERSON_DRAFT_HELD_TAG);
             if (draftHeld) {
-              this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?)
-                WHERE outbox_id=? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`)
-                .run(DRAFT_HELD_ELIGIBLE_TAG, id, DRAFT_HELD_ELIGIBLE_TAG);
+              tag(DRAFT_HELD_ELIGIBLE_TAG);
               superseded.push(...this.outbox.supersedeDraftHeld(id));
             }
             this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result, ...this.kept(id, result) }), id);
@@ -424,8 +436,11 @@ export class DraftAwareDelivery {
   holdsBehindEarlier(target: GuardTarget, text: string, opts: SendOpts, ids: readonly string[]): boolean {
     if (!plainMessage(opts) || !target.nodeId) return false;
     try {
-      return draftAwareOn(this.guard, target.nodeId, opts) && (opts.deliverNowOrNotAtAll || this.outbox.fitsWithoutCoalescing(target.nodeId, text))
-        && this.outbox.hasEarlierDraftHeld(opts.actorSession, target, ids);
+      // Without the draft-aware checks at the seat, only a message held for a person's draft is owed to a clearing draft
+      // there (PERSON_DRAFT_HELD_TAG): one held while the seat was draft-aware isn't typed at it, so nothing waits behind it.
+      const aware = draftAwareOn(this.guard, target.nodeId, opts);
+      return (opts.deliverNowOrNotAtAll || this.outbox.fitsWithoutCoalescing(target.nodeId, text))
+        && this.outbox.hasEarlierDraftHeld(opts.actorSession, target, ids, aware ? undefined : PERSON_DRAFT_HELD_TAG);
     } catch { return false; }
   }
 
