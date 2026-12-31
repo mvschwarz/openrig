@@ -32,6 +32,8 @@ export interface LocalStudioCompositionOptions {
   versioned?: string[];
   /** The folders the person's teams work in (teamFolderRoots), as Files roots. Never saved in studio.json. */
   teamRoots?: readonly TeamFolder[];
+  /** studio.json autoTeamRoots; absent: include team folders as before. */
+  autoTeamRoots?: boolean;
   bearerToken: string | null;
   terminalBearerToken: string | null;
   /** The key this daemon carries an agent's drive, focus and annotations to Studio with (rig studio drive|focus|annotate): made once per
@@ -86,11 +88,18 @@ export function localStudioInitialConfig(roots: Record<string, string>) {
 /** A folder one of the person's teams works in, and that team's name. */
 export interface TeamFolder { folder: string; team: string }
 
+/** The owner's boolean beside roots in studio.json; malformed values never silently enable extra folders. */
+export function studioAutoTeamRoots(value: unknown = true): boolean {
+  if (typeof value !== "boolean") throw new Error("studio.json autoTeamRoots must be true or false.");
+  return value;
+}
+
 /** Studio's Files roots: the configured ones, then the folders the person's teams work in, each named after the folder ("bakery");
  *  a name already taken is the folder's and its team's ("bakery · starter"), then numbered. A folder a configured root already opens
  *  adds nothing. The owner's home folder is never added by itself: only the team folders and what was configured. */
-export function studioFilesRoots(configured: Record<string, string>, teamRoots: readonly TeamFolder[] = []): Record<string, string> {
+export function studioFilesRoots(configured: Record<string, string>, teamRoots: readonly TeamFolder[] = [], autoTeamRoots = true): Record<string, string> {
   const roots: Record<string, string> = { ...configured };
+  if (!autoTeamRoots) return roots;
   const opened = (folder: string) => Object.values(configured).some(base => folder === base || folder.startsWith(base.endsWith(path.sep) ? base : base + path.sep));
   for (const { folder, team } of teamRoots) {
     if (opened(folder)) continue;
@@ -214,7 +223,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     ...(options.lead ? { lead: options.lead } : {}), ...(options.customer ? { customer: options.customer } : {}),
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
-    roots: studioFilesRoots(options.roots, options.teamRoots),
+    roots: studioFilesRoots(options.roots, options.teamRoots, options.autoTeamRoots),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set

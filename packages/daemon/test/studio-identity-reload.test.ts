@@ -7,10 +7,10 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
+import { localStudioComposition, type LocalStudioCompositionOptions, type TeamFolder } from "../src/domain/studio-local-composition.js";
 
 const mocks = vi.hoisted(() => ({
-  serve: vi.fn(), createDaemon: vi.fn(), identity: vi.fn(), packagedStudio: vi.fn(), startManagedStudio: vi.fn(), zone: vi.fn(),
+  serve: vi.fn(), createDaemon: vi.fn(), identity: vi.fn(), packagedStudio: vi.fn(), startManagedStudio: vi.fn(), zone: vi.fn(), teamRoots: vi.fn(),
 }));
 // ui.timezone as the settings give it (studioOwnerTimeZone, tested on its own in studio-owner-timezone.test.ts); the rest is real.
 vi.mock("../src/domain/studio-local-composition.js", async (importOriginal) => ({
@@ -19,7 +19,7 @@ vi.mock("../src/domain/studio-local-composition.js", async (importOriginal) => (
 vi.mock("@hono/node-server", () => ({ serve: mocks.serve }));
 vi.mock("../src/startup.js", () => ({ createDaemon: mocks.createDaemon }));
 vi.mock("../src/server.js", () => ({ createGuestActivityApp: vi.fn() }));
-vi.mock("../src/domain/studio-local-identity.js", () => ({ localStudioIdentity: mocks.identity, registerInstallingPerson: async () => ({}), teamFolderRoots: () => [] }));
+vi.mock("../src/domain/studio-local-identity.js", () => ({ localStudioIdentity: mocks.identity, registerInstallingPerson: async () => ({}), teamFolderRoots: mocks.teamRoots }));
 // The payload and the Studio start are fakes; reading the UI's capabilities and writing its config are Core's own.
 vi.mock("../src/domain/studio-startup.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/domain/studio-startup.js")>(),
@@ -53,13 +53,19 @@ function restoreEnv(key: string, value: string): void {
 
 /** Starts Core with a fake Studio runtime over a payload whose UI has `packageJson` (null: none), and waits for ready. */
 async function bootStudio(packageJson: string | null, identity: Identity, startConfig: (config: Record<string, unknown>) => void = () => {},
-  { expectReady = true, zone = PACIFIC, ports = [9440] }: { expectReady?: boolean; zone?: Zone; ports?: number[] } = {}) {
+  { expectReady = true, zone = PACIFIC, ports = [9440], studioConfig }: { expectReady?: boolean; zone?: Zone; ports?: number[]; studioConfig?: Record<string, unknown> } = {}) {
   const root = tempRoot();
   const uiEntry = path.join(root, "payload/ui/server/host.mjs");
   fs.mkdirSync(path.dirname(uiEntry), { recursive: true });
   fs.writeFileSync(uiEntry, "");
   if (packageJson !== null) fs.writeFileSync(path.join(root, "payload/ui/package.json"), packageJson);
   const studioDir = path.join(root, "studio");
+  if (studioConfig) {
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(path.join(studioDir, "studio.json"), JSON.stringify(studioConfig));
+  }
+  let currentTeams: TeamFolder[] = [];
+  mocks.teamRoots.mockImplementation(() => currentTeams);
   const file = path.join(studioDir, ".runtime/core/studio-ui.json");
   restoreEnv("OPENRIG_STUDIO_DIR", studioDir);
   restoreEnv("OPENRIG_BIND_HOST", "127.0.0.1");
@@ -135,6 +141,7 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
   }, { timeout: 10_000 });
   return {
     file, restartUi, states, entries, ready, entry: () => entry,
+    changeTeams: async (next: TeamFolder[]) => { currentTeams = next; await settled(); await settled(); },
     /** The identity changes and Core's refresh is triggered once, without waiting for it. */
     trigger: (next: Identity) => { current = next; onEvent({ type: "rig.changed" }); },
     text: () => fs.readFileSync(file, "utf8"),
@@ -447,4 +454,23 @@ describe("a configured studio.environment_file", () => {
     expect(configs.at(-1)).toMatchObject({ door: fs.realpathSync(door), noShell: true });
     expect(configs.at(-1)!.origins).toContain("https://studio.example.test");
   });
+});
+
+
+it.each([undefined, true, false])("a later team respects studio.json autoTeamRoots=%s during the real Core refresh", async autoTeamRoots => {
+  const configured = { project: "/fixture/project" };
+  const capabilities = JSON.stringify({ name: "@openrig/studio-ui", type: "module", openrig: { capabilities: ["config-reload:lead", "config-reload:roots"] } });
+  const config = { roots: configured, ...(autoTeamRoots === undefined ? {} : { autoTeamRoots }) };
+  // Startup has its own read/compose tests; the fake runtime begins with that compiled configured map here.
+  const studio = await bootStudio(capabilities, ADA, c => { c.roots = configured; }, { studioConfig: config });
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  expect(studio.config().roots).toEqual(autoTeamRoots === false ? configured : { ...configured, later: "/fixture/later" });
+  expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+it("a later team cannot add a seed root when automatic roots are off and no roots map was configured", async () => {
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = {}; }, { studioConfig: { autoTeamRoots: false } });
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  expect(studio.config().roots).toEqual({});
+  expect(studio.restartUi).not.toHaveBeenCalled();
 });

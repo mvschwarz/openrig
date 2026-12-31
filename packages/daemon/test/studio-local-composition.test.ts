@@ -268,6 +268,16 @@ describe("the teams' folders in Files, and no automatic home folder", () => {
       .toEqual(configured);
   });
 
+  it("can use only configured roots without adding team folders, including an empty selection", () => {
+    const teamRoots = [{ folder: "/srv/lab", team: "research" }];
+    expect(studioFilesRoots(configured, teamRoots, false)).toEqual(configured);
+    expect(studioFilesRoots({}, teamRoots, false)).toEqual({});
+    const composed = localStudioComposition({ ...options(), roots: configured, teamRoots, autoTeamRoots: false });
+    expect(composed.uiConfig.roots).toEqual(configured);
+    expect(composed.sdkConfig.roots).toEqual(configured);
+    expect(composed.uiConfig).not.toHaveProperty("pressDuties", false);
+  });
+
   it("composes them into the UI's roots, and never into the saved configuration", () => {
     const teamRoots = [{ folder: "/srv/lab", team: "research" }];
     const composed = localStudioComposition({ ...options(), roots: configured, teamRoots });
