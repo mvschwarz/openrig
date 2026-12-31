@@ -1393,19 +1393,31 @@ export class WorkflowProjector {
       const ranBefore = new Set([currentStep.id, ...trail
         .filter((entry) => entry.closureReason === "done" || entry.closureReason === "handoff").map((entry) => entry.stepId)]);
       const rerun = new Set<string>();
-      const visited = new Set<string>();
-      const findStale = (stepId: string): void => {
+      // The walk from a successor keeps to steps that ran before. The walk at completion also enters a prerequisite that
+      // never ran, but only below a stale step that needs it.
+      const findStale = (stepId: string, visited: Set<string>, enterNeverRun: boolean): void => {
         const step = spec.steps.find((candidate) => candidate.id === stepId);
-        if (visited.has(stepId) || !step || !ranBefore.has(stepId) || !open(step)) return;
+        if (visited.has(stepId) || !step || !(enterNeverRun || ranBefore.has(stepId)) || !open(step)) return;
         visited.add(stepId);
         const pending = (step.depends_on ?? []).filter((dependency) => !completed.has(dependency));
         if (pending.length === 0) rerun.add(stepId);
-        else pending.forEach(findStale);
+        else pending.forEach((dependency) => findStale(dependency, visited, enterNeverRun));
       };
+      const visitedFromSuccessors = new Set<string>();
       successors.filter((candidate) => !ready(candidate))
-        .forEach((candidate) => (candidate.depends_on ?? []).forEach(findStale));
+        .forEach((candidate) => (candidate.depends_on ?? [])
+          .forEach((dependency) => findStale(dependency, visitedFromSuccessors, false)));
       const direct = successors.filter(ready);
       nextSteps = spec.steps.filter((step) => direct.includes(step) || rerun.has(step.id));
+      // The run would complete here: no step is queued, no other packet is live and no failure is unresolved. A step that
+      // ran before and no longer counts runs again, and so does a prerequisite of it that never ran.
+      if (nextSteps.length === 0 && unresolved.length === 0
+        && instance.currentFrontier.every((packetId) => packetId === input.currentPacketId)) {
+        const visitedAtCompletion = new Set<string>();
+        spec.steps.filter((step) => ranBefore.has(step.id))
+          .forEach((step) => findStale(step.id, visitedAtCompletion, true));
+        nextSteps = spec.steps.filter((step) => rerun.has(step.id));
+      }
       nextSteps.filter((step) => !direct.includes(step)).forEach((step) => rerunStepIds.add(step.id));
     }
 

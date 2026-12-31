@@ -701,4 +701,65 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect(runtime.inspect(run.id).failures).toMatchObject([{ stepId: "c", status: "unresolved" }]);
     expect(packetsOf(run.id, "f")).toHaveLength(1);
   });
+
+  // r starts a and s. u needs a; b needs a and u; c needs b; e needs a. a.done goes to b, a.handoff to e, c.done to a,
+  // e.done to c and s.done to u. There is no d.
+  const R_STARTS_A_AND_S: GraphStep[] = [{ id: "r", dependsOn: [] }, { id: "a", dependsOn: ["r"], on: { done: "b", handoff: "e" } },
+    { id: "s", dependsOn: ["r"], on: { done: "u" } }, { id: "u", dependsOn: ["a"] }, { id: "b", dependsOn: ["a", "u"] },
+    { id: "c", dependsOn: ["b"], on: { done: "a" } }, { id: "e", dependsOn: ["a"], on: { done: "c" } }];
+  const R_STARTS_A_AND_S_ROUND = ["r.handoff", "a.done", "b.handoff", "c.done", "a.handoff", "e.done", "c.handoff"];
+
+  it("runs u for the first time, then b and c again, when s takes its unmapped handoff and only a stale b needs u", async () => {
+    const run = await start(graph("stale-b-needs-u", R_STARTS_A_AND_S, 30));
+    const { live } = await drive(run, R_STARTS_A_AND_S_ROUND);
+    // Only s is live, and u has not run: the run stays open while s can still take its mapped exit to u.
+    expect([...live.keys()]).toEqual(["s"]);
+    expect(packetsOf(run.id, "u")).toHaveLength(0);
+
+    const { result: sHandoff } = await drive(run, ["s.handoff"], live);
+    expect(sHandoff.nextStepIds).toEqual(["u"]);
+    expect(sHandoff.instance.status).toBe("active");
+    expect(sHandoff.emittedEventTypes).not.toContain("workflow.completed");
+    const { results } = await drive(run, ["u.handoff", "b.handoff", "c.handoff"], live);
+    expect(results.slice(0, 2).map((result) => result.nextStepIds)).toEqual([["b"], ["c"]]);
+    expect(results.slice(0, 2).map((result) => result.instance.status)).toEqual(["active", "active"]);
+    expect(results[2]!.nextStepIds).toEqual([]);
+    expect(results[2]!.instance.status).toBe("completed");
+    expect(live.size).toBe(0);
+    expect(packetsOf(run.id, "u")).toHaveLength(1);
+    expect(packetsOf(run.id, "b")).toHaveLength(2);
+    expect(packetsOf(run.id, "c")).toHaveLength(3);
+  });
+
+  it("completes at x's handoff with no b, y or d when nothing is stale", async () => {
+    // a.done goes straight to x, past b. b, y and d never ran, and no step that ran has a result that stopped counting.
+    const run = await start(graph("no-stale-step", [{ id: "a", dependsOn: [], on: { done: "x" } }, { id: "b", dependsOn: ["a"] },
+      { id: "y", dependsOn: ["b"] }, { id: "x", dependsOn: ["a"] }, { id: "d", dependsOn: ["x", "y"] }], 20));
+    const { results, live } = await drive(run, ["a.done", "x.handoff"]);
+    expect(results.map((result) => result.nextStepIds)).toEqual([["x"], []]);
+    expect(results[1]!.instance.status).toBe("completed");
+    expect(live.size).toBe(0);
+    for (const step of ["b", "y", "d"]) expect(packetsOf(run.id, step), step).toHaveLength(0);
+  });
+
+  it("runs u, then b, c and d in order, after d fails back to a and only a stale b needs u", async () => {
+    const run = await start(graph("stale-b-needs-u-then-d", [{ id: "a", dependsOn: [], on: { done: "b", handoff: "e" } },
+      { id: "u", dependsOn: ["a"] }, { id: "b", dependsOn: ["a", "u"] }, { id: "e", dependsOn: ["a"], on: { done: "c" } },
+      { id: "c", dependsOn: ["b"] }, { id: "d", dependsOn: ["c"], on: { failed: "a" } }], 30));
+    const { results, live } = await drive(run, ["a.done", "b.handoff", "c.handoff", "d.failed", "a.handoff", "e.done", "c.handoff"]);
+    // The last c.handoff leaves no live packet and no ready successor: u runs for the first time.
+    expect(results.at(-1)!.nextStepIds).toEqual(["u"]);
+    expect(results.at(-1)!.instance.status).toBe("active");
+
+    const { results: tail } = await drive(run, ["u.handoff", "b.handoff", "c.handoff"], live);
+    expect(tail.map((result) => result.nextStepIds)).toEqual([["b"], ["c"], ["d"]]);
+    expect(tail.map((result) => result.instance.status)).toEqual(["active", "active", "active"]);
+    const finished = await project(run.id, live.get("d")!, "done");
+    expect(finished.instance.status).toBe("completed");
+    expect(packetsOf(run.id, "u")).toHaveLength(1);
+    expect(packetsOf(run.id, "b")).toHaveLength(2);
+    expect(packetsOf(run.id, "c")).toHaveLength(3);
+    // d ran twice: once before it failed back to a, and once after.
+    expect(packetsOf(run.id, "d")).toHaveLength(2);
+  });
 });
