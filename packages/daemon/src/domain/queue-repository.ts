@@ -4532,6 +4532,13 @@ export class QueueRepository {
           : completed ? "RELAYED answer set returned to the asking seat" : correctionId ? "Direct correction to a RELAYED answer" : unplacedId ? "Direct reply returned without placing it" : "relay" in input ? "RELAYED answer recorded" : "Direct answer recorded",
         ...(completed ? { state: "done", closureReason: "relayed-answer", resolution: `${closingWords}${renderRelayedAnswers(journal, questions, direct)}` } : {}),
       }, completed ? "complete" : "record").persistedEvents);
+      if (completed && (closedByWords || journal.wholeReplyClose)) {
+        const { wholeReplyClose: _priorClose, ...answers } = journal;
+        const closing = closedByWords ? this.closingTransition(ask.qitemId, "done") : null;
+        journal = closing ? { ...answers, wholeReplyClose: { transitionId: closing.transitionId,
+          directAnswerIndex: (journal.directAnswers?.length ?? 0) - 1, correctionsAtClose: journal.corrections.length } } : answers;
+        this.db.prepare("UPDATE queue_items SET relayed_answers = ? WHERE qitem_id = ?").run(JSON.stringify(journal), ask.qitemId);
+      }
       return unplacedId ? receipt(unplacedId, "unplaced") : correctionId ? receipt(correctionId, "corrected") : receipt();
     })();
     this.announceAnswerRows(events, wakes, envelope);

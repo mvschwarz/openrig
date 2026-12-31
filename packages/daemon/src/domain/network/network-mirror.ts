@@ -10,7 +10,7 @@
 // - A card answered or withdrawn here closes the copy, from the card's own record (mirrorOutcomeHere, used by answered-elsewhere).
 import type Database from "better-sqlite3";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
-import type { QueueItem, QueueRepository } from "../queue-repository.js";
+import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { renderRelayedAnswers, type RelayExpectation } from "../relayed-answers.js";
 import { resolveRegisteredHumanAddress, type HumanFragment, type LoadResult } from "../gateway/human-registry.js";
 import { NetworkBindingError } from "./network-bindings.js";
@@ -102,7 +102,8 @@ function registeredPerson(queueRepo: QueueRepository, registry: () => LoadResult
 
 /** Say on the card itself why the network's answer isn't on it (best effort: the request's close says it too). */
 function noteCard(queueRepo: QueueRepository, card: QueueItem, actorSession: string, note: string): void {
-  try { queueRepo.update({ qitemId: card.qitemId, actorSession, transitionNote: note }); } catch { /* said on the request */ }
+  try { queueRepo.update({ qitemId: card.qitemId, actorSession, transitionNote: note }); }
+  catch (error) { if (!(error instanceof QueueRepositoryError)) throw error; /* said on the request */ }
 }
 
 const answered = (card: QueueItem): boolean =>
@@ -158,6 +159,7 @@ export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueReposi
     });
     return "recorded";
   } catch (error) {
+    if (!(error instanceof QueueRepositoryError)) throw error;
     // Answered here meanwhile is the card's own answer, kept; any other refusal leaves the card open with its reason.
     const now = queueRepo.getById(card.qitemId);
     if (now && FINAL.has(now.state)) return "already";
@@ -198,6 +200,18 @@ export function mirrorOutcomeHere(queueRepo: QueueRepository, card: QueueItem, r
   const latest = new Map<string, (typeof entries)[number]>();
   for (const entry of entries) latest.set(entry.questionId ?? "", entry);
   const closing = queueRepo.closingTransition(card.qitemId, card.state);
+  const linked = journal?.wholeReplyClose;
+  const closingReply = linked ? journal?.directAnswers?.[linked.directAnswerIndex] : undefined;
+  if (linked && closingReply && closingReply.questionId === null && closing?.closureReason === "relayed-answer"
+    && closing.actorSession === closingReply.by
+    && (closing.transitionId === linked.transitionId || closing.importedFrom?.transitionId === linked.transitionId)) {
+    const corrected = new Map<string | null, NonNullable<typeof journal>["corrections"][number]>();
+    for (const answer of journal!.corrections.slice(linked.correctionsAtClose)) corrected.set(answer.questionId, answer);
+    const changes = [...corrected.values()];
+    const people = [...new Set([closingReply, ...changes].map(a => personOf(a.by)).filter((p): p is string => !!p))];
+    const corrections = changes.map(a => `Correction after closing${nameOf(personOf(a.by)) ? ` by ${nameOf(personOf(a.by))}` : ""}: ${labelFor(a.questionId, a.optionId, a.text)}`);
+    return { kind: "answered", resolution: [closingReply.text, ...corrections].join("\n\n"), answeredBy: people.length === 1 ? nameOf(people[0]!) : null };
+  }
   // A whole-ask close is journaled without a question id. Match the reply that produced the current close: resolution can
   // retain earlier closes after a reopen, so merely finding an old whole-reply header is insufficient. Reuse the writer's
   // journal rendering and require this close's complete suffix, before applying the per-question filter.

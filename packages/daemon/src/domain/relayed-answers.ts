@@ -61,6 +61,8 @@ export interface RelayJournal {
   readonly directAnswers?: readonly DirectAnswer[];
   readonly unplacedReplies?: readonly UnplacedReply[];
   readonly returnId: string | null;
+  /** The immutable closing event that a whole reply produced. Later corrections do not rewrite that close. */
+  readonly wholeReplyClose?: { readonly transitionId: number; readonly directAnswerIndex: number; readonly correctionsAtClose: number };
 }
 
 export interface RelayedAnswerReceipt {

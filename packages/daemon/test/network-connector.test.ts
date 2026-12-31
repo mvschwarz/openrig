@@ -4014,6 +4014,189 @@ describe("network connector", () => {
         return { binding, post, card };
       };
 
+      describe("closing instructions and network answers after a request closes", () => {
+        it("a later per-question correction preserves the whole reply that closed the card", async () => {
+          const { post, card } = await setup();
+          const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+          await card(CARD, { humanQuestions: two });
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "Cancel this release entirely, including its planned date.", closeAsk: true } });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "no" } });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          expect(hub.elsewhere.at(-1)?.resolution).toContain("Cancel this release entirely, including its planned date.");
+          expect(hub.elsewhere.at(-1)?.resolution).toContain("Not yet");
+        });
+
+        it.each(["before cleanup", "during withdrawal"])("a real network answer %s records on the open card before its receipt settles", async (when) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          const answer = { state: "done", closureReason: "no-follow-on", resolution: "Keep the answer from the network.", answeredByPersonId: "maya", answeredBy: "Maya" };
+          if (when === "before cleanup") Object.assign(hub.items.get(r.hubQitemId)!, answer);
+          else hub.raceClose.set(r.hubQitemId, answer);
+          const seen: unknown[] = [], stop = bus.subscribe((event) => {
+            if ((event as { qitemId?: string }).qitemId === CARD && repo.getById(CARD)?.state === "done") {
+              seen.push((db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1) as { settled_at: string | null }).settled_at);
+            }
+          });
+          try { await pass(binding.id); } finally { stop(); }
+          expect(repo.getById(CARD)).toMatchObject({ state: "done", relayedAnswers: { relays: [expect.objectContaining({ by: MAYA, text: answer.resolution })] } });
+          expect(seen).toContain(null);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+
+        it.each(["canceled", "denied", "failed"])("a network %s outcome is never recorded as a person's answer", async (kind) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: kind === "failed" ? "failed" : "done", closureReason: kind === "failed" ? "no-follow-on" : kind,
+            resolution: "This is a disposition, not an answer.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("pending");
+          expect(repo.getById(CARD)?.relayedAnswers?.relays ?? []).toHaveLength(0);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+
+        it("a persistent card-recording reason is noted once and releases the closed request's slot", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled", summary: "Edited request header" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", resolution: "The original answer.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("pending");
+          expect(repo.listTransitions(CARD).filter((t) => t.transitionNote?.includes("recorded question isn't available"))).toHaveLength(1);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+          await pass(binding.id);
+          expect(repo.listTransitions(CARD).filter((t) => t.transitionNote?.includes("recorded question isn't available"))).toHaveLength(1);
+        });
+
+        it("a transient card-write failure keeps the receipt for a successful later recording", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", resolution: "Retry recording these words.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          vi.spyOn(repo, "writeRelayedAnswer").mockImplementationOnce(() => { throw Object.assign(new Error("database is busy"), { code: "SQLITE_BUSY" }); });
+          try { await pass(binding.id); } catch (error) { expect(error).toMatchObject({ code: "SQLITE_BUSY" }); }
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("done");
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+      });
+
+      describe("mirror creation proof and answer length", () => {
+        it.each(["closed", "erased"])("a mirror request %s before its first create releases its card without reading a nonexistent copy", async (change) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => {
+            if (!repo.getById(R1)) return;
+            hub.duringOffers = null;
+            if (change === "closed") repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+            else db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(R1);
+          };
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          expect(hub.creates).toBe(0);
+          expect(db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String), outcome: "not_on_network" });
+          if (change === "closed") {
+            repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "pending", reopen: true, transitionNote: "Inspect this settled request again." });
+            expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown", message: expect.stringContaining("settled") });
+            expect(hub.creates).toBe(0);
+          }
+          let reads = 0; hub.duringShow = () => { reads++; };
+          await pass(binding.id);
+          expect(reads).toBe(0);
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).status).toBe(201);
+          expect(hub.creates).toBe(1);
+        });
+
+        it("an answered card with a recorded but never-attempted mirror closes without waiting for a copy", async () => {
+          const { post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => { if (repo.getById(R1)) { hub.duringOffers = null; hub.failToolList = true; } };
+          expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+          hub.failToolList = false;
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The answer stays here." });
+          hub.down = true; // no remote read is needed to retire a provably never-sent copy
+          const result = await post(`/requests/${R1}/answered-elsewhere`, {});
+          expect(result.status).toBe(200);
+          expect(await result.json()).toMatchObject({ outcome: "not-on-network" });
+          expect(hub.creates).toBe(0);
+          expect(repo.getById(CARD)?.resolution).toBe("The answer stays here.");
+        });
+
+        it("cleanup settles a never-attempted mirror closed after its initial send was deferred", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => { if (repo.getById(R1)) { hub.duringOffers = null; hub.failToolList = true; } };
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          hub.failToolList = false;
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          let reads = 0; hub.duringShow = () => { reads++; };
+          await pass(binding.id);
+          expect(reads).toBe(0);
+          expect(db.prepare("SELECT settled_at, outcome FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String), outcome: "not_on_network" });
+          expect(hub.creates).toBe(0);
+        });
+
+        it("the create attempt is durable before the remote call, and unknown older history never releases the slot", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          let before: number | null = null, sent: number | null = null;
+          hub.duringOffers = () => {
+            const row = db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1) as { create_attempted: number } | undefined;
+            if (row) before = row.create_attempted;
+          };
+          hub.duringCreate = () => {
+            sent = (db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1) as { create_attempted: number }).create_attempted;
+            throw new HubError("unavailable", "The create's reply was lost.");
+          };
+          expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+          expect(before).toBe(0); expect(sent).toBe(1);
+          hub.duringOffers = null; hub.duringCreate = null;
+          // A pre-marker database cannot establish whether this older request was ever sent.
+          db.prepare("UPDATE network_requests SET create_attempted = NULL WHERE local_qitem_id = ?").run(R1);
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          await pass(binding.id);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await (await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+        });
+
+        it.each([15_999, 16_000, 16_001])("an outgoing answer of %i characters respects the hub limit and identifies any excerpt", async (length) => {
+          const { post, card } = await setup();
+          await card(CARD);
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          const prefix = "Answered on studio-box by Maya: ", words = "x".repeat(length - prefix.length);
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: words });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          const sent = hub.elsewhere.at(-1)!.resolution;
+          expect(sent.length).toBeLessThanOrEqual(16_000);
+          if (length <= 16_000) expect(sent).toBe(prefix + words);
+          else { expect(sent).toContain("Excerpt"); expect(sent).toContain("Full answer"); expect(sent).toContain(CARD); }
+          expect(repo.getById(CARD)?.resolution).toBe(words);
+        });
+
+        it("a long Unicode answer keeps whole characters before its full-answer pointer", async () => {
+          const { post, card } = await setup();
+          await card(CARD);
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          const words = "x" + "\u{1F642}".repeat(9_000);
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: words });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          const sent = hub.elsewhere.at(-1)!.resolution;
+          expect(sent.length).toBeLessThanOrEqual(16_000);
+          expect(sent).toContain(CARD);
+          expect(Array.from(sent).every((char) => char.codePointAt(0)! < 0xD800 || char.codePointAt(0)! > 0xDFFF)).toBe(true);
+          expect(repo.getById(CARD)?.resolution).toBe(words);
+        });
+      });
+
       it("the ask is the card's own words, questions and work tags; a second request for the card is mirror_taken; refusals say why", async () => {
         const { post, card } = await setup();
         await card(CARD, { humanQuestions: questions });
