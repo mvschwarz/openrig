@@ -253,7 +253,8 @@ function oneLineRepair(file: string, fileText: string, line: number, before: str
   const current = lines[line - 1];
   if (current === undefined) return null;
   // The written token itself, never a longer one that begins or ends with it (`/a/b` in `/a/bc`).
-  const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w)`);
+  // Match pathsIn's colon continuation rule too; numeric line/column suffixes remain outside the token.
+  const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w|(?<!\\.[\\w@+-]*):(?=[A-Za-z]))`);
   if (!token.test(current)) return null;
   const next = current.replace(token, () => after);
   const diff = `--- a/${nodePath.basename(file)}\n+++ b/${nodePath.basename(file)}\n@@ -${line} +${line} @@\n-${current}\n+${next}\n`;

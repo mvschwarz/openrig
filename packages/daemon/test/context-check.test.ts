@@ -115,6 +115,17 @@ describe("reading references in text", () => {
     ]);
     expect(pathsIn('OUTPUT_PATH="/skills/provider:skill"')).toEqual([{ path: "/skills/provider:skill", line: 1 }]);
   });
+  it("repairs only the missing namespaced reference, preserving a longer filename and numeric suffix", () => {
+    const s = seat(({ home }) => `Read ${home}/skills/shared:review:extra then ${home}/skills/shared:review:48:7.`);
+    const extra = path.join(s.home, "skills/shared:review:extra");
+    const replacement = path.join(s.home, "skills/new/shared:review");
+    write(extra, "Existing longer filename");
+    write(replacement, "Moved reference");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .find((f) => f.ref === `${s.home}/skills/shared:review`);
+    expect(finding?.repair?.after).toBe(`Read ${extra} then ${replacement}:48:7.`);
+    expect(fs.readFileSync(extra, "utf8")).toBe("Existing longer filename");
+  });
   it("offers no destructive path repair for existing colon-separated files or a line range", () => {
     const s = seat(({ home }) => `Read ${home}/a.md:${home}/b.md before you start.\nRead ${home}/a.md:12-20.`);
     write(path.join(s.home, "a.md"), "a");
