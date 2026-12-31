@@ -9518,10 +9518,9 @@ describe("RestoreOrchestrator", () => {
       expect(projected.find((e) => e.effectiveId === "shared:openrig-core")?.absolutePath).toBe("/home/u/.openrig/plugins/openrig-core");
       if (result.ok) {
         const drift = (result.result.warnings ?? []).filter((w) => w.includes("projection_drift"));
-        // The re-anchored resource raises no drift; the deliberately untouched plugin entry keeps its honest
-        // "source root missing" warning for the old shipped sourcePath while its own file still projects.
-        expect(drift.some((w) => w.includes("claude-mcp.fragment.json"))).toBe(false);
-        expect(drift.every((w) => w.includes("source root missing") && w.includes("/old-openrig/lib/node_modules/@openrig/cli/daemon/specs/agents/shared"))).toBe(true);
+        // The re-anchored resource raises no drift, and neither does the untouched plugin entry: its own file
+        // still projects, so its old shipped sourcePath skips nothing (#5272).
+        expect(drift).toEqual([]);
       }
     });
 
