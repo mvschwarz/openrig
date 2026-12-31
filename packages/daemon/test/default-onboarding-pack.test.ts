@@ -136,14 +136,18 @@ describe("default onboarding pack", () => {
     expect(pack).toContain("orchestrators and PMs may also send updates");
     expect(pack).not.toMatch(/other seats route through them|role-gated/i);
 
-    const policy = paragraphs(pack).find(paragraph => paragraph.includes("factory culture"));
-    expect(policy).toMatch(/factory culture.*explicit outgoing `escalates_to`/);
-    expect(policy).toContain("same-rig member ID (a local-node edge)");
-    expect(policy).toContain("Deferred address targets, including cross-rig targets, are not projected there");
-    expect(policy).toContain("a delegation parent alone is not that choice");
-    expect(policy).toContain("one incoming `delegates_to` parent wins over a different `escalates_to` target");
-    expect(policy).toContain("With no opt-in or no resolved lead, keep the existing human reporting path");
-    expect(policy).toContain("neither routes a row automatically nor answers a harness permission prompt");
+    const policy = paragraphs(pack).find(paragraph => paragraph.includes("For a factory team"));
+    expect(policy).toContain("shows your outgoing `escalates_to` edge");
+    expect(policy).toContain("the single incoming `delegates_to` parent, otherwise the shown target");
+    expect(policy).toContain("Without that edge or a resolved lead, tell the person as below");
+    expect(policy).toContain("keep the work's owner and return route");
+    expect(policy).toContain("docs/reference/edge-types.md#ordinary-blocker-reports");
+
+    const reference = paragraphs(readFileSync(resolve(REPO_ROOT, "docs/reference/edge-types.md"), "utf8"))
+      .find(paragraph => paragraph.includes("A team using the factory culture"));
+    expect(reference).toContain("same-rig member ID (a local-node edge)");
+    expect(reference).toContain("Deferred address targets, including cross-rig targets, are not projected there");
+    expect(reference).toContain("a parent alone does not opt a seat in");
   });
 
   it("ships a no-shared-vocabulary selection probe that is red on blank and green on packed context", () => {

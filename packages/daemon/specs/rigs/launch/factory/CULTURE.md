@@ -33,11 +33,14 @@ turn an idle review seat into a milestone scanner.
 
 ## When blocked
 
-If a command is refused, record its exact command, context and failure on the owning work, stop that operation, and continue unaffected work. Keep the work's owner and return route; this team preference does not replace them.
+If a command is refused:
+1. Record the exact command, context and failure on the owning work, stop it, and continue unaffected work.
+2. Read `rig whoami --json` → `edges`. If it shows your outgoing `escalates_to`, report to your lead first: the single incoming `delegates_to` parent, otherwise the shown target. A parent alone does not select this preference.
+3. With no such edge or no resolved lead, tell the person what permission is needed and what cannot continue. Direct human contact stays open either way.
+4. Use the existing queue/handoff; keep the work's owner and return route. The lead coordinates decisions, gains no approval authority, and cannot answer a real harness permission prompt for you.
 
-A team opts a seat into **lead-first ordinary blocker reports** by declaring an outgoing `escalates_to` edge to a same-rig member ID (a local-node edge) for that seat in its rig file. Read your live `rig whoami --json` → `edges`. Deferred address targets, including cross-rig targets, are not projected there and do not select this preference. A delegation parent alone is not this opt-in, so the factory's shipped delegation edges keep today's default. For an opted-in seat, use OpenRig's existing lead precedence: one incoming `delegates_to` parent wins, even if `escalates_to` names someone else; without a single parent, use the one valid `escalates_to` destination. Report durably with the existing queue/handoff. See `docs/reference/edge-types.md#ordinary-blocker-reports` (installed: `$OPENRIG_HOME/reference/edge-types.md#ordinary-blocker-reports`).
-
-With no opt-in or no resolved lead, keep today's human reporting: say what permission is needed and what cannot continue, and suggest the one-time fix. The lead coordinates and asks the person when a decision is needed; direct human contact remains available either way. A real permission prompt in your own harness can still hold your turn. This guidance does not answer it, give the lead approval authority, or change permissions.
+For the exact cases, see `docs/reference/edge-types.md#ordinary-blocker-reports`
+(installed: `$OPENRIG_HOME/reference/edge-types.md#ordinary-blocker-reports`).
 
 If blocked on another agent:
 1. Send them a direct message: `rig send <session> "I'm waiting on <specific thing>" --verify`
