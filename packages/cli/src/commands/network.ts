@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { displayLine } from "@openrig/daemon/text-cut";
 import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
 import { renderCaughtTransportError } from "../cli-error.js";
 import { shellQuote, shellWord } from "../cross-host-executor.js";
@@ -63,8 +64,16 @@ function instructionsNote(b: Binding): string {
 
 interface Network { id: string; handle: string | null; label: string | null }
 
-/** A network as a person reads it: its label and handle. */
-const networkName = (network: Network): string => `${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+/** Account-sent text as one plain line: terminal escapes gone, and control, format (bidi) and line-break characters read as a
+ *  space, so a network's names can't split or restyle the line OpenRig prints them on. It is the daemon's own rule (text-cut.ts
+ *  displayLine), so an emoji keeps its joiner and the name printed here is the name the daemon matches. */
+const plainLine = (text: string): string => displayLine(text);
+/** A network as a person reads it: its label and handle, else its id. Each is the account's text, so each prints as a plain line;
+ *  the daemon matches a name copied from here (displayLine). */
+const networkName = (network: Network): string => {
+  const handle = network.handle ? plainLine(network.handle) : "";
+  return `${plainLine(network.label ?? "") || plainLine(network.id)}${handle ? ` (${handle})` : ""}`;
+};
 /** " in <network>" when the network is known; nothing otherwise, so one enrollment reads as it always has. */
 const inNetwork = (network: Network | null | undefined): string => (network ? ` in ${networkName(network)}` : "");
 
@@ -492,11 +501,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (choice === undefined) {
         const res = await daemon.get<{ installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
         if (res.status >= 400) return finish(res.status, res.data, opts.json, () => "");
-        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has.
+        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has; a handle or
+        // label matches as stored or as printed (plainLine), so a name copied from status names the enrollment it was printed for.
         const among = res.data.installations ?? [];
         const own = among.find((i) => i.id === network);
-        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network);
-        const labeled = among.filter((i) => i.network?.label === network);
+        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network || (!!i.network?.handle && plainLine(i.network.handle) === network));
+        const labeled = among.filter((i) => i.network?.label === network || (!!i.network?.label && plainLine(i.network.label) === network));
         const found = named.length === 1 ? named : named.length === 0 && labeled.length === 1 ? labeled : [];
         if (found.length !== 1) {
           console.error(named.length > 1 || (named.length === 0 && labeled.length > 1)
@@ -569,7 +579,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
-    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MiB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -620,7 +630,7 @@ rig whoami names your connection.
 To send a file with the request:
   rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
 One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
-MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this
 OpenRig's shared roots (rig config get files.allowlist). A file that can't go
 stops the request, and nothing is sent. Files that come back with the answer are
 saved on this machine, and the request's resolution names each by its path.`)

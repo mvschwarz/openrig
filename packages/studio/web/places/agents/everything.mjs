@@ -23,7 +23,7 @@ export const EWORDS = {
   asked: (/** @type {string} */ age) => `Asked you · ${age}`,
   offlineSince: (/** @type {string} */ t) => `Offline since ${t}`, offline: "Offline",
   // Its session runs but the agent doesn't (Core saw a shell in front): nothing in it will pick up a message.
-  notRunning: "Not running",
+  notRunning: "Stopped",
   terminal: "Terminal ↗", talk: "Talk", answer: "Answer",
   none: "No agent matches.",
   // After the person signs Claude in on Accounts, 'Now:' can still read Claude Code's own
