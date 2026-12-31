@@ -47,7 +47,7 @@ import { join } from "node:path";
 import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSkipReason, type FootprintAnswer, type RouterLineWriteResult } from "./footprint-choice.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
-import { heldMessagesNotice } from "./outbox-handler.js";
+import { launchHeldMessagesNotice } from "./outbox-handler.js";
 import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
@@ -1449,8 +1449,9 @@ export class StartupOrchestrator {
     }
 
     // Finish awaited startup effects before observing the runtime this result certifies (#3578).
-    // Held messages are never replayed, so a seat that starts with some is told once, as the launch is (#2431).
-    const heldNotice = input.binding.tmuxSession ? heldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
+    // A seat that starts with messages waiting is told once, as the launch is (#2431): those kept while it slept are typed
+    // now, in order; any other held message isn't replayed.
+    const heldNotice = input.binding.tmuxSession ? launchHeldMessagesNotice(this.db, input.nodeId, input.sessionName ?? input.binding.tmuxSession) : null;
     let noticeTyped = false;
     if (heldNotice) {
       warnings.push(heldNotice);

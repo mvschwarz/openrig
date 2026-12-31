@@ -48,8 +48,8 @@ test("the account menu's switch is reachable by the keyboard like any menu item"
   const frame = src("../web/shell/frame.mjs");
   const menu = src("../web/kit/menu.mjs");
   assert.match(frame, /<input type="checkbox" role="menuitemcheckbox" data-icon-badge/, "the switch carries the checkbox menu-item role");
-  assert.match(menu, /querySelectorAll\('\[role="menuitem"\], \[role="menuitemcheckbox"\]'\)/, "the menu's keyboard walk includes checkbox items");
-  assert.match(menu, /: '\[role="menuitem"\]'\)\) close\(false\)/, "choosing a checkbox still keeps the menu open");
+  assert.match(menu, /export const MENU_ITEM = '\[role="menuitem"\], \[role="menuitemcheckbox"\], \[role="menuitemradio"\]';/, "the menu's keyboard walk includes checkbox items");
+  assert.match(menu, /closest\?\.\(nav \? "a\[href\], button" : MENU_ITEM\)\) close\(false\)/, "choosing a checkbox still keeps the menu open");
 });
 
 test("the icon switch is named for the typeahead and updated in place after a choice", () => {
