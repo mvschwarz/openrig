@@ -141,7 +141,7 @@ test('the pick step: Close works while the agents load, a closed step stays clos
   const src = fs.readFileSync(new URL('../web/places/apps/agent-pick.mjs', import.meta.url), 'utf8');
   const beforeRoster = src.slice(0, src.indexOf('await ctx.api("/api/studio/agents"'));
   assert.match(beforeRoster, /slot\.querySelector\("\[data-app-pick-close\]"\)\?\.addEventListener\("click", close\);/, 'Close is wired before the read');
-  assert.match(src, /if \(signal\.aborted \|\| closed\) return;/);
+  assert.match(src, /if \(signal\.aborted \|\| !mine\(\)\) return;/, "a closed step, or one another step replaced, stays as it is");
   assert.match(src, /slot\.querySelector\("button\[data-app-pick-none\]"\)\?\.addEventListener\("click", \(\) => pick\(null\)\);/);
   assert.doesNotMatch(src, /slot\.querySelector\("\[data-app-pick-none\]"\)\?\.addEventListener/);
 });
@@ -194,4 +194,10 @@ test("after an archive's line is drawn, the keyboard goes to the visible … men
   const after = page.slice(page.indexOf('draw(archive?.state === "unknown", archLine);'), page.indexOf('recheck.onclick'));
   assert.match(after, /if \(archLine\) \/\*\* @type \{HTMLElement \| null\} \*\/ \(el\.querySelector\("\.ap-more summary"\)\)\?\.focus\(\);/);
   assert.doesNotMatch(after, /btn\.focus\(\)/);
+});
+
+// The phone's menu says an unread agent as the header does: not known just now, and Change.
+test("the phone menu gives an agent that isn't known just now the header's words", () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /data-app-agent-menu>\$\{a\.agentUnread === true \? `\$\{PWORDS\.agent\} \$\{PWORDS\.unknown\} · \$\{PWORDS\.change\}` : a\.by \?/);
 });

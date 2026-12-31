@@ -4,13 +4,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import nodePath from "node:path";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { planRuntimeSwitchMaterials, type SwitchRuntime } from "../src/domain/runtime-switch-materials.js";
 import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
-import { resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
 import { reconcileAppOwner } from "../src/domain/seat-skill-apply.js";
 import { AppAgentStore, appSkillsOf } from "../src/domain/studio-app-skills.js";
 import { seatSkillsPointerStartupFile } from "../src/domain/rigspec-instantiator.js";
@@ -290,6 +291,68 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     const owners = JSON.parse(readFileSync(target.manifestPath, "utf8")).topologySelections;
     expect(owners["app:sketch"]).toEqual(assigned ? ["drawing-in-sketch"] : undefined);
     expect(existsSync(nodePath.join(target.skillsRoot, "drawing-in-sketch", "SKILL.md"))).toBe(assigned);
+  });
+
+  // The seat's own skills and an app's, on a switch to storage the seat hasn't used on this runtime yet (the app first, as at a launch).
+  describe("the seat's own skills and its apps' on the target runtime", () => {
+    const studioOf = () => nodePath.join(tmp, "studio");
+    const app = (id: string, skill: string, words: string) => {
+      const dir = nodePath.join(studioOf(), "extensions", "apps", id);
+      mkdirSync(nodePath.join(dir, "skills", skill), { recursive: true });
+      writeFileSync(nodePath.join(dir, "skills", skill, "SKILL.md"), `---\nname: ${skill}\ndescription: ${words}\n---\n\nbody\n`);
+      writeFileSync(nodePath.join(dir, "app.json"), JSON.stringify({ id, version: "1", skills: [`skills/${skill}`] }));
+      return dir;
+    };
+    const prepare = async (node: Node) => {
+      const studioDir = process.env["OPENRIG_STUDIO_DIR"];
+      process.env["OPENRIG_STUDIO_DIR"] = studioOf();
+      try {
+        await expect(planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code", explicit: {},
+          saved: savedContext(node, "codex"), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(catalog, "skills") } }).prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
+      } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; }
+    };
+    const target = () => seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home);
+    // A skill catalog (committed, as the catalog reads it) with one skill, guide, that the spec's profile selects beside its own review.
+    let catalog = "";
+    beforeEach(() => {
+      catalog = nodePath.join(tmp, "catalog");
+      mkdirSync(nodePath.join(catalog, "skills", "guide"), { recursive: true });
+      writeFileSync(nodePath.join(catalog, "skills", "catalog.yaml"), "schema: openrig.skill-catalog/v1\nsystem:\n  []\n");
+      writeFileSync(nodePath.join(catalog, "skills", "guide", "SKILL.md"), "---\nname: guide\ndescription: The catalog's guide.\n---\n\nbody\n");
+      const git = (...args: string[]) => execFileSync("git", ["-C", catalog, ...args], { encoding: "utf8" });
+      git("init", "-q"); git("config", "user.email", "test@openrig.invalid"); git("config", "user.name", "OpenRig Test"); git("add", "."); git("commit", "-qm", "fixture");
+      writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML.replace("skills: [review]", "skills: [review, guide]"));
+    });
+
+    it("an app's skill named like one the seat's profile selects is skipped, even on fresh storage: the seat's stays, under the seat alone", async () => {
+      const node = seat("codex");
+      app("sketch", "guide", "The app's own guide.");
+      new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa");
+      await prepare(node);
+      const owners = JSON.parse(readFileSync(target().manifestPath, "utf8")).topologySelections;
+      expect(owners["app:sketch"]).toBeUndefined();
+      expect(owners["dev-impl@seat-rig"]).toEqual(["guide"]);
+      expect(readFileSync(nodePath.join(target().skillsRoot, "guide", "SKILL.md"), "utf8")).toContain("The catalog's guide.");
+    });
+
+    it("an app that failed on a seat copy whose source moved is given its skills once the seat's own reconcile repairs that copy", async () => {
+      const node = seat("codex"), location = seatSkillLocation(target(), "claude-code");
+      // The seat's guide, recorded in the target storage from a source that has since moved, its copy there gone.
+      const old = app("old", "guide", "An older guide.");
+      const base = resolveSkillLoadout({ catalogRoot: nodePath.join(tmp, "no-catalog"), topologySkills: [], projectSkills: [] });
+      if (!base.ok) throw new Error("catalog");
+      expect(reconcileSkillLoadout({ loadout: { ...base.loadout, entries: [...base.loadout.entries, ...appSkillsOf(studioOf(), "old")!.entries.map((e) => ({ ...e, selectedBy: ["topology" as const] }))] },
+        runtime: "claude-code", cwd: node.cwd!, apply: true, topologyOwner: "dev-impl@seat-rig", location }).ok).toBe(true);
+      rmSync(old, { recursive: true, force: true });
+      rmSync(nodePath.join(target().skillsRoot, "guide"), { recursive: true, force: true });
+      app("sketch", "drawing-in-sketch", "Use when drawing.");
+      new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa");
+      await prepare(node);
+      const owners = JSON.parse(readFileSync(target().manifestPath, "utf8")).topologySelections;
+      expect(owners["app:sketch"]).toEqual(["drawing-in-sketch"]);
+      expect(existsSync(nodePath.join(target().skillsRoot, "drawing-in-sketch", "SKILL.md"))).toBe(true);
+      expect(readFileSync(nodePath.join(target().skillsRoot, "guide", "SKILL.md"), "utf8")).toContain("The catalog's guide.");
+    });
   });
 
   it("a spec that isn't where the seat's last launch read it is reported before anything stops", () => {

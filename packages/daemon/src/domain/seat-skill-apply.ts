@@ -365,7 +365,9 @@ export function appSkillClashes(base: SkillLoadout, appId: string, entries: Cata
   let m: { topologySelections?: Record<string, string[]>; projectSelection?: string[]; skills?: Array<{ id?: string }> } = {};
   try { m = JSON.parse(fs.readFileSync(location.manifestPath, "utf8")); } catch { /* a seat with no record yet: only its system skills and folders count */ }
   const taken = new Set<string>([
-    ...base.entries.filter((e) => e.selectedBy.includes("system")).map((e) => e.id),
+    // Every skill the seat's loadout selects (OpenRig's own, its spec's, its project's, a plugin's), recorded here yet or not: a runtime
+    // switch to fresh storage projects the apps before the seat's own skills are written.
+    ...base.entries.map((e) => e.id),
     ...(Array.isArray(m.projectSelection) ? m.projectSelection : []),
     ...Object.entries(m.topologySelections ?? {}).filter(([o]) => o !== owner).flatMap(([, ids]) => (Array.isArray(ids) ? ids : [])),
   ]);

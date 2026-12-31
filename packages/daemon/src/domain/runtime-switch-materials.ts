@@ -226,7 +226,9 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       // an agent spec, so the seat's own reconcile below (which carries every other owner's copy forward as recorded) meets them as they are now:
       // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
       // An app it held then that the record, once read, no longer names for this seat loses its copy there; a record that can't be read
-      // leaves those copies as they are. A failure is a note; the switch goes on.
+      // leaves those copies as they are. An app that fails is tried once more after the seat's own reconcile, which may repair a copy of the
+      // seat's that it carried forward; one that still fails is a note, and the switch goes on.
+      const appRetries: Array<{ appId: string; again: () => ReturnType<typeof reconcileAppOwner>; first: ReturnType<typeof reconcileAppOwner> }> = [];
       if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
         const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
         const base = skillLoadout ?? (() => {
@@ -245,8 +247,9 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         for (const appId of new Set([...held.filter((id) => !assigned.has(id)), ...assigned])) {
           if (!recordRead) { notes.push(`app_skills_not_projected: ${appId}: the apps' agent record couldn't be read, so its skills here are kept as they were`); continue; }
           if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
-          const app = reconcileAppOwner(base, appId, assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [], skillRuntime, cwd, location);
-          if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
+          const entries = assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [];
+          const again = () => reconcileAppOwner(base, appId, entries, skillRuntime, cwd, location), app = again();
+          if (!app.ok) appRetries.push({ appId, again, first: app });
         }
       }
       // A community harness takes no skills or guidance, so there is nothing to project for it, and the note says so.
@@ -267,6 +270,11 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         }
         if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
         for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
+      }
+      const seatReconciled = !!skillLoadout && !isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp";
+      for (const { appId, again, first } of appRetries) {
+        const app = seatReconciled ? again() : first;
+        if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
       }
       const projected = await adapter.project(plan, binding);
       if (projected.failed.length) throw new Error(projected.failed.map((failure) => `${failure.effectiveId}: ${failure.error}`).join("; "));

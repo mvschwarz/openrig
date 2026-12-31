@@ -55,6 +55,9 @@ export const agentPartTpl = (/** @type {{ by: string | null, agentUnread?: boole
  * @param {HTMLElement} slot @param {any} a the app @param {any} ctx @param {AbortSignal} signal
  * @param {{ talk?: boolean, computer?: string, done: (seat: string | null, line: string) => void }} opts
  */
+/** The step that owns a slot now (openPick). */
+const OWNER = Symbol("ap-pick-owner");
+
 export async function openPick(slot, a, ctx, signal, opts) {
   const draw = (/** @type {unknown} */ body) => render(html`<section class="ap-pick" data-app-pick aria-labelledby="ap-pick-t"><h2 class="ap-pick-title" id="ap-pick-t">${PWORDS.title(a.name)}</h2>${
     opts.talk ? html`<p class="ap-pick-sub" data-app-pick-talk>${PWORDS.talkFirst}</p>` : nothing}${
@@ -67,7 +70,11 @@ export async function openPick(slot, a, ctx, signal, opts) {
   const back = () => (opener?.isConnected && opener.offsetParent !== null && !opener.closest("details:not([open])") ? opener
     : /** @type {HTMLElement | null} */ (opener?.closest?.("details")?.querySelector("summary") ?? null));
   // A closed step stays closed: a roster read still on its way when the person closed it draws nothing.
+  // The slot's current step is this one until it's closed or another opens in it: a late answer draws only into its own step.
   let closed = false;
+  const me = Symbol("pick"), slotOf = /** @type {any} */ (slot);
+  slotOf[OWNER] = me;
+  const mine = () => !closed && slotOf[OWNER] === me;
   const close = () => { closed = true; render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
   const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
   slot.addEventListener("keydown", onKey);
@@ -77,7 +84,7 @@ export async function openPick(slot, a, ctx, signal, opts) {
   if (title) { title.tabIndex = -1; title.focus(); }
   slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   const roster = await ctx.api("/api/studio/agents", { signal }).catch(() => null);
-  if (signal.aborted || closed) return;
+  if (signal.aborted || !mine()) return;
   const list = pickable(roster);
   // The agent marked as this app's now: only one Core's record was read for (an unread record names no row as current).
   const current = a.agentUnread === true ? null : a.by;
@@ -91,7 +98,9 @@ export async function openPick(slot, a, ctx, signal, opts) {
     }
     const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/agent`, { method: "POST", body: { seat } }).catch(() => null);
     if (signal.aborted) return;
+    // A failure changed nothing, so it's said only in a step still open; a success refreshes the app even once the step is closed.
     if (!r?.ok) {
+      if (!mine()) return;
       draw(html`<p class="ap-pick-sub" role="alert" data-app-pick-failed>${typeof r?.why === "string" && r.why ? r.why : PWORDS.failed}</p>`);
       slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
       return;
@@ -109,7 +118,8 @@ export async function openPick(slot, a, ctx, signal, opts) {
     close();
     opts.done(seat, line);
   };
-  draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>`
+  // A roster that can't be read says so, and No agent is still offered when it would be: clearing needs no roster.
+  draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>${clearable ? html`<ul class="ap-pick-list" role="list"><li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span></button></li></ul>` : nothing}<p class="ap-pick-sub" role="status" data-app-pick-busy></p>`
     : html`${!list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>` : nothing}${
       // No agent is offered whenever the app has one, listed or not (an agent that's gone or offline can still be cleared), and when Core's
       // record couldn't be read, so an agent nobody can name just now can still be cleared; its hint then names no one.
