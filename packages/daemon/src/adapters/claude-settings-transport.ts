@@ -127,7 +127,9 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
       if (path.dirname(file) === directory(seat)) {
         const staged = readStagedSettings(file, seat, true);
         if (!staged) throw new Error("invalid staged settings");
-        source = staged.source;
+        // A verified plain stage is original inline JSON, not an authored file. Keep it as the source of a private
+        // overlay so a later choice can remove our additions without losing continuation's inline settings.
+        source = staged.source ?? (!path.basename(file).startsWith("private-") ? staged.value : undefined);
         if (source) fallback = replaceSelected(source);
         raw = staged.value;
       } else source = file;

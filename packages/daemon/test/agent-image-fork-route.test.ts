@@ -140,6 +140,41 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     });
   });
 
+  it.each([true, false, undefined])("forks the source prompt-refusal choice %s as an independent saved value", async choice => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
+    db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=? WHERE id=?").run(choice === undefined ? null : choice ? 1 : 0, source.id);
+    const target = rigRepo.createRig("target");
+    let childId = "";
+    const addMember = vi.fn(async (_rig: string, _pod: string, member: Record<string, unknown>) => {
+      childId = rigRepo.addNode(target.id, "dev.forked", { runtime: "claude-code", claudeDenyInsteadOfPrompting: member.claude_deny_instead_of_prompting as boolean | undefined }).id;
+      return { ok: true, result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.forked", nodeId: childId, status: "launched" } } } as unknown as AddMemberOutcome;
+    });
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: target.id, pod: "dev", member: "forked" });
+    expect(res.status).toBe(201);
+    const fragment = addMember.mock.calls[0]![2];
+    if (choice === undefined) expect(fragment).not.toHaveProperty("claude_deny_instead_of_prompting");
+    else expect(fragment.claude_deny_instead_of_prompting).toBe(choice);
+    expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes WHERE id=?").get(childId) as {v:number|null}).v).toBe(choice === undefined ? null : choice ? 1 : 0);
+    db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=NULL WHERE id=?").run(source.id);
+    expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes WHERE id=?").get(childId) as {v:number|null}).v).toBe(choice === undefined ? null : choice ? 1 : 0);
+  });
+
+  it("refuses an unreadable prompt-refusal choice before a fork or image capture", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
+    db.pragma("ignore_check_constraints=ON");
+    db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=2 WHERE id=?").run(source.id);
+    const addMember = vi.fn(), capture = vi.fn();
+    const app = buildApp({ addMember, capturer: { capture } as unknown as SnapshotCapturer });
+    for (const keepImage of [false, true]) {
+      const res = await post(app, { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked", keepImage });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: "prompt_handling_unavailable" });
+    }
+    expect(addMember).not.toHaveBeenCalled(); expect(capture).not.toHaveBeenCalled();
+  });
+
   it("names malformed source rules before a fork or image effect", async () => {
     seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
     const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;

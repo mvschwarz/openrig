@@ -9,6 +9,7 @@ import { durableNodeExecutable } from "../src/domain/durable-node-executable.js"
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import { ownClaudeSettings, transportClaudeSettings, sentClaudeDenyInsteadOfPrompting } from "../src/adapters/claude-settings-transport.js";
+import { sentClaudeAutoMode } from "../src/domain/claude-continuation-launch.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
@@ -464,6 +465,23 @@ describe("per-seat prompt handling in the shared settings composer", () => {
     expect(sentClaudeDenyInsteadOfPrompting(inherited, f.material)).toBeNull();
     expect(f.read(inherited).permissions).toEqual({ ask: ["Bash(example)"], deny: ["Write"] });
     expect(fs.readFileSync(source, "utf8")).toBe(original);
+    expect(f.warnings).toEqual([]);
+  });
+
+  it.each([undefined, false])("keeps the inline source of a large plain stage when true is later cleared to %s", choice => {
+    const f = fixture(), block = { environment: ["keep"] };
+    const original = JSON.stringify({ autoMode: block, padding: "x".repeat(70 * 1024) });
+    const staged = transportClaudeSettings(["--settings", original], f.material, f.warnings);
+    expect(path.basename(staged[1]!)).toMatch(/^[a-f0-9]{64}\.json$/);
+    expect(ownClaudeSettings(staged[1]!, f.material)).toBe(original);
+    const enabled = withClaudeLaunchTelemetry(staged, { ...f.material, denyInsteadOfPrompting: true }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(enabled, f.material)).toBe(true);
+    expect(ownClaudeSettings(enabled[1]!, f.material)).toBe(original);
+    expect(sentClaudeAutoMode(enabled, f.material)).toEqual(block);
+    const cleared = withClaudeLaunchTelemetry(enabled, { ...f.material, denyInsteadOfPrompting: choice }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(cleared, f.material)).toBe(choice === undefined ? null : false);
+    expect(ownClaudeSettings(cleared[1]!, f.material)).toBe(original);
+    expect(sentClaudeAutoMode(cleared, f.material)).toEqual(block);
     expect(f.warnings).toEqual([]);
   });
 
