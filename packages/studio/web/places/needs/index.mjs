@@ -59,7 +59,9 @@ export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 
 const holds = new Map();
 /** A question held by the agent's typing guard, by Core's reason (agents/index.mjs HELD_WORDS, for a question): a half-typed message only when
  *  Core says so. @param {string | undefined} code @param {string} name */
-const heldQuestion = (code, name) => (DRAFT_CODES.has(String(code))
+const heldQuestion = (code, name) => (code === "draft_input_busy"
+  ? `${name}'s terminal input is busy, so your question is waiting. It goes once the input is clear and activity settles.`
+  : DRAFT_CODES.has(String(code))
   ? `${name} has a half-typed message in its terminal, so your question is waiting. It goes once that's sent or cleared.`
   : code === "draft_held_behind_earlier" ? `An earlier message to ${name} is still waiting, so your question waits too. It goes after that one.`
   : `OpenRig couldn't confirm ${name}'s input is free, so your question is waiting. It goes once it is.`);
@@ -1786,12 +1788,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set(k, { ...cur, why }); return true;
       }
       const msgs = threadOf(res.messages, i.id), canSend = res.canSend === true, key = JSON.stringify(msgs);
-      if (key === cur.key && !cur.why && cur.canSend === canSend) return false;
+      const question = cur.heldQuestion;
+      const arrived = question && msgs.filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === question.text).length > question.before;
+      if (key === cur.key && !cur.why && cur.canSend === canSend && !arrived) return false;
       for (const m of msgs) {
         if (m.from !== "agent" || tmd.has(m.text)) continue;
         tmd.set(m.text, await bodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
       }
       notes.set(k, { ...notes.get(k), msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: tmd.get(m.text) } : m)), key, why: null, canSend,
+        ...(arrived ? { heldQuestion: null, ...(cur.status === question.status ? { status: null, warn: false } : {}) } : {}),
         ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
       return true;
     };
@@ -2329,7 +2334,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
-        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}) });
+        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}),
+          heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status,
+            before: (notes.get(k)?.msgs ?? []).filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === text).length } : null });
         if (signal.aborted) return;
         await threadGo(id); return;
       }

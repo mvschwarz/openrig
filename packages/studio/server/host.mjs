@@ -38,7 +38,7 @@ const HELD_ID = /^guard-send-[A-Za-z0-9-]{8,80}$/;
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
-import { actorOf as askActorOf, ASK_TAG } from "./places/machineask.mjs";   // attribution shared with held-message queue conversion
+import { actorOf as askActorOf, actedByOf, actedByTag, ASK_TAG } from "./places/machineask.mjs";   // attribution shared with held-message queue conversion
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
@@ -1502,12 +1502,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const retireHeld = (p, b) => /^\/api\/seat\/retire-held-message\/[^/\s]{1,240}\/guard-send-[A-Za-z0-9-]{8,80}$/.test(p) && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b)) === JSON.stringify(["reason"]) && typeof b.reason === "string" && b.reason.length >= 1 && b.reason.length <= 200;
   // "Send as a queue request instead" for a held message (the conversation's held bubble): one queue row to this computer's own seat, in exactly
-  // this shape: tag studio-ask alone, nudge on, no hostId (it stays here), its id made from the held message's (qitem-held-<id>, so a second
+  // this shape: tag studio-ask with the existing optional acted-by metadata, nudge on, no hostId (it stays here), its id made from the held message's (qitem-held-<id>, so a second
   // press, another tab, or a retry after a timeout gets the same row, never a second one), and no other field.
   const HELD_ASK_FIELDS = ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"];
   const heldAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(HELD_ASK_FIELDS) && typeof b.qitemId === "string" && /^qitem-held-[A-Za-z0-9-]{8,80}$/.test(b.qitemId)
-    && Array.isArray(b.tags) && b.tags.length === 1 && b.tags[0] === ASK_TAG && b.nudge === true
+    && Array.isArray(b.tags) && b.tags[0] === ASK_TAG && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && (/^acted-by:[^\s,]{1,200}$/.test(b.tags[1]) || b.tags[1] === "acted-by:Someone signed in to this Studio"))) && b.nudge === true
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
     && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
@@ -4661,9 +4661,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const heldId = String(b?.heldId ?? ""), asRequest = b?.as === "request", text = String(b?.text ?? "").trim();
           if (!HELD_ID.test(heldId)) return json(res, 400, { ok: false, why: "That isn't a held message." });
           if (asRequest && (!text || text.length > 4000)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
+          if (asRequest && !cfg.writes) return json(res, 403, { ok: false, why: "Sending to agents isn't enabled on this machine yet." });
           // Recorded as the person acting here (the places' rule), in the request and in the retire's reason.
           const acting = await actingAs(req);
           const who = askActorOf({ ...acting, entityId: acting.viewId, unattributed: acting.unregistered && acting.viewId === UNATTRIBUTED_VIEW });
+          const actedBy = actedByOf(acting, who);
           const reason = (asRequest ? `Sent as a queue request instead, from Studio, by ${who}.` : `Cancelled in Studio before it was typed, by ${who}.`).slice(0, 200);
           const r = await daemonPost(`/api/seat/retire-held-message/${encodeURIComponent(a.seat)}/${heldId}`, { reason });
           const requestId = `qitem-held-${heldId.slice("guard-send-".length)}`;
@@ -4690,15 +4692,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // retirement unchanged: its reason says what happened, so a Cancel never says "cancelled" for one that was sent as a queue request.
           const earlier = String(r.body?.entry?.retirementReason ?? "");
           if (!asRequest) {
-            if (!earlier || earlier === reason) return json(res, 200, { ok: true });
-            // That reason is written when the conversion's retire succeeds, before its request is filed: the request itself says whether it is.
+            const q = await daemon(`/api/queue/${requestId}`).catch(() => null);
+            if (q?.status === 200) return json(res, 200, { ok: true, converted: true, request: requestId });
+            if (q?.status !== 404 || q.body?.error !== "qitem_not_found" || heldConverting.has(heldId))
+              return json(res, 502, { ok: false, retired: true, unknown: true });
             if (earlier.startsWith("Sent as a queue request instead")) {
-              const q = await daemon(`/api/queue/${requestId}`).catch(() => null);
-              if (q?.status === 200) return json(res, 200, { ok: true, converted: true, request: requestId });
-              // No request yet: settled only when this Studio saw its filing refused; otherwise it may still be on its way into the queue.
-              if (q?.status === 404 && q.body?.error === "qitem_not_found" && heldRefused.has(heldId) && !heldConverting.has(heldId)) return json(res, 502, { ok: false, retired: true });
+              if (heldRefused.has(heldId)) return json(res, 502, { ok: false, retired: true });
               return json(res, 502, { ok: false, retired: true, unknown: true });
             }
+            if (!earlier || earlier === reason) return json(res, 200, { ok: true });
             return json(res, 200, { ok: true, taken: true });
           }
           // This attempt is the one that counts now: an earlier refusal no longer settles a Cancel, and one on its way keeps it "not confirmed".
@@ -4709,7 +4711,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           let q;
           try {
             q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: who, qitemId: requestId,
-              summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: [ASK_TAG] });
+              summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: [ASK_TAG, ...(actedBy ? [actedByTag(actedBy)] : [])] });
           } finally {
             const n = (heldConverting.get(heldId) ?? 1) - 1;
             if (n > 0) heldConverting.set(heldId, n); else heldConverting.delete(heldId);

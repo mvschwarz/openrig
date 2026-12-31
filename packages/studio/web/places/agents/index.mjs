@@ -647,17 +647,18 @@ const keptAbout = (ab) => (ab && typeof ab === "object" && (typeof ab.item === "
 /** A send the agent's typing guard is holding, in the person's words: why, and what happens next. */
 export const HELD_WORDS = {
   label: "Waiting",
+  busy: (/** @type {string} */ name) => `${name}'s terminal input is busy, so this is waiting. It goes once the input is clear and activity settles.`,
   draft: (/** @type {string} */ name) => `${name} has a half-typed message in its terminal, so this is waiting. It goes once that's sent or cleared.`,
   // When OpenRig couldn't read the agent's input, or the message waits behind an earlier held one: never "a half-typed message" it doesn't know of.
   unknown: (/** @type {string} */ name) => `OpenRig couldn't confirm ${name}'s input is free, so this is waiting. It goes once it is.`,
   behind: (/** @type {string} */ name) => `An earlier message to ${name} is still waiting, so this one waits too. It goes after that one.`,
   /** The line for Core's reason code (no code: the unknown line, which claims nothing). @param {string | null | undefined} code @param {string} name */
-  why: (code, name) => (DRAFT_CODES.has(String(code)) ? HELD_WORDS.draft(name) : code === "draft_held_behind_earlier" ? HELD_WORDS.behind(name) : HELD_WORDS.unknown(name)),
+  why: (code, name) => (code === "draft_input_busy" ? HELD_WORDS.busy(name) : DRAFT_CODES.has(String(code)) ? HELD_WORDS.draft(name) : code === "draft_held_behind_earlier" ? HELD_WORDS.behind(name) : HELD_WORDS.unknown(name)),
   cancel: "Cancel it", cancelled: "Cancelled: it won't be sent.", gone: "It's not waiting any more. It may have just been sent.",
   cantCancel: "It couldn't be cancelled just now. Try again.",
   // The same words as the composer's "Send as a queue request" tick (another machine's agent) and its "Added to <name>'s queue."
   toQueue: "Send as a queue request instead",
-  queued: (/** @type {string} */ name, /** @type {string | null | undefined} */ code = "draft_input_busy") => (DRAFT_CODES.has(String(code))
+  queued: (/** @type {string} */ name, /** @type {string | null | undefined} */ code = "draft_input_busy") => (code === "draft_input_changed"
     ? `Added to ${name}'s queue. It picks it up from there, even with a half-typed message in its terminal.` : `Added to ${name}'s queue. It picks it up from there.`),
   // A Cancel that found it already sent as a queue request (another tab, or a conversion whose answer was lost), or already taken off.
   alreadyQueued: (/** @type {string} */ name) => `It was already sent to ${name}'s queue as a request, so it wasn't cancelled. End that request in Work if it shouldn't go.`,
@@ -1019,7 +1020,7 @@ export function firstSend(el, a, ctx, signal) {
   holder.querySelector("[data-say-hello]")?.addEventListener("click", () => { if (btn.disabled) return; box.value = HELLO.text(a.name); form.requestSubmit(); });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const text = box.value.trim(); if (!text || btn.disabled) { box.focus(); return; }
+    const raw = box.value, text = raw.trim(); if (!text || btn.disabled) { box.focus(); return; }
     btn.disabled = true; status.textContent = "Sending…";
     const s = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/send`, { method: "POST", body: { text } }).catch(() => null);
     if (signal.aborted) return;
@@ -1028,7 +1029,7 @@ export function firstSend(el, a, ctx, signal) {
       status.textContent = FIRST.unknown(a.name); box.addEventListener("input", () => { btn.disabled = false; }, { once: true }); return;
     }
     // Held for its half-typed message: Core types it by itself, so the words leave the box (a second Send would be typed too).
-    if (s.ok === false && s.held && s.waits) { box.value = ""; drafts.set(draftKey, ""); status.textContent = HELD_WORDS.why(s.code, a.name); btn.disabled = false; return; }
+    if (s.ok === false && s.held && s.waits) { if (box.value === raw) box.value = ""; if (drafts.get(draftKey, "") === raw) drafts.set(draftKey, ""); status.textContent = HELD_WORDS.why(s.code, a.name); btn.disabled = false; return; }
     if (s.ok === false) {
       status.textContent = s.waiting ? `Not sent: ${a.name} is waiting on a choice in its terminal. Answer it there, then send again.`
         : `${a.name} couldn't take your message. ${s.why ? String(s.why).replace(/\s*Your draft is kept\.?\s*$/, "").replace(/[.\s]+$/, "") + ". " : ""}Your words are still here.`;
@@ -1124,7 +1125,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const unconfirmedKey = "unconfirmed:" + key;
   if (!state.echoes) {
     const saved = drafts.get(unconfirmedKey, null);
-    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && Date.now() - e.at < UNCONFIRMED_MAX_MS)
+    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - e.at < UNCONFIRMED_MAX_MS))
       .slice(-UNCONFIRMED_KEPT).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
           ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}) }
         : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
@@ -1775,7 +1776,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     shown = messages;
     // The record's copy stands in for a bubble (each waits for its own copy: see before, at send).
     const slid = mayHaveSlid ? state.echoes.filter((e) => echoSlide(messages, e)).length : 0;
-    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "held" || e.phase === "queueUnknown") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
+    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queueUnknown") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
@@ -1986,7 +1987,6 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       (async () => {
         const r = await Promise.resolve(asReq ? api.held(held.heldId, (held.line ?? "") + held.text) : api.held(held.heldId)).catch(() => null);
         held.busy = false;
-        if (signal.aborted) return;
         const drop = () => { state.echoes = state.echoes.filter((x) => x !== held); };
         // Done, or no longer held (it went, or Core let it go): the bubble goes; the record shows it if it was typed.
         if (r?.ok === true) { drop(); state.status = asReq ? HELD_WORDS.queued(a.name, held.code) : r.converted ? HELD_WORDS.alreadyQueued(a.name) : r.taken ? HELD_WORDS.taken : HELD_WORDS.cancelled; }
@@ -2000,8 +2000,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         // again. Maybe filed: the words stay, with no way to send them again from here.
         else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; delete held.heldId; state.status = ""; }
         else if (r?.retired) { held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
+        else if (asReq && (!r || !r.status || r.status >= 500)) state.status = "We couldn't confirm it went in the queue. Check its queue in Work, then try again here to reconcile this same request.";
         else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
-        keepUnconfirmed(); controls(); await draw({ local: true });
+        keepUnconfirmed();
+        if (signal.aborted) return;
+        controls(); await draw({ local: true });
       })();
       return;
     }

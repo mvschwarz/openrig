@@ -105,7 +105,7 @@ test("Core's answer, read honestly: unconfirmed or lost is 'unknown' (one send, 
 
 test("a send the agent's typing guard holds on its machine is held, never delivered: whether Core types it by itself there is said", async () => {
   // Core's relay passes the other machine's answer on: 200 and ok, but outcome retained (sent: false), with the guard's reason.
-  const held = (reason, outer = true) => ({ status: 200, body: { ok: true, host: "box2", ...(outer ? { outcome: "retained", reason } : { outcome: "retained" }),
+  const held = (reason, outer = true) => ({ status: 200, body: { ok: true, host: "box2", ...(outer ? { outcome: "retained", reason } : {}),
     remote: { ok: true, sent: false, outcome: "retained", reason, outboxIds: ["guard-send-0b1c2d3e-aaaa"] } } });
   assert.equal(talkOutcome(held("draft_input_busy")), "held");
   assert.equal(talkOutcome(held("draft_input_busy", false)), "held", "the remote's own outcome alone");

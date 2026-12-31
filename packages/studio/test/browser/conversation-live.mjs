@@ -161,7 +161,7 @@ window.harness.run = async () => {
   // Cancel and never Retry (Core still has it); it survives a reload; Cancel retires it; and once Core types it, the record's copy replaces it.
   H.sendHeld = true; H.noEcho = true; sendText("held words"); await h.wait(300);
   check("held: the bubble says why and that it goes by itself, with Cancel, never Retry; the box is clear",
-    !!pending()?.matches("[data-held]") && /Waiting/.test(pending()?.textContent ?? "") && /has a half-typed message in its terminal, so this is waiting\. It goes once that's sent or cleared\./.test(pending()?.textContent ?? "")
+    !!pending()?.matches("[data-held]") && /Waiting/.test(pending()?.textContent ?? "") && /terminal input is busy, so this is waiting\. It goes once the input is clear and activity settles\./.test(pending()?.textContent ?? "")
       && !!pending()?.querySelector("[data-cancel-held]") && !pending()?.querySelector("[data-resend]") && h.ta().value === "", pending()?.textContent);
   await h.reload();
   check("held: after a reload it's still waiting, with Cancel", !!pending()?.matches("[data-held]") && !!pending()?.querySelector("[data-cancel-held]"), pending()?.textContent);

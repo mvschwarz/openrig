@@ -46,7 +46,7 @@ export async function api(path, init = {}) {
     ...(body?.converted === true ? { converted: true } : {}), ...(body?.taken === true ? { taken: true } : {}),
     ...(body?.onWay === true ? { onWay: true } : {}),
     // The line a held message carried before its words (an item, file or proposal it's about), so a queue request keeps it.
-    ...(body?.held === true && typeof body?.about === "string" && body.about.length <= 600 ? { about: body.about } : {}),
+    ...(body?.held === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}),
     // A retry that finds its answer already in (Needs you's 409 for a closed item holding it) carries the first send's receipt: where the answer
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
