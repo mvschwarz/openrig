@@ -127,6 +127,12 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
   });
 }
 
+/** refreshAppAgents for a caller that never waits on it: the deps are built inside the chain, so a failure there (a settings file that
+ *  can't be read) is reported through `warn` like any other, never an unhandled rejection. */
+export function refreshAppAgentsQuietly(build: () => AppAgentDeps, warn: (message: string) => void): Promise<void> {
+  return Promise.resolve().then(() => refreshAppAgents(build())).then(() => {}, (e: unknown) => { warn(`app skills not refreshed: ${(e as Error)?.message ?? String(e)}`); });
+}
+
 /** Re-project every recorded app's skills from the app as it is now (an update, a moved release, a removed app), on its agent's seat:
  *  at the daemon's start and after an app is added, updated, turned on or archived. An app that isn't installed any more loses its
  *  skills (its record stays, so turning it back on gives them again). */

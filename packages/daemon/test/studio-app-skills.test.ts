@@ -16,6 +16,7 @@ import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-
 import { applySeatSkills, reconcileAppOwnersAtLaunch, resolveSeat } from "../src/domain/seat-skill-apply.js";
 import { planRuntimeSwitchMaterials } from "../src/domain/runtime-switch-materials.js";
 import { appFolder, appSkillsOf, AppAgentStore } from "../src/domain/studio-app-skills.js";
+import * as appAgent from "../src/domain/studio-app-agent.js";
 import { appAgentDepsOf, refreshAppAgents, setAppAgent, type AppAgentDeps } from "../src/domain/studio-app-agent.js";
 
 const roots: string[] = [];
@@ -471,5 +472,24 @@ describe("a pick's moves hold under failure, overlap and a switch", () => {
         expect(r.status, JSON.stringify(body)).toBe(400);
       }
     } finally { db.close(); }
+  });
+});
+
+describe("the daemon's own app skills refresh", () => {
+  it("a refresh whose deps can't be built (a settings file that can't be read) is reported, never an unhandled rejection", async () => {
+    const quietly = (appAgent as Record<string, unknown>)["refreshAppAgentsQuietly"] as
+      ((build: () => AppAgentDeps, warn: (m: string) => void) => Promise<void>) | undefined;
+    expect(typeof quietly).toBe("function");
+    const warned: string[] = [];
+    await expect(quietly!(() => { throw new Error("config.json: Unexpected token"); }, (m) => warned.push(m))).resolves.toBeUndefined();
+    expect(warned).toEqual(["app skills not refreshed: config.json: Unexpected token"]);
+  });
+
+  it("runs again once a Studio start is ready, so a new release's shipped skill reaches its agent then, not at its next launch", () => {
+    const src = readFileSync(join(__dirname, "..", "src", "index.ts"), "utf8");
+    const ready = src.slice(src.indexOf("}).then(runtime => {"), src.indexOf("}).catch(error => {", src.indexOf("}).then(runtime => {")));
+    expect(ready).toContain("refreshAppSkillsAfterStart();");
+    expect(src).toMatch(/refreshAppSkillsAfterStart = \(\) => \{ void refreshAppSkills\(\); \};/);
+    expect(src).toMatch(/refreshAppAgentsQuietly\(\(\) => appAgentDepsOf\(/);
   });
 });
