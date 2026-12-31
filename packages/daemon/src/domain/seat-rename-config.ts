@@ -68,7 +68,7 @@ export function previewSeatRenameConfiguration(from: string, to: string, opts: {
       if (next !== value) moves.push({ kind: "setting", key, from: value, to: next, file: settings.configPath, source: "default" });
     }
   }
-  const cfg = loadConfig(opts.home, { strict: true });
+  const cfg = loadConfig(opts.home);
   try {
     moves.push(...previewSlackSeatRename(cfg, from, to).map(({ kind: _kind, ...entry }) => ({ ...entry, kind: "slack" as const,
       file: configPathFor(opts.home) })));
@@ -84,7 +84,7 @@ export function journalSeatRenameConfigMoves<T extends { kind: string; file?: st
   return moves.map(move => {
     if (move.kind !== "slack" || !move.file || captured.has(move.file)) return move;
     captured.add(move.file);
-    return { ...move, previous: loadConfig(dirname(move.file), { strict: true }) };
+    return { ...move, previous: loadConfig(dirname(move.file)) };
   });
 }
 
@@ -114,7 +114,7 @@ export function applySeatRenameConfigMove(move: SeatRenameConfigMove, from: stri
   if (move.kind === "slack") {
     const home = dirname(move.file);
     let cfg: SlackConnectorConfig;
-    try { cfg = loadConfig(home, { strict: true }); }
+    try { cfg = loadConfig(home); }
     catch (error) {
       // The journal commits before the native in-place save. Only malformed JSON can be its partial write;
       // unreadable files and valid later edits still use the ordinary strict/native behavior.

@@ -152,7 +152,7 @@ describe("the native rename API", () => {
     expect(finished.path_moves_pending).toBe(0);
     expectNoSlackSnapshot(JSON.parse(finished.request_json));
     expectNoSlackSnapshot(JSON.parse(finished.result_json));
-    expect(loadConfig(home, { strict: true })).toMatchObject({ inboundDestination: destination, secretsEnvFile: "/fixture/other-seat.env",
+    expect(loadConfig(home)).toMatchObject({ inboundDestination: destination, secretsEnvFile: "/fixture/other-seat.env",
       channelMap: [{ match: "dev-other@other", channel: "C_UNRELATED_SEAT" }], futureField: "unrelated-authored-value" });
   });
 
@@ -165,7 +165,7 @@ describe("the native rename API", () => {
       { request_json: string; result_json: string; path_moves_pending: number };
     expect(pending.path_moves_pending).toBe(1);
     expectNoSlackSnapshot(pending);
-    expect(loadConfig(home, { strict: true }).inboundDestination).toBe(destination);
+    expect(loadConfig(home).inboundDestination).toBe(destination);
     expect((await request(body)).status).toBe(200);
   });
 
@@ -223,10 +223,10 @@ describe("the native rename API", () => {
     const body = { source, to: "build.maker", renameId: "interrupted-slack", reason: "role", operator: "owner@demo" };
     expect((await request(body)).status).toBe(409);
     expect(db.prepare("SELECT path_moves_pending FROM seat_renames WHERE rename_id=?").get(body.renameId)).toEqual({ path_moves_pending: 1 });
-    expect(() => loadConfig(home, { strict: true })).toThrow();
+    expect(() => loadConfig(home)).toThrow();
     fault.mockRestore();
     expect((await request(body)).status).toBe(200);
-    expect(loadConfig(home, { strict: true })).toMatchObject({ inboundDestination: destination, sourceLabel: "kept label" });
+    expect(loadConfig(home)).toMatchObject({ inboundDestination: destination, sourceLabel: "kept label" });
     const after = fs.statSync(file);
     expect([after.ino, after.dev, after.mode]).toEqual([before.ino, before.dev, before.mode]);
     if (kind === "symlink") expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);

@@ -112,7 +112,7 @@ import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } fr
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
-import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type RemoteBlockerObservation, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
+import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readDependencyWaitView, readWaitingView, WaitingStatements, type DependencyWaitView, type WaitingView, type NetworkWait, type RemoteBlockerObservation, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { hostBlockerRef, isTypedGateBlocker, parseHostBlockerRef, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import type { RemoteBlockerItem } from "./remote-blocker.js";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
@@ -264,6 +264,14 @@ const OPEN_CLAIM_OVERRIDDEN_WAKE = "delivery_state IN ('pending','failed','indet
 const WAKE_DRAIN_INDEXES = ["idx_outbox_entries_pending_wake_intent", "idx_outbox_entries_open_claim_overridden_wake",
   "idx_outbox_entries_audit_pointer", "idx_queue_items_state"];
 /** One page of open wake intents after the drain's cursor, up to its horizon. */
+/** Whether a seat (any of its `n` addresses) has a wake still pending, never sent, for one of its pending rows: the check a
+ *  running or idle reading runs before it drains them. CROSS JOIN keeps the seat's own pending rows first, through
+ *  idx_queue_items_destination_state: left to choose, SQLite walks every pending outbox entry through the delivery-state
+ *  index instead (tens of ms on a busy machine, at every reading). */
+export const seatPendingWakeCheckSql = (n: number): string => `SELECT 1 FROM queue_items q
+    CROSS JOIN outbox_entries o ON o.audit_pointer = q.qitem_id AND o.destination_session = q.destination_session
+  WHERE q.destination_session IN (${Array.from({ length: n }, () => "?").join(",")}) AND q.state = 'pending'
+    AND substr(o.outbox_id, 1, ?) = ? AND o.delivery_state = 'pending' LIMIT 1`;
 const OPEN_WAKE_INTENT_PAGE = `o.rowid > ? AND o.rowid <= ? AND substr(o.outbox_id, 1, ?) = ?
           AND o.delivery_state IN ('pending','failed','indeterminate')
           AND json_extract(o.guard_delivery,'$.runner') IS NULL AND json_extract(o.guard_delivery,'$.nativeRequestId') IS NULL`;
@@ -877,6 +885,8 @@ interface QueueItemRow {
  */
 export interface QueueNudgeTransport {
   deliveryTarget?(session: string): import("./seat-delivery-guard.js").GuardTarget | null;
+  /** Whether the seat's delivery target is a live pane: false for no target, or a pane that's dead or gone. */
+  deliveryTargetLive?(session: string): Promise<boolean>;
   retentionTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
   /** With an input, whether that input is delivered with the draft-aware checks at the seat; without one, its mode. */
   draftAwareTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
@@ -1129,6 +1139,7 @@ export interface QueueHandoffInput {
   transitionNote?: string;
   priority?: QueuePriority;
   tier?: string;
+  /** The successor's tags; the source's project, mission and slice stay above the highest level these name (handoffSuccessorTags). */
   tags?: string[];
   /** Default true; nudge the destination after the close+create transaction. */
   nudge?: boolean;
@@ -1368,6 +1379,59 @@ export function deriveCrossHostSuccessorId(
     .digest("hex")
     .slice(0, 16);
   return `qitem-xh-${digest}`;
+}
+
+/** Where a row is filed: its project, mission and slice tags, as the rows made from it carry them, highest level first. */
+const PLACE_TAG = /^(project|mission|slice):/;
+const PLACE_LEVELS = ["project", "mission", "slice"];
+
+/** A place tag's level (0 project, 1 mission, 2 slice), or -1 for any other tag. */
+function placeLevel(tag: string): number {
+  const match = PLACE_TAG.exec(tag);
+  return match ? PLACE_LEVELS.indexOf(match[1]!) : -1;
+}
+
+/** The source's place tags a handoff with these tags keeps: those at levels above the highest level the tags name (all of
+ *  them when they name none), each once, where it last appears, so the newest place (placeTagOf) stays the source's.
+ *  Every mission of a row filed under two is kept when missions are.
+ *  A row filed under two missions or more (a mission and the service carrying it out, as the workshapes contract allows) keeps them
+ *  all when the caller names a mission too: a tag doesn't say which of them the new one replaces, so none is dropped, and the scope
+ *  check names the kept ones so a wrong home can be removed. A row in one mission has it replaced, as before. */
+export function inheritedPlaceTags(given: readonly string[], sourceTags: readonly string[] | null): string[] {
+  const named = given.map(placeLevel).filter((level) => level >= 0);
+  const highest = named.length > 0 ? Math.min(...named) : PLACE_LEVELS.length;
+  // Its missions counted as the mission reader counts them (missionsOfTags): each value once, and a bare "mission:" not at all.
+  const keepMissions = highest === 1 && missionsOfTags(JSON.stringify(sourceTags ?? [])).missions.length > 1;
+  return (sourceTags ?? []).filter((tag, index, all) => {
+    const level = placeLevel(tag);
+    return level >= 0 && (level < highest || (keepMissions && level === 1)) && all.lastIndexOf(tag) === index && !given.includes(tag);
+  });
+}
+
+/** Whether these tags name a project, mission or slice, read as the scope check reads them (current-work.ts
+ *  parseCreateScopeTags): an entry with commas is several tags, and each is trimmed. */
+export function namesPlace(tags: readonly string[] | null | undefined): boolean {
+  return !!tags?.some((tag) => tag.split(",").some((part) => PLACE_TAG.test(part.trim())));
+}
+
+/** The tag a forward from another host stamps with the forwarding host's own name (routes/queue.ts crossHostProvenanceTags). */
+const FROM_HOST_TAG_PREFIX = "from-host:";
+
+/** A handoff successor's tags, for both handoff verbs and a handoff to another host. With no tags from the caller, the
+ *  source's are copied whole. With tags, the caller's are kept as given, and they replace the source's other tags, while
+ *  the work stays where it was filed: a project, mission or slice the caller names replaces that level and the ones under
+ *  it, and the source's place tags above it are kept (inheritedPlaceTags). So a new mission keeps the project and never
+ *  sits beside an old slice, a new slice keeps the project and every mission, and a row in two missions keeps both beside a
+ *  new one (inheritedPlaceTags says why). A kept place also keeps the source's
+ *  from-host: tags, which say which host it was filed on; its cross-host tag, which marks a row that arrived, isn't kept.
+ *  The kept tags come first and the caller's after them, as if added later: a reader takes the newest place (placeTagOf),
+ *  so a mission the caller names is the row's mission even beside two kept ones. */
+export function handoffSuccessorTags(given: string[] | null | undefined, sourceTags: string[] | null): string[] | null {
+  if (given == null) return sourceTags;
+  const place = inheritedPlaceTags(given, sourceTags);
+  const filedOn = place.length === 0 ? [] : (sourceTags ?? [])
+    .filter((tag, index, all) => tag.startsWith(FROM_HOST_TAG_PREFIX) && all.indexOf(tag) === index && !given.includes(tag));
+  return [...place, ...filedOn, ...given];
 }
 
 /** The retained next owner must describe this closure, not a handoff before a reopen. */
@@ -2756,12 +2820,15 @@ export class QueueRepository {
   /** #2789: a wake committed while its seat had no pane froze a binding that can never match once the seat is bound, so
    *  the delivery guard refused it on every retry. Such an intent takes its first live binding, on the same node and
    *  canonical session, only when it is known to have written no input (pending, or failed, which a send records only
-   *  without a write) and carries no expected identity of its own. Previously pane-bound intents use the separate,
-   *  proof-only reconciliation at claim below; the guard's write-time check against the selected binding still holds.
-   *  `entry` is the intent as read before its claim. Called inside the claim's transaction. */
+   *  without a write) and carries no expected identity of its own. A wake still pending was never sent at all, so the
+   *  same holds for one frozen with a pane: a wake held while its seat's terminal server was gone, whose seat a restore
+   *  then relaunched as a new occupant, goes to that occupant (the row is the seat's). Other previously pane-bound intents
+   *  use the separate, proof-only reconciliation at claim below; the guard's write-time check against the selected
+   *  binding still holds. `entry` is the intent as read before its claim. Called inside the claim's transaction. */
   private bindFirstTarget(entry: OutboxEntry): void {
     const frozen = entry.guardBinding;
-    if (!frozen || frozen.pane !== null || (entry.deliveryState !== "pending" && entry.deliveryState !== "failed")) return;
+    if (!frozen || (frozen.pane !== null && entry.deliveryState !== "pending")
+      || (entry.deliveryState !== "pending" && entry.deliveryState !== "failed")) return;
     if (this.outbox!.expectedIdentity(entry.outboxId)) return;
     const live = this.transport?.deliveryTarget?.(entry.destinationSession);
     if (!live?.pane || live.nodeId !== frozen.nodeId || live.session !== frozen.session) return;
@@ -2883,6 +2950,25 @@ export class QueueRepository {
       if (!claim(candidate)) return [];
       const first = candidate; // Keep each member's pre-claim uncertainty.
       const intents = [first];
+      // The recipient this send goes to: the first member's binding after its claim (a never-sent wake takes the seat's
+      // current occupant there). The transport refuses a whole send if any member's binding differs, so each other member
+      // joins only when its own binding after its claim is the same. Otherwise its claim is undone (a savepoint) and it goes
+      // in its own send, as it was: a never-sent wake still goes once, and an attempted one keeps its own recipient.
+      const bindingOf = (id: string) => JSON.stringify(this.outbox!.getById(id)?.guardBinding ?? null);
+      const recipient = bindingOf(first.outboxId);
+      const mismatch = Symbol("binding differs");
+      const join = (entry: OutboxEntry): boolean => {
+        try {
+          this.db.transaction(() => {
+            if (!claim(entry)) throw mismatch;
+            if (bindingOf(entry.outboxId) !== recipient) { attempted.delete(entry.outboxId); throw mismatch; }
+          })();
+          return true;
+        } catch (error) {
+          if (error === mismatch) return false;
+          throw error;
+        }
+      };
       const correlation = first.tags?.find(tag => tag.startsWith("queue:return:"));
       // Group by outcome at the seat's current level: each member is admitted with its own source and urgency, and only
       // members with the first one's outcome (typed or held) go together. With no level (off, draft-aware), everything is
@@ -2898,10 +2984,9 @@ export class QueueRepository {
         const peers = this.db.prepare(WAKE_INTENT_GROUP_PEERS_SQL).all(first.destinationSession, correlation) as Array<{ outbox_id: string }>;
         for (const peer of peers) {
           const entry = this.outbox!.getById(peer.outbox_id)!;
-          // Only a wake for the same recipient, as with a window's members below.
-          if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
+          // Only a wake for the same recipient, as with a window's members below: decided after its claim (join).
           if (outcome(entry) !== firstOutcome) continue;
-          if (actionable(entry) && claim(entry)) intents.push(entry);
+          if (actionable(entry) && join(entry)) intents.push(entry);
         }
       }
       // A wake window's other members join on the same terms: current, unclaimed, for the same recipient binding, and with
@@ -2912,10 +2997,10 @@ export class QueueRepository {
         if (!entry || entry.destinationSession !== first.destinationSession
           || !["pending", "failed", "indeterminate"].includes(entry.deliveryState)) continue;
         // Only a wake for the same recipient: the transport refuses a whole send if any member's recorded binding isn't
-        // the live one, so a member for another occupant goes in its own send, with its own outcome.
-        if (JSON.stringify(entry.guardBinding ?? null) !== JSON.stringify(first.guardBinding ?? null)) continue;
+        // the live one, so a member for another occupant goes in its own send, with its own outcome (join decides it
+        // after the member's claim, when a never-sent wake has taken the current occupant).
         if (!actionable(entry) || outcome(entry) !== firstOutcome) continue;
-        if (claim(entry)) intents.push(entry);
+        if (join(entry)) intents.push(entry);
       }
       return intents;
     })();
@@ -3121,7 +3206,10 @@ export class QueueRepository {
    * would only fail again, so it isn't claimed, alone or in a group: it stays as it is, its row stays owed, and the
    * pass reports it as waiting. The receiver is read at each claim, so a seat that starts during the pass gets its
    * later notifications. */
-  async drainPendingWakeIntents(opts?: { stopRequested?: () => boolean; eligible?: (entry: OutboxEntry) => boolean }): Promise<{ delivered: number; indeterminate: number; failed: number; retained: number;
+  async drainPendingWakeIntents(opts?: { stopRequested?: () => boolean; eligible?: (entry: OutboxEntry) => boolean;
+    /** Read only these destinations' rows (one seat's addresses): a scoped drain then reads its own rows, not every pending
+     *  row's wake on the machine. `eligible` still decides each one. */
+    destinations?: readonly string[] }): Promise<{ delivered: number; indeterminate: number; failed: number; retained: number;
     /** Present only when a notification waits for a seat with no receiver (no session or transport, or a terminal). */
     waiting?: { notifications: number; seats: string[] } }> {
     const tally: { delivered: number; indeterminate: number; failed: number; retained: number;
@@ -3175,6 +3263,9 @@ export class QueueRepository {
       return false;
     };
     let cursor = 0;
+    const scope = opts?.destinations?.length ? opts.destinations : null;
+    const seatIn = scope ? ` AND q.destination_session IN (${scope.map(() => "?").join(",")})` : "";
+    const seat = scope ?? [];
     for (;;) {
       // The open wake intents of pending queue rows, and the open claim-override wakes of rows in any state: the two
       // halves of one condition. With migration 240 each half is read from its own small side (the pending rows; the
@@ -3182,21 +3273,21 @@ export class QueueRepository {
       // outbox entry through the delivery-state index. Without it, the one unindexed read as before.
       const pending = (indexed
         ? this.db.prepare(`SELECT id, outbox_id FROM (
-            SELECT o.rowid AS id, o.outbox_id FROM queue_items q INDEXED BY idx_queue_items_state
+            SELECT o.rowid AS id, o.outbox_id FROM queue_items q INDEXED BY ${scope ? "idx_queue_items_destination_state" : "idx_queue_items_state"}
               CROSS JOIN outbox_entries o INDEXED BY idx_outbox_entries_audit_pointer
                 ON o.audit_pointer = q.qitem_id AND o.destination_session = q.destination_session
-            WHERE q.state = 'pending' AND ${OPEN_WAKE_INTENT_PAGE}
+            WHERE q.state = 'pending'${seatIn} AND ${OPEN_WAKE_INTENT_PAGE}
             UNION
             SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o INDEXED BY idx_outbox_entries_open_claim_overridden_wake
               CROSS JOIN queue_items q ON q.qitem_id = o.audit_pointer AND q.destination_session = o.destination_session
-            WHERE ${OPEN_CLAIM_OVERRIDDEN_WAKE.replace(/\b(delivery_state|outbox_id)\b/g, "o.$1")} AND ${OPEN_WAKE_INTENT_PAGE}
-          ) ORDER BY id LIMIT ?`).all(cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX,
-            cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, BATCH)
+            WHERE ${OPEN_CLAIM_OVERRIDDEN_WAKE.replace(/\b(delivery_state|outbox_id)\b/g, "o.$1")} AND ${OPEN_WAKE_INTENT_PAGE}${seatIn}
+          ) ORDER BY id LIMIT ?`).all(...seat, cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX,
+            cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, ...seat, BATCH)
         : this.db.prepare(`SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o
             JOIN queue_items q ON q.qitem_id = o.audit_pointer AND (q.state = 'pending' OR substr(o.outbox_id, 1, ?) = ?)
-              AND q.destination_session = o.destination_session
+              AND q.destination_session = o.destination_session${seatIn}
             WHERE ${OPEN_WAKE_INTENT_PAGE} ORDER BY o.rowid LIMIT ?`)
-          .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, cursor, horizon, WAKE_INTENT_PREFIX.length,
+          .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, ...seat, cursor, horizon, WAKE_INTENT_PREFIX.length,
             WAKE_INTENT_PREFIX, BATCH)) as Array<{ id: number; outbox_id: string }>;
       if (pending.length === 0) break;
       for (const intent of pending) {
@@ -3418,7 +3509,9 @@ export class QueueRepository {
   }
 
   /** Re-send an unroutable wake, or the same failed intent with typed proof that its latest attempt never reached input,
-   *  when its seat returns running/idle. Unknown delivery stays unknown; deliberate quiet and compaction keep custody. */
+   *  when its seat returns running/idle. Unknown delivery stays unknown; deliberate quiet and compaction keep custody.
+   *  A wake still pending for the seat, never sent, goes too: one held while its terminal server was gone whose hold
+   *  ended while a restore was still relaunching the seat, so the server's return found the seat unbound and passed it. */
   async retryUnroutableWakesOnReachable(sessionName: string, state: AgentActivity["state"] | undefined): Promise<void> {
     if (state !== "running" && state !== "idle") return;
     const addresses = this.resolveSessionAddresses(sessionName);
@@ -3463,6 +3556,18 @@ export class QueueRepository {
       if (intents.length) {
         for (const intent of intents) if (intent.delivery_state === "failed") await this.deliverWakeIntent(intent.outbox_id, attempted, eligible);
       } else if (this.unroutableWakeRetryable(row, now)) await this.maybeNudge(qitem_id, row.destinationSession, undefined, row.sourceSession);
+    }
+    // The seat's own wakes still pending, never sent: through the same claim as any drain, which checks every hold again.
+    // One cheap read first, so a seat with none (the usual case) does nothing more on each activity change.
+    // The drain reads only this seat's rows (destinations), so a wake that stays held (a wake window, restore custody) costs
+    // one seat's read at each reading, not the machine's.
+    if (this.outbox && this.transport && this.db.prepare(seatPendingWakeCheckSql(addresses.length))
+      .get(...addresses, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX)) {
+      // Restore custody is checked again at each claim, as for a failed wake above: an earlier wake's send waits for the
+      // seat's lease, and a compaction's restore can begin meanwhile. Only that evidence holds a wake; it goes after.
+      await this.drainPendingWakeIntents({ destinations: addresses,
+        eligible: (entry) => entry.deliveryState === "pending" && addresses.includes(entry.destinationSession)
+          && ![sessionName, ...addresses].some(address => this.hasPendingPostCompactStage?.(address)) });
     }
   }
 
@@ -3649,6 +3754,10 @@ export class QueueRepository {
           // The woken seat is the same seat in a new pane: the message follows it, never another seat.
           const live = this.transport.deliveryTarget?.(entry.destinationSession) ?? null;
           if (live && live.nodeId === nodeId && JSON.stringify(live) !== JSON.stringify(entry.guardBinding)) this.outbox.rebindHeld(outbox_id, live);
+          // Only into a live pane: a failed wake leaves the seat's old pane dead, and a message typed there is lost. No
+          // target, or a dead or missing pane: the message stays kept, and so do the ones after it. The send reads it again
+          // under its delivery lease (below), since a stop can finish while it waits.
+          if (this.transport.deliveryTargetLive && !await this.transport.deliveryTargetLive(entry.destinationSession)) return "held";
         }
         const input = admission(urgentBy !== null);
         if (!standby) {
@@ -3669,7 +3778,11 @@ export class QueueRepository {
             committedOutboxIds: [outbox_id], actorSession: entry.senderSession,
             ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
             ...(urgentBy !== null ? { urgent: { by: urgentBy } } : {}),
-            ...(standby ? {} : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
+            // A kept message reads again, under the delivery lease, that its seat is still awake with a live pane: a stop
+            // that finished while the send waited keeps it (and the ones after it) kept, nothing written.
+            ...(standby ? { retryAdmission: () => !readStandbyStop(this.db, nodeId!),
+              ...(this.transport.deliveryTargetLive ? { retryAdmissionAsync: async () => !!await this.transport?.deliveryTargetLive?.(entry.destinationSession) } : {}) }
+              : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
           });
           heldFor = result.reason;
           if ((result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true
@@ -3680,6 +3793,9 @@ export class QueueRepository {
             // refusal first. A changed occupant leaves later messages for the current one free to go; the others stop.
             this.outbox.retainUnwritten(outbox_id);
             if (result.reason === HELD_RETRY_NOT_ADMITTED) return "paused";
+            // A kept message is the seat's own (it follows the seat to its woken pane, above): one that didn't go holds the
+            // ones after it, so they're typed in send order; the next pass binds it to the seat's pane again.
+            if (standby) return "held";
             continue;
           }
           // A kept message the transport positively didn't write (refused before input: the seat not running yet, say)
@@ -5488,7 +5604,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(handoffSuccessorTags(input.tags, source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5712,7 +5828,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(handoffSuccessorTags(input.tags, source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -10486,7 +10602,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (job.registeredBySession.startsWith("external:") || job.registeredBySession.endsWith("@external")) return "external job";
     if (recipientSession === null) return "external target could not be resolved from its spec";
     if (!sourceAddresses.has(recipientSession)) return `external recipient ${recipientSession} does not follow the source seat`;
-    if (["workflow-keepalive", "parked-owner-consumer", "idle-gate-qitem", "delivery-deferral", "delivery-digest-flush"].includes(job.policy)) {
+    if (["workflow-keepalive", "parked-owner-consumer", "idle-gate-qitem", "delivery-deferral", "delivery-digest-flush", "idle-lead-notice"].includes(job.policy)) {
       return "recipient is computed by the policy";
     }
     if (job.policy === "context-usage-threshold") return "job watches the seat's context";
@@ -11597,6 +11713,15 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       }
     }
     return view;
+  }
+
+  /** Direct wait on another open agent task, projected from the existing waiting view (#5289). */
+  dependencyWaitView(qitemId: string): DependencyWaitView | null {
+    return readDependencyWaitView(this.db, qitemId, {
+      readWaitingView: (id) => this.waitingView(id),
+      currentParkContinuation: (id) => this.currentParkContinuation(id),
+      isPersonAddress: (address) => this.isPersonAddress(address),
+    });
   }
 
   private handoffAdvisory(row: QueueItemRow): QueueItem["handoffAdvisory"] {

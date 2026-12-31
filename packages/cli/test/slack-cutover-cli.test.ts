@@ -30,6 +30,7 @@ function makeDeps(overrides: Partial<SlackDeps> = {}): { deps: SlackDeps; logs: 
     log: (m) => logs.push(m),
     surface: async () => ({
       loadConfig: () => ({ ...cfg }),
+      readConfig: () => ({ cfg: { ...cfg }, problem: null }),
       saveConfig: () => "/tmp/slack-connector.json",
       staticReadiness: () => [],
       resolveSecret: () => null,

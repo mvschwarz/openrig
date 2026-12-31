@@ -109,7 +109,7 @@ describe("rename's native configuration moves", () => {
 
   it("rejects unreadable native config and unrecognized recorded moves", () => {
     writeFileSync(configPathFor(home), "{broken");
-    expect(() => preview()).toThrow(/Cannot inspect Slack settings/);
+    expect(() => preview()).toThrow(/Slack config file at .* is malformed/);
     expect(() => readSeatRenameConfigMove({ kind: "setting", key: "host.name", from: session, to: next, source: "file", file: settings.configPath })).toThrow(/unreadable/);
     expect(() => readSeatRenameConfigMove({ kind: "slack", key: "__proto__", from: session, to: next, file: configPathFor(home) })).toThrow(/unreadable/);
   });

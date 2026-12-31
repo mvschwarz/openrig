@@ -719,7 +719,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
-      const packetEnv = { ...compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId }),
+      const packetEnv = { ...compactionPacketLaunchEnv(),
         ...claudeMcpLaunchEnv(binding.claudeMcp) };
       const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
@@ -779,9 +779,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (sentContinuation) {
       tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
     }
-    // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
-    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
-      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
+    const packetEnv = { ...compactionPacketLaunchEnv(),
       ...claudeMcpLaunchEnv(binding.claudeMcp, continuation?.openrigMcpOptOut) };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
@@ -800,8 +798,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
-    const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput)
-      : await sendClassic(classicCommand);
+    const inPlace = opts.inPlace === true && !opts.resumeToken;
+    let shellInvocation = managed ? cmd : classicCommand;
+    const onInvocation = inPlace ? (invocation: string) => { shellInvocation = invocation; } : undefined;
+    const textResult = managed
+      ? (onInvocation
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput))
+      : await sendClassic(classicCommand, onInvocation);
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -813,7 +817,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      inPlace, ...(inPlace ? { shellInvocation } : {}), executable: recordedExecutable,
       scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
@@ -899,8 +903,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
-    let composed = [...opts.args, "--resume", opts.resumeToken];
-    const packetEnv = { ...compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken }),
+    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
+    const packetEnv = { ...compactionPacketLaunchEnv(),
       ...opts.mcpEnv };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
@@ -1127,7 +1131,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       status: "inconclusive" as const, code: "awaiting_runtime",
       detail: "The in-place launch's current Claude prompt could not be observed.",
     };
-    // A retained frame can precede the shell's echo while the fork already owns the foreground.
+    // A retained frame can precede the shell's echo while the new Claude already owns the foreground.
     // Use the command sent to this pane so the boundary works with any shell prompt.
     if (shellInvocation) {
       const rows = screen.split(/\r?\n/);

@@ -1186,10 +1186,36 @@ export function standingWithheldPaste(db: Database.Database, nodeId: string, ses
   }
 }
 
-/** The line a seat's new occupant is told when its seat holds messages (#2431): a started seat, a handover successor and a
- *  runtime-switch successor alike. Held messages are never replayed; null when there are none or no held-message store. */
+/** A launched seat's line (#2431), told when it starts with messages waiting. Messages kept while it slept (wake on a
+ *  send) are typed once it runs, in send order, so they're counted as that, whether still kept or already being typed.
+ *  Any other held message isn't replayed, and keeps the line below. Null when there are none or no held-message store. */
+export function launchHeldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
+  let kept = 0, held = 0;
+  try {
+    const row = db.prepare(`SELECT
+        sum(CASE WHEN tagged AND delivery_state IN ('retained','pending','sending') THEN 1 ELSE 0 END) AS kept,
+        sum(CASE WHEN NOT tagged AND delivery_state = 'retained' THEN 1 ELSE 0 END) AS held
+      FROM (SELECT delivery_state, EXISTS (SELECT 1 FROM json_each(COALESCE(tags,'[]')) WHERE value = ?) AS tagged
+        FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId') = ?)`).get(STANDBY_WAKE_HELD_TAG, nodeId) as { kept: number | null; held: number | null };
+    kept = row.kept ?? 0; held = row.held ?? 0;
+  } catch { /* no held-message store: nothing to tell */ }
+  const parts = [
+    kept === 1 ? "1 message kept while this seat slept is next to be typed; if it isn't typed, it stays kept."
+      : kept ? `${kept} messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept.` : null,
+    held ? heldSentence(held, seat) : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length ? parts.join(" ") : null;
+}
+
+function heldSentence(count: number, seat: string): string {
+  return `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.`;
+}
+
+/** The line a seat's new occupant is told when its seat holds messages (#2431): a handover successor and a runtime-switch
+ *  successor (a launch says what it types: launchHeldMessagesNotice). Held messages are never replayed here; null when
+ *  there are none or no held-message store. */
 export function heldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
   let count = 0;
   try { count = new OutboxHandler(db).retentionUsage(nodeId).count; } catch { /* no held-message store: nothing to tell */ }
-  return count ? `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.` : null;
+  return count ? heldSentence(count, seat) : null;
 }

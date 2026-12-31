@@ -12,6 +12,7 @@ import { claudeConflictTargetPath, filterProtectedProjections, planProjection, p
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
@@ -160,7 +161,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   }] : [])];
 
   const actions = (input.saved?.startupActions ?? []).map((action) => action.builtin === "session_identity" && IDENTITY_RUNTIME_LINE.test(action.value)
-    ? { ...action, value: action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`) } : action);
+    ? { ...action, value: withSeatNotesPointer(action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`),
+      { runtime, rigName: input.rigName, sessionName: input.canonicalSession }) } : action);
   const identity = actions.find((action) => action.builtin === "session_identity");
   const firstTurn: string[] = identity ? [identity.value] : [];
   const notRun: string[] = [];

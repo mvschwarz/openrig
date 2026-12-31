@@ -30,3 +30,13 @@ test("only a short lowercase code passes; anything else is dropped, and the agen
   answer(503, { code: 4503, why: "x" });
   assert.equal((await api("/api/studio/machines/lab/agents/a/terminal")).code, 4503);
 });
+
+test("a notes save's unconfirmed and stale flags pass through the real api(), so the notes page can tell a landed save from a conflict", async () => {
+  const notes = () => api("/api/places/settings/notes/save", { method: "POST", body: { person: "maya", text: "- x\n", expect: "abc" } });
+  answer(502, { ok: false, unconfirmed: true, why: "Studio couldn't tell whether that was saved." });
+  const u = await notes(); assert.equal(u.unconfirmed, true); assert.equal(u.stale, undefined);
+  answer(409, { ok: false, stale: true, why: "Your notes changed since you opened them." });
+  const s = await notes(); assert.equal(s.stale, true); assert.equal(s.unconfirmed, undefined);
+  answer(502, { ok: false, unconfirmed: "yes", why: "x" });
+  assert.equal((await notes()).unconfirmed, undefined, "only true passes");
+});

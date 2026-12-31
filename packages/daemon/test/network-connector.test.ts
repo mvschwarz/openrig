@@ -28,7 +28,7 @@ import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
-import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -99,6 +99,11 @@ class FakeHub {
   /** Each create's `destination`, as it was sent (undefined for a requester question). */
   readonly createDestinations: Array<string | undefined> = [];
   readonly teamCalls: Array<string | undefined> = [];
+  /** The report items on the network (rig_queue_list team + tag report), newest first, by sender; undefined: a hub without that read. */
+  reportItems: Array<{ address: string; connection: string | null }> | undefined = [];
+  /** A grant that doesn't offer rig_queue_list (its tool list says so), while the session still has the reports call, as connectMcpHub's always does. */
+  listOffered = true;
+  reportLimits: number[] = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
   /** The network's sharing guidance its rig_policy answers. Undefined: a hub without rig_policy. */
@@ -254,6 +259,7 @@ class FakeHub {
         this.noteIssued();
         return { seats: [...this.seats].map(([session, connection]) => ({ session, connection })), ...(this.you ? { you: { ...this.you } } : {}) };
       },
+      ...(this.reportItems ? { reports: async (limit: number) => { this.reportLimits.push(limit); return this.reportItems!.slice(0, limit); } } : {}),
       // As the hub's create does: a destination is an agent's connection (one it issued, reaching whoever holds it now, or
       // refused as gone) or its address, and a requester question goes to the item's requester. The same id with the same parties
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
@@ -311,6 +317,7 @@ class FakeHub {
       offers: async (tool, property) => {
         this.duringOffers?.();
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
+        if (tool === "rig_queue_list" && property === undefined && !this.listOffered) return false;
         return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && (tool === "rig_queue_create" ? this.createTakesFiles : this.takesFiles))
           || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered);
       },
@@ -697,7 +704,7 @@ describe("network connector", () => {
         ["hub-g3", (writeFileSync(join(root, "PROOF.docx"), "# proof"), join(root, "PROOF.docx")), "The answer went without PROOF.docx: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can go with an answer.",
           "PROOF.docx didn't go: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can travel with an answer. The answer went without it."],
         ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
-          "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
+          "big.png didn't go: it's 2.1 MiB, and a file can travel with an answer up to 2 MiB. The answer went without it."],
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: it's missing or can't be read.",
           `missing.png didn't go: it couldn't be read on host-1a2b3c4d. The answer went without it.`],
         ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
@@ -3995,6 +4002,14 @@ describe("network connector", () => {
       expect(odd.status).toBe(400);
       expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
       expect(repo.getById("route-odd")).toBeNull();
+      // askPerson with a peer: refused in this route's own field names. Red before: it named an --ask-person flag no command has.
+      const both = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, requestId: "route-both", body: "x", peer: PEER }) });
+      expect(both.status).toBe(400);
+      expect(await both.json()).toEqual({ error: "invalid_request_route",
+        message: "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson." });
+      expect(repo.getById("route-both")).toBeNull();
       expect(hub.creates).toBe(creates);
     });
 
@@ -5061,15 +5076,19 @@ describe("network connector", () => {
       const five = Array.from({ length: 5 }, (_, n) => ({ ...humanQuestions[0], id: `q${n}` }));
       await expect(ask("req-p7", { humanQuestions: five })).rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("Nothing was recorded.") });
       await expect(ask("req-p8", { askPerson: 1 })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route" });
+      // askPerson comes only in the route's body, so the refusal names the body's fields, never a CLI flag that doesn't exist.
+      // Red before: it named --requester-of and an --ask-person flag.
+      const notBoth = "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.";
+      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p10", { requesterOf: "work-1" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
       await expect(ask("req-p3", { tags: ["network-binding:x"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(ask("req-p4", { tags: ["openrig:asks-person"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(originateNetworkRequest(deps, bindings.get(b.id)!, { peer: PEER, requestId: "req-p5", body: "x", tags: ["piece:a"] }))
         .rejects.toMatchObject({ code: "invalid_request_route" });
       hub.askPersonOffered = false;
       await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "ask_person_unsupported" });
-      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9"]) expect(repo.getById(id)).toBeNull();
+      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9", "req-p10"]) expect(repo.getById(id)).toBeNull();
       expect(hub.personAsks).toHaveLength(0);
       // Questions are optional: a plain askPerson goes with its words and tags, and no buttons.
       hub.askPersonOffered = true;
@@ -5155,6 +5174,34 @@ describe("network connector", () => {
       expect(other.status).toBe(201);
       expect((await other.json()).continuationQitemId).toBeTruthy();
       expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
+    });
+
+    it("reports names who filed a report on the network in one hub read, each once; a hub without that read says so", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-claude1@chats@claude", connection: "con_c1" },
+        { address: "maya-chatgpt1@chats@chatgpt", connection: null }];
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: true, complete: true,
+        reporters: [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-chatgpt1@chats@chatgpt", connection: null }] });
+      expect(hub.reportLimits).toEqual([REPORTS_READ]);
+      hub.reportItems = Array.from({ length: REPORTS_READ + 5 }, (_, i) => ({ address: `c${i}@chats@claude`, connection: `con_${i}` }));
+      expect((await listNetworkReports(deps, b)).complete).toBe(false);
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      expect((await app.request(`/api/network/bindings/${b.id}/reports`)).status).toBe(200);
+      expect((await app.request("/api/network/bindings/nobody/reports")).status).toBe(404);
+      hub.reportItems = undefined;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      hub.reportItems = [];
+    });
+
+    it("a grant whose tool list doesn't offer rig_queue_list says the read isn't offered, and never calls it", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }];
+      hub.listOffered = false; hub.reportLimits.length = 0;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      expect(hub.reportLimits).toEqual([]);   // the read isn't asked of a hub that doesn't offer it
+      hub.listOffered = true; hub.reportItems = [];
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
@@ -8311,7 +8358,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).not.toMatch(/nothing wakes you/i);
     // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
     // resolution. Red before: it said the seat's notes stay on this computer.
-    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MiB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);

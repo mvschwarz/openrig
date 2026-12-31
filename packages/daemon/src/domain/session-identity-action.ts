@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import type { RigSpecPod, RigSpecPodMember, StartupAction } from "./types.js";
 
 export function buildSessionIdentityAction(input: {
@@ -29,7 +30,7 @@ export function buildSessionIdentityAction(input: {
 
   return {
     type: "send_text",
-    value: lines.join("\n"),
+    value: withSeatNotesPointer(lines.join("\n"), input),
     phase: "after_ready",
     appliesOn: ["fresh_start", "restore"],
     idempotent: true,

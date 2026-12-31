@@ -184,7 +184,7 @@ describe("rename preserves stuck-sweep recovery through creator changes", () => 
     // Simulate O_TRUNC 0-byte crash before writing any bytes
     fs.writeFileSync(configPathFor(home), "");
     for (const move of recordedMoves) applySeatRenameConfigMove(move, OLD, NEW);
-    const recovered = loadConfig(home, { strict: true });
+    const recovered = loadConfig(home);
     expect(recovered).toMatchObject({ inboundDestination: INHERIT_INBOUND_DESTINATION, sourceLabel: "multi",
       channelMap: [{ match: NEW, channel: "C1", inbound: NEW }], outboundDestinations: [NEW, PEER] });
     // Inherited inboundDestination still omitted on disk
