@@ -25,7 +25,7 @@ p,li{text-wrap:pretty}
 html,body{background:var(--bg);color:var(--ink)}
 body{font:400 16px/24px var(--sans);-webkit-font-smoothing:antialiased}
 button,input,textarea{font:inherit;color:inherit}
-.ask-card textarea::placeholder,.v2a-cbox textarea::placeholder{color:var(--or-placeholder)}   /* the browser's own grey is under 4.5:1 here */
+.ask-card textarea::placeholder,.v2a-cbox textarea::placeholder,.v2a-search-form input::placeholder{color:var(--or-placeholder)}   /* the browser's own grey is under 4.5:1 here */
 button{cursor:pointer;background:none;border:0;padding:0;text-align:inherit}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -754,7 +754,7 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-search-open{margin:0;text-align:right}
 .v2a-search-bar{margin:0}
 .v2a-search-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.v2a-search-form input[type=search]{flex:1 1 12em;min-width:0;font:inherit;padding:4px 8px;border:1px solid var(--edge);border-radius:var(--r4);background:transparent;color:var(--ink)}
+.v2a-search-form input[type=search]{flex:1 1 12em;min-width:0;font:inherit;padding:4px 8px;border:1px solid var(--or-field-ring);border-radius:var(--r4);background:transparent;color:var(--ink)}
 .v2a-search-hits{list-style:none;margin:0;padding:0;max-height:30vh;overflow:auto;display:flex;flex-direction:column;gap:2px}
 .v2a-search-hit{display:block;width:100%;text-align:left;white-space:normal;padding:4px 0;overflow-wrap:anywhere}
 .msg.v2a-hit>.bub{box-shadow:0 0 0 2px var(--accent-edge)}
