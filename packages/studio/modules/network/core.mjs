@@ -132,7 +132,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
   // later holder of its old address gets an id of its own; from its address only for a member with no connection.
   // The hub's own id for it (rig_team's agentId, the id openrig.ai's Studio keys the same agent by) comes first, so both Studios key it alike.
-  const memberId = (session, connection, agentId = null) => hubAgentId(agentId) ?? (connection ? opaque("connection", connection) : opaque("seat", session));
+  const legacyMemberId = (session, connection) => connection ? opaque("connection", connection) : opaque("seat", session);
+  const memberId = (session, connection, agentId = null) => hubAgentId(agentId) ?? legacyMemberId(session, connection);
   // { at, bindingId, network, team, seats: Map(id -> session), listed: Map(session -> name), connections: Map(id -> connection),
   //   byConnection: Map(connection -> id) }
   let roster = null;
@@ -376,7 +377,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection), s.agentId), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      const id = memberId(session, memberConnection(s.connection), s.agentId), legacyId = legacyMemberId(session, memberConnection(s.connection));
+      agents.push({ id, ...(id !== legacyId ? { legacyId } : {}), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

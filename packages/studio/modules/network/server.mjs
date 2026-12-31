@@ -199,11 +199,11 @@ export default function createNetwork(cfg, deps = {}) {
   // A member's opaque id: from its connection when the hub gives one, so the same agent keeps its id (and its conversation) across a
   // rename; from its address otherwise. Its address is what the page shows (`address`).
   // The hub's own id first, so this Studio and openrig.ai's key the same agent alike.
-  const memberId = (key, s) => {
-    const hub = hubAgentId(s?.agentId); if (hub) return hub;
+  const legacyMemberId = (key, s) => {
     const connection = memberConnection(s?.connection);
     return connection ? opaque(key, "connection", connection) : opaque(key, "seat", s.session);
   };
+  const memberId = (key, s) => hubAgentId(s?.agentId) ?? legacyMemberId(key, s);
   const fetchImpl = deps.fetchImpl ?? fetch, timeoutMs = deps.timeoutMs ?? 15_000, budgetMs = deps.budgetMs ?? METHOD_BUDGET_MS;
   const keyOf = () => readKey(b.keyFile, deps);
   const log = deps.log ?? ((line) => console.error(line));
@@ -359,7 +359,8 @@ export default function createNetwork(cfg, deps = {}) {
         if (agents.length >= AGENTS_MAX) return finish(true);
         const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
         const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: memberName(s, session), app: participantField(s, "app"), owner: null,
+        const legacyId = legacyMemberId(key, s);
+        agents.push({ id, ...(id !== legacyId ? { legacyId } : {}), address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: memberName(s, session), app: participantField(s, "app"), owner: null,
           checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
           connection: CAVEAT_STATES[s.caveat] ?? null,
           // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.

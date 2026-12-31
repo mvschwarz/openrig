@@ -42,6 +42,7 @@ A row with no connection (recorded before connections were kept) is matched by i
 |---|---|---|
 | network.name | `rig_team` → `rig.displayName` | null |
 | id | the hub's `agentId` when it gives one (22 letters and digits), else HMAC-SHA256(key, the member's connection), 22 chars base64url | its address instead. Never a seat, `cus_` id or handle |
+| legacyId | the previous local opaque id, when `id` now uses the hub's id; recovers this browser's saved drafts and unresolved messages | left out when unchanged. Storage recovery only, never a send or route alias |
 | address | the member's address (`session`), byte-exact; never the flat `<slug>@n-<id>` | left out (not a member) |
 | name | the seat's roster `label` | the seat's own name (the slug) |
 | app | the roster entry's `participant.app`, as the service that gave it access recorded it (Core 0.7.19), passed through | null |

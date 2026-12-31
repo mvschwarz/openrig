@@ -291,6 +291,22 @@ test("the hub's own agentId is the member's id, as given; a member without one (
   assert.equal((await net.requests(HUB_ID)).why, undefined, "the hub's id resolves to its seat");
 });
 
+test("a hub id carries this participant's old browser-storage id, never a route alias or raw connection", async () => {
+  for (const connection of ["con_draft_reader", null]) {
+    let team = { ...TEAM, seats: [{ ...TEAM.seats.find((s) => s.session === LEAD), connection }] };
+    const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
+    const make = () => createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+    const prior = (await make().agents()).agents[0];
+    assert.equal(prior.legacyId, undefined);
+    team = { ...team, seats: [{ ...team.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+    const n = make(), a = (await n.agents()).agents[0];
+    assert.equal(a.legacyId, prior.id);
+    assert.notEqual(a.id, a.legacyId);
+    assert.equal((await n.requests(prior.id)).why, WHY.unknownAgent);
+    assert.ok(!JSON.stringify(a).includes("con_draft_reader"));
+  }
+});
+
 test("an id from an earlier list still resolves after the cache ages; one the hub no longer lists doesn't", async () => {
   let team = TEAM;
   const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });

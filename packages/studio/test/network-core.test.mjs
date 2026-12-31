@@ -268,6 +268,22 @@ test("agents: the hub's own agentId is the agent's id (the network's Studio keys
   }
 });
 
+test("a hub id also carries the previous browser-storage id, by connection or legacy address, without making it a send alias", async () => {
+  for (const connection of ["con_answerer", null]) {
+    const old = { ...TEAM, seats: [entry(ANSWERER, "Reader", { connection })] };
+    const c = fakeCore({ team: old });
+    const prior = (await createCoreNetwork({}, c.deps).agents()).agents[0].id;
+    c.state.team = { ...old, seats: [{ ...old.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+    const n = createCoreNetwork({}, c.deps), a = (await n.agents()).agents[0];
+    assert.equal(a.legacyId, prior, "the exact id this browser used before the upgrade");
+    assert.notEqual(a.id, prior);
+    assert.equal((await n.send(prior, { text: "Do not send by a storage id." })).ok, false);
+    assert.equal(c.calls.some(([method]) => method === "POST"), false);
+    assert.ok(!JSON.stringify(a).includes("con_answerer"), "no raw connection id is exposed");
+    assert.equal((await createCoreNetwork({}, fakeCore({ team: old }).deps).agents()).agents[0].legacyId, undefined);
+  }
+});
+
 test("send: Core's network request through the binding, the exact seat, a minted id; unknown retried once with the same id; refusals say so", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
   const id = (await n.agents()).agents.find((a) => a.name === "qa-answerer").id;
@@ -331,6 +347,24 @@ async function serveCore(t, core, over = {}) {
   const base = `http://127.0.0.1:${s.address().port}`;
   return (p, init = {}) => fetch(base + p, { ...init, headers: { ...(init.method === "POST" ? { "content-type": "application/json", origin: base } : {}) } });
 }
+
+test("host: browser-storage recovery id crosses the real HTTP projection without exposing raw connections", async (t) => {
+  const team = { ...TEAM, seats: [entry(ANSWERER, "Reader", { connection: "con_answerer" })] }, c = fakeCore({ team });
+  const prior = (await createCoreNetwork({}, c.deps).agents()).agents[0].id;
+  c.state.team = { ...team, seats: [{ ...team.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+  const cfg = { ...CFG }, network = createCoreNetwork({}, c.deps);
+  const host = await createHost(cfg, { network, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  const server = http.createServer(host); await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  const result = await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/network`)).json();
+  assert.equal(result.agents[0].legacyId, prior, "the page can actually read the recovery id");
+  assert.equal(result.agents[0].id, "Ab3xQ9zK2mN7pR4sT8vW1y");
+  assert.ok(!JSON.stringify(result).includes("con_answerer"));
+  const { projectNetworkAgents } = await import("../server/host.mjs");
+  for (const legacyId of ["con_raw", "connection_012345678901234567890123", prior + "/", result.agents[0].id]) {
+    assert.equal(projectNetworkAgents([{ id: result.agents[0].id, legacyId }])[0].legacyId, undefined);
+  }
+});
 
 test("host: no network key loads the Core module; the page gets the network's id, sentAs and agents; a send goes through the one gated write", async (t) => {
   const core = fakeCore({ rows: [] }), get = await serveCore(t, core);

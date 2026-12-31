@@ -2679,32 +2679,53 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     return;
   }
   markShort(el.querySelector(".agentview"), signal);
+  const ndrafts = kept(ctx), draftKey = "network-draft:" + id;
+  // The hub id replaces this Studio's older opaque id. That id is storage recovery metadata, never an address or send alias.
+  const legacyId = typeof a.legacyId === "string" && /^[A-Za-z0-9_-]{22}$/.test(a.legacyId) && a.legacyId !== id ? a.legacyId : null;
+  const legacyDraftKey = legacyId ? "network-draft:" + legacyId : null;
+  const oldDraft = legacyDraftKey ? ndrafts.get(legacyDraftKey, "") : "", currentDraft = ndrafts.get(draftKey, "");
+  const earlierDraft = typeof oldDraft === "string" && oldDraft && currentDraft && oldDraft !== currentDraft ? oldDraft : "";
+  if (typeof oldDraft === "string" && oldDraft && !currentDraft) ndrafts.set(draftKey, oldDraft);
+  // Keep the original until the person edits/sends its recovered copy. A different newer draft never erases the earlier one.
+  const saveDraft = (value) => { ndrafts.set(draftKey, value); if (legacyDraftKey && oldDraft && !earlierDraft) ndrafts.set(legacyDraftKey, ""); };
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
-  const draftKey = "network-draft:" + id;
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
   // unsent: the messages that didn't go (refused) or may have (unconfirmed), each its own bubble, oldest first; echo is only the one on its way.
-  const send = networkSends.get(id) ?? { pending: false, status: "", id: /** @type {string | null} */ (null), echo: /** @type {{ text: string, phase: string } | null} */ (null),
-    unsent: /** @type {{ key: number, text: string, phase: "failed" | "unconfirmed" | "sending", why: string, at: number }[] | null} */ (null) }; networkSends.set(id, send);
-  const ndrafts = kept(ctx);   // Network drafts are kept in this browser too
+  // A hub id can be the same in two workspaces. Page memory follows the same workspace boundary as kept(), not just that shared id.
+  const sendKey = JSON.stringify([(ctx.workspaceKey ?? ctx.workspace) || "-", id]);
+  const send = networkSends.get(sendKey) ?? { pending: false, status: "", id: /** @type {string | null} */ (null), echo: /** @type {{ text: string, phase: string } | null} */ (null),
+    unsent: /** @type {{ key: number, text: string, phase: "failed" | "unconfirmed" | "sending", why: string, at: number, legacy?: boolean }[] | null} */ (null) }; networkSends.set(sendKey, send);
   // Messages that didn't go (refused) or may have (unconfirmed) are kept in this browser until each is resolved, as a local seat's are
   // (keepUnconfirmed): the box cleared when each was sent, so its bubble is the only copy of its words. Each stays its own bubble, the newest
   // UNCONFIRMED_KEPT within UNCONFIRMED_MAX_MS, across a reload and across later sends of other messages; never into the box over newer
   // typing, and nothing sends one again by itself. One leaves only when its own Retry is accepted, or the thread has it (unconfirmed). While
   // its Retry is on its way it stays in place, Sending, but isn't kept: a reload then can't offer Retry for words that may have landed.
   const unsentKey = "network-unsent:" + id;
+  const legacyUnsentKey = legacyId ? "network-unsent:" + legacyId : null;
   let unsentKeys = 0;
   if (!send.unsent) {
-    const saved = ndrafts.get(unsentKey, null);
-    send.unsent = (Array.isArray(saved) ? saved : []).filter((k) => k && typeof k.text === "string" && k.text && (k.phase === "failed" || k.phase === "unconfirmed")
-      && Number.isFinite(k.at) && Date.now() - k.at < UNCONFIRMED_MAX_MS).slice(-UNCONFIRMED_KEPT)
-      .map((k) => ({ key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at }));
+    const readSaved = (key, legacy) => {
+      const saved = key ? ndrafts.get(key, null) : null;
+      return (Array.isArray(saved) ? saved : []).filter((k) => k && typeof k.text === "string" && k.text && (k.phase === "failed" || k.phase === "unconfirmed")
+        && Number.isFinite(k.at) && Date.now() - k.at < UNCONFIRMED_MAX_MS).slice(-UNCONFIRMED_KEPT)
+        .map((k) => ({ key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy }));
+    };
+    // Keep each set's recorded order: retrying an older message must not move it behind later ones.
+    send.unsent = [...readSaved(legacyUnsentKey, true), ...readSaved(unsentKey, false)];
     if (!send.pending && send.unsent.at(-1)?.phase === "unconfirmed") send.status = NET_UNCONFIRMED;
   } else unsentKeys = Math.max(0, ...send.unsent.map((u) => u.key));
   const unsentList = () => /** @type {NonNullable<typeof send.unsent>} */ (send.unsent);
-  const keepUnsent = () => { const u = unsentList().slice(-UNCONFIRMED_KEPT); send.unsent = u; const k = u.filter((x) => x.phase !== "sending");
-    ndrafts.set(unsentKey, k.length ? k.map(({ text, phase, why, at }) => ({ text, phase, why, at })) : ""); };
+  // Each saved set keeps its existing bound. Combining them must not trim away an old message's only copy; a Retry resolves only its own set.
+  const keepUnsent = () => {
+    const old = unsentList().filter((x) => x.legacy).slice(-UNCONFIRMED_KEPT), current = unsentList().filter((x) => !x.legacy).slice(-UNCONFIRMED_KEPT);
+    send.unsent = [...old, ...current];
+    for (const [key, items] of [[legacyUnsentKey, old], [unsentKey, current]]) if (key) {
+      const saved = items.filter((x) => x.phase !== "sending").map(({ text, phase, why, at }) => ({ text, phase, why, at }));
+      ndrafts.set(key, saved.length ? saved : "");
+    }
+  };
   const addUnsent = (/** @type {string} */ text, /** @type {"failed" | "unconfirmed"} */ phase, why, /** @type {number} */ at) => { unsentList().push({ key: ++unsentKeys, text, phase, why: why ?? "", at }); keepUnsent(); };
   // An unconfirmed message that did land: once the thread has it (a request you sent, the same words, made at or after it was sent, a
   // minute's clock skew allowed), its "Not confirmed yet" bubble and its kept copy go, as the local path drops an echo the conversation has.
@@ -2716,7 +2737,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (send.unsent.length === before) return false;
     keepUnsent(); return true; };
   f.text.value = ndrafts.get(draftKey, "");
-  f.text.oninput = () => { ndrafts.set(draftKey, f.text.value); opts.onDraft?.(); };
+  f.text.oninput = () => { saveDraft(f.text.value); opts.onDraft?.(); };
   const controls = () => {
     const draft = ndrafts.get(draftKey, ""); if (f.text.value !== draft) f.text.value = draft;
     // The box stays usable while a message sends; Send waits for the one in flight.
@@ -2830,7 +2851,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     // On its way: never kept (a reload can't offer Retry for words that may land). A Retry sends from its own bubble, which stops being kept.
     send.pending = true; send.status = "";
     if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
-    if (sentDraft !== null) { if (ndrafts.get(draftKey, "") === sentDraft) ndrafts.set(draftKey, ""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
+    if (sentDraft !== null) { if (ndrafts.get(draftKey, "") === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
     controls(); paint(); toThreadEnd(history);
     const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
     const r = await ctx.api(reqUrl, { method: "POST", body: { text } });
