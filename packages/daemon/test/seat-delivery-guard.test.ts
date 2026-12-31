@@ -242,6 +242,18 @@ describe("real adapter/transport guard boundaries with no external effects", () 
     finish.release();await work;await new Promise(r=>setTimeout(r,0));
     expect(f.guard.preference("a").effective).toBe(true);expect(f.commands).toHaveLength(1);expect(f.commands[0]).toContain("%3");f.db.close();
   });
+  it.each([true, false])("a lifecycle pane renamed under its lease keeps a fresh standing only its launch noted (noted: %s)", async noted => {
+    // psmux addresses a pane by its session's name, so the runtime switch's rename gives the same pane a new address.
+    const f=queueFixture();f.guard.attachInputInspection(async()=>null,async()=>true);
+    await f.guard.set("a",{mode:"draft-aware"},"operator","protect input");
+    await f.guard.lifecycle(["a"],async()=>{
+      if(noted)f.guard.noteFreshLifecyclePane("a","staging:%1");
+      f.db.prepare("UPDATE bindings SET tmux_pane='seat:%1' WHERE node_id='a'").run();f.guard.rebindLifecycle("a");
+      f.guard.moveFreshLifecyclePane("a","staging:%1","seat:%1");
+      expect(f.guard.needsInputCheck("a")).toBe(!noted);
+    });
+    f.db.close();
+  });
   it("private probe exemption requires fresh allocation, never an existing managed or recycled pane", async () => {
     const f=transportFixture();await f.guard.set("a",true,"person","draft");
     expect(await f.tmux.createProbeSession("a")).toMatchObject({ok:false,code:"guard_target_managed"});
@@ -428,7 +440,9 @@ describe("real queue transaction and retained delivery",()=>{
     expect(f.outbox.heldForNode("a").total).toBe(101);expect(f.outbox.getById(`wake-intent-${created.qitemId}`)!.body).toContain(created.qitemId);
     expect(f.writes).toEqual([]);f.db.close();
   });
-  it("pending coalesced members retain individual frozen bodies and refuse a changed occupant",async()=>{
+  // A wake never sent follows its seat to the current occupant (same node and session): it's typed there once, not refused.
+  // One already attempted for the earlier occupant isn't replayed: it stays bound to that occupant and is refused.
+  it("pending coalesced members retain individual frozen bodies; a never-sent wake follows a changed occupant, an attempted one doesn't",async()=>{
     const f=queueFixture();const ids:string[]=[];
     for(let i=0;i<2;i++) {
       const item=await f.repo.create({sourceSession:"sender@test",destinationSession:"worker@test",body:`work${i}`,nudge:false});
@@ -441,10 +455,18 @@ describe("real queue transaction and retained delivery",()=>{
     expect(f.outbox.heldForNode("a").total).toBe(2);expect(f.writes).toEqual([]);
     const item=await f.repo.create({sourceSession:"sender@test",destinationSession:"sibling@test",body:"old generation",nudge:false});
     f.repo.stageWakeIntent(item.qitemId,"sender@test","sibling@test",null,true);
+    const tried=await f.repo.create({sourceSession:"sender@test",destinationSession:"sibling@test",body:"tried before",nudge:false});
+    f.repo.stageWakeIntent(tried.qitemId,"sender@test","sibling@test",null,true);
+    f.db.prepare("UPDATE outbox_entries SET delivery_state='failed' WHERE outbox_id=?").run(`wake-intent-${tried.qitemId}`);
     f.db.prepare("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('gb2','b',2,'new','fresh')").run();
     await f.repo.drainPendingWakeIntents();
-    expect(f.outbox.getById(`wake-intent-${item.qitemId}`)!.deliveryState).toBe("failed");
-    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toContain("identity changed");expect(f.writes).toEqual([]);f.db.close();
+    // Typed into the new occupant's pane once; this fixture's pane can't confirm it landed, so it reads sent, unconfirmed.
+    expect(f.outbox.getById(`wake-intent-${item.qitemId}`)!).toMatchObject({deliveryState:"indeterminate",guardBinding:{nodeId:"b",session:"sibling@test",pane:"%2",occupant:"new"}});
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).not.toMatch(/identity changed/);
+    expect(f.writes.filter(w=>w.startsWith("tmux paste-buffer -t '%2'")).length).toBe(1);
+    expect(f.outbox.getById(`wake-intent-${tried.qitemId}`)!).toMatchObject({deliveryState:"failed",guardBinding:{occupant:"g2"}});
+    expect(f.repo.getById(tried.qitemId)!.lastNudgeResult).toContain("identity changed");
+    expect(f.writes.filter(w=>w.startsWith("tmux send-keys")).length).toBe(1);f.db.close();
   });
 });
 

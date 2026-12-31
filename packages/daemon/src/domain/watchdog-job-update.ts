@@ -5,7 +5,7 @@ import { OWNER_MIN_INTERVAL_KEY, PARKED_OWNER_POLICY_NAME } from "./policies/par
 import { periodicReminderSpecProblem } from "./policies/periodic-reminder.js";
 import { workflowKeepaliveSpecProblem } from "./policies/workflow-keepalive.js";
 import { isQueueWait, retuneQueueWait } from "./queue-wait-backoff.js";
-import { isoOrNull, nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt, projectedNextFire } from "./watchdog-due.js";
 import {
   validateCadences,
   WatchdogJobsError,
@@ -91,6 +91,12 @@ function explainInterval(job: WatchdogJob, dueMs: number | null, nowMs: number):
   const when = isoOrNull(dueMs) ?? "a time past the latest date a timer can hold";
   return `Takes effect now, measured from ${basis}: next evaluation ${when} (${job.intervalSeconds}s later)` +
     (dueMs <= nowMs ? "; that time has passed, so the scheduler evaluates it on its next pass." : ".");
+}
+
+/** #5132: a paused job keeps its pause, so a new interval applies from when it resumes. */
+function explainPausedInterval(job: WatchdogJob, nextFire: string | null): string {
+  const until = job.pausedUntil ? ` until ${job.pausedUntil}` : " with no end";
+  return `The job is paused${until}; the new interval applies from when it resumes${nextFire ? `: next fire ${nextFire}` : ""}.`;
 }
 
 /** How an active job whose stored spec can't be used is put right: a spec update where `updateWatchdogJob` accepts one
@@ -227,11 +233,14 @@ export function updateWatchdogJob(
   const updated = jobs.getByIdOrThrow(jobId);
   const nowMs = now().getTime();
   const dueMs = nextDueAt(updated);
+  const projected = projectedNextFire(updated, nowMs);
   return {
     job: updated,
     changed,
-    nextDueAt: dueMs === null ? null : isoOrNull(dueMs),
-    dueNow: dueMs === null || dueMs <= nowMs,
-    intervalEffect: intervalSeconds === undefined ? null : explainInterval(updated, dueMs, nowMs),
+    nextDueAt: projected.nextDueAt,
+    dueNow: projected.dueNow,
+    intervalEffect: intervalSeconds === undefined ? null
+      : updated.pausedAt !== null ? explainPausedInterval(updated, projected.nextDueAt)
+      : explainInterval(updated, dueMs, nowMs),
   };
 }

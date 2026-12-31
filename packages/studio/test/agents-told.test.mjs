@@ -154,8 +154,18 @@ test('a check\'s answer in words: a gap with a fix ready first, and the fix as t
   const chk = { seats: [{ findings: [{ id: 'a', severity: 'gap' }, { id: 'b', severity: 'gap', repair }, { id: 'n', severity: 'note' }] }] };
   assert.deepEqual(findingsOf(chk).gaps.map((f) => f.id), ['b', 'a']);
   assert.deepEqual(diffLines(repair.diff), ['-Read /x/playbook.md first.', '+Read /x/team/playbook.md first.']);
-  assert.equal(TWORDS.found('dev1-impl', 1), '1 thing dev1-impl is told leads nowhere');
-  assert.equal(TWORDS.found('dev1-impl', 5), '5 things dev1-impl is told lead nowhere');
+  const gap = (kind) => ({ severity: 'gap', kind });
+  assert.equal(TWORDS.found('dev1-impl', [gap('path')]), "1 thing dev1-impl is told to read isn't there");
+  assert.equal(TWORDS.found('dev1-impl', ['path', 'skill', 'context-ref', 'guidance', 'path'].map(gap)), "5 things dev1-impl is told to read aren't there");
+  // A routing gap's skill is there: a sample task wouldn't reach it. Never said as something that isn't there.
+  assert.equal(TWORDS.found('dev1-impl', [gap('routing')]), '1 routing check fails for dev1-impl');
+  assert.equal(TWORDS.found('dev1-impl', [gap('routing'), gap('routing')]), '2 routing checks fail for dev1-impl');
+  assert.equal(TWORDS.found('dev1-impl', [gap('skill'), gap('routing')]), "1 thing dev1-impl is told to read isn't there, and 1 routing check fails");
+  // A reference two packs share a name with needs qualifying: it's said as that, never as something that isn't there.
+  const ambiguous = { severity: 'gap', kind: 'context-ref', ambiguous: true };
+  assert.equal(TWORDS.found('dev1-impl', [ambiguous]), '1 thing dev1-impl is told to read names more than one pack');
+  assert.equal(TWORDS.found('dev1-impl', [gap('path'), ambiguous, gap('routing')]),
+    "1 thing dev1-impl is told to read isn't there, 1 thing dev1-impl is told to read names more than one pack, and 1 routing check fails");
 });
 
 test('opened from a repair receipt (check=1), the tab runs the check at once, so the person sees the gap count as it is now', async () => {
@@ -165,11 +175,30 @@ test('opened from a repair receipt (check=1), the tab runs the check at once, so
   await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal, { check: true });
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(calls.some(([u, m]) => u.endsWith('/check') && m === 'POST'), 'the check ran on arrival');
-  assert.match(e.innerHTML, /Nothing dev1-impl is told leads nowhere\./);
+  assert.match(e.innerHTML.replace(/&#39;/g, "'"), /Everything dev1-impl is told to read is there\./);
   const plain = []; const e2 = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
   await toldView(e2, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api: async (u, o) => { plain.push(o?.method ?? 'GET'); return { ok: true, ...told }; }, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal);
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(!plain.includes('POST'), 'opened plainly, it waits for Check it');
+});
+
+test('Check again reads what the agent is told again too, so the list and the text under it agree after a fix', async () => {
+  const reads = [];
+  // The selected piece (the first) gets new text: the text under the list must be the new one, not the old.
+  const fixed = { ...told, pieces: told.pieces.map((p) => (p.order === 2 ? { ...p, title: 'dev1-impl, repaired', text: 'Read /x/team/playbook.md first.' }
+    : p.order === 1 ? { ...p, text: 'Freshly repaired start text.' } : p)) };
+  const api = async (u, o) => {
+    if (u.endsWith('/check')) return { ok: true, seats: [{ findings: [] }] };
+    reads.push(u); return { ok: true, ...(reads.length === 1 ? told : fixed) };
+  };
+  const e = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
+  await toldView(e, { id: 'dev1-impl@acme', name: 'dev1-impl' }, { api, href: () => '#', store: { get: (_k, d) => d, set() {} } }, new AbortController().signal, { check: true });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(reads.length, 2, 'read once on arrival, and again after the check');
+  assert.match(e.innerHTML, /dev1-impl, repaired/);
+  assert.match(e.innerHTML, /OpenRig start/, 'the piece shown still draws');
+  assert.match(e.innerHTML, /Freshly repaired start text\./, 'the text under the list is the new read');
+  assert.doesNotMatch(e.innerHTML, new RegExp(told.pieces[0].text.split('\n').find((l) => l.trim().length > 8).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'and not the old');
 });
 
 test('the shell router keeps check=1 on a link to What it was told, so a receipt opens the tab with the check run', async () => {

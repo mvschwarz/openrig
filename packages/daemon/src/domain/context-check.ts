@@ -57,6 +57,8 @@ export interface ContextFinding {
   at?: { file: string; line: number };
   repair?: ContextRepair;
   candidates?: string[];
+  /** A context reference that doesn't load because more than one pack has its name: it needs qualifying, nothing is missing. */
+  ambiguous?: true;
 }
 
 export interface RoutingCase { task: string; expect: string }
@@ -80,7 +82,7 @@ export interface SeatCheck {
 export interface CheckEnv {
   /** Does a library ref resolve the way `rig context get` resolves it? */
   /** `profile`: the command is `rig context profile`, which composes from a pack's atoms, so a pack without them doesn't resolve. */
-  resolveLibrary(ref: string, verb?: "get" | "profile"): { ok: true } | { ok: false; message: string; candidates?: string[] };
+  resolveLibrary(ref: string, verb?: "get" | "profile"): { ok: true } | { ok: false; message: string; candidates?: string[]; ambiguous?: true };
   /** The seat's ROUTING.yaml, if it has one: path and text. */
   routingFile?: { path: string; text: string } | null;
   exists?: (p: string) => boolean;
@@ -96,6 +98,12 @@ export interface CheckEnv {
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const shortId = (...parts: string[]) => sha(parts.join("\u0000")).slice(0, 16);
 const PLACEHOLDER = /[<>{}$…]|\.\.\.|\*/;
+// Colon lists are a property of these assignments, never a guess from a filename or a PATH suffix.
+const SEARCH_PATH_VARIABLES = new Set([
+  "PATH", "CDPATH", "MANPATH", "INFOPATH", "PYTHONPATH", "NODE_PATH", "CLASSPATH",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBRARY_PATH",
+  "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+]);
 
 function defaultExists(p: string): boolean { try { fs.statSync(p); return true; } catch { return false; } }
 function defaultRead(p: string): string | null { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }
@@ -137,13 +145,27 @@ export function withoutFences(text: string): string {
   }).join("\n");
 }
 
+/** A shared boundary view for reading and repair; blank separators without shifting original offsets. */
+function referenceLine(line: string) {
+  const assignments: Array<{ start: number; end: number }> = [];
+  const text = line.replace(/(^|[\s`])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s`"';&|]*)/g,
+    (assignment: string, _prefix: string, name: string, value: string, offset: number) => {
+      if (!SEARCH_PATH_VARIABLES.has(name)) return assignment;
+      assignments.push({ start: offset + assignment.length - value.length, end: offset + assignment.length });
+      return assignment.replace(/:/g, " ");
+    });
+  return { text, isSearchPathEntry: (start: number, length: number) =>
+    assignments.some(range => start >= range.start && start + length <= range.end) };
+}
+
 /** Absolute and home-relative paths written in prose (not URLs, not placeholders), with their line within the text. */
 export function pathsIn(text: string): Array<{ path: string; line: number }> {
   const out: Array<{ path: string; line: number }> = [];
   const lines = withoutFences(text).split("\n");
   // `)`, `}` and `$` before the slash: the rest of a shell expression ($(rig config get topology.root)/rigs/..., ${HOME}/x), not a path.
   // `@` before it: a Claude Code import, which the check judges as one (piece.imports).
-  const re = /(?<![\w:/.~$)}@-])(~\/|\/)(?:[\w.@+-]+\/?)+(?:#[\w-]+(?:\/[\w-]+)*)?/g;
+  // Namespaced skill names have a colon before a letter; a colon after an extension or before a slash/number separates references.
+  const re = /(?<![\w:/.~$)}@-])(~\/|\/)(?:(?:[\w.@+-]|(?<!\.[\w@+-]*):(?=[A-Za-z]))+\/?)+(?:#[\w-]+(?:\/[\w-]+)*)?/g;
   // A path the text tells the seat to create (or not to create) isn't one to read. Judged within the path's own sentence, which can
   // run onto the next line ("`~/PAUSE` pauses every agent ... don't create it"), never by a neighbouring sentence: "Make worktrees
   // here." on the next line doesn't make "Read ~/x/PLAN.md." a path to create, and "make sure you read" is a read.
@@ -163,7 +185,8 @@ export function pathsIn(text: string): Array<{ path: string; line: number }> {
     return `${line.slice(start)} ${nextEnd === -1 ? next : next.slice(0, nextEnd)}`;
   };
   lines.forEach((line, i) => {
-    for (const m of line.matchAll(re)) {
+    const references = referenceLine(line).text;
+    for (const m of references.matchAll(re)) {
       if (CREATES.test(sentenceAround(i, m.index ?? 0, (m.index ?? 0) + m[0].length))) continue;
       let p = m[0].replace(/[.,;:)]+$/, "").replace(/#.*$/, "");
       const after = line.slice((m.index ?? 0) + m[0].length);
@@ -240,9 +263,14 @@ function oneLineRepair(file: string, fileText: string, line: number, before: str
   const current = lines[line - 1];
   if (current === undefined) return null;
   // The written token itself, never a longer one that begins or ends with it (`/a/b` in `/a/bc`).
-  const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w)`);
-  if (!token.test(current)) return null;
-  const next = current.replace(token, () => after);
+  // Match pathsIn's colon continuation rule too; numeric line/column suffixes remain outside the token.
+  const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w|(?<!\\.[\\w@+-]*):(?=[A-Za-z]))`);
+  const view = referenceLine(current);
+  const match = token.exec(view.text);
+  if (!match) return null;
+  if (after.includes(":") && view.isSearchPathEntry(match.index, before.length)) return null;
+  // The boundary view has the same offsets; splice the original so quotes and separators survive.
+  const next = current.slice(0, match.index) + after + current.slice(match.index + before.length);
   const diff = `--- a/${nodePath.basename(file)}\n+++ b/${nodePath.basename(file)}\n@@ -${line} +${line} @@\n-${current}\n+${next}\n`;
   return { id: shortId(file, String(line), current, next), file, baseSha256: sha(fileText), line, before: current, after: next, diff, summary };
 }
@@ -416,7 +444,8 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
     add({ severity: "gap", kind: "context-ref", ref, piece: pieceRef(teller),
       ...(teller.file ? { at: { file: teller.file, line: tellerLine } } : {}),
       message: `${who} is told to run ${command}, which doesn't load: ${r.message}`,
-      ...(repair ? { repair } : {}), ...(decide ? { decide } : {}), ...(r.candidates?.length ? { candidates: r.candidates.slice(0, 10) } : {}) });
+      ...(repair ? { repair } : {}), ...(decide ? { decide } : {}), ...(r.candidates?.length ? { candidates: r.candidates.slice(0, 10) } : {}),
+      ...(r.ambiguous ? { ambiguous: true as const } : {}) });
   }
 
   // Routing evals.

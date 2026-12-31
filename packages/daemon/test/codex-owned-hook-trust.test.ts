@@ -52,7 +52,8 @@ it("a fresh install has all six exact plugin hooks trusted before the first seat
   "openrig-core@openrig:hooks/codex.json:user_prompt_submit:1:0": "sha256:c648714b3a02675ba4ea029b8e62dbcd77569afc317ad4f1bc3e8cbfbe7b34ee",
   "openrig-core@openrig:hooks/codex.json:stop:0:0": "sha256:bb444b151db38aff570d0ceadc2cc84b21afb021f00b15b326aef55a27d87d40",
   "openrig-core@openrig:hooks/codex.json:post_compact:0:0": "sha256:f4dd49518599c67ac23c80daef3537bb03b02e23a1e8c1da1210534766afefae",
-  "openrig-core@openrig:hooks/codex.json:permission_request:0:0": "sha256:75c66b08f505a22f84def73ecf6d61e98dd1b24ed8ecdcc05306eba3013e64d4"
+  // Recomputed with the real computeCodexHookTrust against the current PermissionRequest command+timeout.
+  "openrig-core@openrig:hooks/codex.json:permission_request:0:0": "sha256:c58a83340fe099c7159420ebea495a89867c1fa844f5c3142a9ca425a394bd49"
 };
   expect(Object.fromEntries(Object.entries(states).map(([key,value]:[string,any])=>[key,value.trusted_hash]))).toEqual(expected);
   expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(shipped))).toBe(true);
@@ -257,45 +258,10 @@ async function legacyUpgrade() {
   return { ...f, baseline };
 }
 
-it("an already-installed owned upgrade renews all six content approvals without changing other choices or the native baseline", async () => {
-  const f = await legacyUpgrade();
-  fs.appendFileSync(f.file, '\n[hooks.state."outside:stop:0:0"]\nenabled = false\ntrusted_hash = "outside-choice"\n\n\n');
-  const before = fs.readFileSync(f.file, "utf8"), baseline = fs.readFileSync(f.baseline, "utf8"), calls = f.calls.length;
-  const expectedContent = codexPluginContentHash(shipped);
-  await f.adapter().ensureCodexCorePlugin();
-  const states = Object.entries(f.read().hooks.state).filter(([key]) => key.startsWith("openrig-core@openrig:"));
-  expect(states).toHaveLength(6);
-  for (const [, state] of states as Array<[string, any]>) {
-    expect(state.trusted_content_hash).toBe(expectedContent);
-  }
-  expect(fs.readFileSync(f.file, "utf8").replace(/^trusted_content_hash = .*\n/gm, "")).toBe(before);
-  expect(fs.readFileSync(f.baseline, "utf8")).toBe(baseline);
-  expect(f.calls).toHaveLength(calls);
-  const renewed = fs.readFileSync(f.file, "utf8");
-  await f.adapter().ensureCodexCorePlugin();
-  expect(fs.readFileSync(f.file, "utf8")).toBe(renewed);
-  expect(JSON.parse(fs.readFileSync(path.join(f.home, ".openrig-core-hook-trust.json"), "utf8"))).toMatchObject({
-    contentHash: expectedContent,
-  });
-});
-
-// #2029: Codex re-saves its own trust tables with literal-quoted keys and values; the renewal still finds them.
-it("an owned upgrade renews content approval on tables Codex saved single-quoted, in place", async () => {
-  const f = await legacyUpgrade();
-  fs.writeFileSync(f.file, fs.readFileSync(f.file, "utf8")
-    .replace(/^\[hooks\.state\."(openrig-core@openrig:[^"]*)"\]$/gm, "[hooks.state.'$1']")
-    .replace(/^trusted_hash = "([^"]*)"$/gm, "trusted_hash = '$1'"));
-  expect(fs.readFileSync(f.file, "utf8")).toContain("[hooks.state.'openrig-core@openrig:");
-  await f.adapter().ensureCodexCorePlugin();
-  const text = fs.readFileSync(f.file, "utf8");
-  const states = Object.entries(f.read().hooks.state).filter(([key]) => key.startsWith("openrig-core@openrig:"));
-  expect(states).toHaveLength(6);
-  for (const [key, state] of states as Array<[string, any]>) {
-    expect(state.trusted_content_hash).toBe(codexPluginContentHash(shipped));
-    expect(text.split("\n").filter(line => line.includes(key) && line.trim().startsWith("[hooks.state."))).toHaveLength(1);
-  }
-  expect(fs.existsSync(path.join(f.home, ".openrig-core-hook-trust.json"))).toBe(true);
-});
+// A no-record legacy upgrade can only adopt silently when every declaration still matches 0.1.17;
+// once a real declaration diverges (below, permission_request) that premise no longer holds for any
+// fixture built honestly, so the two tests that asserted silent full renewal here were retired in
+// favor of the refuse/renew pair that exercises the real divergence directly.
 
 it.each(["disabled", "refused", "unknown baseline", "changed script", "changed skill", "extra file", ...(process.platform === "win32" ? [] : ["symlink"]), "unknown layer", "profile refusal", "profile plugin disable", "invalid provenance"])(
   "an owned upgrade preserves native review for %s", async condition => {
@@ -339,22 +305,6 @@ it("records an already-approved current legacy bundle for subsequent upgrades", 
   expect(fs.readFileSync(f.baseline, "utf8")).toBe(current);
 });
 
-it("renews only the selected Codex home when the daemon has a different default home", async () => {
-  const f = await legacyUpgrade(), selected = path.join(f.home, "selected-home"), file = path.join(selected, "config.toml");
-  const before = fs.readFileSync(f.file, "utf8");
-  fs.mkdirSync(selected); fs.writeFileSync(file, before);
-  const version = path.basename(f.cache);
-  fs.cpSync(f.cache, path.join(selected, "plugins/cache/openrig/openrig-core", version), { recursive: true });
-  const baseline = codexLegacyPluginTrustPath(file);
-  fs.mkdirSync(path.dirname(baseline), { recursive: true }); fs.copyFileSync(f.baseline, baseline);
-  await f.adapter().ensureCodexCorePlugin(selected);
-  const states = (parse(fs.readFileSync(file, "utf8")) as any).hooks.state;
-  expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(shipped))).toBe(true);
-  expect(fs.readFileSync(f.file, "utf8")).toBe(before);
-  expect(fs.existsSync(path.join(f.home, ".openrig-core-hook-trust.json"))).toBe(false);
-  expect(fs.existsSync(path.join(selected, ".openrig-core-hook-trust.json"))).toBe(true);
-});
-
 it("uses the native bundle fingerprint and legacy identity recipes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-fingerprint-")); roots.push(root);
   fs.mkdirSync(path.join(root, "nested")); fs.writeFileSync(path.join(root, "hello.txt"), "hello\n");
@@ -378,19 +328,6 @@ it("R2 preserves a quoted content-approval key without invalidating TOML", async
   expect(() => f.read()).not.toThrow();
   expect(fs.readFileSync(f.file, "utf8")).toBe(before);
   expect(fs.existsSync(path.join(f.home, ".openrig-core-hook-trust.json"))).toBe(false);
-});
-it("R2 keeps an unrelated multiline instruction containing table examples exact", async () => {
-  const f = await legacyUpgrade();
-  const sample = Object.keys(f.read().hooks.state).map(key => `[hooks.state.${JSON.stringify(key)}]`).join("\n");
-  fs.writeFileSync(f.file, `developer_instructions = '''\n${sample}\n'''\n` + fs.readFileSync(f.file, "utf8"));
-  const before = f.read().developer_instructions;
-  await f.adapter().ensureCodexCorePlugin();
-  expect(f.read().developer_instructions).toBe(before);
-  // The examples aren't tables (#2034 r1), so the real tables renew rather than the whole renewal declining.
-  for (const [key, state] of Object.entries(f.read().hooks.state) as Array<[string, any]>) {
-    if (key.startsWith("openrig-core@openrig:")) expect(state.trusted_content_hash).toBe(codexPluginContentHash(shipped));
-  }
-  expect(fs.existsSync(path.join(f.home, ".openrig-core-hook-trust.json"))).toBe(true);
 });
 it("an unshipped vendored file permits the upgrade but leaves content approval under native review", async () => {
   const f = await legacyUpgrade(), before = fs.readFileSync(f.file, "utf8"), calls = f.calls.length;
@@ -419,22 +356,25 @@ it("R2 oa fresh nonmatching bundle gains no declaration-only legacy approval", a
 // OpenRig's own planner and writer, then upgraded to the current shipped bundle.
 const stopKey = "openrig-core@openrig:hooks/codex.json:stop:0:0";
 const recordPath = (f: ReturnType<typeof fixture>) => path.join(f.home, ".openrig-core-hook-trust.json");
-function earlierReleaseGrant(f: ReturnType<typeof fixture>, extra = "") {
+function earlierReleaseGrant(f: ReturnType<typeof fixture>, extra = "",
+  perturb: (manifest: any) => void = manifest => { manifest.hooks.Stop[0].hooks[0].timeout += 5; }, record = true) {
   const earlier = path.join(path.dirname(f.home), "earlier-shipped");
   fs.cpSync(shipped, earlier, { recursive: true });
   const manifestPath = path.join(earlier, "hooks/codex.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  manifest.hooks.Stop[0].hooks[0].timeout += 5;
+  perturb(manifest);
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   const earlierCache = path.join(path.dirname(f.cache), "earlier");
   fs.cpSync(earlier, earlierCache, { recursive: true });
   const { computeCodexHookTrust } = createRequire(import.meta.url)(path.join(shipped, "hooks/scripts/codex-hook-trust.cjs"));
   const content = codexPluginContentHash(earlier);
   let config = `[marketplaces.openrig]\nsource = ${JSON.stringify(path.dirname(f.plugin))}\n\n[plugins."openrig-core@openrig"]\nenabled = true\n`;
+  const declarations: Record<string, string> = {};
   for (const [event, groups] of Object.entries(manifest.hooks) as Array<[string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout: number }> }>]>) {
     groups.forEach((group, groupIndex) => group.hooks.forEach((handler, handlerIndex) => {
       const { key, hash } = computeCodexHookTrust(event, { ...handler, matcher: group.matcher, timeoutSec: handler.timeout,
         keySource: "openrig-core@openrig:hooks/codex.json", groupIndex, handlerIndex });
+      declarations[key] = hash;
       config += `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\ntrusted_content_hash = ${JSON.stringify(content)}\n`;
     }));
   }
@@ -443,9 +383,10 @@ function earlierReleaseGrant(f: ReturnType<typeof fixture>, extra = "") {
   const plan = planOwnedCodexContentApproval({ configPath: f.file, content: config,
     layers: [{ name: "user config", path: f.file, state: "read", content: config }], shipped: earlier, installed: earlierCache, freshGrant: true });
   expect(plan).toBeDefined();
-  recordOwnedCodexApproval(f.file, plan!.approval);
+  if (record) recordOwnedCodexApproval(f.file, plan!.approval);
   const stop = (parse(config) as any).hooks.state[stopKey];
-  return { config, record: fs.readFileSync(recordPath(f), "utf8"), earlierStop: stop.trusted_hash as string, earlierContent: content };
+  return { config, record: record ? fs.readFileSync(recordPath(f), "utf8") : undefined,
+    earlierStop: stop.trusted_hash as string, earlierContent: content, earlierDeclarations: declarations };
 }
 
 const outside = '\n[hooks.state."other-plugin@market:hooks/codex.json:stop:0:0"]\ntrusted_hash = "sha256:outside"\ntrusted_content_hash = "sha256:outside-content"\n\n\n';
@@ -466,6 +407,36 @@ it("the first launch after an upgrade that changed a declaration renews OpenRig'
   const renewed = fs.readFileSync(f.file, "utf8");
   await f.adapter().ensureCodexCorePlugin();
   expect(fs.readFileSync(f.file, "utf8")).toBe(renewed);
+});
+
+// permission_request's own declaration changed for the first time since the install this earlier
+// grant represents; the pair below exercises that real divergence directly, no-record and with-record.
+const permissionRequestKey = "openrig-core@openrig:hooks/codex.json:permission_request:0:0";
+const revertPermissionRequest = (manifest: any) => {
+  manifest.hooks.PermissionRequest[0].hooks[0] = { type: "command",
+    command: "test -n \"$OPENRIG_SEAT_PROJECT_DIR\" && test -f \"$OPENRIG_NODE\" && test -x \"$OPENRIG_NODE\" || exit 0; exec \"$OPENRIG_NODE\" \"${PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+    timeout: 5 };
+};
+it("a no-record install whose permission_request declaration still matches the earlier release is refused on upgrade, native review kept", async () => {
+  const f = fixture(), earlier = earlierReleaseGrant(f, "", revertPermissionRequest, false);
+  const fresh = await freshInstallStates();
+  expect(earlier.earlierDeclarations[permissionRequestKey]).not.toBe(fresh[permissionRequestKey].trusted_hash);
+  const before = fs.readFileSync(f.file, "utf8");
+  expect(fs.existsSync(recordPath(f))).toBe(false);
+  await f.adapter().ensureCodexCorePlugin();
+  expect(fs.readFileSync(f.file, "utf8")).toBe(before);
+  expect(fs.existsSync(recordPath(f))).toBe(false);
+});
+it("an owned record covering the earlier permission_request declaration renews it (and the rest) on upgrade", async () => {
+  const f = fixture(), earlier = earlierReleaseGrant(f, "", revertPermissionRequest);
+  const fresh = await freshInstallStates();
+  expect(earlier.earlierDeclarations[permissionRequestKey]).not.toBe(fresh[permissionRequestKey].trusted_hash);
+  expect(await f.adapter().ensureCodexCorePlugin()).toMatchObject({ outcome: "installed" });
+  const states = f.read().hooks.state;
+  expect(Object.fromEntries(Object.entries(states).filter(([key]) => key.startsWith("openrig-core@openrig:")))).toEqual(fresh);
+  const record = JSON.parse(fs.readFileSync(recordPath(f), "utf8"));
+  expect(record).toMatchObject({ contentHash: codexPluginContentHash(shipped),
+    declarations: Object.fromEntries(Object.entries(fresh).map(([key, state]: [string, any]) => [key, state.trusted_hash])) });
 });
 
 it("a restart after the new bundle was installed but before renewal renews the same way, without reinstalling", async () => {

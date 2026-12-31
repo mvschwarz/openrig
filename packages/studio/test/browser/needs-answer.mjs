@@ -64,15 +64,16 @@ window.harness.run = async () => {
     leave(); await open(); await wait(200);
     check("an own-words answer survives leaving Needs you and coming back", own()?.value === "Green, but only on weekdays", own()?.value ?? "no box");
   }
-  // Decide with an option, then read the card you just decided (it stays at the top of this view for the session).
+  // Answer with an option (one press), then read the card you just decided (it stays at the top of this view for the session).
   const decide = async (id, o) => {
     leave(); await open(id);
     const box = host().querySelector(`textarea[data-own="${id}"]`); if (box) type(box, "");
-    host().querySelector(`[data-opt="${id}"][data-o="${o}"]`)?.click(); await wait(100);
-    host().querySelector(`[data-decide="${id}"]`)?.click();
+    host().querySelector(`[data-press="${id}"][data-o="${o}"]`)?.click();   // one question: one press answers, after its hold
     for (let n = 0; n < 40; n++) { const c = [...host().querySelectorAll(".ask-card")].find((x) => /Answered/.test(x.textContent) && /just now/.test(x.textContent) && x.querySelector("b")?.textContent === (byId(id).title ?? "(no summary)")); if (c) return c.querySelector(".hd > div > .sub")?.textContent ?? ""; await wait(100); }
     return null;
   };
+  // A short hold here, so the walk stays quick.
+  const wasHold = answerTiming.undoMs; answerTiming.undoMs = 400;
   const line = await decide(ID, "g");
   check("deciding shows the decided card", line !== null, host().textContent.slice(0, 200));
   check("the decided card names you, in a sentence (\"Green. Answered as you.\")", /Green\. Answered as you\./.test(line ?? ""), line);
@@ -80,6 +81,7 @@ window.harness.run = async () => {
   provenance = "principal:v1";   // Core stamped the answer's principal: a proven answer
   const line2 = await decide(ID2, "b");
   check("a proven answer reads \"Blue. Answered by you.\"", /Blue\. Answered by you\./.test(line2 ?? ""), line2);
+  answerTiming.undoMs = wasHold;
   // When the host drops just as Needs you opens: the first read fails; when the host is back, the list arrives on its own.
   leave(); down = true; CTX = { ...ctx }; await open("");
   check("a failed first read says so", host().querySelectorAll(".ask-card").length === 0, host().textContent.slice(0, 120));

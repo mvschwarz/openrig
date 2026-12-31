@@ -75,6 +75,11 @@ export interface KernelBootStatus {
   /** Present when the boot started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. The seats
    *  themselves show whether they're signed in. */
   signInUnconfirmed?: string;
+  /** Present when there's something to say about this home's tmux server: it runs its seats on a server of its own, chosen
+   *  by itself at its first kernel boot (another home's seats were on the server it would have inherited), or it kept a
+   *  server its seats still run on instead of the one it was started for; and seats this start found aren't on it. Why,
+   *  and what to do. */
+  tmuxServerNote?: string;
 }
 
 export interface KernelBootTrackerDeps {
@@ -87,6 +92,11 @@ export interface KernelBootTrackerDeps {
    *  shorter values; daemon startup honors the OPENRIG_KERNEL_DEGRADED_MS
    *  env override resolved by startup.ts. */
   degradedTimeoutMs?: number;
+  /** Where the boot's outcome is logged (the daemon log): a boot that fails, or doesn't reach ready in time, says so
+   *  there, with its detail. The line at startup only ever reads booting, since the boot runs in the background. */
+  log?: (level: "info" | "warn" | "error", message: string) => void;
+  /** What's to say about this home's tmux server (KernelBootStatus.tmuxServerNote). */
+  tmuxServerNote?: string;
 }
 
 export class KernelBootTracker {
@@ -123,11 +133,13 @@ export class KernelBootTracker {
   /** The daemon skipped its boot because a kernel rig already exists. Its status then follows that
    *  rig's seats when they read ready or partial_ready (the same aggregation as a cold boot), including
    *  seats brought back after this daemon started. `detailWhenUp` replaces the skip detail, unless partial
-   *  readiness has its own diagnostic. With no ready seats the tracker stays `skipped`. */
-  observeManagedKernel(detailWhenUp: string | null = null, detailWhenPartial?: string): void {
+   *  readiness has its own diagnostic. With no ready seats the tracker stays `skipped`. `signInUnconfirmed`: why the kernel's
+   *  Claude sign-in wasn't confirmed when it was prepared (only for one the TUI's setup prepared, which the retry follows). */
+  observeManagedKernel(detailWhenUp: string | null = null, detailWhenPartial?: string, signInUnconfirmed: string | null = null): void {
     this.managedKernelLive = true;
     this.managedKernelDetail = detailWhenUp;
     this.managedKernelPartialDetail = detailWhenPartial;
+    if (signInUnconfirmed) this.signInUnconfirmed = signInUnconfirmed;
   }
 
   /** Auth-blocked terminal. Operator sees the 3-part error in detail. */
@@ -136,6 +148,22 @@ export class KernelBootTracker {
     this.state = "auth_blocked";
     this.detail = message;
     this.firstUnreadySince = null;
+  }
+
+  /** The boot stopped at auth_blocked and no bootstrap is running: the one state a retry of the boot acts on. */
+  waitingOnSignIn(): boolean {
+    return this.state === "auth_blocked" && !this.bootstrapInFlight;
+  }
+
+  /** A kernel bootstrap this tracker follows is still running (it returns only once its seats are launched). The TUI's
+   *  kernel setup waits for it, so it never prepares a second kernel beside one still being created. */
+  bootstrapRunning(): boolean {
+    return this.bootstrapInFlight;
+  }
+
+  /** observeManagedKernel was called: the status follows the existing kernel's seats. */
+  followsManagedKernel(): boolean {
+    return this.managedKernelLive;
   }
 
   /** Spec-missing terminal. Path is in detail for ops triage. */
@@ -216,6 +244,7 @@ export class KernelBootTracker {
       lastBootFailure,
       existingRestore: this.existingRestore ? (this.bootstrapInFlight ? "in_progress" : "finished") : null,
       ...(this.signInUnconfirmed ? { signInUnconfirmed: this.signInUnconfirmed } : {}),
+      ...(this.deps.tmuxServerNote ? { tmuxServerNote: this.deps.tmuxServerNote } : {}),
     };
   }
 
@@ -233,6 +262,7 @@ export class KernelBootTracker {
       this.state = "bootstrap_failed";
       this.detail = result.errors.join("; ");
       this.failedAt = new Date().toISOString();
+      this.logOutcome("error", `kernel-boot: tracker-state=bootstrap_failed: ${this.detail}`);
       return;
     }
     // Bootstrap returned cleanly. State transitions to ready /
@@ -253,6 +283,11 @@ export class KernelBootTracker {
     this.state = "bootstrap_failed";
     this.detail = err instanceof Error ? err.message : String(err);
     this.failedAt = new Date().toISOString();
+    this.logOutcome("error", `kernel-boot: tracker-state=bootstrap_failed: ${this.detail}`);
+  }
+
+  private logOutcome(level: "warn" | "error", message: string): void {
+    try { this.deps.log?.(level, message); } catch { /* logging must never throw */ }
   }
 
   private aggregateReadinessFromAgents(
@@ -378,6 +413,9 @@ export class KernelBootTracker {
     this.degradedEmitted = true;
     this.state = "degraded";
     this.failedAt = new Date().toISOString();
+    const waited = this.deps.degradedTimeoutMs ?? 90_000;
+    this.logOutcome("warn", `kernel-boot: tracker-state=degraded: no kernel seat was ready ${waited >= 1000 ? `${Math.round(waited / 1000)} s` : `${waited} ms`} after the boot began`
+      + `${this.detail ? `: ${this.detail}` : ""}. rig ps --nodes --rig kernel shows each seat.`);
     try {
       this.deps.eventBus.emit({
         type: "kernel.agent.degraded",

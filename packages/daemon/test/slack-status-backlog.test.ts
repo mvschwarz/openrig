@@ -64,6 +64,20 @@ describe("slack status: durable inbound dead-letter backlog", () => {
     } finally { wire.stop(); }
   });
 
+  it("an inert connector on a malformed config names the file instead of calling Slack disabled, and still counts the records", () => {
+    writeBacklog(2);
+    const file = join(home, "slack-connector.json");
+    writeFileSync(file, "{ broken");
+    const logs: string[] = [];
+    const wire = buildSlackGatewayWire({ home, queueRepo: new QueueRepository(db, new EventBus(db)), log: (line) => logs.push(line) });
+    try {
+      const message = expect.stringContaining(`Slack config file at ${file} is malformed: `);
+      expect(wire.status()).toMatchObject({ configProblem: { path: file, message }, outboundReady: false, inboundReady: false, deadLetterBacklog: 2 });
+      expect(logs).toEqual(expect.arrayContaining([message]));
+      expect(logs.join("\n")).not.toContain("connector disabled");
+    } finally { wire.stop(); }
+  });
+
   it("reports zero when nothing is stuck", () => {
     configure(true);
     const wire = build();

@@ -38,6 +38,11 @@ export type SpawnFn = (
  *  send came from another host, so the receipt printed back here offers no queue create made from here (routes/transport.ts). */
 export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
 
+/** Set on a `rig ps` the SSH relay runs on another host for `rig ps --host <id>` here: `<id>`, this caller's id for that host.
+ *  A restart step the `rig ps --nodes` there gives (its lines and its JSON) then ends in `--host <id>`, so run here it
+ *  reaches that host's daemon. */
+export const VIA_HOST_ENV = "OPENRIG_VIA_HOST";
+
 export interface RunCrossHostCommandOpts {
   /** Optional stdin to write to the spawned ssh process (forwarded to remote stdin). */
   stdin?: string;
@@ -62,6 +67,15 @@ export interface RunCrossHostCommandOpts {
    *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
    *  prefix. An older remote CLI ignores the variable. */
   fromAnotherHost?: boolean;
+  /** `rig ps --host <id>`: the caller's id for this host, prefixed as `OPENRIG_VIA_HOST=<id>` inside the remote `sh -lc` line,
+   *  after any other prefix (see VIA_HOST_ENV). Absent ⇒ no prefix. An older remote CLI ignores the variable. */
+  viaHost?: string;
+  /** #3628: each piece of the remote command's stdout as it arrives, for a command that waits (a sign-in shows its link
+   *  and code while it waits). The whole stdout is still returned at the end. Absent ⇒ stdout is only returned. */
+  onStdout?: (text: string) => void;
+  /** Stops the ssh process (SIGTERM, then SIGKILL after KILL_GRACE_MS) when it aborts, for a caller that was itself
+   *  interrupted: reported as `ssh-unreachable`, since the remote command may still be running. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -115,6 +129,7 @@ export async function runCrossHostCommand(
   const innerCommand = [
     ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
     ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
+    ...(opts.viaHost ? [`${VIA_HOST_ENV}=${shellQuote(opts.viaHost)}`] : []),
     quotedArgv,
   ].join(" ");
   const remoteCommandLine = `sh -lc ${shellQuote(innerCommand)}`;
@@ -146,7 +161,9 @@ export async function runCrossHostCommand(
   const stderrDecoder = new StringDecoder("utf8");
   if (child.stdout) {
     child.stdout.on("data", (chunk: Buffer | string) => {
-      stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      stdout += text;
+      if (text) opts.onStdout?.(text);
     });
   }
   if (child.stderr) {
@@ -156,6 +173,7 @@ export async function runCrossHostCommand(
   }
 
   let timedOut = false;
+  let stoppedByCaller = false;
   let ended = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   // The first of close, error or the end of the grace period settles; later events are ignored.
@@ -170,29 +188,41 @@ export async function runCrossHostCommand(
   child.on("close", (code: number | null) => settle(code ?? -1));
   child.on("error", (err: Error) => {
     if (!ended) stderr += `\n[spawn error] ${err.message}`;
-    // After the limit asked the child to stop, an error (a failed signal, say) doesn't settle the call: the grace timer
-    // still forces SIGKILL and stream cleanup unless the child closes first.
-    if (!timedOut) settle(-1);
+    // After the limit or the caller asked the child to stop, an error (a failed signal, say) doesn't settle the call: the
+    // grace timer still forces SIGKILL and stream cleanup unless the child closes first.
+    if (!timedOut && !stoppedByCaller) settle(-1);
   });
   // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
   // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.
+  const stopChild = () => {
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      if (ended) return;
+      child.kill("SIGKILL");
+      settle(-1);
+      // Release the pipes and the handle so they can't keep this process alive.
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        if (stream && typeof stream.destroy === "function") stream.destroy();
+      }
+      if (typeof child.unref === "function") child.unref();
+    }, KILL_GRACE_MS);
+  };
   const timer = opts.timeoutMs !== undefined
     ? setTimeout(() => {
+      if (stoppedByCaller) return;
       timedOut = true;
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => {
-        if (ended) return;
-        child.kill("SIGKILL");
-        settle(-1);
-        // Release the pipes and the handle so they can't keep this process alive.
-        for (const stream of [child.stdin, child.stdout, child.stderr]) {
-          if (stream && typeof stream.destroy === "function") stream.destroy();
-        }
-        if (typeof child.unref === "function") child.unref();
-      }, KILL_GRACE_MS);
+      stopChild();
     }, opts.timeoutMs)
     : undefined;
+  const onAbort = () => {
+    if (ended || timedOut) return;
+    stoppedByCaller = true;
+    stopChild();
+  };
+  if (opts.signal?.aborted) onAbort();
+  else opts.signal?.addEventListener("abort", onAbort, { once: true });
   const exitCode = await settled;
+  opts.signal?.removeEventListener("abort", onAbort);
   if (timer) clearTimeout(timer);
   if (killTimer) clearTimeout(killTimer);
 
@@ -200,6 +230,9 @@ export async function runCrossHostCommand(
   stderr += stderrDecoder.end();
   if (timedOut) {
     return { ok: false, failedStep: "ssh-unreachable", sshStderr: `timed out after ${opts.timeoutMs} ms; the remote command may still have run${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
+  }
+  if (stoppedByCaller) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `stopped here; the remote command may still be running${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
   }
   return classifyResult(exitCode, stdout, stderr);
 }

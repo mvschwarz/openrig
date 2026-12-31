@@ -184,7 +184,8 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 
 
 
-.msg{display:flex;flex-direction:column;gap:8px;max-width:min(620px,100%)}
+/* position: each message holds its own hidden name (.vh). Without it the names stretch the page under an open earlier session. */
+.msg{position:relative;display:flex;flex-direction:column;gap:8px;max-width:min(620px,100%)}
 .show-p{display:none}   /* shown only where .hide-p hides (the phone layouts below) */
 .msg.me{align-self:flex-end}
 .bub{padding:12px 16px;border-radius:var(--r4);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge);font-size:16px;line-height:24px}
@@ -540,13 +541,14 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 #studio.dev{height:100dvh;overflow:hidden;border-radius:0;box-shadow:none;width:100%}
 #studio > openrig-shell{display:flex;flex-direction:column;height:100%;--ors-side:var(--or-sidebar);--ors-wrap:100%;--ors-gutter:16px;--ors-head:var(--or-topbar)}
 #studio > openrig-shell::part(header){flex:none;padding-inline:16px}
-#studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;padding-bottom:0;gap:0;padding-inline:0}
-#studio > openrig-shell:not([narrow])::part(tools){padding:12px 4px;box-shadow:inset -1px 0 0 var(--edge)}
+#studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;gap:0;padding-inline:0}
+#studio > openrig-shell:not([keyboard])::part(frame){padding-bottom:0}   /* with the keyboard up, the kit's own gap (openrig-shell.mjs) stands: a page rule on ::part beats the kit's */
+#studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;box-shadow:inset -1px 0 0 var(--edge)}
 #studio > openrig-shell::part(side){min-height:0;overflow:auto;padding:0;gap:0;background:var(--panel)}
 #studio > openrig-shell::part(main){min-height:0;display:flex;flex-direction:column;overflow:hidden}
 #studio > openrig-shell > .vside{width:auto;overflow:visible;box-shadow:none;background:none;display:block}
 #studio > openrig-shell > .vmain{flex:1;min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column}
-#studio > openrig-shell[narrow]::part(frame){padding-bottom:calc(72px + env(safe-area-inset-bottom, 0px))}   /* the shell's bar: 56px items + its padding */
+#studio > openrig-shell[narrow]:not([keyboard])::part(frame){padding-bottom:calc(72px + env(safe-area-inset-bottom, 0px))}   /* the shell's bar: 56px items + its padding; while the keyboard takes the bar's place (kit 1.36.0), the kit's own gap stands */
 #studio > openrig-shell[narrow] > .vside .sidehead{display:none}
 #studio > openrig-shell[narrow] .colopen{display:none}
 /* The account menu (the kit's <or-menu>), the chooser's dots and footer. */
@@ -574,18 +576,11 @@ openrig-shell:not([narrow]) .ors-narrow-only{display:none}
 /* A section's badge in the tool strip and the bottom bar (the shell styles the item; Studio only adds its count). */
 [slot=tools]{position:relative}
 [slot=tools] .g{display:flex;align-items:center;height:20px}
-/* A wide screen's tool strip is icons only, 44px (at 72px with labels it read 1.7-2x a normal strip). The label is still the
-   link's name, shown beside the icon on hover or keyboard focus: fixed, so the strip's own scrolling doesn't clip it (app.mjs sets
-   --tip-x/--tip-y from the link). A phone's bottom bar keeps its labels. */
-#studio > openrig-shell:not([narrow]){--or-toolstrip:44px}
-#studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;z-index:20}   /* above the sidebar, so a label shown beside an icon is on top */
-#studio > openrig-shell:not([narrow]) > [slot=tools]{min-height:36px;padding:8px 0}
-#studio > openrig-shell:not([narrow]) > [slot=tools] .t{position:fixed;left:var(--tip-x,-999px);top:var(--tip-y,0);z-index:60;transform:translateY(-50%);padding:4px 8px;border-radius:var(--r4);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 6px 16px rgba(0,0,0,.35);color:var(--ink);font:500 var(--or-meta-size)/var(--or-meta-lh) var(--sans);white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .12s ease .15s}
-#studio > openrig-shell:not([narrow]) > [slot=tools]:hover .t,#studio > openrig-shell:not([narrow]) > [slot=tools]:focus-visible .t{opacity:1}
-@media (prefers-reduced-motion: reduce){ #studio > openrig-shell > [slot=tools] .t{transition:none} }
+/* A wide screen's tool strip is icons only, 44px, its label beside the icon on hover or focus: the kit's own since 1.33.0 (openrig-shell.mjs,
+   components.css), so Studio and the network share one strip. */
 [slot=tools] .badge{position:absolute;top:4px;right:4px;min-width:16px;height:16px;border-radius:var(--r4);background:var(--wait);color:var(--on-accent);font:600 12px/16px var(--sans);text-align:center;padding:0 4px}
 #studio > openrig-shell:not([narrow]) > [slot=tools] .badge{top:1px;right:1px}   /* on the 36px icon-only item */
-/* At desk width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
+/* At desktop width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
 @media (min-width: 768px){ #studio #viewer > .or-drawer{top:var(--or-topbar);height:auto;bottom:0} }
 /* Phone: the switcher's list is laid against the screen, not the switcher's left edge (which sits after the menu and the mark, so a 280px
    list ran off the right). */
@@ -737,6 +732,19 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-lab b{color:var(--or-text);font-weight:600}
 .v2a-day{align-self:center;margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 /* Conversation continuity: the earlier session, folded above the thread, and the boundary line. */
+/* Search in a conversation: the box above the thread, its hits, and the hit marked in place. */
+.v2a-search:empty{display:none}
+.v2a-search{display:flex;flex-direction:column;gap:6px;padding:8px 24px 0}
+.v2a-search-open{margin:0;text-align:right}
+.v2a-search-bar{margin:0}
+.v2a-search-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.v2a-search-form input[type=search]{flex:1 1 12em;min-width:0;font:inherit;padding:4px 8px;border:1px solid var(--edge);border-radius:var(--r4);background:transparent;color:var(--ink)}
+.v2a-search-hits{list-style:none;margin:0;padding:0;max-height:30vh;overflow:auto;display:flex;flex-direction:column;gap:2px}
+.v2a-search-hit{display:block;width:100%;text-align:left;white-space:normal;padding:4px 0;overflow-wrap:anywhere}
+.msg.v2a-hit>.bub{box-shadow:0 0 0 2px var(--accent-edge)}
+.bub.v2a-hit{box-shadow:0 0 0 2px var(--accent-edge)}
+.msg.v2a-hit:not(:has(>.bub)){box-shadow:0 0 0 2px var(--accent-edge);border-radius:6px}
+mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:inherit;border-radius:2px}
 .v2a-earlier:empty{display:none}
 .v2a-earlier{display:flex;flex-direction:column;gap:8px;padding:12px 24px 0}
 .v2a-earlier-msgs{display:flex;flex-direction:column;gap:12px;max-height:40vh;overflow:auto;opacity:.85}
@@ -835,12 +843,20 @@ openrig-shell[narrow] .v2a-cols{grid-template-columns:minmax(0,1fr)}
 openrig-shell[narrow] .v2a-remove{margin-left:0}
 /* A short page (a laptop's browser window at 300-520 px; index.mjs marks it data-short as it measures the page): the header keeps the
    name, its state and the tabs, and the terminal's frame tightens, so its prompt row stays in view (checked at every box height).
-   After the rules it narrows. (Not a size container: on a phone the page's height comes from its content.) */
-.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]),.v2a-break,.v2a-short){display:none}
+   After the rules it narrows. */
+.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]):not([data-stale]),.v2a-break,.v2a-short){display:none}
 .agentview.v2a[data-short] .v2a-head{padding-bottom:4px}
 .agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
 .agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
 .agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* A short page's Conversation scrolls with the page (.vmain): scrolled on its own, it got only what the header, tabs and composer left,
+   three lines at 200% zoom and none at 400%. index.mjs scrollViewport finds which box scrolls. */
+.agentview.v2a[data-short]:has(.conv-b),.agentview.v2a[data-short] :is(.v2a-body:has(.conv-b),.conv-b){flex:1 0 auto;overflow:visible}
+/* Its tabs stay in reach as it scrolls, while the window can spare them (at 300% zoom it can't). */
+@media (min-height:360px){
+  .agentview.v2a[data-short]:has(.conv-b) > .v2a-tabs{position:sticky;top:0;z-index:1;background:var(--bg)}
+  .vmain:has(.agentview.v2a[data-short] .conv-b){scroll-padding-top:40px}
+}
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
 .st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}
@@ -887,6 +903,13 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-thumb .ap-initial{color:var(--or-muted);font-weight:400}
 .ap-section + .ap-section{margin-top:8px}
 .ap-section .ap-cat{display:none}   /* the heading says it */
+/* Apps this Studio ships that are off: one row each, its name, Turn on, and what happened beside it. */
+.ap-offsec{margin-top:24px}
+.ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
+.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offrow > .ap-msg{flex-basis:100%}
+.ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
 .ap-name{margin:0;min-width:0;font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans);overflow-wrap:anywhere}
 .ap-cat{flex:none;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
@@ -933,14 +956,63 @@ openrig-shell[narrow] .ap-sub,openrig-shell[narrow] .ap-head .or-crumbs{display:
 .ap-more{display:inline-block}   /* "…": Archive lives here at every width, so it isn't one stray click away in the row */
 .ap-actions #archbtn{display:none}   /* the menu item runs it */
 .ap-more [data-app-talk-menu]{display:none}   /* Talk to is in the row on a wider screen */
+/* An app's agent (agent-pick.mjs): beside the line, whole; on a phone it's in the … menu */
+.ap-agentwrap{white-space:nowrap;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-agent .ap-agent-btn{padding:0;border:0;background:none;color:var(--or-link,var(--or-text));font:inherit;text-decoration:underline;cursor:pointer}
+.ap-more [data-app-agent-menu]{display:none}
+openrig-shell[narrow] .ap-agentwrap{display:none}
+openrig-shell[narrow] .ap-more [data-app-agent-menu]{display:block}
+.ap-pick{display:flex;flex-direction:column;gap:8px;padding:12px 16px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ap-pick-title{margin:0;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-pick-sub{margin:0;max-width:72ch;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-pick-list{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none}
+.ap-pick-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;min-height:44px;padding:4px 12px;border:1px solid var(--or-line);border-radius:6px;background:none;color:var(--or-text);text-align:left;cursor:pointer;font:inherit}
+.ap-pick-row[aria-current="true"]{border-color:var(--or-text)}
+.ap-pick-row:disabled{opacity:.6;cursor:default}
+.ap-pick-name{font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-pick-kind,.ap-pick-now{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-pick-close{align-self:flex-start}
+.ap-open > .ap-agentmsg:not(:empty){padding:4px 16px}
 openrig-shell[narrow] .ap-more [data-app-talk-menu]{display:block}
 .ap-more > .or-menu > summary{min-width:32px;height:32px}
-openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name, Open in a new tab and "…" */
+openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name and "…" (Open in a new tab is in the menu, below) */
 openrig-shell[narrow] .ap-more{display:inline-block}
 /* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
 openrig-shell[narrow] .ap-open{flex:none;height:calc(100dvh - var(--or-topbar) - 72px - env(safe-area-inset-bottom, 0px))}
 openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
+/* The open apps' frames (apps/index.mjs frameStage): one element beside the main area that outlives the page's redraws, so an app opened
+   earlier keeps running, hidden, while another is shown. It's laid over the open app's frame area (index.mjs follow) and shows only while
+   an app with a frame is open; on any other page it's out of sight. */
+#studio > openrig-shell > .ap-stage{position:fixed;z-index:1;display:none;flex-direction:column;overflow:hidden;background:var(--bg)}
+#studio > openrig-shell:has(.ap-open[data-staged]) > .ap-stage{display:flex}
+.ap-stage > iframe[hidden]{display:none}
+.ap-markup:empty{display:none}
+.ap-markup{display:inline-flex;align-items:center}
+/* An agent's conversation beside an open app (the drawer's app-agent peek): the Agents page's own thread and box, fitted to the drawer.
+   At desktop width the app gives the drawer its room, so the two sit side by side; closing it gives the app its whole width back. A phone's
+   drawer is a sheet over the app, and its Close goes back to it. */
+#viewer .ap-chat{flex:1;min-height:0;display:flex;flex-direction:column}
+#viewer .ap-chat .v2a-thread{padding:8px 0 12px;gap:16px}
+#viewer .ap-chat .v2a-earlier{padding:0}
+#viewer .ap-chat .v2a-composer{padding:8px 0 0}
+.ap-chatpick{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+@media (min-width: 768px){ #studio > openrig-shell:has(> #viewer[open][data-peek^="app-agent:"]) .ap-open{margin-right:440px} }
+/* Side by side, not a popup: no drop shadow over the app's edge (only the line between them), and the drawer's head on the app's 40px
+   header bar. The sidebar folds for the app's room meanwhile (app.mjs sideBySide): 928px of app at 1440, 768px at 1280. */
+@media (min-width: 768px){
+  #studio #viewer[data-peek^="app-agent:"] > .or-drawer{box-shadow:inset 1px 0 0 var(--or-line);padding-top:0}
+  #studio #viewer[data-peek^="app-agent:"] .vh3{min-height:40px;padding-block:0}
+}
+/* The drawer's way back on a phone, where it's a sheet over the app: "‹ <app name>" (the head's back) in place of the small ✕. */
+#viewer .vh3 > .vback{display:none;flex:none;margin:0}
+@media (max-width: 767px){
+  #viewer .vh3 > .vback{display:inline-flex;min-height:40px}
+  #viewer .vh3 > .vback + .vhk{flex:1 1 auto;min-width:0}
+  #viewer .vh3:has(> .vback) #vx{display:none}
+  /* The app's chat on a phone: just the agent's name ("Talk to" cut it to "TALK TO desig…"); the way back already says whose app. */
+  #studio #viewer[data-peek^="app-agent:"] #viewer-title > .lab{display:none}
+}
 /* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
    numbers). At 390 it ran 11 px past the page and was cut off. */
 .or-metric.v2-older .or-metric-figure { white-space: normal; }
@@ -999,6 +1071,7 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 .ad-ic{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin-bottom:6px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text)}
 .ad-act{margin-top:auto;padding-top:var(--or-space-3);color:var(--or-signal);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 .ad-act .or-wait{margin:0}
+.ad-act .or-wait-long{display:none}   /* the card has room for one line: the 15 s line would spill out of it (the moving mark still says it's checking) */
 .ad-dis{background:none;box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
 .ad-dis b,.ad-dis .ad-ic{color:var(--or-muted)}
 .ad-dis .sub{color:var(--or-muted)}
@@ -1096,6 +1169,11 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 .v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease}
 .v2a-composer .box.v2a-cbox:focus-within{box-shadow:inset 0 0 0 1px var(--or-muted),0 0 0 3px color-mix(in srgb,var(--or-signal) 18%,transparent)}
 .v2a-composer .v2a-cbox textarea{flex:none;width:100%;min-height:44px;max-height:240px;field-sizing:content;padding:12px 16px 4px;border:0;border-radius:12px 12px 0 0;background:none;box-shadow:none;resize:none;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+/* On a phone, a box under 16px makes iOS zoom the page on focus, and it stays zoomed after Done: the conversation's box and the first-message
+   box take 16px there, as the kit's own boxes do(components.css). */
+@media (max-width: 767px){.v2a-composer .v2a-cbox textarea,.v2a-firstsend textarea{font-size:16px}}
+/* Forced colors drop shadows, so the box's edge and its focus ring vanished: outlines there, as the kit's .or-cbox has (1.35.3). */
+@media (forced-colors: active){.v2a-composer .box.v2a-cbox{outline:1px solid CanvasText;outline-offset:-1px} .v2a-composer .box.v2a-cbox:focus-within{outline:2px solid Highlight;outline-offset:-2px}}
 .v2a-composer .v2a-cbox textarea:focus,.v2a-composer .v2a-cbox textarea:focus-visible{outline:none;box-shadow:none}
 .v2a-cbar{display:flex;align-items:center;gap:12px;padding:4px 8px 8px 16px}
 .v2a-chint{margin-left:auto;min-width:0;text-align:right;color:var(--or-placeholder);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
@@ -1103,3 +1181,13 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
+/* "Agent: <name> · Change": the part gives way before the app's title does; a long name is cut with "…"; Change never is */
+.ap-agentwrap{flex:0 1 auto;min-width:0}
+.ap-agent{display:inline-flex;gap:4px;min-width:0;max-width:100%}
+.ap-agent .ap-agent-name{min-width:0;max-width:22ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ap-agent .ap-agent-btn{flex:none}
+.ap-head .ap-title{min-width:12ch;flex:0 1 auto}
+/* On a phone, Open in a new tab is in the "…" menu too, so the row keeps the app's name */
+.ap-more [data-app-newtab-menu]{display:none}
+openrig-shell[narrow] .ap-more [data-app-newtab-menu]{display:block}
+openrig-shell[narrow] .ap-actions [data-app-newtab]{display:none}

@@ -27,12 +27,24 @@ export const TWORDS = Object.freeze({
   truncated: "Shortened here; the agent gets it whole.",
   /** What Check it is for, beside the button until it has run. */
   checkWhy: (/** @type {string} */ name) => `Finds anything ${name} is told to read or use that isn't there.`,
-  /** The check's answer in a sentence. */
-  found: (/** @type {string} */ name, /** @type {number} */ n) => (n === 1 ? `1 thing ${name} is told leads nowhere` : `${n} things ${name} is told lead nowhere`),
+  /** The check's answer in a sentence, from its gaps: what isn't there, a reference that names more than one pack (it needs
+   *  qualifying, nothing is missing), and the routing checks that fail (a sample task that wouldn't reach its skill, though the
+   *  skill is there), each said as what it is. */
+  found: (/** @type {string} */ name, /** @type {Array<{ kind?: string, ambiguous?: boolean }>} */ gaps) => {
+    const routing = gaps.filter((g) => g.kind === "routing").length, ambiguous = gaps.filter((g) => g.kind !== "routing" && g.ambiguous).length;
+    const missing = gaps.length - routing - ambiguous;
+    const parts = [
+      missing ? (missing === 1 ? `1 thing ${name} is told to read isn't there` : `${missing} things ${name} is told to read aren't there`) : "",
+      ambiguous ? (ambiguous === 1 ? `1 thing ${name} is told to read names more than one pack` : `${ambiguous} things ${name} is told to read each name more than one pack`) : "",
+      routing ? (routing === 1 ? "1 routing check fails" : `${routing} routing checks fail`) : "",
+    ].filter(Boolean);
+    if (parts.length === 1 && routing) return `${parts[0]} for ${name}`;
+    return parts.length <= 1 ? parts.join("") : `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
+  },
   fixable: (/** @type {number} */ n) => (n === 1 ? "1 has a one-line fix" : `${n} have a one-line fix`),
   readNotes: (/** @type {number} */ n) => (n === 1 ? "1 thing to know about this list" : `${n} things to know about this list`),
   check: "Check it", checking: "Checking…", recheck: "Check again",
-  clean: (/** @type {string} */ name) => `Nothing ${name} is told leads nowhere.`,
+  clean: (/** @type {string} */ name) => `Everything ${name} is told to read is there.`,
   notes: (/** @type {number} */ n) => (n === 1 ? "1 note" : `${n} notes`),
   showNotes: (/** @type {number} */ n) => (n === 1 ? "Show the note" : `Show ${n} notes`), hideNotes: "Hide notes",
   notesWhy: "Notes look wrong from this machine but may be right where they're meant (another machine's path).",
@@ -84,14 +96,15 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   const root = mount(el);
   render(html`<div class="v2a-pane">${trusted(waiting(TWORDS.reading(a.name)))}</div>`, root);
   const base = `/api/studio/agents/${encodeURIComponent(a.id)}`;
-  const r = await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null);
+  let r = await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null);
   if (signal.aborted) return;
   if (r?.ok !== true) { render(html`<div class="v2a-pane"><p class="v2a-muted">${r?.why ?? TWORDS.unreadable}</p></div>`, root); return; }
-  const groups = toldGroups(r);
+  let groups = toldGroups(r);
   /** @type {{ tab: string, sel: Record<string, number>, open: boolean, chk: any, checking: boolean, chkWhy: string, showNotes: boolean,
    *  proposed: Record<string, { busy?: boolean, qitemId?: string, existing?: boolean, waitingFor?: string, why?: string }> }} */
   const st = { tab: groups[0]?.key ?? "guidance", sel: {}, open: false, chk: null, checking: false, chkWhy: "", showNotes: false, proposed: {} };
   const textHtml = new Map();   // order -> rendered text
+  let textGen = 0;   // bumped when a re-read replaces the text: a render begun before it never writes its old text back
   const filesHref = (/** @type {any} */ ref) => (ref?.root ? ctx.href({ file: { root: ref.root, path: ref.path ?? "" } }) : "");
   const pieceAt = (/** @type {number} */ order) => (/** @type {Piece[]} */ (r.pieces ?? [])).find((p) => p.order === order);
   const show = (/** @type {number} */ order) => { const p = pieceAt(order); if (!p) return; st.tab = p.channel; st.sel[p.channel] = order; st.open = true; draw(); renderText(p); };
@@ -99,19 +112,32 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
   /** A piece's text as Markdown, rendered when it opens. @param {Piece | undefined} p */
   async function renderText(p) {
     if (!p || p.text === null || textHtml.has(p.order)) return;
-    textHtml.set(p.order, await markdown(p.text, { ctx, signal, quiet: true,
+    const gen = textGen;
+    const out = await markdown(p.text, { ctx, signal, quiet: true,
       // Relative links resolve beside the piece's own file; a piece with no file in Studio's roots leaves them as its words, while its
       // absolute links still open through Files.
-      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { relativeLinks: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`));
+      ...(p.filesRef?.root ? { file: { root: p.filesRef.root, path: p.filesRef.path ?? "" } } : { relativeLinks: false }) }).catch(() => `<pre>${esc(p.text ?? "")}</pre>`);
+    if (gen !== textGen) return;
+    textHtml.set(p.order, out);
     if (!signal.aborted) draw();
   }
   async function runCheck() {
     st.checking = true; st.chkWhy = ""; draw();
     const c = await Promise.resolve(ctx.api(`${base}/check`, { method: "POST", body: {}, signal })).catch(() => null);
     if (signal.aborted) return;
+    // What the agent is told is read again too: after a fix, the check's list and the text under it agree without a
+    // reload. A read that fails keeps the text as it was.
+    const again = c?.ok === true ? await Promise.resolve(ctx.api(`${base}/told`, { signal })).catch(() => null) : null;
+    if (signal.aborted) return;
     st.checking = false;
     if (c?.ok === true) st.chk = c; else st.chkWhy = c?.why ?? TWORDS.checkFailed;
+    if (again?.ok === true) {
+      r = again; groups = toldGroups(r); textHtml.clear(); textGen++;
+      if (!groups.some((x) => x.key === st.tab)) st.tab = groups[0]?.key ?? "guidance";
+    }
     draw();
+    // The piece the view shows (draw's choice: the selected one, else its group's first) gets its text again.
+    if (again?.ok === true) { const g = groups.find((x) => x.key === st.tab) ?? groups[0]; const cur = g?.items.find((p) => p.order === st.sel[g.key]) ?? g?.items[0]; if (cur) renderText(cur); }
   }
   async function propose(/** @type {string} */ repair) {
     st.proposed[repair] = { busy: true }; draw();
@@ -140,7 +166,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
     if (!st.chk) return html`<section class="v2a-tcheck v2a-tstart">${button}<span class="v2a-muted" role="status">${st.chkWhy || TWORDS.checkWhy(a.name)}</span></section>`;
     const { gaps, notes } = findingsOf(st.chk);
     const fixes = gaps.filter((/** @type {any} */ f) => f.repair).length;
-    return html`<section class="v2a-tcheck" data-check-result aria-live="polite"><div class="v2a-khead"><h3 class="v2a-tfound">${gaps.length ? TWORDS.found(a.name, gaps.length) : TWORDS.clean(a.name)}</h3>${
+    return html`<section class="v2a-tcheck" data-check-result aria-live="polite"><div class="v2a-khead"><h3 class="v2a-tfound">${gaps.length ? TWORDS.found(a.name, gaps) : TWORDS.clean(a.name)}</h3>${
       fixes ? html`<span class="v2a-muted">${TWORDS.fixable(fixes)}</span>` : nothing}${notes.length ? html`<span class="v2a-muted"> · ${TWORDS.notes(notes.length)}</span>` : nothing}${button}</div>
       ${gaps.map(findingTpl)}
       ${notes.length ? html`<button type="button" class="or-link" data-show-notes @click=${() => { st.showNotes = !st.showNotes; draw(); }}>${st.showNotes ? TWORDS.hideNotes : TWORDS.showNotes(notes.length)}</button>${
