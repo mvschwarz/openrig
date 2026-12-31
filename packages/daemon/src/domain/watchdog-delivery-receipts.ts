@@ -45,7 +45,7 @@ export type OccurrenceFulfillment = { actor: string; evidence: string; reason: s
 export type OccurrenceFulfillmentResult =
   | { ok: true; recorded: OccurrenceFulfillment; already: boolean; deliveryState: string; destinationSession: string; attempts: number;
     message: string; everySeconds?: number }
-  | { ok: false; code: "occurrence_not_found" | "occurrence_not_this_job" | "occurrence_in_flight"; message: string };
+  | { ok: false; code: "occurrence_not_found" | "occurrence_not_this_job"; message: string };
 
 /**
  * Record that one occurrence of a watchdog job was fulfilled elsewhere, on its own receipt, so its retries stop and the
@@ -66,9 +66,8 @@ export function recordOccurrenceFulfillment(db: Database.Database, input: { jobI
     const facts = { deliveryState: row.delivery_state, destinationSession: row.destination_session, attempts: receipt.attempts, message: receipt.message,
       ...(receipt.everySeconds ? { everySeconds: receipt.everySeconds } : {}) };
     if (receipt.fulfilled) return { ok: true, recorded: receipt.fulfilled, already: true, ...facts };
-    if (row.delivery_state === "sending") {
-      return { ok: false, code: "occurrence_in_flight", message: `Occurrence ${id} is being sent now; record its fulfillment once that send has settled.` };
-    }
+    // A send in flight (`sending`) settles on its own: the record is kept beside it, and that send's result (delivered, refused
+    // or uncertain) is recorded as it comes. Nothing claims the send was recalled.
     const recorded: OccurrenceFulfillment = { ...input.fulfillment, recordedAt: (input.now ?? (() => new Date()))().toISOString() };
     // Its retries end with it; whatever its tries showed (refused, uncertain, delivered, held) stays on the receipt and the row.
     // Its report the person wasn't told yet (no one to tell, or a write that failed) is settled with it: told now, it would say
@@ -520,6 +519,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         // A duty's occurrence keeps the schedule once it finishes (dutyAnchor). A retained wake under a current usage limit
         // isn't finished: it retries at the limit's reset, as `status` says.
         const scheduleAnchor = ended || status !== "failed" ? dutyAnchor(receipt, status !== "failed" || unconfirmed) : undefined;
+        // Recorded as done elsewhere while this send was in flight: no missed-duty report for it, whatever the send showed.
+        if (receipt.fulfilled) missedDuty = undefined;
         outbox.finalizeDelivery(member.id, state);
         save(member.id, { ...receipt, ...(usageLimit ? { usageLimit, error } : {}), ...(ended ? { ended: true, error, ...(unconfirmed ? { unconfirmed: true } : {}) } : {}),
           ...(result.status === "retained" ? { heldIds: result.outboxIds ?? [] } : {}),

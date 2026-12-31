@@ -38,6 +38,8 @@ describe("a scheduled duty its seat can't take", () => {
   let errors: unknown[];
   let failures: unknown[];
   let dropNext: boolean;
+  /** While set, a send waits on it before answering: a send in flight. */
+  let gate: Promise<void> | null;
   let reports: Array<Parameters<typeof recordMissedDuty>[1]>;
   let person: () => string;
   const sessionIds = new Map<string, string>();
@@ -65,9 +67,10 @@ describe("a scheduled duty its seat can't take", () => {
     jobs = new WatchdogJobsRepository(db);
     queue.attachWatchdogJobsRepository(jobs);
     queue.attachOutbox(new OutboxHandler(db));
-    mode = "ok"; sent = []; pending = []; errors = []; failures = []; dropNext = false; reports = [];
+    mode = "ok"; sent = []; pending = []; errors = []; failures = []; dropNext = false; reports = []; gate = null;
     person = () => { throw new Error("no person registered"); };
     const send = async (session: string, body: string): Promise<SendResult> => {
+      if (gate) await gate;
       if (mode === "prompt") return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "target_needs_input",
         error: `Refused: '${session}' is at an interactive prompt (selection_prompt). No text was sent.` } as SendResult;
       if (mode === "missing") return { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "session_missing",
@@ -699,7 +702,7 @@ describe("a scheduled duty its seat can't take", () => {
       expect(attempts(job.jobId)).toBeGreaterThan(before + 1);
     });
 
-    it("delivery facts stay honest: a delivered occurrence stays delivered, an uncertain one stays uncertain, a send in flight waits", async () => {
+    it("delivery facts stay honest: a delivered occurrence stays delivered, an uncertain one stays uncertain", async () => {
       const fulfill = api();
       const job = register();
       later(DAY); await tick();
@@ -718,9 +721,38 @@ describe("a scheduled duty its seat can't take", () => {
       expect(u.body).toMatchObject({ ok: true, deliveryUncertain: true });
       expect(u.body.said).toMatch(/whether its reminder reached the seat is still unknown/);
       expect(row(uncertain).delivery_state).toBe("indeterminate");
-      db.prepare("UPDATE outbox_entries SET delivery_state = 'sending' WHERE outbox_id = ?").run(`watchdog-occurrence-${delivered}`);
-      db.prepare("UPDATE outbox_entries SET guard_delivery = json_remove(guard_delivery, '$.watchdog.fulfilled') WHERE outbox_id = ?").run(`watchdog-occurrence-${delivered}`);
-      expect(await fulfill(job.jobId, { occurrence: delivered, ...cover })).toMatchObject({ status: 409, body: { error: "occurrence_in_flight" } });
+    });
+
+    // Completion recorded while the real send is in flight: both facts stay. The send's own result (refused, uncertain or
+    // delivered) is recorded as it comes, the occurrence isn't tried again or counted twice, and no missed-duty notice opens.
+    it.each(["prompt", "uncertain", "ok"] as const)("completion recorded during a send in flight that settles %s", async (settles) => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = new Date(Date.parse(job.registeredAt) + DAY * 1000).toISOString();
+      let release!: () => void;
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      mode = settles;
+      later(DAY);
+      const running = scheduler.runTickNow();
+      const occ = occurrenceOf(job.jobId, null);
+      await vi.waitFor(() => expect(row(occ)?.delivery_state).toBe("sending"));
+      const r = await fulfill(job.jobId, { occurrence: occ, ...cover });
+      expect(r.status).toBe(200);
+      expect(r.body).toMatchObject({ ok: true, already: false, deliveryState: "sending" });
+      expect(r.body.said).toMatch(/Recorded while its reminder was being sent/);
+      gate = null; release();
+      await running; await Promise.all(pending.splice(0));
+      const settled = row(occ).delivery_state;
+      expect(settled).toBe(settles === "ok" ? "delivered" : settles === "uncertain" ? "indeterminate" : "failed");
+      expect(JSON.parse(row(occ).guard_delivery).watchdog.fulfilled).toMatchObject({ actor: OPERATOR });
+      const tries = attempts(job.jobId);
+      for (let i = 0; i < 6; i++) { later(300); await tick(); }
+      // Not tried again: only the engine's one accounting row follows a refused send, nothing more.
+      expect(attempts(job.jobId)).toBeLessThanOrEqual(tries + 1);
+      expect(sent).toHaveLength(settles === "ok" ? 1 : 0);
+      expect(notices()).toEqual([]);
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(dueAt);
+      expect(errors).toEqual([]);
     });
 
     it("a stopped job stays stopped, and a job changed since its occurrence says so", async () => {

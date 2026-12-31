@@ -413,10 +413,11 @@ export function watchdogRoutes(): Hono {
         return { result, changedSince };
       })();
       const { result, changedSince } = written;
-      if (!result.ok) return c.json({ error: result.code, message: result.message }, result.code === "occurrence_in_flight" ? 409 : 404);
+      if (!result.ok) return c.json({ error: result.code, message: result.message }, 404);
       const said = result.already ? `Already recorded by ${result.recorded.actor} at ${result.recorded.recordedAt}; nothing changed.`
         : [result.deliveryState === "delivered" ? "Recorded beside its delivery: its reminder was delivered as well."
           : result.deliveryState === "indeterminate" ? "Recorded; its retries stop, and whether its reminder reached the seat is still unknown."
+          : result.deliveryState === "sending" ? "Recorded while its reminder was being sent: that send's result is recorded as it comes, and it isn't tried again; the send wasn't recalled."
           : result.deliveryState === "retained" || result.deliveryState === "retired" ? "Recorded; its reminder was held, not delivered."
           : current ? "Recorded: its retries stop, and the job keeps its schedule; no reminder is recorded as delivered."
           : "Recorded for that earlier occurrence; no reminder is recorded as delivered.",
