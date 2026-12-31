@@ -1668,7 +1668,7 @@ describe("rig queue pull: an ssh entry's remote installation", () => {
       prefix: `unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE OPENRIG_TERMINAL_BEARER_TOKEN OPENRIG_AUTH_BEARER_TOKEN OPENRIG_DB RIGGED_DB; OPENRIG_HOME=${shellQuote("/srv/openrig-2/state")} OPENRIG_URL=${shellQuote("http://127.0.0.1:7533")} OPENRIG_HOST_SELECTED=local `,
       program: "/srv/openrig-2/bin/rig" },
     { label: "an entry with a home alone", installation: { remote_home: "/srv/openrig-2/state" },
-      prefix: `unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE OPENRIG_TERMINAL_BEARER_TOKEN OPENRIG_AUTH_BEARER_TOKEN OPENRIG_DB RIGGED_DB; OPENRIG_HOME=${shellQuote("/srv/openrig-2/state")} OPENRIG_HOST_SELECTED=local `,
+      prefix: `unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE OPENRIG_TERMINAL_BEARER_TOKEN OPENRIG_AUTH_BEARER_TOKEN OPENRIG_DB RIGGED_DB; OPENRIG_HOME=${shellQuote("/srv/openrig-2/state")} OPENRIG_HOST_SELECTED=local OPENRIG_REQUIRE_HOME_DAEMON=1 `,
       program: "rig" },
     { label: "an entry without settings (unchanged)", installation: {}, prefix: "", program: "rig" },
   ])("the listing (staged) and the acknowledgement (staged-ack) both use it: $label", async ({ installation, prefix, program }) => {

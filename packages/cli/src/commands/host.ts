@@ -682,6 +682,10 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     "OPENRIG_DB and RIGGED_DB), so that home's own are used; with a daemon URL alone they are kept. --remote-url is the",
     "daemon's origin as rig reaches it unchanged: http://<host>:<port> with a port other than 80, or https://<host> with an",
     "optional port, and at most one slash after it. A path, query, fragment, credentials, a backslash or port 0 are refused.",
+    "With --remote-url alone the command keeps the login shell's home, and with it that home's identity, so rig queue pull",
+    "from a separate installation needs its --remote-home too. With --remote-home and no --remote-url, a home that doesn't",
+    "exist, can't be read or records no daemon stops the command with an error that names it, instead of falling back to",
+    "the default daemon address (a remote rig older than this setting doesn't check, and falls back as before).",
     "rig file copies and commands over http don't use these settings.",
   ].join("\n");
 

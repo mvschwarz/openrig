@@ -59,6 +59,10 @@ export const INHERITED_HOME_STATE_ENV = [
   "OPENRIG_TERMINAL_BEARER_TOKEN", "OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_DB", "RIGGED_DB",
 ] as const;
 
+/** #5755: set to `1` on the remote `rig` command of an ssh entry that selects a home and no daemon address. The remote CLI
+ *  then requires that home to name its own daemon and stops otherwise (selected-home.ts). An older remote CLI ignores it. */
+export const REQUIRE_HOME_DAEMON_ENV = "OPENRIG_REQUIRE_HOME_DAEMON";
+
 /** #5755: the remote CLI's host selection (host-selection.ts reads it before the home's config). An ssh entry with a
  *  remote_home or remote_url sets it to `local` there, so the command runs against the daemon the entry selects. */
 const HOST_SELECTED_ENV = "OPENRIG_HOST_SELECTED";
@@ -151,9 +155,12 @@ export async function runCrossHostCommand(
   // (INHERITED_DAEMON_ADDRESS_ENV), so none of another installation's is left, and sets the host selection to this machine
   // (OPENRIG_HOST_SELECTED=local, which outranks a selection in the home's config), so a selection saved there can't send the
   // command to another host first: a home alone then reaches the daemon that home records. A home also unsets the state the
-  // login shell names in place of that home's own (INHERITED_HOME_STATE_ENV: its credentials and its database). The address
-  // goes without its one root slash, so the remote probe has one slash. A CLI alone changes only the program. Any other
-  // command (doctor's shell probes) and an entry without them keep the line byte-unchanged.
+  // login shell names in place of that home's own (INHERITED_HOME_STATE_ENV: its credentials and its database). A home with
+  // no address also sets REQUIRE_HOME_DAEMON_ENV, so the remote CLI stops with an error naming the home when the home is
+  // missing, unreadable or records no daemon, instead of falling back to the default address (selected-home.ts; an older
+  // remote CLI ignores it). The address goes without its one root slash, so the remote probe has one slash. A CLI alone
+  // changes only the program. Any other command (doctor's shell probes) and an entry without them keep the line
+  // byte-unchanged.
   const rigCommand = argv[0] === "rig";
   const program = rigCommand && sshHost.remote_cli !== undefined ? [sshHost.remote_cli, ...argv.slice(1)] : argv;
   const quotedArgv = program.map(shellQuote).join(" ");
@@ -165,6 +172,7 @@ export async function runCrossHostCommand(
     ...(rigCommand && sshHost.remote_home !== undefined ? [`OPENRIG_HOME=${shellQuote(sshHost.remote_home)}`] : []),
     ...(rigCommand && sshHost.remote_url !== undefined ? [`OPENRIG_URL=${shellQuote(sshHost.remote_url.replace(/\/$/, ""))}`] : []),
     ...(selectsDaemon ? [`${HOST_SELECTED_ENV}=local`] : []),
+    ...(selectsHome && sshHost.remote_url === undefined ? [`${REQUIRE_HOME_DAEMON_ENV}=1`] : []),
     ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
     ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
     ...(opts.viaHost ? [`${VIA_HOST_ENV}=${shellQuote(opts.viaHost)}`] : []),

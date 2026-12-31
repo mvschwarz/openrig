@@ -258,7 +258,7 @@ export function homeDaemonUrl(): string {
 }
 
 /** Routing state published by daemon start, not a health check or sibling-home discovery. */
-function localDaemonUrl(): string | undefined {
+export function localDaemonUrl(): string | undefined {
   try {
     // Resolve at construction time: embedders may change OPENRIG_HOME after import.
     const state = JSON.parse(fs.readFileSync(path.join(getOpenRigHome(), "daemon.json"), "utf-8"));

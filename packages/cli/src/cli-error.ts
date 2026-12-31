@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { selectedHomeProblem } from "./selected-home.js";
 import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
@@ -253,6 +254,15 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Each run starts clean: an earlier in-process run's failure isn't this run's status, and its sender isn't this run's.
   process.exitCode = undefined;
   resetSenderSession();
+  // #5755: a command run for an ssh entry's selected home stops here when that home names no daemon of its own, before
+  // any request, so it never falls back to another installation's daemon.
+  const homeProblem = selectedHomeProblem(argv.slice(2));
+  if (homeProblem) {
+    if (json) out(JSON.stringify({ error: { code: "selected_home_unavailable", message: homeProblem } }));
+    else err(`error: ${homeProblem}`);
+    exit(1);
+    return 1;
+  }
   try {
     await program.parseAsync(argv);
     // An action's own failure sets process.exitCode. It's returned, not passed to process.exit(), which can drop output
