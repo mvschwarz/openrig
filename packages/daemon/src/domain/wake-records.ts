@@ -127,10 +127,20 @@ export class WakeAttemptsStore {
     this.written();
   }
 
-  /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. */
+  /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. A late
+   *  receipt that is itself a deposit is settled too, as the flush settles it right after writing that receipt. */
   private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
     const late = this.unwrittenReceipts.get(row.attempt_id);
-    if (late && row.fact === null) return late.receipt.fact;
+    if (late && row.fact === null) {
+      return this.settledFact({ fact: late.receipt.fact, route: late.receipt.route ?? row.route, outbox_id: late.receipt.outboxId ?? null,
+        decided_at: row.decided_at });
+    }
+    return this.settledFact(row);
+  }
+
+  /** A deposit's fact with a bridge end not yet written applied: the flush's settle UPDATE (a deposit of that entry, decided at
+   *  or before the end), read early, so a settlement is visible at once whichever arrived first. */
+  private settledFact(row: { fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
     const settled = row.fact === "queued-not-started" && row.route === "hook-bridge" && row.outbox_id !== null
       ? this.unwrittenSettlements.get(row.outbox_id) : undefined;
     return settled && row.decided_at <= settled.at ? settled.receipt.fact : row.fact;
@@ -224,7 +234,9 @@ export class WakeAttemptsStore {
     // rank in the order they were recorded, as their rowids will once written.
     const pending = [...this.unwritten.values()].filter((row) => row.attempt_key === attemptKey).map((row, i) => {
       const late = this.unwrittenReceipts.get(row.attempt_id);
-      return { ...(late && row.completed_at === null ? { ...row, fact: late.receipt.fact } : row), rid: Number.MAX_SAFE_INTEGER - this.unwritten.size + i };
+      const read = late && row.completed_at === null ? { ...row, fact: late.receipt.fact } : row;
+      // A bridge end recorded before this attempt's own deposit receipt settles it at the flush: read it settled now.
+      return { ...read, fact: this.settledFact(read), rid: Number.MAX_SAFE_INTEGER - this.unwritten.size + i };
     });
     type Stored = Pick<AttemptRow, "attempt_id" | "verdict" | "fact" | "enforced" | "decided_at" | "route" | "outbox_id" | "completed_at"> & { rid: number };
     // The stored attempts that may have reached the seat, newest first, read a page at a time until one still may have

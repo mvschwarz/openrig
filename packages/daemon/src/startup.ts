@@ -1293,7 +1293,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const providerHoldsStore = new ProviderHoldsStore(db);
   // Reports are read into holds after the event's own turn and never wait for the database writer (deferWrites).
   const providerHoldReconciler = new ProviderHoldReconciler({ holds: providerHoldsStore, deferWrites: true,
-    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null });
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+    continuedByAdoption: (nodeId, generation) => sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
   eventBus.subscribe(providerHoldReconciler.onEvent);
   const wakeGate = new WakeGate({
     reader: wakeDecisionReader({

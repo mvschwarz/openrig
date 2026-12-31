@@ -49,6 +49,9 @@ export interface ProviderHoldReconcilerDeps {
   holds: ProviderHoldsStore;
   /** The seat's live occupant generation, or null when the ledger can't say (the activity store's own resolver). */
   currentGeneration?: (nodeId: string) => string | null;
+  /** Whether a recorded generation is the current occupant's, continued only by no-launch adoptions (the ledger's
+   *  isOccupantContinuedByAdoption, as the activity store reads occupants): its reports are the current occupant's. */
+  continuedByAdoption?: (nodeId: string, generation: string) => boolean;
   now?: () => Date;
   /** For the reset jitter; injectable for tests. */
   random?: () => number;
@@ -149,8 +152,15 @@ export class ProviderHoldReconciler {
   /** Reads one report into a hold or a recovery. `now` is when it arrived, so a report read late is judged as of then. */
   observe(input: Report, now: Date = this.now()): void {
     const { activity } = input;
-    const generation = activity.generation ?? null;
     const current = this.deps.currentGeneration?.(input.nodeId) ?? null;
+    // A no-launch adoption gives the same process a new generation: a report under the one it continues is this occupant's,
+    // and its hold is kept under the current one. Only a continuation the ledger confirms; otherwise nothing changes.
+    const recorded = activity.generation ?? null;
+    let continued = false;
+    if (current !== null && recorded !== null && recorded !== current) {
+      try { continued = this.deps.continuedByAdoption?.(input.nodeId, recorded) === true; } catch { continued = false; }
+    }
+    const generation = continued ? current : recorded;
     if (current !== null && generation !== current) return; // a predecessor's report, or one whose sender can't be told
     const observedMs = Date.parse(activity.eventAt ?? activity.sampledAt ?? "");
     if (!Number.isFinite(observedMs)) return;

@@ -264,7 +264,8 @@ describe("wake records: the later review's controls", () => {
     };
     const holds = new ProviderHoldsStore(db);
     const startup = (at = clock.now) => new ProviderHoldReconciler({ holds, now: () => new Date(at), random: () => 0.5,
-      currentGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null })
+      currentGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null,
+      continuedByAdoption: (id, gen) => sessions.isOccupantContinuedByAdoption(id, gen) })
       .seed(providerHoldSeedSeats(db), (seat) => store.latestHeldUsageLimit(seat));
     const current = () => ({ nodeId: node.id, generation: generation(), sessionName });
     return { clock, reset: new Date(clock.now + 3 * 3600_000).toISOString(), node, sessions, sessionName, post, holds, startup, current };
@@ -302,6 +303,15 @@ describe("wake records: the later review's controls", () => {
     expect(past.holds.open(past.current())).toEqual([]);
   });
 
+  it("the startup seed keeps a limit across a no-launch adoption, under the adopted occupant", async () => {
+    const f = await upgraded();
+    await f.post("StopFailure", "rate_limit", { resetsAt: f.reset });
+    // The same process adopted again: a new generation, continuing the one the limit was reported under.
+    f.sessions.registerClaimedSession(f.node.id, f.sessionName, "adopt");
+    f.startup();
+    expect(f.holds.active(f.current(), new Date(f.clock.now))).toMatchObject({ kind: "usage_limit" });
+  });
+
   it("startup attaches the transport's wake record before its bridge sweep or the queue can send, and seeds the holds", () => {
     const source = readFileSync(new URL("../src/startup.ts", import.meta.url), "utf8");
     const built = source.indexOf("const t = new SessionTransport(");
@@ -312,5 +322,47 @@ describe("wake records: the later review's controls", () => {
     expect(attached).toBeLessThan(source.indexOf("t.sweepHookBridge()", built));
     expect(source).toContain("providerHoldReconciler.seed(providerHoldSeedSeats(db), (seat) => agentActivityStore.latestHeldUsageLimit(seat));");
     expect(source).toMatch(/new ProviderHoldReconciler\(\{ holds: providerHoldsStore, deferWrites: true,/);
+  });
+});
+
+describe("wake records: the third review's controls", () => {
+  let db: Database.Database;
+  afterEach(async () => { await eventTurn(); db?.close(); });
+  const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake" as const, subject: "q-1", evidenceKey: "intent:o-1" };
+  const request = (s: number): WakeRequest => ({ seat: seat("g1"), decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1", now: at(s) });
+
+  it.each([false, true])("a bridge end recorded before the deposit's own receipt reads settled at once, before any flush (attempt written=%s)", (written) => {
+    db = cloneAllMigrationsTestDb();
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    const gate = new WakeGate({ attempts, reader, seatOf: () => seat("g1"), now: () => at(0) });
+    const deposit = gate.consider(ask).attemptId;
+    if (written) attempts.flush();
+    gate.bridgeEnded({ outboxId: "o-1", kind: "not-delivered" });
+    gate.complete(deposit, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    const decision = decideWake(request(1), reader);
+    expect(attempts.latest(decision.attemptKey)).toMatchObject({ attemptId: deposit, fact: "not-delivered" });
+    expect(decision.verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+  });
+
+  const limit = (generation: string): AgentActivity => ({ state: "idle", reason: "usage_limit", rawEvent: "StopFailure", rawSubtype: "rate_limit",
+    resetsAt: at(3600).toISOString(), eventAt: at(-10).toISOString(), sampledAt: at(-10).toISOString(), runtime: "claude-code", generation } as AgentActivity);
+  it("a report under a generation the ledger confirms the current occupant continues by adoption holds that occupant", () => {
+    db = cloneAllMigrationsTestDb();
+    const holds = new ProviderHoldsStore(db);
+    const reconciler = new ProviderHoldReconciler({ holds, now: () => at(0), random: () => 0.5, currentGeneration: () => "g2",
+      continuedByAdoption: (_node, generation) => generation === "g1" });
+    reconciler.observe({ nodeId: "node-1", sessionName: "seat-a@stub", activity: limit("g1") });
+    expect(holds.active(seat("g2"), at(1))).toMatchObject({ kind: "usage_limit" });
+  });
+
+  it("a replaced occupant's report, or one whose continuity can't be read, still holds nothing", () => {
+    db = cloneAllMigrationsTestDb();
+    const holds = new ProviderHoldsStore(db);
+    const make = (continuedByAdoption: (node: string, generation: string) => boolean) => new ProviderHoldReconciler({ holds, now: () => at(0),
+      random: () => 0.5, currentGeneration: () => "g2", continuedByAdoption });
+    make(() => false).observe({ nodeId: "node-1", sessionName: "seat-a@stub", activity: limit("g0") });
+    make(() => { throw new Error("ledger unreadable"); }).observe({ nodeId: "node-1", sessionName: "seat-a@stub", activity: limit("g1") });
+    expect(holds.open(seat("g2"))).toEqual([]);
   });
 });
