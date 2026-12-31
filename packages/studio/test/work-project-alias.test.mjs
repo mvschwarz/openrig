@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { handle, forgetCatalog, forgetMachineRoots } from "../server/places/work.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
+import { foldingAliases } from "../server/places/lib/project-alias.mjs";
 
 const dirs = [];
 test.afterEach(() => { _closeStores(); _resetAgents(); forgetCatalog(); forgetMachineRoots(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
@@ -72,4 +73,14 @@ test("a name two projects claim, or that is another project's id, is left as rec
   const { get } = setup({ rows, projects: [{ id: "site", aliases: ["shared", "other"] }, { id: "other", aliases: ["shared"] }] });
   const { tree } = await get("/tree");
   assert.deepEqual(tree.projects.map((p) => p.id), ["other", "shared"]);
+});
+
+test("a row two reads both answer keeps its newest copy, whichever read holds it", async () => {
+  const older = { qitemId: "qitem-1", state: "pending", tsUpdated: "2026-01-01T10:00:00Z", tags: ["project:example.com"] };
+  const newer = { qitemId: "qitem-1", state: "done", tsUpdated: "2026-01-01T11:00:00Z", tags: ["project:site"] };
+  for (const [own, alias] of [[newer, older], [older, newer]]) {
+    const read = foldingAliases(async (u) => ({ status: 200, body: [u.includes("example.com") ? alias : own] }), async () => new Map([["example.com", "site"]]));
+    const { body } = await read("/api/queue/list?tag=project%3Asite");
+    assert.deepEqual(body.map((r) => [r.state, r.tsUpdated]), [["done", newer.tsUpdated]]);
+  }
 });

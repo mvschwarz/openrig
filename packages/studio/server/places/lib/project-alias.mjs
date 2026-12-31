@@ -42,7 +42,11 @@ export function foldingAliases(daemon, aliases) {
     }
     if (answers.some((r) => !Array.isArray(r.body))) return { status: 502, body: null };
     const seen = new Map();
-    for (const r of answers.flatMap((a) => a.body)) seen.set(r?.qitemId ?? r, r);
+    // The reads run side by side, so a row changed between them can come back twice: keep the newest copy.
+    for (const r of answers.flatMap((a) => a.body)) {
+      const key = r?.qitemId ?? r, held = seen.get(key);
+      if (!held || String(r?.tsUpdated ?? "") > String(held.tsUpdated ?? "")) seen.set(key, r);
+    }
     const limit = Number(url.searchParams.get("limit")) || Infinity;
     const body = [...seen.values()].sort((a, b) => String(b?.tsUpdated ?? "").localeCompare(String(a?.tsUpdated ?? ""))).slice(0, limit);
     return { ...answers[0], body: body.map((r) => asRecorded(r, map)) };
