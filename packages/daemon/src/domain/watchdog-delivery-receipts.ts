@@ -52,7 +52,8 @@ export type OccurrenceFulfillmentResult =
  * engine accounts its phase once (reconcile reads it). It changes nothing else: the outbox row keeps its state and its
  * attempts (a refused or uncertain try stays as it was, and a delivery that happened stays delivered), and the job is not
  * touched (a stopped or paused job stays so, and its schedule is the engine's to advance). A repeat returns the first record.
- * A send in flight is refused: its outcome isn't known yet, and the record waits for it.
+ * A send in flight isn't refused or recalled: the record is kept beside it, and that send's own result (delivered, refused or
+ * uncertain) is recorded as it comes; the occurrence isn't tried again or counted twice.
  */
 export function recordOccurrenceFulfillment(db: Database.Database, input: { jobId: string; occurrenceId: string;
   fulfillment: Omit<OccurrenceFulfillment, "recordedAt">; now?: () => Date }): OccurrenceFulfillmentResult {

@@ -433,7 +433,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
     .option("--completed-at <time>", "When the duty was done (default: now)")
     .option("--actor <seat>", "Who records it, when not run from a seat (a seat's own identity is used when there is one)")
     .option("--json", "JSON output for agents")
-    .addHelpText("after", "\nExample:\n  rig watchdog fulfill <job-id> --occurrence watchdog-occurrence-<id> \\\n    --evidence \"journal written and read back at /home/<date>/journals/<workstream>\" --reason \"the seat was at a prompt; the lead covered it\"\n\nA stopped or paused job stays so. An occurrence being sent right now is refused until that send settles.")
+    .addHelpText("after", "\nExample:\n  rig watchdog fulfill <job-id> --occurrence watchdog-occurrence-<id> \\\n    --evidence \"journal written and read back at /home/<date>/journals/<workstream>\" --reason \"the seat was at a prompt; the lead covered it\"\n\nA stopped or paused job stays so. For an occurrence being sent right now, the record is kept beside that send: the send isn't recalled, its own result is recorded as it comes, and the occurrence isn't tried again.")
     .action(async (jobId: string, opts: { occurrence: string; evidence: string; reason: string; completedAt?: string; actor?: string; json?: boolean }) => {
       const deps = getDeps();
       await withClient(deps, async (client) => {
