@@ -19,7 +19,7 @@ describe("install and serving agree on context-pack text assets", () => {
     return { path, raw };
   }
 
-  it.each([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"])("accepts %s as inert text", (suffix) => {
+  it.each([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"])("accepts %s as inert text", (suffix) => {
     const { path, raw } = manifest(suffix);
     expect(() => parseManifest(raw, path)).not.toThrow();
     expect(() => validateContextPackManifestForInstall(path)).not.toThrow();

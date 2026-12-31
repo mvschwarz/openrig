@@ -72,7 +72,7 @@ export function assertDestinationNamespaceContained(targetRoot: string, installN
 
 // Kept in lockstep with the daemon parser's ALLOWED_FILE_SUFFIXES (manifest-parser.ts).
 // Helper scripts are served as text, never executed by the install validator.
-const ALLOWED_CONTEXT_PACK_SUFFIXES = new Set([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"]);
+const ALLOWED_CONTEXT_PACK_SUFFIXES = new Set([".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"]);
 
 export function validateContextPackManifestForInstall(manifestPath: string): void {
   let parsed: unknown;
