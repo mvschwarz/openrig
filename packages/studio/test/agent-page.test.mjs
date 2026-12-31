@@ -65,11 +65,11 @@ test("the breadcrumb: location · rig · pod, each a link into Agents; a phone s
   assert.doesNotMatch(box, />hosted</); assert.match(box, /<a href="\/agents\?in=pod%3Ahere%7Chosted%7Cworkshop">workshop<\/a>/);
 });
 
-test("the kernel team reads by its one name on an agent's page: 'Advisor and Operator', never 'kernel', and no pod crumb repeating the agent", () => {
+test("the kernel team reads by its one name on an agent's page: 'Kernel (Manager)', never 'kernel', and no pod crumb repeating the agent", () => {
   const adv = agent({ id: "advisor-lead@kernel", rig: "kernel", pod: "advisor", name: "Advisor" }, { rigName: "kernel", logicalId: "advisor.lead" });
-  assert.equal(subline(adv, { APP, machine: "Office server" }), "Claude Code · Advisor and Operator · Office server");
+  assert.equal(subline(adv, { APP, machine: "Office server" }), "Claude Code · Kernel (Manager) · Office server");
   const h = toHtml(crumbsOf(adv, ctx()));
-  assert.match(h, /<a href="\/agents\?in=rig%3Ahere%7Ckernel">Advisor and Operator<\/a>/, "the team's crumb keeps its link into Agents");
+  assert.match(h, /<a href="\/agents\?in=rig%3Ahere%7Ckernel">Kernel \(Manager\)<\/a>/, "the team's crumb keeps its link into Agents");
   assert.doesNotMatch(h, />kernel<|>advisor</, "neither the rig's id nor the pod's");
 });
 

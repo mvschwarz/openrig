@@ -8,11 +8,28 @@
 import { html, nothing, render } from "../../shell/tpl.mjs";
 import { table, styles } from "./view.mjs";
 import { teachMissions, TEACH_LIBRARY } from "./teaching.mjs";
+import { installCopy } from "../../kit/copy.mjs";
 
 export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
   starting: "Your Operator is starting. Your first missions appear here in a minute.",
+  // While the Operator's newest start failed or ended needing attention (server/places/work.mjs withOperatorDown): the reason as recorded.
+  down: (/** @type {string | null | undefined} */ why) => `Your Operator is down: ${(why || "the reason wasn't recorded").replace(/\.+$/, "")}. New items won't appear here until it's running again.`,
+  // When Studio couldn't read whether the Operator is running: neither down nor reading.
+  unchecked: "Studio couldn't check your Operator just now.",
   soon: "Your first missions appear here in a minute.",
+  // Once the first pass has read everything: what it read from this computer. A zero part is left out.
+  fromComputer: (/** @type {number} */ claude, /** @type {number} */ codex) => {
+    const part = (/** @type {number} */ n, /** @type {string} */ app) => (n > 0 ? `${n} ${app}` : "");
+    const parts = [part(claude, "Claude Code"), part(codex, "Codex")].filter(Boolean);
+    return parts.length ? `From this computer: ${parts.join(" and ")} session${claude + codex === 1 ? "" : "s"}` : "";
+  },
+  // The network's chats that joined and filed a report; one that joined and hasn't gets the words to ask it (copied, never sent).
+  chatsReporting: (/** @type {number} */ n) => `${n} chat${n === 1 ? "" : "s"} joined and reporting`,
+  // The network keeps a report's tag for 30 days after it closes (open ones always), so an absence says only that much.
+  notReported: (/** @type {string} */ name) => `No report from ${name} in the last 30 days.`,
+  askReport: "Ask it to report", reportWords: "Report what you've been working on.", openChat: "Open the chat ↗",
+  copied: "Copied. Paste it into that chat.",
   none: "No missions yet. New ones appear here as your Operator files them.",
   empty: "Nothing filed here yet.",
   work: "The work",
@@ -57,22 +74,46 @@ const day = (/** @type {unknown} */ iso) => { const t = Date.parse(String(iso ??
 
 // ---- The progress line, and the first look ----
 /** The first-pass line while reading is still going, or nothing. "Your Operator is starting" only on the empty first look (firstLook): next
- *  to projects already filed it isn't true of what the person sees. @param {any} status SOURCES.md's (server sourcesStatus)
- *  @param {{ firstLook?: boolean }} [o] */
+ *  to projects already filed it isn't true of what the person sees. An Operator that's down says so, and one Studio couldn't check says
+ *  that, never that it's reading or starting.
+ *  @param {any} status SOURCES.md's (server sourcesStatus), with `down` when the Operator is down and `operatorUnread` when Studio
+ *  couldn't check it @param {{ firstLook?: boolean }} [o] */
 export function progressWords(status, { firstLook = true } = {}) {
+  if (status?.down) return LWORDS.down(status.down.why);
+  if (status?.operatorUnread) return LWORDS.unchecked;
   if (status?.notStarted) return firstLook ? LWORDS.starting : "";
   if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return LWORDS.reading(status.read, status.total);
   return "";
+}
+/** After the first pass (nothing left to read): what it read from this computer, from SOURCES.md's per-app line, or "".
+ *  @param {any} status SOURCES.md's (server sourcesStatus) */
+export function fromWords(status) {
+  if (!status || status.notStarted || status.reading !== false || !status.apps) return "";
+  return LWORDS.fromComputer(Number(status.apps.claude) || 0, Number(status.apps.codex) || 0);
+}
+/** The library home's line once the first pass is done: what it read from this computer, then the network's chats that joined and
+ *  reported (Core's chats read; nothing said of chats when it couldn't be read). Each chat with no report in the last 30 days, with
+ *  Ask it to report (the words, copied to paste in that chat) and its chat link when the network keeps one.
+ *  @param {any} status @param {any[] | null} [chats] */
+export function fromTpl(status, chats = null) {
+  if (!status || status.notStarted || status.reading !== false) return nothing;
+  const list = Array.isArray(chats) ? chats : [], n = list.filter((c) => c?.reported === true).length;
+  const w = [fromWords(status), n ? LWORDS.chatsReporting(n) : ""].filter(Boolean).join(" · ");
+  const quiet = list.filter((c) => c?.reported === false);
+  return html`${w ? html`<p class="lib-progress lib-from" data-first-pass>${w}</p>` : nothing}${quiet.length ? html`<ul class="lib-quiet" data-chats-quiet>${quiet.map((c) => html`<li data-chat=${c.address}>${
+    LWORDS.notReported(c.name || c.label || String(c.address).split("@")[0])} <button class="or-btn small" type="button" data-copy=${LWORDS.reportWords} data-ask-report>${LWORDS.askReport}</button>${
+    typeof c.chatUrl === "string" && /^(?:https:|claude:)\/\//i.test(c.chatUrl) ? html` <a class="or-link" href=${c.chatUrl} target="_blank" rel="noopener noreferrer">${LWORDS.openChat}</a>` : nothing}</li>`)}</ul>` : nothing}`;
 }
 /** The offer to add Claude chats, quietly, under the progress line (or where it would be): only with a project, and only while the
  *  server says this machine has no network connection. @param {any} lib the page's library @param {boolean} hasProject */
 export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
 /** The progress line over filed projects, or over the empty first look (firstLook). @param {any} status @param {{ firstLook?: boolean }} [o] */
 export const progressTpl = (/** @type {any} */ status, { firstLook = false } = {}) => { const w = progressWords(status, { firstLook });
-  return w ? html`<p class="lib-progress" role="status"><span class="or-dot waiting" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
+  return w ? html`<p class="lib-progress" role="status"><span class="or-dot ${status?.down ? "bad" : status?.operatorUnread ? "unknown" : "waiting"}" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
 /** Before any project exists: the progress line and one plain sentence, never an empty page. @param {any} status */
 export function firstLookTpl(status) {
-  if (status?.notStarted) return progressTpl(status, { firstLook: true });   // its own words already say the projects are coming
+  // Its own words already say the projects are coming, or, while the Operator is down or unchecked, say only that.
+  if (status?.notStarted || status?.down || status?.operatorUnread) return progressTpl(status, { firstLook: true });
   return html`${progressTpl(status, { firstLook: true })}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
 }
 /** "3 open · 1 next · 2 done" over a project's threads (the project list's counts), or "". @param {any[]} slices */
@@ -226,7 +267,7 @@ export function followLibrary(url, plan, ctx, signal, { win = globalThis, busy =
   if (signal?.aborted || !signal?.addEventListener) return;
   const doc = win.document;
   let timer = /** @type {any} */ (null), reading = false;
-  const delay = () => { const s = (plan?.library ?? plan?.mission?.library)?.status; return s?.reading || s?.notStarted ? 15_000 : 120_000; };
+  const delay = () => { const s = (plan?.library ?? plan?.mission?.library)?.status; return s?.reading || s?.notStarted || s?.down || s?.operatorUnread ? 15_000 : 120_000; };
   const schedule = (ms = delay()) => {
     win.clearTimeout(timer); timer = null;
     if (!signal.aborted && doc?.visibilityState !== "hidden") { timer = win.setTimeout(tick, ms); timer?.unref?.(); }
@@ -248,16 +289,52 @@ export function followLibrary(url, plan, ctx, signal, { win = globalThis, busy =
   schedule();
 }
 
+/** The network's chats per library (project id): the last good read and when, or a read in flight. A good read is shown for a minute, so
+ *  a chat that reports later shows on the next visit. Past that, or after a failed read, nothing is said of chats (unknown, never an old
+ *  answer as current) until a fresh read lands and redraws the line. */
+const CHATS = new Map(), CHATS_TTL = 60_000;
+/** The chats to show for a library, or null: only a good read under a minute old. @param {any} h @param {number} [now] */
+export const freshChats = (h, now = Date.now()) => (Array.isArray(h?.chats) && h.at > 0 && now - h.at < CHATS_TTL ? h.chats : null);
 /** The library itself (Work's project page for it): the progress line, then each project with its counts; before any, the first look.
- *  @param {any} el @param {any} r @param {any} d the project's items @param {any} plan its missions read (with .library) @param {any} ctx @param {(el: any, t: any) => void} draw */
-export function libraryHome(el, r, d, plan, ctx, draw) {
+ *  The chats line's read comes after the page is drawn (the hub's answer never holds Work up), and redraws it only while this view is
+ *  still the one shown (its signal), never over a page the person opened since.
+ *  @param {any} el @param {any} r @param {any} d the project's items @param {any} plan its missions read (with .library) @param {any} ctx @param {(el: any, t: any) => void} draw
+ *  @param {AbortSignal | null} [signal] this view's: aborted once the person opens another */
+export function libraryHome(el, r, d, plan, ctx, draw, signal = null) {
   styles("/places/work/library.css");
   const status = plan.library?.status, ms = (plan.missions ?? []).filter((m) => m.ok !== false && !m.ended && m.workshape !== "service");
   const card = (/** @type {any} */ m) => html`<a class="rel" href=${ctx.href({ work: { mission: m.id, project: r.project } })}><b>${plainTitle(m.title) || m.id}</b>${
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
+  const key = String(r?.project ?? ""), held = CHATS.get(key);
+  if (status?.reading === false && typeof ctx?.api === "function" && !freshChats(held)) {
+    let entry = held?.pending ? held : null;
+    if (!entry) {
+      // fresh: past the shell's shared cache, which hands a render's first read the last good answer and never lets a failure replace it,
+      // so a failed refresh read the old chats back as a new good read.
+      const pending = Promise.resolve(ctx.api("/api/places/work/chats", { fresh: true })).catch(() => null).then((c) => {
+        const ok = !!c?.ok && Array.isArray(c.chats);
+        CHATS.set(key, ok ? { at: Date.now(), chats: c.chats } : { at: 0, chats: null });
+        return ok;
+      });
+      entry = { at: 0, chats: null, pending, views: new WeakSet() };
+      CHATS.set(key, entry);
+    }
+    // One read per library: each view still shown when it lands redraws (once each), and a view the person left never does.
+    const view = signal ?? el;
+    if (view && typeof view === "object" && !entry.views.has(view)) {
+      entry.views.add(view);
+      entry.pending.then((/** @type {boolean} */ ok) => { if (ok && !signal?.aborted) libraryHome(el, r, d, plan, ctx, draw, signal); });
+    }
+  }
+  if (signal && typeof el?.addEventListener === "function" && !el._libCopyFor?.has?.(signal)) {
+    const off = installCopy(el, { copied: () => LWORDS.copied });
+    el._libCopyFor = new WeakSet([signal]); signal.addEventListener("abort", off, { once: true });
+  }
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>`
+    // No mission open (none yet, or every one ended): the empty state's own line, and still what the first pass read.
+    : html`${firstLookTpl(status)}${fromTpl(status, freshChats(CHATS.get(key)))}`}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */

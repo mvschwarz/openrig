@@ -6,11 +6,14 @@ import os from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
-import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
+import { appSkillsOf } from "./domain/studio-app-skills.js";
+import { appAgentDepsOf, refreshAppAgentsQuietly } from "./domain/studio-app-agent.js";
 import { announceTurningOn, checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
@@ -552,6 +555,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   /** When the current Studio start began: a turn-on's report on an app counts only if the runtime wrote it since (runtimeReport since). */
   let studioStartedAt = 0;
   let studioRepair = Promise.resolve();
+  // Set once the app skills refresh is wired (below): a Studio start that linked a new release runs it when it's ready.
+  let refreshAppSkillsAfterStart: () => void = () => {};
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
     if (studioReadyAt && Date.now() - studioReadyAt > 60_000) studioRestartDelay = 1_000;
@@ -562,7 +567,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     }, studioRestartDelay);
     studioRestartDelay = Math.min(30_000, studioRestartDelay * 2);
   };
-  let studioLaunched: { mode: "local"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
+  let studioLaunched: { mode: "local" | "door"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
   // The last sign-in refusal logged, so a Studio that stays off for that reason logs it once, not on every retry.
   let studioRefusalLogged: string | undefined;
   let studioPayload: Awaited<ReturnType<typeof packagedStudio>> = null;
@@ -606,10 +611,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const mediaRoot = path.join(studioDir, "data", "media");
       await fs.promises.mkdir(mediaRoot, { recursive: true });
       const signInBox = `core-${createHash("sha256").update(OPENRIG_HOME).digest("hex").slice(0, 20)}`;
-      // This release has no sign-in door. A configured studio.environment_file (read at every Studio start) asks for one in front of
-      // this Studio, so Studio stays off rather than run without it; unsetting it starts the local owner's Studio on the next retry.
-      const doorRefusal = environmentFileRefusal(String(new SettingsStore().resolveOne("studio.environment_file").value ?? ""));
-      if (doorRefusal) throw doorRefusal;
+      // A configured studio.environment_file (read and checked at every Studio start) puts its door in front of this Studio. One that
+      // can't be read or fails a check keeps Studio off with the reason (StudioStaysOff); fixing or unsetting it starts Studio on the
+      // next retry. Unset: the local owner's Studio, exactly as before.
+      const environmentPath = String(new SettingsStore().resolveOne("studio.environment_file").value ?? "").trim();
+      const environmentFile = environmentPath ? await readStudioEnvironment(environmentPath) : undefined;
       const connectHost = boundHost === "0.0.0.0" ? "127.0.0.1" : boundHost === "::" ? "::1" : boundHost;
       return startManagedStudio({
         // A serve config that can't be read starts Studio on loopback and is reported; the check below adds Serve once it reads.
@@ -652,6 +658,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           tmuxSocket: `openrig-signin-${signInBox}`,
           ...(process.env.TMUX_TMPDIR ? { tmuxTmpDir: process.env.TMUX_TMPDIR } : {}),
         },
+        ...(environmentFile ? { environmentFile } : {}),
         signal: studioAbort.signal,
         onError: error => {
           deps.studioEntry = withStudioNotice({ state: "failed" });
@@ -664,10 +671,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       studioServed = runtime.served ?? NO_SERVED_ORIGINS;
       studioReadyAt = Date.now();
       // The mode and the Apps version this start launched.
-      studioLaunched = { mode: "local", apps: { version: runtime.apps?.version ?? null } };
+      studioLaunched = { mode: runtime.door ? "door" : "local", apps: { version: runtime.apps?.version ?? null } };
       studioRefusalLogged = undefined;
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
+      // A start can link a new release, which moves a shipped app's skill: its agent gets that one now, not at its next launch.
+      refreshAppSkillsAfterStart();
       // Its saved address was taken, so Studio came up on another: the kernel's operator tells the person once.
       if (runtime.movedFrom !== undefined && deps.queueRepo) {
         const queue = deps.queueRepo;
@@ -683,12 +692,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // The person sees what Core already changed, the workspace's real reason and its fix, not only "see the daemon log".
       deps.studioEntry = withStudioNotice(error instanceof StudioWorkspaceNotReady
         ? { state: "failed", reason: error.reason, ...(error.command ? { command: error.command } : {}) }
-        // Sign-in the person set up and this release lacks: Studio stays off, with what to change.
-        : error instanceof StudioSignInNotIncluded ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
+        // Admission the person set up that can't be honoured (a bad environment file, its port taken, SDK server hooks): Studio stays
+        // off, with what to change.
+        : error instanceof StudioStaysOff ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
         : { state: "failed" }, error);
       if (!studioAbort.signal.aborted) {
         // A sign-in refusal is retried (so fixing the setting starts Studio) but logged once until its reason changes.
-        const refusal = error instanceof StudioSignInNotIncluded ? error.message : undefined;
+        const refusal = error instanceof StudioStaysOff ? error.message : undefined;
         if (!refusal || refusal !== studioRefusalLogged) console.error("[studio]", refusal ?? error);
         studioRefusalLogged = refusal;
         retryStudio();
@@ -788,6 +798,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         return installStudioApp({ workspace, source, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.replace ? { replace: true } : {}) });
       });
       studioRepair = operation.then(() => {}, () => {});
+      void operation.then(() => refreshAppSkills(), () => {});   // a replaced app's skill is the new one on its agent
       return operation;
     };
     // Turn on an app the Studio ships (studio-enable-app.ts): checked at once (a refusal changes nothing), then, behind any repair as a
@@ -795,6 +806,15 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
     const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
     deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
+    // An installed app's own skills (the app skills contract), read from the workspace as it is now: an update or a new release reads anew.
+    deps.appSkills = (appId) => appSkillsOf(studioWorkspace(), appId);
+    // Each app's agent gets the app's skills as they are now: at the daemon's start, and after an app is added or turned on (an update
+    // replaces the app's folder, a new release moves a shipped one). Never in the way of the answer; a failure is logged.
+    const refreshAppSkills = () => refreshAppAgentsQuietly(() => appAgentDepsOf({ db: deps.rigRepo.db, appSkills: deps.appSkills!, sessionRegistry: deps.sessionRegistry,
+      ...(deps.settingsStore ? { settingsStore: deps.settingsStore } : {}), ...(deps.sessionTransport ? { sessionTransport: deps.sessionTransport as never } : {}) }),
+      (message) => console.warn(message));
+    refreshAppSkillsAfterStart = () => { void refreshAppSkills(); };
+    setTimeout(() => { void refreshAppSkills(); }, 0);
     deps.enableStudioApp = async (id) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
       // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
@@ -845,6 +865,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         }
       });
       studioRepair = done.then(() => {}, () => {});
+      void done.then(() => refreshAppSkills(), () => {});   // a turned-on app's skill reaches its agent, if it has one
       return { app, done };
     };
     studioUnsubscribe = deps.eventBus.subscribe(event => {
@@ -1059,7 +1080,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The connector's lists already with the account get a short grace, bounded by what's left of this budget.
+      ["network-connector", (phase) => Promise.all([deps.networkConnector?.stop({ budgetMs: phase.remainingMs() }), deps.fleetInventory?.stop()])],
       // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
       ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],

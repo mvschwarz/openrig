@@ -48,8 +48,8 @@ describe("shippedStudioApps", () => {
 describe("shippedStudioApp", () => {
   it("refuses an id the release doesn't ship, naming the ones it does; says so plainly with no release", () => {
     const workspace = studio(SHIPPED, BASE);
-    expect(() => shippedStudioApp(workspace, "herdr")).toThrow(StudioAppNotShipped);
-    expect(() => shippedStudioApp(workspace, "herdr")).toThrow("This Studio doesn't ship an app called herdr. It ships: files, notes, observatory.");
+    expect(() => shippedStudioApp(workspace, "board")).toThrow(StudioAppNotShipped);
+    expect(() => shippedStudioApp(workspace, "board")).toThrow("This Studio doesn't ship an app called board. It ships: files, notes, observatory.");
     expect(shippedStudioApp(workspace, "observatory")).toEqual({ id: "observatory", name: "Observatory", on: false });
     const bare = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-studio-bare-")); dirs.push(bare);
     expect(() => shippedStudioApp(bare, "observatory")).toThrow("This Studio has no installed release, so it ships no apps to turn on.");
@@ -105,14 +105,14 @@ describe("runtimeReport after a restart", () => {
 describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)", () => {
   it("refuses an app whose page isn't in the installed release, by Studio's own rule; an app with its page, or with a url, passes", () => {
     const workspace = studio({ observatory: { id: "observatory", name: "Observatory", surface: { entry: "app/observatory.html" } },
-      herdr: { id: "herdr", name: "Herdr", surface: { entry: "../shared/herdr.html" } }, notes: { id: "notes", name: "Notes", surface: { entry: "app/notes.html" } },
+      board: { id: "board", name: "Board", surface: { entry: "../shared/board.html" } }, notes: { id: "notes", name: "Notes", surface: { entry: "app/notes.html" } },
       web: { id: "web", name: "Web", surface: { url: "https://web.example.test/" } }, bare: { id: "bare", name: "Bare" } }, BASE);
     const apps = path.join(workspace, ".studio-release", "current", "studioApps", "apps");
     fs.mkdirSync(path.join(apps, "notes", "app"), { recursive: true }); fs.writeFileSync(path.join(apps, "notes", "app", "notes.html"), "<p>notes</p>");
-    fs.mkdirSync(path.join(apps, "shared"), { recursive: true }); fs.writeFileSync(path.join(apps, "shared", "herdr.html"), "<p>herdr</p>");
+    fs.mkdirSync(path.join(apps, "shared"), { recursive: true }); fs.writeFileSync(path.join(apps, "shared", "board.html"), "<p>board</p>");
     expect(() => checkShippedAppPage(workspace, "observatory")).toThrow(StudioAppIncomplete);
     expect(() => checkShippedAppPage(workspace, "observatory")).toThrow("Observatory can't be turned on here: its page isn't in this Studio's release. Nothing was changed.");
-    expect(() => checkShippedAppPage(workspace, "herdr")).not.toThrow();   // Studio joins the entry to the folder with no containment rule
+    expect(() => checkShippedAppPage(workspace, "board")).not.toThrow();   // Studio joins the entry to the folder with no containment rule
     expect(() => checkShippedAppPage(workspace, "notes")).not.toThrow();
     expect(() => checkShippedAppPage(workspace, "web")).not.toThrow();     // a surface url needs no file
     expect(() => checkShippedAppPage(workspace, "bare")).toThrow(StudioAppIncomplete);   // no url and no entry: Studio's start would fail on it

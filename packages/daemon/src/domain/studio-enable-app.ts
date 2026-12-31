@@ -1,4 +1,4 @@
-// Turn on an app the Studio already ships but has off (a release links Observatory, Herdr and others, and a Studio keeps them off until
+// Turn on an app the Studio already ships but has off (a release links Observatory and others, and a Studio keeps them off until
 // someone turns one on; install-app refuses them, because their shared vendor folders and providers live outside the app folder).
 // A shipped app is on when studio.json lists it in `apps` (the SDK enables it) AND in `profileKeep` (Studio's Apps lists it; the host's
 // registeredApps leaves out a shipped app the profile doesn't keep). Turning one on adds it to both, with the Studio stopped, and starts

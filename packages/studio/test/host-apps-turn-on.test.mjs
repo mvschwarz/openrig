@@ -34,7 +34,8 @@ test('the apps this Studio ships carry each app\'s own one line from Core (its m
   const c = await core(t, { '/api/studio/apps/shipped': { status: 200, body: { apps } } });
   const w = await world(t, c.url);
   const got = (await (await w.get('/api/studio/apps/shipped')).json()).apps;
-  assert.deepEqual(got.map((a) => [a.id, a.summary ?? null]), [['herdr', "Every agent's terminal on one screen."], ['notes', null], ['observatory', 'x'.repeat(200)], ['odd', null]]);
+  // 'herdr' is never offered (main's rule); the others carry their summary.
+  assert.deepEqual(got.map((a) => [a.id, a.summary ?? null]), [['notes', null], ['observatory', 'x'.repeat(200)], ['odd', null]]);
 });
 
 test('the apps this Studio ships: Core\'s list, read with the owner\'s token', async (t) => {
@@ -44,6 +45,12 @@ test('the apps this Studio ships: Core\'s list, read with the owner\'s token', a
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { apps: SHIPPED });
   assert.deepEqual(c.seen, [{ method: 'GET', path: '/api/studio/apps/shipped', authorization: 'Bearer synthetic-owner', body: null }]);
+});
+
+test('the bundled multi-pane view shipped as \'herdr\' is never offered to turn on: it isn\'t Herdr, and a later Apps release folds it into Terminal', async (t) => {
+  const c = await core(t, { '/api/studio/apps/shipped': { status: 200, body: { apps: [...SHIPPED, { id: 'herdr', name: 'Herdr', on: false }] } } });
+  const w = await world(t, c.url);
+  assert.deepEqual(await (await w.get('/api/studio/apps/shipped')).json(), { apps: SHIPPED });
 });
 
 test('a Studio with no installed release, or a Core that can\'t be read: no list, and why', async (t) => {
@@ -80,10 +87,10 @@ test('Turn on refuses anything but one plain id, and a write from another page; 
 });
 
 test('Turn on: Core\'s refusal or failure in its own words; Core unreachable says so', async (t) => {
-  const words = "This Studio doesn't ship an app called herdr. It ships: files, observatory.";
+  const words = "This Studio doesn't ship an app called board. It ships: files, observatory.";
   const c = await core(t, { '/api/studio/apps/enable': { status: 404, body: { error: 'app_not_shipped', message: words } } });
   const w = await world(t, c.url);
-  const r = await w.post('/api/studio/apps/turn-on', { id: 'herdr' });
+  const r = await w.post('/api/studio/apps/turn-on', { id: 'board' });
   assert.equal(r.status, 404);
   assert.deepEqual(await r.json(), { ok: false, why: words });
   // No answer from Core: it may have taken the ask before the answer was lost, so the outcome is unknown (the page then checks Apps), not "nothing".

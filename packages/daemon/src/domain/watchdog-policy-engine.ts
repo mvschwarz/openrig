@@ -94,6 +94,8 @@ export interface DeliveryOutcome {
   terminalReason?: string;
   /** The recipient actually used after the dispatch re-check. */
   targetSession?: string;
+  /** The transport's own attempt id on the send's delivery evidence, so the wake attempt's record names it. */
+  transportAttemptId?: string;
   /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
    *  to the current recipient without spending an attempt. */
   recipientChanged?: boolean;
@@ -298,6 +300,8 @@ const PHASE_C_BUILTIN_POLICIES: ReadonlyArray<Policy> = [
  */
 const QUIET_SKIP_REASONS = new Set<string>([
   "not_due",
+  // An idle lead notice job's pass with nothing new to tell (no idle seat past its threshold, or each already told).
+  "idle_lead_nothing_new",
   // Quiet hours: the window's release job while quiet is still on. Nothing changed, so no history row or event per minute.
   "quiet_hours_still_on",
   // A person's mode before its scheduled end (mode-scheduled-end): the same, for every minute it waits.
@@ -335,6 +339,10 @@ const QUIET_SKIP_REASONS = new Set<string>([
   // #3076: a queue-only seat's pending gate row (idle-gate-qitem) or open rows (parked-owner consumer) are its own
   // reminder; the hold is recorded once, not every scan.
   "queue_only_seat_unchanged",
+  // #5289: an idle seat whose only work waits on another open task already received its one reminder for that wait;
+  // mixed quiet skips across seats stay quiet too.
+  "dependency_wait_unchanged",
+  "all-parked-owners-quiet",
   // OPR.0.5.6.24 — the parked-owner consumer's clean-scan no-op: nothing
   // parked, nothing closed, nothing deferred. Suppressed so a routine rig
   // scan writes no history (the loud, audited signals are the SENT wake,
@@ -520,10 +528,11 @@ export class WatchdogPolicyEngine {
 
   private inactiveJobResult(jobId: string): EvaluationResult | null {
     const job = this.jobsRepo.getByIdOrThrow(jobId);
-    if (job.state === "active") return null;
+    if (job.state === "active" && job.pausedAt === null) return null;
     return {
       job,
-      outcome: { action: "skip", reason: "job_not_active" },
+      // #5132: a paused job is active but is left alone until it resumes, as a stopped one is.
+      outcome: { action: "skip", reason: job.state === "active" ? "job_paused" : "job_not_active" },
       history: null,
       delivery: null,
       meaningful: false,
@@ -553,7 +562,7 @@ export class WatchdogPolicyEngine {
   private dispatchTarget(job: WatchdogJob, evaluatedSession: string, checkGeneration = true): string | null {
     if (!this.dispatchRecheckApplies(job)) return evaluatedSession;
     const current = this.jobsRepo.getById(job.jobId);
-    if (!current || current.state !== "active" || current.policy !== job.policy) return null;
+    if (!current || current.state !== "active" || current.pausedAt !== null || current.policy !== job.policy) return null;
     // Queue waits keep the live-owner target resolved by their own rule; a spec refresh must not put them back on the
     // row's historical target_session.
     if (current.policy === "periodic-reminder" && isQueueWait(current.specYaml)) return evaluatedSession;
@@ -753,8 +762,19 @@ export class WatchdogPolicyEngine {
       // whether to record + emit.
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || (outcome.reason === "occupant_generation_unresolved"
-        && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
+      // Told once, then quiet while it repeats: an unresolved occupant, and an idle seat with no lead to tell.
+      // An idle seat with no lead repeats only while the same seats are without a lead for the same reasons: a rig job's
+      // second such seat is recorded too.
+      const noLeadOf = (notes: unknown) => JSON.stringify(((notes as { noLead?: Array<{ seat: string; reason: string }> } | null | undefined)?.noLead ?? [])
+        .map((n) => [n.seat, n.reason]).sort());
+      // The job's last entry is read only for the reasons that repeat quietly, as before.
+      const repeats = (): boolean => {
+        const last = this.historyLog.listForJob(job.jobId, 1)[0];
+        return last?.skipReason === outcome.reason
+          && (outcome.reason !== "idle_lead_no_lead" || noLeadOf(last.evaluationNotes) === noLeadOf(outcome.notes));
+      };
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason)
+        || ((outcome.reason === "occupant_generation_unresolved" || outcome.reason === "idle_lead_no_lead") && repeats());
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
         return {
@@ -1071,6 +1091,12 @@ export class WatchdogPolicyEngine {
         // the current recipient below.
         const stored = this.jobsRepo.getById(held.job.jobId);
         if (stored?.specYaml !== held.job.specYaml && !sameSpecApartFromRecipient(stored?.specYaml, held.job.specYaml)) {
+          finished.add(held);
+          continue;
+        }
+        // A job paused and resumed since it was evaluated has a new schedule boundary (#5132): this send would write the
+        // old evaluation over it. Like a changed spec, it isn't sent, and the schedule decides when it is next due.
+        if (stored?.lastEvaluationAt !== held.job.lastEvaluationAt) {
           finished.add(held);
           continue;
         }

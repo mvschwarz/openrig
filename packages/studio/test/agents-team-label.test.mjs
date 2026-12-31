@@ -25,15 +25,15 @@ test("the model's rows carry the team's name, and every place Agents names the t
   assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Builder, your Build and check team's lead →", "a team's own name, not 'the starter rig'");
 });
 
-test("a rig with no team name reads as before; the kernel always by its one name", () => {
+test("a rig with no spec name reads by its team's name (a launch team's, else its rig); the kernel always by its one name", () => {
   const plain = agents.map((a) => { const { rigLabel, ...rest } = a; return rest; });
   const model = buildModel({ hereName: "Office server", agents: plain });
-  assert.equal(rigName("starter", model.locations[0]), "starter");
-  assert.deepEqual(teamsOf(model.locations[0].rows), ["starter"]);
+  assert.equal(rigName("starter", model.locations[0]), "Starter team");
+  assert.deepEqual(teamsOf(model.locations[0].rows), ["Starter team"]);
   const fa = firstAction(model, "dev-build@starter");
-  assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Builder, the starter rig's lead →");
+  assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Builder, the Starter team's lead →");
   const kernel = buildModel({ hereName: "Office server", agents: [{ ...agents[0], id: "advisor-lead@kernel", rig: "kernel", pod: "advisor", rigLabel: "Kernel" }] });
-  assert.equal(rigName("kernel", kernel.locations[0]), "Advisor and Operator");
+  assert.equal(rigName("kernel", kernel.locations[0]), "Kernel (Manager)");
   assert.deepEqual(teamsOf(kernel.locations[0].rows), [], "the kernel has its own heading, never in the line");
 });
 
@@ -53,12 +53,12 @@ test("search finds a team by the name the tree shows, and by its rig", async () 
   }
 });
 
-// The kernel's team reads "Advisor and Operator" in the tree (rigName), so searching that finds it; "kernel" still does.
+// The kernel's team reads "Kernel (Manager)" in the tree (rigName), so searching that finds it; "kernel" still does.
 test("search finds the kernel's team by the name the tree shows", async () => {
   const { search } = await import("../web/places/agents/locations.mjs");
   const kernel = [agent("advisor-lead@kernel", "Advisor", "claude-code", { rig: "kernel", pod: "advisor", rigLabel: undefined })];
   const model = buildModel({ hereName: "Office server", agents: kernel });
-  for (const q of [LWORDS.kernelGroup, "advisor and", "kernel"]) {
+  for (const q of [LWORDS.kernelGroup, "kernel"]) {
     assert.deepEqual((search(model, q) ?? []).filter((f) => f.type === "rig").map((f) => f.rig), ["kernel"], q);
   }
 });

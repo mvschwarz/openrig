@@ -246,6 +246,28 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
     expect(h.repo.getById(source.qitemId)?.resolution).toBe("Earlier outcome\nAccepted");
   });
 
+  it.each(["handoff", "handoff-and-complete"])("a cross-host %s that adds a gate forwards the source's project, mission and slice; a named mission and slice replace them and keep the project", async (verb) => {
+    const forwarded: unknown[] = [];
+    h = makeHarness({
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const b = (init?.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
+        if (String(url).includes("/api/queue/create")) forwarded.push(b["tags"]);
+        return jsonResponse({ qitemId: b["qitemId"] }, 201);
+      }) as unknown as typeof fetch,
+    });
+    const place = ["project:p", "mission:m", "slice:s"];
+    await seedSource(h.repo, { tags: ["needs:tests", ...place] });
+    await seedSource(h.repo, { qitemId: "qitem-source-2", tags: ["needs:tests", ...place] });
+    const gated = await post(h.app, `/api/queue/qitem-source-1/${verb}`, { ...HANDOFF, hostId: "vps-b", nudge: false, tags: ["gate:review"] });
+    const moved = await post(h.app, `/api/queue/qitem-source-2/${verb}`, { ...HANDOFF, hostId: "vps-b", nudge: false,
+      tags: ["gate:review", "mission:b", "slice:b1"] });
+    expect([gated.status, moved.status]).toEqual([201, 201]);
+    expect(forwarded).toEqual([
+      crossHostProvenanceTags([...place, "gate:review"]),
+      crossHostProvenanceTags(["project:p", "gate:review", "mission:b", "slice:b1"]),
+    ]);
+  });
+
   it("NEVER-DROP: forward fails (unreachable) → 502 structured, source UNTOUCHED (still pending, no close transition)", async () => {
     h = makeHarness({ fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch });
     await seedSource(h.repo);
@@ -1034,6 +1056,26 @@ describe("cross-host source close records the sender's provenance", () => {
       expect(again.status).toBe(201);
       expect(await again.json()).toMatchObject({ created: { qitemId: out.created.qitemId } });
       expect((remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c).toBe(2);
+    });
+
+    it("a source reopened after that close and handed off to the same host again records the answer for the new close too", async () => {
+      // The custody note confirms one close. Once the source is reopened, the earlier note doesn't confirm a later close
+      // (relay retirement reads only the notes since the last reopen), so the new close writes its own.
+      const { remote, origin } = hosts();
+      await seedSource(origin.repo);
+      await remote.repo.create({ qitemId: successorId(), sourceSession: "x@y@host-other", destinationSession: "dev@rig-b", body: "other work", nudge: false });
+      remote.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-other', NULL, '2026-12-01T00:00:00Z')").run(successorId());
+      const first = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession);
+      expect(first.status).toBe(201);
+      const out = await first.json() as { created: { qitemId: string } };
+      const note = `custody-verified: ${out.created.qitemId}@vps-b (the successor vps-b answered with, under its own id there)`;
+      await origin.repo.update({ qitemId: "qitem-source-1", actorSession: HANDOFF.fromSession, state: "in-progress", reopen: true, transitionNote: "reopened" });
+      const again = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession);
+      expect(again.status).toBe(201);
+      expect(await again.json()).toMatchObject({ created: { qitemId: out.created.qitemId }, closed: { closureTarget: `${out.created.qitemId}@vps-b` } });
+      const notes = origin.repo.listTransitions("qitem-source-1").map((t) => t.transitionNote);
+      expect(notes.filter((n) => n === note)).toHaveLength(2);
+      expect(notes.lastIndexOf(note)).toBeGreaterThan(notes.indexOf("reopened"));
     });
 
     it("the close's events reach subscribers after it commits, with no transaction open (custody note included)", async () => {

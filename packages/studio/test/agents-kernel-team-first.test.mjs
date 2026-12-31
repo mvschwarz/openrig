@@ -1,5 +1,5 @@
 // The kernel IS the person's own team. On All agents its group comes first in its location,
-// open, headed "Advisor and Operator" with one teaching line that folds after the first look.
+// open, headed "Kernel (Manager)" with one teaching line that folds after the first look.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -13,8 +13,8 @@ const ROSTER = [agent("advisor-lead", KERNEL_RIG, "advisor"), agent("operator-ag
 const ctx = { lead: "dev-build@starter", href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), has: () => false, store: { get: (_k, d) => d, set() {} } };
 
 test("the words", () => {
-  // One name per team: the kernel team is "Advisor and Operator" wherever a person reads it.
-  assert.equal(LWORDS.kernelGroup, "Advisor and Operator");
+  // One name per team: the kernel team is "Kernel (Manager)" wherever a person reads it.
+  assert.equal(LWORDS.kernelGroup, "Kernel (Manager)");
   assert.equal(LWORDS.kernelTeach, "They come with OpenRig. Add more agents, or whole teams, any time.");
   assert.equal(LWORDS.talkTo("workshop-lead", "General team"), "Talk to workshop-lead, your General team's lead →");
   assert.equal(LWORDS.talkTo("dev-build", "starter", true), "Talk to dev-build, the starter rig's lead →", "a local rig by the product's word");
@@ -28,7 +28,7 @@ test("the words", () => {
 test("the same team keeps its names in the sidebar, first action and card details", () => {
   const m = buildModel({ hereName: "Rowan", agents: ROSTER.slice(0, 3) });
   const h = toHtml(treeTpl(m, {}, { ...ctx, lead: "advisor-lead@kernel" }));
-  assert.match(h, /Advisor and Operator/);
+  assert.match(h, /Kernel \(Manager\)/);
   assert.doesNotMatch(h, />kernel<|or-tree-meta">lead</);
   assert.equal(cardMeta(m.rows[0], "Rowan"), "Claude Code · Rowan");
 });
@@ -38,7 +38,7 @@ test("All agents: the kernel is the person's own team, first in its location and
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctx, "default"));
   const group = h.indexOf("data-kernel-team"), team = h.indexOf("dev-build");
   assert.ok(group > 0 && team > group, "the Advisor and Operator first, then the other teams' agents");
-  assert.match(h, /<div class="v2-kernel" data-kernel-team="3"><p class="v2-sub v2-kernel-head">Advisor and Operator<\/p><details class="v2-teach" data-kernel-teach[^>]*><summary>What are they\?<\/summary><p>They come with OpenRig\. Add more agents, or whole teams, any time\.<\/p><\/details>/);
+  assert.match(h, /<div class="v2-kernel" data-kernel-team="3"><p class="v2-sub v2-kernel-head">Kernel \(Manager\)<\/p><details class="v2-teach" data-kernel-teach[^>]*><summary>What are they\?<\/summary><p>They come with OpenRig\. Add more agents, or whole teams, any time\.<\/p><\/details>/);
   for (const n of ["advisor-lead", "operator-agent", "queue-worker"]) assert.ok(h.indexOf(n) > group && h.indexOf(n) < team, `${n} is in the group`);
   assert.doesNotMatch(h, /keep your rigs running/, "the teaching line says what they are, never how they work");
 });
@@ -62,7 +62,7 @@ test("Pinned shows what the person pinned, kernel or not; a kernel agent that ne
 
 test("the first action: this machine's lead; with no lead, add a team", () => {
   const m = buildModel({ hereName: "VPS (Preview)", agents: ROSTER });
-  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  assert.deepEqual(firstAction(m, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
   assert.deepEqual(firstAction(m, null), { kind: "add" });
   // The kernel's lead by its identity (its seat's rig), whatever its location is called and whether or not the row carries its rig.
   for (const where of ["Your Advisor and Operator", "Kernel (Manager)"]) for (const [seat, shown] of [["advisor-lead@kernel", "Advisor"], ["operator-agent@kernel", "Operator"]]) {
@@ -81,7 +81,7 @@ test("the first action: this machine's lead; with no lead, add a team", () => {
   const model = { locations: [
     { key: "here", name: "VPS (Preview)", rows: [{ id: "dev-build@starter", name: "dev-build", rig: "starter", last: ago(120) }] },
     { key: "h:w1", name: "General team", rows: [{ id: "net:a1", name: "workshop-lead", net: true, hostedLead: true, last: ago(5) }] }] };
-  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "starter", rig: true });
+  assert.deepEqual(firstAction(model, "dev-build@starter"), { kind: "talk", id: "dev-build@starter", name: "dev-build", team: "Starter team", rig: true });
   // A network agent is never named, even with this machine's lead id.
   assert.deepEqual(firstAction({ locations: [{ key: "internet", name: "Other agents", rows: [{ id: "net:x", name: "ana-chatgpt", net: true, last: ago(1) }] }] }, "net:x"), { kind: "add" });
 });
