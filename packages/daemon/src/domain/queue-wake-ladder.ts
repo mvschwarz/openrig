@@ -726,6 +726,9 @@ function stageHeldSenderNotice(deps: WakeLadderDeps, m: { row: QueueItem; view: 
   try { if (deps.queueRepo.isHumanDestination(sender)) return null; } catch { return null; }
   const body = held.heldBy === "typing-guard"
     ? `Your queue row ${row.qitemId} to ${dest} is held, not lost: ${dest}'s typing guard holds its wakes, so nothing was typed there. It's readable with rig seat held-messages ${dest}, and a recovery row went to ${owner}.`
+    // Held for a person's draft at a seat without the draft-aware checks: there's no guard there to name.
+    : deps.queueRepo.wakeHeldForPersonDraft?.(row.qitemId)
+    ? `Your queue row ${row.qitemId} to ${dest} is still held after ${minutesSince(row.tsCreated, now)} min (${m.view.attempts} retries): a person is writing a draft in ${dest}'s input, so each try stopped before typing anything into it. The row stays pending, not lost, and a recovery row went to ${owner}.`
     : `Your queue row ${row.qitemId} to ${dest} is still held after ${minutesSince(row.tsCreated, now)} min (${m.view.attempts} retries): ${dest}'s draft-aware guard stopped each try before typing anything (a draft, a prompt, a seat that wasn't ready, or input it couldn't read or reach). The row stays pending, not lost, and a recovery row went to ${owner}.`;
   const episode = lastMeaningfulTransition(deps.db, row.qitemId)?.id ?? 0;
   return { sender, body, outboxId: deps.queueRepo.stageHeldSenderNotice(row.qitemId, episode, sender, body) };
@@ -1162,7 +1165,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
         || (row.lastNudgeResult?.startsWith("indeterminate:") === true && row.lastNudgeResult.includes(WITHHELD_INPUT_NOTICE_START));
       const withheldPaste = behindPaste ? deps.queueRepo.withheldPasteFinding?.(row.destinationSession)?.text : undefined;
       const held =
-        (createdHeld || idleRetried) && mode === "failed"
+        (createdHeld || idleRetried) && mode === "failed" && deps.queueRepo.wakeHeldForPersonDraft?.(row.qitemId)
+          ? `held for a person's draft in ${row.destinationSession}'s input for ${minutesSince(row.tsCreated, now)} min (${view.attempts} retries): each try stopped before typing anything into it`
+          : (createdHeld || idleRetried) && mode === "failed"
           ? `held by ${row.destinationSession}'s draft-aware guard for ${minutesSince(row.tsCreated, now)} min (${view.attempts} retries): each try stopped before typing anything (a draft, a prompt, a seat that wasn't ready, or input it couldn't read or reach)`
           : mode === "failed"
           ? `wake failed ${view.attempts} times over ${minutesSince(view.firstMarkerTs ?? row.tsCreated, now)} min`

@@ -331,6 +331,32 @@ describe("a person's draft at a seat with typing protection off (transport.draft
     expect(f.submissions).toHaveLength(3);
   });
 
+  // Past the window, the wake ladder tells the row's owner and its sender the wake is still held. At this seat there's no
+  // draft-aware guard to name: what holds the wake is a person's draft. Red before: the texts named the seat's "draft-aware
+  // guard", which this seat doesn't have.
+  it("past the window, the owner's escalation and the sender's notice name the person's draft, not a guard", async () => {
+    const f = fixture();
+    await f.delivered();
+    f.personTypes(DRAFT);
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: SEAT, body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", SEAT, null, true);
+    await f.repo.drainPendingWakeIntents();
+    expect(f.repo.getById(item.qitemId)).toMatchObject({ state: "pending", lastNudgeResult: "retained:draft_aware" });
+    f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 45 * 60_000).toISOString(), item.qitemId);
+    const { runWakeLadderTick } = await import("../src/domain/queue-wake-ladder.js");
+    const tick = () => runWakeLadderTick({ db: f.db, queueRepo: f.repo, retryCap: 3, retryIntervalSeconds: 0, unconfirmedWindowMinutes: 30,
+      resolveOrchestrator: () => "orch@test", attemptWake: async () => "verified" });
+    await tick(); await tick();
+    const escalation = f.repo.listTransitions(item.qitemId).map(t => t.transitionNote ?? "").filter(n => n.startsWith("escalation-rung:"));
+    expect(escalation[0]).toContain("held for a person's draft in worker@test's input for 45 min (0 retries): each try stopped before typing anything into it");
+    expect(escalation.join("\n")).not.toContain("draft-aware guard");
+    const notice = f.db.prepare("SELECT body FROM outbox_entries WHERE outbox_id LIKE 'held-sender-notice-%'").all() as Array<{ body: string }>;
+    expect(notice).toHaveLength(1);
+    expect(notice[0]!.body).toContain(`Your queue row ${item.qitemId} to worker@test is still held after 45 min (0 retries): a person is writing a draft in worker@test's input`);
+    expect(notice[0]!.body).not.toContain("draft-aware guard");
+    expect(f.seat.body).toBe(DRAFT);
+  });
+
   // `rig send --wait-for-idle`: on a seat whose last hook reports idle, the wait ends at once whatever the box holds, so it
   // never protected a draft by itself. Red before: the message joined the draft. Now the draft is kept, as for a plain send.
   it("--wait-for-idle on the named draft case: the wait ends at once on an idle seat, and the draft is kept", async () => {

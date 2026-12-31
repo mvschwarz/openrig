@@ -3703,6 +3703,18 @@ export class QueueRepository {
     catch { return false; }
   }
 
+  /** Whether this row's wake is held for a person's draft at a seat without the draft-aware checks (its held wake carries
+   *  PERSON_DRAFT_HELD_TAG): what the wake ladder tells the owner and the sender then names that draft, not a guard the
+   *  seat doesn't have. A read that fails says no. */
+  wakeHeldForPersonDraft(qitemId: string): boolean {
+    if (!this.outbox) return false;
+    try {
+      return this.db.prepare(`SELECT 1 FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, ?) = ?
+        AND delivery_state = 'retained' AND tags LIKE ? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?) LIMIT 1`)
+        .get(qitemId, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, `%${PERSON_DRAFT_HELD_TAG}%`, PERSON_DRAFT_HELD_TAG) !== undefined;
+    } catch { return false; }
+  }
+
   /** Whether this seat takes what's held for a person's draft (PERSON_DRAFT_HELD_TAG) through ordinary delivery now, for a
    *  routine agent's input (SessionTransport.personDraftTarget): the draft-held passes try it there. */
   private personDraftRetried(sessionName: string, input: import("./seat-delivery-guard.js").AdmissionInput = { source: "agent", urgent: false }): boolean {
