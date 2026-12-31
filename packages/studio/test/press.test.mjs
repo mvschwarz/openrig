@@ -2,6 +2,7 @@
 // spine, one piece, the sandboxed frame) and the page's markup. Invented cafés, seats and days only; no real daemon.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -79,6 +80,16 @@ test("a page's header: exactly one inert JSON block, never another script; a pos
   assert.match(bad(["# a comment"]), /only "key: value" lines/);
 });
 
+test("a journal's status: ok, warn or bad (on track, needs watching, at risk), carried on the piece; only a journal has one", () => {
+  const at = { kind: "journal", date: "2026-12-03", slug: "booking" };
+  for (const v of ["ok", "warn", "bad"]) assert.deepEqual(checkHeader({ ...J, status: v }, at), [], v);
+  assert.match(checkHeader({ ...J, status: "green" }, at).join(), /status must be one of ok, warn, bad/);
+  assert.match(checkHeader({ kind: "post", date: "2026-12-03", author: "booking-lead@harbor", title: "T", status: "ok" }, { kind: "post", date: "2026-12-03", slug: "p" }).join(), /status is a journal's/);
+  assert.match(checkHeader({ kind: "front-page", date: "2026-12-03", author: "a@b", title: "T", status: "bad" }, { kind: "front-page", date: "2026-12-03", slug: null }).join(), /status is a journal's/);
+  assert.equal(parsePiece("2026-12-03/journals/booking.html", page({ ...J, status: "warn" })).piece.status, "warn");
+  assert.equal(parsePiece("2026-12-03/journals/booking.html", page(J)).piece.status, null, "none given: null, never a colour");
+});
+
 test("the fields: kind and date match where the file is; author, title, summary, workstream, drewOn, needs, at; every reason at once", () => {
   assert.deepEqual(checkHeader(J, { kind: "journal", date: "2026-12-03", slug: "booking" }), []);
   const w = (h, where = { kind: "journal", date: "2026-12-03", slug: "booking" }) => checkHeader(h, where).join(" | ");
@@ -113,7 +124,7 @@ test("the fields: kind and date match where the file is; author, title, summary,
   assert.equal(w({ ...J, at: "2026-12-03T06:30:00-08:00" }), "");
   // Every reason is listed, not only the first.
   assert.equal(checkHeader({ kind: "x", colour: 1 }, { kind: "post", date: "2026-12-03", slug: "t" }).length >= 4, true);
-  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at", "status"]);
 });
 
 test("parsePiece: a good page and post, the time from the header or else the file's, and the 1 MB cap (text or stat)", () => {
@@ -245,6 +256,19 @@ test("a refresh reads only what changed (each file kept by its modified time and
   // A stray file at the top of the Press folder is listed as unreadable, never silently dropped.
   fs.writeFileSync(path.join(dir, "notes.md"), "x");
   assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"]);
+  // The Studio's own workstreams copy (press-streams.mjs) belongs there: never a stray, so Home never shows it as an error.
+  fs.writeFileSync(path.join(dir, "workstreams.json"), JSON.stringify({ schema: "openrig.press-workstreams.v1", streams: [], retiredCodes: [] }));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"], "the copy isn't listed");
+  // A folder by that name is no copy: still a stray.
+  fs.rmSync(path.join(dir, "workstreams.json")); fs.mkdirSync(path.join(dir, "workstreams.json"));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"]);
+  // Nor is a link by that name, even to a real copy: a link in the Press folder is listed, never silently skipped.
+  const real = path.join(tmp(), "workstreams.json"); fs.writeFileSync(real, JSON.stringify({ schema: "openrig.press-workstreams.v1", streams: [], retiredCodes: [] }));
+  fs.rmdirSync(path.join(dir, "workstreams.json")); fs.symlinkSync(real, path.join(dir, "workstreams.json"));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"], "the link is listed");
+  // Or a FIFO: only a regular file is the copy.
+  fs.unlinkSync(path.join(dir, "workstreams.json")); execFileSync("mkfifo", [path.join(dir, "workstreams.json")]);
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel).sort(), ["notes.md", "workstreams.json"], "the FIFO is listed");
 });
 
 test("buildDay: a drewOn id with no such post adds nothing; a journal that drew on nothing still lists", () => {
@@ -452,8 +476,8 @@ test("the sidebar: days newest first, today open, journals with how many posts t
   assert.match(h, /<div class="press-find" data-press-find data-pfind-area><\/div>/, "no search or chips drawn yet: the slot is empty");
   assert.doesNotMatch(h, /<input|Kind|Author|Search/, "no search or chips drawn yet");
   assert.match(h, /<b>Thu 3 Dec<\/b><span class="or-tree-sub"> · today<\/span>/);
-  assert.match(h, /Booking journal<\/span><span class="or-tree-count">3<\/span>/);
-  assert.match(h, /Payments journal<\/span><span class="or-tree-count">2<\/span>/);
+  assert.match(h, /Booking<\/span><span class="or-tree-count">3<\/span>/);
+  assert.match(h, /Payments<\/span><span class="or-tree-count">2<\/span>/);
   assert.match(h, /Checkout is two steps now\. Here's what we cut\.<span class="or-tree-sub"> · checkout-lead<\/span><\/span><span class="press-also-row">also in Payments journal<\/span>/);
   assert.match(h, /also in Booking journal/);
   assert.equal((h.match(/aria-current="page"/g) ?? []).length, 1, "a post under two journals is current once, under its first");
@@ -506,7 +530,7 @@ test("the main area: breadcrumb, Made by <author> · <time>, Also in the <X> jou
 test("the phone: a drill list of today and this week, then the piece; a day's own rows; older groups as one row each", () => {
   const h = toHtml(drillTpl(press(), {}, new Map()));
   assert.match(h, /class="or-tree v2-drill"/);
-  assert.match(h, /Thu 3 Dec · today/); assert.match(h, /Front page/); assert.match(h, /Booking journal/);
+  assert.match(h, /Thu 3 Dec · today/); assert.match(h, /Front page/); assert.match(h, />Booking</);
   assert.match(h, /Other posts<\/span><span class="or-tree-count">2/);
   assert.match(h, /href="\/home\/2026-12-03\/posts\/weekend"/);
   const day = toHtml(drillTpl(press(), { date: "2026-12-02" }, new Map()));
@@ -536,7 +560,7 @@ test("a Press author is named as people know it: the roster's name (the kernel's
   const agents = new Map([["advisor-lead@kernel", { id: "advisor-lead@kernel", name: "Advisor", app: "claude-code" }]]);
   assert.equal(authorName(agents, "advisor-lead@kernel"), "Advisor");
   assert.equal(authorName(agents, "lead@team"), "lead", "an author not on the roster: its short form, as before");
-  assert.equal(authorName(null, "advisor-lead@kernel"), "advisor-lead", "no roster read: as before");
+  assert.equal(authorName(null, "advisor-lead@kernel"), "Advisor", "no roster read: the kernel's member still reads by its name (kernel-team.mjs, from the address)");
   const d = { piece: { kind: "post", title: "Cedar review pack", author: "advisor-lead@kernel", at: "2026-12-15T10:21:00Z", date: "2026-12-15" } };
   assert.match(toHtml(postTpl(d, "", agents)), /<p class="press-byline"><b>Advisor<\/b>/);
   assert.doesNotMatch(toHtml(postTpl(d, "", agents)), /advisor-lead/);

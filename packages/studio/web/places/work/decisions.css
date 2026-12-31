@@ -40,3 +40,9 @@ label:has(input[name=standing]:checked) + .dec-hint { display: none; }
 label:has(input[name=standing]:not(:checked)) ~ .dec-rigreach { display: none; }
 /* A phone: the filter sits under the title, and with one decision open the page is that decision (the kit's data-open). */
 openrig-shell[narrow] .dec-page .v2-head:has(+ .dec-split[data-open]) .dec-filter, openrig-shell[narrow] .dec-page .v2-head:has(~ .dec-split[data-open]) .dec-filter { display: none; }
+/* Cited in: each citing agent's own sentence, then who, when and the work. */
+.dec-cite { display: flex; flex-direction: column; gap: 2px; }
+.dec-cite + .dec-cite { padding-top: 8px; box-shadow: inset 0 1px 0 var(--or-row-line); }
+.dec-cite p { margin: 0; }
+.dec-cite .or-link { white-space: nowrap; }
+.dec-cite-said { color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); overflow-wrap: anywhere; }

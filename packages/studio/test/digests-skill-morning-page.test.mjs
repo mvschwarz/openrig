@@ -10,8 +10,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadPress, fileNext, renderPost, draftFrontPage, recordDaily, unpostedSince, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
-import { draftTeam, postingPods, postingTeams, unpostedWork, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { loadPress, fileNext, renderPost, draftFrontPage, figuresOf, recordDaily, unpostedSince, band, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { draftTeam, postingPods, postingTeams, unpostedWork, rigRunWith, RigReadError, causeOf, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const press = await loadPress(STUDIO_DIR);
@@ -70,10 +70,13 @@ let out;
 if (a[0] === "whoami") out = fx.whoami;
 else if (a[0] === "ps") out = ((r) => ({ entries: r.length ? r : fx.nodes }))(fx.nodes.filter((n) => a.includes("--rig") && String(n.canonicalSessionName).endsWith("@" + val("--rig"))));
 else if (a[0] === "watchdog" && a[1] === "list") out = fx.jobs ?? [];
-else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { if (!fx.batch) { process.stderr.write("no cross-rig read here"); process.exit(1); } out = all; }
+else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) { const tries = fs.readFileSync(process.env.TEST_RIG_LOG, "utf8").split("\\n").filter((l) => l.startsWith("queue list") && l.includes(" -A")).length;
+  if (!fx.batch || (fx.batch === "flaky" && tries <= 1)) { process.stderr.write("no cross-rig read here"); process.exit(1); } out = all; }
 else if (a[0] === "queue" && a[1] === "list") out = fx.rows?.[val("--destination")] ?? [];
-else if (a[0] === "queue" && a[1] === "show") out = all.find((r) => r.qitemId === a[2]) ?? {};
+else if (a[0] === "queue" && a[1] === "show") { if (fx.shown?.[a[2]] === "fail") { process.stderr.write("no such row"); process.exit(1); } out = fx.shown?.[a[2]] ?? all.find((r) => r.qitemId === a[2]) ?? {}; }
 else if (a[0] === "queue" && a[1] === "transitions") out = [];
+else if (a[0] === "network" && a[1] === "status" && fx.network) out = { bindings: [{ id: "b1", state: "active" }] };
+else if (a[0] === "network" && a[1] === "peers" && fx.network) out = { team: { you: { defaultAdvisor: true } } };
 else { process.stderr.write("unexpected " + a.join(" ")); process.exit(1); }
 console.log(JSON.stringify(out));
 `, { mode: 0o700 });
@@ -277,7 +280,44 @@ test("draft post run with --config registers the location's front page with that
   assert.ok(spec.includes(`write front-page <your page> --config ${cfg}.`), spec);
 });
 
+test("draft post on a Studio with pressDuties: false registers no front page", { skip }, async (t) => {
+  const dir = tmp(t), fx = { whoami: { identity: { podNamespace: "shop", sessionName: "shop-lead@demo" } }, nodes: NODES, jobs: [] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "draft.json"), registered = path.join(dir, "registered.yaml");
+  fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "watchdog" && a[1] === "list")',
+    `else if (a[0] === "watchdog" && a[1] === "register") { fs.writeFileSync(${JSON.stringify(registered)}, "registered"); out = { jobId: "front-1" }; }\nelse if (a[0] === "watchdog" && a[1] === "list")`));
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data"), pressDuties: false }));
+  await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"),
+    "--folder", path.join(dir, "editions"), "--tz", "UTC", "--spec-dir", path.join(dir, "specs"), "--out", out], { env: rig.env });
+  assert.equal(JSON.parse(fs.readFileSync(out, "utf8")).frontPage, undefined);
+  assert.equal(fs.existsSync(registered), false, "nothing registered");
+});
+
 // ---- the proof: draft front-page at 07:00 --------------------------------------------------------------------------------------
+// The band's list names who answered a network request: the list read carries no closing note, so the draft reads that row on its own
+// (only the network answers the page shows); a row it can't read is listed with no name, never the daemon's.
+test("the front page's list credits a network answer to who answered it, read from its own row; unreadable, no name", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  post(pressDir, { slug: "shop", at: Z("2026-12-07T22:00:00"), daily: { since: Z("2026-12-06T22:00:00"), until: Z("2026-12-07T22:00:00") }, records: path.join(dir, "data", "press-daily") });
+  const answered = (id, h, words) => row(id, Z(`2026-12-07T${h}:00:00`), { destinationSession: "daemon@kernel", summary: `Answered: To requester of qitem-9 via network hub: ${words}` });
+  const rows = { "daemon@kernel": [answered("n1", "09", "Check the oven timer"), answered("n2", "10", "Price the new loaf")],
+    "builder@demo": [row("r1", Z("2026-12-07T11:00:00"), { summary: "Bake the rye" })] };
+  const shown = { n1: { ...rows["daemon@kernel"][0], closingTransition: { transitionNote: "Answered by baker@shop via network hub https://hub.example (hub item qitem-h1)." } }, n2: "fail" };
+  const fx = { whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows, shown, batch: true, jobs: [postJob("shop")] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  const byWhat = Object.fromEntries(fp.figures.list.map((x) => [x.what, x.who]));
+  assert.equal(byWhat["Check the oven timer"], "baker", "the answerer, from the row's own closing note");
+  assert.equal(byWhat["Price the new loaf"], null, "unreadable: no name, and the work is still listed");
+  assert.equal(byWhat["Bake the rye"], "builder");
+  assert.ok(!Object.values(byWhat).includes("daemon"), JSON.stringify(byWhat));
+  const shows = rig.calls().filter((c) => c.startsWith("queue show"));
+  assert.ok(shows.some((c) => c.includes(" n1 ")) && shows.some((c) => c.includes(" n2 ")), shows.join(" | "));
+  // A local row keeps its seat with no read of its own for the band (the team's work since its post reads closed rows once, for its lines).
+  assert.ok(shows.filter((c) => c.includes(" r1 ")).length <= 1, `a local row isn't read again for the band: ${shows.join(" | ")}`);
+});
+
 test("the proof: work finished at 23:30, after the team's last post (22:00), is on the 07:00 front page; work in the post isn't repeated; the edge lands once", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
   const evening = Z("2026-12-07T22:00:00");
@@ -361,6 +401,71 @@ test("quiet only when truly quiet: a night with no pieces but a team's unposted 
   assert.match(stopped.couldntRead, /^Couldn't read shop's next daily post \(its reminder isn't running\)\./);
 });
 
+// A failed rig read keeps its cause: the command, its exit and stderr's first line, or that stdout wasn't JSON. Nothing else.
+test("a failed rig read says why in one line, and echoes no environment or later stderr lines", { skip }, (t) => {
+  const dir = tmp(t), bin = path.join(dir, "fake-rig");
+  fs.writeFileSync(bin, `#!/bin/sh\nif [ "$1" = ps ]; then echo "daemon not reachable at 127.0.0.1:7433" >&2; echo "SECRET_LINE $OPENRIG_TOKEN" >&2; exit 3; fi\necho "<html>not json at all</html>"\n`, { mode: 0o700 });
+  const run = rigRunWith(bin), env = { ...process.env, OPENRIG_TOKEN: "tok-123" };
+  assert.throws(() => run(["ps", "--nodes", "--json"], env), (e) => e instanceof RigReadError
+    && e.message === "rig ps --nodes --json exited 3: daemon not reachable at 127.0.0.1:7433" && !/tok-123|SECRET/.test(e.message));
+  assert.throws(() => run(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: "<html>not json at all</html>\\n"`);
+  assert.equal(causeOf(new Error("down\nsecond")), "down");
+  // The first 80 bytes of UTF-8, as it says, cut at a character's edge: 60 two-byte characters show 40 of them (80 bytes), never 60.
+  const wide = path.join(dir, "fake-rig-wide");
+  fs.writeFileSync(wide, `#!/bin/sh\nprintf '${"é".repeat(60)}'\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(wide)(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: ${JSON.stringify("é".repeat(40))}`);
+  // A three-byte character that would straddle byte 80 is left out whole, not cut in half.
+  const three = path.join(dir, "fake-rig-three");
+  fs.writeFileSync(three, `#!/bin/sh\nprintf 'a${"€".repeat(30)}'\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(three)(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: ${JSON.stringify("a" + "€".repeat(26))}`);
+});
+
+// A bare carriage return ends a line too: a terminal draws what follows it over the start, so the cause keeps only the first.
+test("a failed rig read's cause stops at a bare carriage return, as at a newline", { skip }, (t) => {
+  const dir = tmp(t), bin = path.join(dir, "fake-rig-cr");
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '\\rdaemon not reachable\\rSECRET_LINE\\r\\n' >&2; exit 2\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(bin)(["ps", "--nodes", "--json"]), (e) => e.message === "rig ps --nodes --json exited 2: daemon not reachable");
+  assert.equal(causeOf(new Error("down\rsecond")), "down");
+});
+
+test("unpostedWork: a team whose seats can't be read is named with why", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const failing = (args) => { if (args[0] === "ps") throw new RigReadError(args, "exited 1: timed out"); return fakeRun({ nodes: NODES, jobs: [postJob("shop")] })(args); };
+  const got = await unpostedWork(failing, { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" });
+  assert.deepEqual(got.couldnt, ["the work of shop since its last post (rig ps --nodes --json --rig demo exited 1: timed out)"]);
+});
+
+// More work changed than one read holds: the band's figures can count rigs the page can't find, so the page names them as unread.
+test("unpostedWork: when the machine's work fills a whole read, the work in other rigs is named as unread", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const many = Array.from({ length: 5000 }, (_, i) => row(`row-${i}`, until - H, { destinationSession: "crew-lead@far" }));
+  const fx = { nodes: NODES, jobs: [postJob("shop")], batch: true, rows: { "builder@demo": [row("row-1", until - H)], "crew-lead@far": many } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.ok(got.couldnt.includes("the work in other rigs on this machine"), JSON.stringify(got.couldnt));
+});
+
+// The machine's work read failed (not a whole page): unpostedWork says so, and the front page names it only when the band's figures were read.
+test("unpostedWork: a failed read of the machine's work is reported as sharedUnread, a whole page isn't", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const fx = { nodes: NODES, jobs: [postJob("shop")], rows: { "builder@demo": [row("row-1", until - H)] } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.equal(got.sharedUnread, true);
+  assert.ok(!got.couldnt.includes("the work in other rigs on this machine"), "said by the front page, beside its figures");
+});
+
+test("the front page names other rigs' work as unread when that read failed but the band's figures were read", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  const rows = { "builder@demo": [row("row-a", Z("2026-12-07T23:30:00"))], "crew-lead@far": [row("row-b", Z("2026-12-07T23:40:00"), { destinationSession: "crew-lead@far" })] };
+  const fx = { batch: "flaky", whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.ok(fp.figures, "the figures read answered");
+  assert.match(String(fp.couldntRead), /the work in other rigs on this machine/);
+});
+
 test("unpostedWork: a team whose records can't be read is named, never quiet; the others are still gathered", { skip }, async (t) => {
   const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
   const fx = { nodes: [...NODES, { logicalId: "garden.lead", canonicalSessionName: "garden-lead@demo" }], jobs: [postJob("shop"), postJob("garden"), postJob("gone")],
@@ -369,6 +474,15 @@ test("unpostedWork: a team whose records can't be read is named, never quiet; th
   assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["shop", "The shop", 1]]);
   assert.deepEqual(got.couldnt, ["the work of garden since its last post", "the work of gone (no seats found)"]);
   assert.deepEqual((await unpostedWork(fakeRun({ jobs: new Error("down") }), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" })).couldnt, ["which teams write a daily post (their reminders)"]);
+});
+
+// A team with no post yet starts at the band's start, even on a 25-hour day (the autumn clock change): its first hour is counted.
+test("unpostedWork: a team with no previous post is read from the band's start on a 25-hour day", { skip }, async (t) => {
+  const dir = tmp(t), b = band("2026-11-01", "America/Los_Angeles"), from = Date.parse(b.from), until = Date.parse(b.to);
+  assert.equal(until - from, 25 * H, "the band holds the autumn clock change");
+  const fx = { nodes: NODES, jobs: [postJob("shop")], rows: { "builder@demo": [row("row-first-hour", from + H / 2), row("row-later", from + 3 * H)] } };
+  const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from, until, timeZone: "America/Los_Angeles", label: async () => null });
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.since, x.lines.map((l) => l.facts.item)]), [["shop", b.from, ["row-first-hour", "row-later"]]]);
 });
 
 // ---- another rig's team, here or on another machine ------------------------------------------------------------------------------
@@ -491,7 +605,9 @@ test("a team whose seats can't be read just now is said plainly, as a try-again 
   const env = { ...rig.env, TEST_RIG_FAIL_PS: "1" };
   fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "ps") out', 'else if (a[0] === "ps" && process.env.TEST_RIG_FAIL_PS) { process.stderr.write("timed out"); process.exit(1); }\nelse if (a[0] === "ps") out'));
   await assert.rejects(run$(process.execPath, [script, "draft", "post", "--host", "vm1", "--rig", "far", "--pod", "crew", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"), "--out", path.join(dir, "d.json")], { env }),
-    (e) => e.code === 75 && /couldn't read the seats of crew in far on vm1 just now\. Run it again in a minute\./.test(String(e.stderr)) && !/\n\s+at /.test(String(e.stderr)));
+    (e) => e.code === 75 && /couldn't read the seats of crew in far on vm1 just now\. Run it again in a minute\./.test(String(e.stderr)) && !/\n\s+at /.test(String(e.stderr))
+      // The second line says why: which command, its exit and the first line of its stderr.
+      && /\ndigests: why: rig ps --nodes --json --rig far --host vm1 exited 1: timed out\n/.test(String(e.stderr)));
 });
 
 // The front page runs as the kernel's Advisor; a team in another rig (starter's dev), set up by its own lead with a plain
@@ -584,6 +700,42 @@ test("the front page tells the work of a team with no daily post: the kernel's O
   assert.deepEqual(whole.sinceLastPost.map((x) => [x.team, !!x.noPost]), [["rig-kernel", false]]);
 });
 
+test("the front page tells every rig on this machine that finished work in the band: another rig with no daily post is told under its pod and rig", async (t) => {
+  // The kernel (the Advisor posts) beside a second rig on the same machine with no post reminder at all: its finished work is in the
+  // band's figures (one read across every rig), so it's told on the page too, never a "quiet day" beside "2 things finished".
+  const until = Date.parse("2026-12-19T15:00:00Z");
+  const fx = { whoami: { identity: { rigName: "kernel", sessionName: "advisor-lead@kernel" } }, batch: true,
+    nodes: [{ logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel" }, { logicalId: "crew.planner", canonicalSessionName: "planner@orchard" },
+      { logicalId: "crew.picker", canonicalSessionName: "picker@orchard" }, { logicalId: "keep.sweeper", canonicalSessionName: "sweeper@orchard" },
+      { logicalId: "mill.lead", canonicalSessionName: "mill-lead@mill" }],
+    jobs: [postJob("advisor", { targetSession: "advisor-lead@kernel" }), postJob("mill", { targetSession: "advisor-lead@kernel", specYaml: 'message: "node /s/digests.mjs draft post --pod @rig --rig mill, write"' })],
+    rows: { "planner@orchard": [row("row-plan", until - 5 * H, { destinationSession: "planner@orchard" })],
+      "picker@orchard": [row("row-old", until - 30 * H, { destinationSession: "picker@orchard" })],
+      "mill-lead@mill": [row("row-mill", until - 2 * H, { destinationSession: "mill-lead@mill" })],
+      // OpenRig's own notice to a seat in yet another rig: not work, so that rig isn't read at all.
+      "keeper@quiet": [row("row-note", until - H, { destinationSession: "keeper@quiet", sourceSession: "daemon@quiet" })] } };
+  const calls = [];
+  const got = await unpostedWork(fakeRun(fx, calls), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, !!x.noPost, x.lines.map((l) => l.facts.item)]),
+    [["rig-mill", "mill", false, ["row-mill"]], ["orchard-crew", "crew (orchard)", true, ["row-plan"]]],
+    "the orchard crew's work in the band (its older work and its idle pod aren't), and the mill rig once, from its whole-rig post");
+  assert.deepEqual(got.couldnt, []);
+  assert.ok(!calls.some((c) => c.startsWith("ps") && c.includes("quiet")), "a rig with only OpenRig's own notices isn't read");
+  // A rig whose seats can't be read is said, never quiet.
+  const down = await unpostedWork((args) => { if (args[0] === "ps" && args.includes("orchard")) throw new Error("timed out"); return fakeRun(fx)(args); }, { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
+  assert.deepEqual(down.couldnt, ["the work in orchard"]);
+});
+
+test("the page is never quiet while the band counts finished work, and OpenRig's own notices aren't counted as finished work", { skip }, (t) => {
+  const D = "2030-01-14", base = { date: D, author: "top-lead@demo", timeZone: "UTC" };
+  const figures = (n) => ({ finished: n, agents: n ? 1 : 0, rigs: n ? 1 : 0, workstreams: null, pullRequests: [], releases: [] });
+  assert.equal(draftFrontPage(tmp(t), { ...base, figures: figures(2) }, press).quiet, undefined, "2 things finished is never 'nothing new'");
+  assert.match(draftFrontPage(tmp(t), { ...base, figures: figures(0) }, press).quiet, /^Nothing happened since yesterday morning/);
+  const from = Date.parse(`${D}T00:00:00Z`), rows = [row("work", from + H), row("note", from + 2 * H, { sourceSession: "daemon@demo" })];
+  assert.equal(figuresOf(rows, { from, until: from + 24 * H }).finished, 2);
+  assert.equal(figuresOf(rows, { from, until: from + 24 * H, skip: (r) => String(r.sourceSession ?? "").startsWith("daemon@") }).finished, 1);
+});
+
 test("the front page reads this machine's window once for every team, and a rig whose seats miss one read is read again", async (t) => {
   const until = Date.parse("2026-12-17T14:30:00Z"), calls = [];
   const nodes = [{ logicalId: "shop.lead", canonicalSessionName: "shop-lead@demo" }, { logicalId: "shop.builder", canonicalSessionName: "builder@demo" },
@@ -632,4 +784,26 @@ test("a brief draft leaves out canceled work: neither counted nor taking a slot,
   // The list row's closure drops it before counting; the full read's drops it from the lines, and listed says what was written.
   assert.deepEqual([d.counts.total, d.counts.listed, d.lines.length], [41, 39, 39]);
   assert.match(d.notes.join(" "), /Only the 39 most telling of the 41 items are listed/);
+});
+
+// A machine whose Advisor is its network's default Advisor writes no front page here, yet the network's check doesn't carry this
+// machine's band: so the stand-down answer carries the draft, for the Advisor to write the network's page from.
+test("a network's default Advisor gets the stand-down with this machine's draft, and its front-page reminder stays daily", { skip }, async (t) => {
+  const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
+  const rows = { "builder@demo": [row("row-2330", Z("2026-12-07T23:30:00"))] };
+  const fx = { network: true, whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo" } }, nodes: NODES, rows,
+    jobs: [postJob("shop"), { jobId: "f", policy: "periodic-reminder", state: "active", targetSession: "top-lead@demo", intervalSeconds: 600, lastFireAt: "2026-12-08T07:00:00.000Z", specYaml: "node /s/digests.mjs draft front-page --tz UTC" }] };
+  const rig = rigOnDisk(dir, fx), cfg = path.join(dir, "studio.json"), out = path.join(dir, "front.json");
+  fs.writeFileSync(cfg, JSON.stringify({ port: await needsServer(t), roots: { work: dir }, dataDir: path.join(dir, "data") }));
+  await run$(process.execPath, [script, "draft", "front-page", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--date", D, "--tz", "UTC", "--out", out], { env: rig.env });
+  const fp = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(fp.standDown, true); assert.match(fp.why, /network's daily check/);
+  assert.equal(fp.band.to, "2026-12-08T07:00:00.000Z", "the band, as a local draft has it");
+  assert.ok(typeof fp.page === "string" && fp.page.includes("data-band"), "the starter page");
+  assert.ok(Array.isArray(fp.sinceLastPost), "the work since each team's last post");
+  // Its reminder stays daily: each morning it brings this draft (a new reminder's first interval only reaches the first 07:00).
+  const kept = rig.calls().find((c) => c.startsWith("watchdog update f "));
+  const secs = Number(kept?.match(/--interval-seconds (\d+)/)?.[1]);
+  assert.equal(secs, 24 * 3600, `the reminder kept to the next 07:00, a day on: ${kept}`);
+  assert.equal(fs.existsSync(path.join(pressDir, D, "front-page.html")), false, "nothing written here");
 });

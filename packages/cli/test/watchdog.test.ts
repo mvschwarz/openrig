@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { WatchdogDeps } from "../src/commands/watchdog.js";
+import { runProgram } from "../src/cli-error.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -90,6 +91,8 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(subs).toContain("show");
     expect(subs).toContain("status");
     expect(subs).toContain("stop");
+    expect(subs).toContain("pause");
+    expect(subs).toContain("resume");
   });
 
   it("register POSTs /api/watchdog/register with spec file contents + structured fields", async () => {
@@ -301,6 +304,24 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect((request?.body as { specYaml: string }).specYaml).toContain("Prepare continuity now");
   });
 
+  it.each([
+    ["4.1", 4_100_000],
+    ["8.2", 8_200_000],
+    ["16.4", 16_400_000],
+    ["2.05", 2_050_000],
+    ["0.000001", 1],
+    ["4.100000000", 4_100_000],
+    ["9007199253.740999", 9_007_199_253_740_999],
+  ])("registers --threshold-mb %s as exactly %i bytes", async (mb, bytes) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+      "--threshold-mb", mb, "--interval-seconds", "60", "--registered-by", "ops@kernel", "--json"]);
+    const request = calls.find((call) => call.path === "/api/watchdog/register");
+    expect(request?.body).toMatchObject({ policy: "context-usage-threshold", thresholdBytes: bytes });
+  });
+
   it("registers token and percent context thresholds without a spec or transcript", async () => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -426,6 +447,10 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     [["--threshold-compactions", "abc"]],
     [["--threshold-floor-tokens", "-5"]],
     [["--threshold-floor-tokens", String(2 ** 60)]],
+    [["--threshold-mb", "4.1000001"]],
+    [["--threshold-mb", "0.0000001"]],
+    [["--threshold-mb", "4.10000000000000001"]],
+    [["--threshold-mb", "abc"]],
   ])("rejects %j before calling the daemon", async (flags) => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -490,18 +515,20 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
   it("list filters an older daemon's complete array the same way", async () => {
     const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60 };
     const jobs = [
+      { ...base, jobId: "other-policy", policy: "artifact-pool-ready", targetSession: "worker@rig", state: "stopped" },
       { ...base, jobId: "a", targetSession: "worker@rig", state: "stopped" },
       { ...base, jobId: "b", targetSession: "other@rig", state: "stopped" },
       { ...base, jobId: "c", targetSession: "worker@rig", state: "active" },
     ];
     const { deps } = makeDeps({
       // A daemon from before filtering ignores the query and sends the complete array.
-      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig": { status: 200, data: jobs } },
+      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig&policy=periodic-reminder": { status: 200, data: jobs } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
-    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig", "--full", "--json"]);
-    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[0]]);
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig",
+      "--policy", "periodic-reminder", "--full", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[1]]);
   });
 
   it("list --state with a misspelt state gives the daemon's own answer without asking, so an older daemon can't show an empty list", async () => {
@@ -579,6 +606,38 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(result[0]).not.toHaveProperty("specYaml");
     expect(result.some((job) => job.jobId === "stopped-job")).toBe(false);
     expect(errors.at(-1)).toMatch(/Showing 100 of 101.*--all --full/);
+  });
+
+  it.each([
+    { flags: [], count: 101 },
+    { flags: ["--full", "--limit", "1"], count: 1 },
+  ])("list --policy returns $count matches from a daemon page with flags $flags", async ({ flags, count }) => {
+    const jobs = Array.from({ length: 101 }, (_, index) => ({
+      jobId: `job-${index}`,
+      policy: "periodic-reminder",
+      state: "active",
+      specYaml: "policy: periodic-reminder\nmessage: ping",
+      actionable: index === 100,
+    }));
+    const path = "/api/watchdog/list?state=active&policy=periodic-reminder";
+    const { deps, calls } = makeDeps({
+      routes: { [`GET ${path}`]: { status: 200, data: { jobs, nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--policy", "periodic-reminder", "--json", ...flags]);
+
+    expect(calls.map((c) => c.path)).toEqual([path]);
+    const result = JSON.parse(logs.at(-1)!);
+    expect(result).toHaveLength(count);
+    if (flags.includes("--full")) {
+      expect(result).toEqual([jobs[100]]);
+      expect(errors.at(-1)).toMatch(/Showing 1 of 101/);
+    } else {
+      expect(result.map((job: { jobId: string }) => job.jobId)).toEqual(jobs.map((job) => job.jobId));
+      expect(result[0]).not.toHaveProperty("specYaml");
+      expect(errors).toEqual([]);
+    }
   });
 
   it("list keeps a job's invalid spec in the compact output, and adds nothing to the others", async () => {
@@ -723,6 +782,114 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     it("exits non-zero when the daemon refuses", async () => {
       await runUpdate(["--interval-seconds", "5", "--json"], { status: 409, data: { error: "job_stopped" } });
       expect(process.exitCode).toBe(1);
+    });
+  });
+
+  describe("pause and resume (#5132)", () => {
+    async function run(args: string[], routes: Record<string, StubResponse> = {}) {
+      const { deps, calls } = makeDeps({ routes });
+      const program = createProgram({ watchdogDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "watchdog", ...args]);
+      return calls;
+    }
+    const sub = (name: string) => {
+      const { deps } = makeDeps();
+      return createProgram({ watchdogDeps: deps }).commands.find((c) => c.name() === "watchdog")!
+        .commands.find((c) => c.name() === name)!;
+    };
+
+    it("keeps the help text the review asked for: --state, HH:MM's local time, --rig across hosts, resume's selector", () => {
+      const flat = (t: string) => t.replace(/\s+/g, " ");
+      const list = flat(sub("list").helpInformation());
+      expect(list).toContain("Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon");
+      const pause = sub("pause");
+      expect(flat(pause.helpInformation())).toContain("HH:MM (this machine's local time)");
+      let after = "";
+      pause.configureOutput({ writeOut: (t) => { after += t; } });
+      pause.outputHelp();
+      expect(flat(after)).toContain("local time of the machine running this command");
+      expect(flat(after)).toContain("member@rig@host, is not matched by --rig rig");
+      const resume = sub("resume").description();
+      expect(resume).toContain("a plain reminder paused by its id is resumed too");
+      expect(resume).toContain("a job the selector wouldn't pause");
+    });
+
+    it("pauses one job with no end and no other field", async () => {
+      expect(await run(["pause", "job-1", "--json"])).toEqual([{ method: "POST", path: "/api/watchdog/job-1/pause", body: {} }]);
+    });
+
+    it("sends an ISO time with the machine's timezone, or a duration as seconds", async () => {
+      const at = await run(["pause", "job-1", "--until", "2026-12-25T09:00:00-05:00", "--json"]);
+      expect(at[0]!.body).toEqual({ until: "2026-12-25T09:00:00-05:00", timezone: expect.any(String) });
+      const hours = await run(["pause", "job-1", "--until", "12h", "--json"]);
+      expect(hours[0]!.body).toEqual({ forSeconds: 43200 });
+      const clock = await run(["pause", "job-1", "--until", "09:00", "--json"]);
+      expect(clock[0]!.body).toEqual({ until: "09:00", timezone: expect.any(String) });
+    });
+
+    it("refuses a duration the --wake-after form doesn't take, before any daemon call", async () => {
+      const { deps, calls } = makeDeps();
+      const err: string[] = [];
+      let exitCode = 0;
+      await runProgram(createProgram({ watchdogDeps: deps }), ["node", "rig", "watchdog", "pause", "job-1", "--until", "7d"],
+        { out: () => {}, err: (line) => err.push(line), exit: (code) => { exitCode = code; } });
+      expect(err.join("\n")).toContain("must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)");
+      expect(exitCode).not.toBe(0);
+      expect(calls).toEqual([]);
+    });
+
+    it("sends the reason", async () => {
+      expect((await run(["pause", "job-1", "--reason", "parked", "--json"]))[0]!.body).toEqual({ reason: "parked" });
+    });
+
+    it("pauses by rig or by seat through the selector route", async () => {
+      expect((await run(["pause", "--rig", "team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/pause", body: { rig: "team" } });
+      expect((await run(["pause", "--session", "orch@team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/pause", body: { session: "orch@team" } });
+    });
+
+    it("needs exactly one of a job id, --rig and --session, and calls nothing otherwise", async () => {
+      expect(await run(["pause", "--json"])).toEqual([]);
+      expect(errors.join("\n")).toContain("Give one of <jobId>, --rig <rig> or --session <seat>");
+      expect(process.exitCode).toBe(1);
+      expect(await run(["pause", "job-1", "--rig", "team", "--json"])).toEqual([]);
+      expect(await run(["resume", "--json"])).toEqual([]);
+    });
+
+    it("says so on stderr when a rig or seat has nothing to pause, and still exits 0", async () => {
+      await run(["pause", "--rig", "team", "--json"], { "POST /api/watchdog/pause": { status: 200, data: { matched: 0, paused: [], skipped: [] } } });
+      expect(errors.join("\n")).toContain("No active watchdog job wakes a seat in rig team");
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("resumes one job, or every paused job of a rig or seat", async () => {
+      expect(await run(["resume", "job-1", "--json"])).toEqual([{ method: "POST", path: "/api/watchdog/job-1/resume", body: {} }]);
+      expect((await run(["resume", "--rig", "team", "--json"]))[0]).toMatchObject({ path: "/api/watchdog/resume", body: { rig: "team" } });
+    });
+
+    it("exits non-zero when the daemon refuses", async () => {
+      await run(["pause", "job-1", "--json"], { "POST /api/watchdog/job-1/pause": { status: 409, data: { error: "job_stopped" } } });
+      expect(process.exitCode).toBe(1);
+    });
+
+    it("list keeps pausedAt and pausedUntil on a paused job and adds nothing to the others", async () => {
+      const job = { jobId: "a", policy: "periodic-reminder", targetSession: "w@rig", intervalSeconds: 60, state: "active" };
+      await run(["list", "--json"], { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [
+        { ...job, pausedAt: "2026-12-22T00:00:00.000Z", pausedUntil: null }, { ...job, jobId: "b", pausedAt: null, pausedUntil: null }], nextAfter: null } } });
+      const result = JSON.parse(logs.at(-1)!) as Array<Record<string, unknown>>;
+      expect(result.find((j) => j.jobId === "a")).toMatchObject({ pausedAt: "2026-12-22T00:00:00.000Z", pausedUntil: null });
+      expect(result.find((j) => j.jobId === "b")).not.toHaveProperty("pausedAt");
+    });
+
+    it("says in the help what resume does and what the shortcut leaves running; stop points to pause", () => {
+      const pause = sub("pause");
+      let help = "";
+      pause.configureOutput({ writeOut: (text) => { help += text; } });
+      pause.outputHelp();
+      expect(help).toContain("not replayed");
+      expect(help).toContain("ISO time with an offset");
+      expect(help).toContain("OpenRig never pauses");
+      expect(sub("stop").description()).toContain("rig watchdog pause");
     });
   });
 });

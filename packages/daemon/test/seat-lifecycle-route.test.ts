@@ -33,6 +33,16 @@ describe("POST /api/seat/{set-model,stop,clean}/:seatRef", () => {
     return { rig, node, session, sessionName };
   }
 
+  it.each([true, false, "true"])("accepts scope cleanup only on explicit boolean true (%s)", async flag => {
+    const stop = vi.spyOn(SeatLifecycleService.prototype, "stopSeat").mockResolvedValue({ ok: false, code: "scope_stop_failed",
+      message: "Session stopped; scope failed", scopeStop: { state: "failed", unit: "openrig-seat-test-123.scope", message: "failed" } });
+    const res = await setup.app.request("/api/seat/stop/worker%40fixture", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "test", stopScopes: flag }) });
+    expect(res.status).toBe(502);
+    expect(stop.mock.calls[0]?.[0].stopScopes).toBe(flag === true ? true : undefined);
+    expect(await res.json()).toMatchObject({ scopeStop: { state: "failed" } });
+  });
+
   function tmux() {
     const t = setup.tmuxAdapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
     // Fix r1 (row 9baac99f): the service consumes the CLASSIFIED probeSession.
@@ -329,6 +339,41 @@ describe("POST /api/seat/{set-model,stop,clean}/:seatRef", () => {
     const res = await post("set-model", sessionName, { model: "claude-fable-5", reason: "alias migration", operator: "op@rig" });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, from: "fable", to: "claude-fable-5", changed: true });
+  });
+
+  it("set-model clear: true clears the saved model with one audited event, and leaves the running seat alone", async () => {
+    const { node, sessionName } = seedSeat();
+    const res = await post("set-model", sessionName, { clear: true, reason: "follow the spec's model again", operator: "op@rig" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, from: "fable", to: null, changed: true, effect: expect.stringContaining("nothing was restarted") });
+    expect((db.prepare("SELECT model FROM nodes WHERE id = ?").get(node.id) as { model: string | null }).model).toBeNull();
+    const events = db.prepare("SELECT payload FROM events WHERE type = 'node.model_changed'").all() as Array<{ payload: string }>;
+    expect(events.map((row) => JSON.parse(row.payload))).toEqual([expect.objectContaining({ from: "fable", to: null, operator: "op@rig" })]);
+    expect(tmux().killSession).not.toHaveBeenCalled();
+    // The immutable node route takes the same body.
+    const again = await setup.app.request(`/api/seat/set-model/node/${encodeURIComponent(node.id)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clear: true, reason: "again" }) });
+    expect(await again.json()).toMatchObject({ ok: true, to: null, changed: false });
+  });
+
+  it("set-model refuses a model and clear together, before any change", async () => {
+    const { node, sessionName } = seedSeat();
+    const res = await post("set-model", sessionName, { model: "claude-fable-5", clear: true, reason: "x" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, code: "invalid_model" });
+    expect((db.prepare("SELECT model FROM nodes WHERE id = ?").get(node.id) as { model: string | null }).model).toBe("fable");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'node.model_changed'").get()).toEqual({ n: 0 });
+  });
+
+  it("set-model keeps missing_model for an empty or whitespace model, and saves the word default as a model", async () => {
+    const { sessionName } = seedSeat();
+    for (const model of ["", "   "]) {
+      const res = await post("set-model", sessionName, { model, reason: "x" });
+      expect(res.status).toBe(400);
+      expect((await res.json() as { code: string }).code).toBe("missing_model");
+    }
+    const named = await post("set-model", sessionName, { model: "default", reason: "a model named default" });
+    expect(await named.json()).toMatchObject({ ok: true, from: "fable", to: "default", changed: true });
   });
 
   it("set-model 400 on missing model; 400 on missing reason", async () => {

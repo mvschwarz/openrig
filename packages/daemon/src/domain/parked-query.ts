@@ -33,9 +33,11 @@ export interface ObligationRow {
 }
 
 /** #1933: a hold on an `external:` typed gate with no recorded wake waits on an outside event by the owner's choice.
- *  It is shown, never reminded; `rig queue resolve <id> --decision …` ends it. Anything else keeps today's reading. */
+ *  It is shown, never reminded; `rig queue resolve <id> --decision …` ends it. So is a hold on another host's item
+ *  (`host:`), which this daemon checks and resumes itself. Anything else keeps today's reading. */
 function isEventOnlyHold(blockedOn: string | null | undefined, wake: ParkWakeDiagnosis | null): boolean {
-  return wake === null && typeof blockedOn === "string" && isTypedGateBlocker(blockedOn) && typedGateBlockerPrefix(blockedOn) === "external:";
+  return wake === null && typeof blockedOn === "string" && isTypedGateBlocker(blockedOn)
+    && ["external:", "host:"].includes(typedGateBlockerPrefix(blockedOn) ?? "");
 }
 
 export interface ParkWakeDiagnosis {
@@ -47,6 +49,13 @@ export interface ParkWakeDiagnosis {
   unconsumed: boolean;
   recoveryOwner?: "queue-stuck-sweep";
   expiresAt?: string;
+  /** #4712: the row's blocker waits in a loop of rows blocked on each other (first row repeated at the end). A blocker
+   *  wake in a loop is never live; a timer or watchdog keeps its own liveness. */
+  blockerLoop?: string[];
+  /** #4712: with `blockerLoop`, every row from the blocker through the loop, each once. */
+  blockerPath?: string[];
+  /** #4712: the loop check couldn't be read: whether the blocker chain loops is unknown (a blocker wake is not live). */
+  blockerLoopUnavailable?: true;
 }
 
 export interface HeldObligation extends ObligationRow {
@@ -95,6 +104,8 @@ export interface SeatParkedDiagnosis {
     /** #2661 (b): a background shell outlives the turn, first seen at observedAt; null otherwise. The verdict does
      *  not change on it: the parked-owner consumer gives it a bounded grace. */
     backgroundWork: { rung: string; observedAt: string } | null;
+    /** A typed usage limit holds the seat (it can't take work until its reset). */
+    usageLimit?: boolean;
   };
   obligations: {
     /** The EXACT scope that ran — named, so a false absence is auditable. */
@@ -109,6 +120,41 @@ export interface SeatParkedDiagnosis {
     held: HeldObligation[];
   };
   confidence: { activity: "high" | "none"; obligations: "complete" | "truncation-possible" | "unavailable" };
+}
+
+/** What "idle" means wherever a seat's idleness is acted on, by the same diagnosis the parked-owner consumer reads: its
+ *  activity is known (unknown or stale is never idle), it's idle at its prompt with no input pending, no background work and
+ *  no usage limit, and its obligations were read completely. What it holds then (nothing, or only waits) is each caller's
+ *  own condition. A working seat is never idle. */
+/** The fields idleAtPromptWithNothingPending reads: a whole SeatParkedDiagnosis fits, and so does a consumer's own view of
+ *  one (the parked-owner consumer's, where `complete` may be absent: an absent `complete` reads as not complete). */
+export interface IdlePromptDiagnosis {
+  parked: boolean | "indeterminate";
+  activity: {
+    value: string;
+    needsInput: { count: number; reason?: string | null };
+    /** Anything but "oracle" (absent included) isn't an idle reading to trust. */
+    confidence?: string;
+    backgroundWork?: { observedAt?: string } | null;
+    usageLimit?: boolean;
+  };
+  obligations: { complete?: boolean };
+}
+
+export function idleAtPromptWithNothingPending(diagnosis: IdlePromptDiagnosis): boolean {
+  const { activity } = diagnosis;
+  return diagnosis.parked !== "indeterminate" && activity.confidence === "oracle" && activity.value === "idle-at-prompt"
+    && activity.needsInput.count === 0 && !activity.backgroundWork && !activity.usageLimit
+    && !/usage.?limit/i.test(activity.needsInput.reason ?? "")
+    && diagnosis.obligations.complete === true;
+}
+
+/** A seat idle at its prompt with nothing pending (idleAtPromptWithNothingPending) and no work: no held row (that's
+ *  waiting) and no open row other than information (`informational`, such as a notice OpenRig sent it). */
+export function idleWithNoWork(diagnosis: IdlePromptDiagnosis & { obligations: { held: readonly unknown[]; items: readonly { qitemId: string }[] } },
+  informational: (qitemId: string) => boolean = () => false): boolean {
+  return idleAtPromptWithNothingPending(diagnosis)
+    && diagnosis.obligations.held.length === 0 && diagnosis.obligations.items.every((row) => informational(row.qitemId));
 }
 
 export interface RigParkedDiagnosis {
@@ -135,8 +181,28 @@ function parseWake(value: unknown): ParkWakeDiagnosis | null {
     unconsumed: wake.unconsumed === true,
     ...(wake.recoveryOwner === "queue-stuck-sweep" ? { recoveryOwner: "queue-stuck-sweep" as const } : {}),
     ...(typeof wake.expiresAt === "string" ? { expiresAt: wake.expiresAt } : {}),
+    ...(Array.isArray(wake.blockerLoop) && wake.blockerLoop.every((id) => typeof id === "string")
+      ? { blockerLoop: wake.blockerLoop as string[] } : {}),
+    ...(Array.isArray(wake.blockerPath) && wake.blockerPath.every((id) => typeof id === "string")
+      ? { blockerPath: wake.blockerPath as string[] } : {}),
+    ...(wake.blockerLoopUnavailable === true ? { blockerLoopUnavailable: true as const } : {}),
   };
 }
+
+/** #4712: one line per held row whose blocker waits in a loop, naming the loop; empty when there is none. */
+export function blockerLoopLines(held: Array<{ qitemId: string; blockedOn?: string | null; wake: ParkWakeDiagnosis | null }>): string[] {
+  return held.filter((row) => row.wake?.blockerLoop).map((row) => {
+    const wake = row.wake!;
+    const loop = wake.blockerLoop!;
+    // A timer or watchdog still wakes the owner; only the blocker never releases the row.
+    const backstop = wake.kind !== "blocker" && wake.live ? ` Its ${wake.kind} ${wake.ref} still wakes the owner.` : "";
+    return loop.includes(row.qitemId)
+      ? `${row.qitemId} is in a blocker loop (${loop.join(" -> ")}): no row in it can release the next.${backstop}`
+      : `${row.qitemId} waits on ${row.blockedOn ?? wake.blockerPath?.[0] ?? wake.ref}, which leads into a blocker loop (${loop.join(" -> ")}): its blocker will not release it.${backstop}`;
+  });
+}
+
+const LOOP_REMEDY = "Break the loop: close one row in it, or re-park it on the work the loop is waiting for.";
 
 export function diagnoseSeatParked(
   deps: ParkedQueryDeps,
@@ -184,6 +250,7 @@ export function diagnoseSeatParked(
     confidence: activityKnown ? "oracle" : "unknown",
     since: state?.changedAt ?? null,
     backgroundWork: state?.backgroundWork ?? null,
+    usageLimit: limit !== null,
   };
   const confidence: SeatParkedDiagnosis["confidence"] = {
     activity: activityKnown ? "high" : "none",
@@ -211,15 +278,23 @@ export function diagnoseSeatParked(
   const unconsumed = unhealthyHeld.filter((row) => row.wake?.unconsumed);
   const served = held.filter((row) => row.servedByOwnReminder).length;
   const eventOnlyCount = held.filter((row) => row.eventOnly).length;
+  // A held row kept healthy by a live timer or watchdog can still wait on a loop: its loop is named too.
+  const loops = blockerLoopLines(held);
+  // A blocker wake whose loop check couldn't be read is not counted healthy: say why, rather than call it loop-free.
+  const unknownLoops = held.filter((row) => row.wake?.blockerLoopUnavailable && row.wake.kind === "blocker")
+    .map((row) => `${row.qitemId} waits on ${row.wake!.ref}, but whether its blocker chain loops couldn't be read: the hold isn't counted as live.`);
+  const loopNote = [...(loops.length > 0 ? [`${loops.join(" ")} ${LOOP_REMEDY}`] : []), ...unknownLoops].join(" ");
+  const remedy = loopNote ? `${loopNote} ${HELD_REMEDY}` : HELD_REMEDY;
+  const healthyLoopNote = loopNote ? `. ${loopNote}` : "";
   const reason = parked
     ? state.needsInput.count > 0
-      ? `needs-input (${state.needsInput.reason ?? "unanswered block"}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
-      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${HELD_REMEDY}`
+      ? `needs-input (${state.needsInput.reason ?? "unanswered block"}) with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${remedy}`
+      : `${limit ? `at its usage limit (${limit.resetsAt ? `resets ${limit.resetsAt}` : "no reset stated"})` : "idle-at-prompt"} with ${open.length} open obligation(s) and ${unhealthyHeld.length} unhealthy HELD row(s) — ${unconsumed.length > 0 ? `${unconsumed.length} wake(s) fired but remain unconsumed. ` : ""}${remedy}`
     : stopped
       ? held.length > 0
         ? served > 0 || eventOnlyCount > 0
-          ? `stopped with ${held.length} HELD row(s), all healthy: ${held.length - served - eventOnlyCount} with a live wake${served > 0 ? `, ${served} served by its own repeating reminder` : ""}${eventOnlyCount > 0 ? `, ${eventOnlyCount} waiting on an external event (shown, not reminded)` : ""} — not parked`
-          : `stopped with ${held.length} HELD row(s), all healthy with a live wake — not parked`
+          ? `stopped with ${held.length} HELD row(s), all healthy: ${held.length - served - eventOnlyCount} with a live wake${served > 0 ? `, ${served} served by its own repeating reminder` : ""}${eventOnlyCount > 0 ? `, ${eventOnlyCount} waiting on an external event (shown, not reminded)` : ""} — not parked${healthyLoopNote}`
+          : `stopped with ${held.length} HELD row(s), all healthy with a live wake — not parked${healthyLoopNote}`
         : "stopped but the board is clean"
       : `working — not parked`;
 

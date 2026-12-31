@@ -123,6 +123,10 @@ You are about to lose every connection you have built. Spend this turn making th
    folder instead: `<topology root>/rigs/<rig>/seats/<seat>/RESTORE-MAP-<UTC yyyymmdd-hhmm>.md`, where `<seat>` is the part
    of your session name before `@` (not your logical id), derived from `rig whoami --json` and `rig config get topology.root`. **Run `date -u` for the timestamp and every
    time you write in the map. Do not estimate times**: an estimated time can land before events it describes.
+   Transcript extracts, copied instructions and saved hook text in the project's `.openrig/compaction` can contain
+   private text or credentials and grow large. Git ignore does not exclude this folder from Docker builds,
+   sync or archives; configure those tools' exclusions. For the person, see
+   `$OPENRIG_HOME/reference/agent-startup-guide.md`, section “Private Claude compaction files”.
 3. **Open the map with a summary** of 10 to 20 lines: who you are, what you hold, what mattered in this
    window, what is next and who authorizes it, and any hold in force. **Publish that summary as your seat
    recap** too: save it, plus a line naming the map's path, to a file and run
@@ -277,6 +281,8 @@ The audit message asks for a read-depth table and tells you not to conserve toke
 The next restore map links this note, which keeps the chain unbroken.
 
 ## Then resume
+
+Before resuming older work, apply [queue-handoff's receiver check](../queue-handoff/SKILL.md#before-resuming-older-or-parked-work); when that skill is unavailable, use `refocusing`'s inline rule; a missing skill is not a stop.
 
 Resume the outcome selected by the user's current instructions, standing duties and assigned work. Use existing
 task records, decisions and your recap to recover the next useful action, remaining constraints and evidence

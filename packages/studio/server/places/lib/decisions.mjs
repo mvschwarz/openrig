@@ -57,16 +57,23 @@ export function cachedCites(daemon, entry, d) {
   return entry.cites.get(d.id);
 }
 
+/** Who wrote each derived decision (the stream item's sender), kept beside the api object rather than on it, so it never reaches a page. */
+const writers = new WeakMap();
+
 /** Each record with its status and its place in its chain. Returns a Map id → api object (status, replacedBy, history ids). */
 export function derive(items) {
   const byId = new Map(items.map((x) => [x.rec.id, x]));
   const replacedBy = new Map();
-  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
+  // The first replacement written stands (the Change route archives a later rival written at the same moment), so a rival never
+  // becomes its successor, whatever order the rest are in.
+  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces) && !replacedBy.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
   const out = new Map();
   for (const x of items) {
     const next = replacedBy.get(x.rec.id) ?? null;
     const status = next ? "changed" : x.archivedAt ? "retired" : "active";
-    out.set(x.rec.id, { ...toApi(x.rec), status, ...(next ? { replacedBy: next } : {}), ...(status === "retired" ? { retiredAt: x.archivedAt } : {}) });
+    const api = { ...toApi(x.rec), status, ...(next ? { replacedBy: next } : {}), ...(status === "retired" ? { retiredAt: x.archivedAt } : {}) };
+    if (x.by) writers.set(api, x.by);
+    out.set(x.rec.id, api);
   }
   return out;
 }
@@ -84,7 +91,11 @@ export const RETIRED_BY = "Retired by ";
 export async function citationsOf(daemon, d) {
   const r = await daemon(`/api/stream/${encodeURIComponent(d.id)}/actions`);
   if (r.status !== 200 || !Array.isArray(r.body?.history)) return { ok: false, list: [], retired: null };
-  const list = r.body.history.filter((a) => a?.action === "act" && a.workQitemId && !(d.source?.qitemId && a.workQitemId === d.source.qitemId && /@external$/.test(a.readerSession ?? "")))
+  // The writer links the source row as the person who decided (`reader: actor`): on a local Studio that's the configured person's seat
+  // or human@host, elsewhere an @external address. That link isn't an agent citing it.
+  const writer = writers.get(d) ?? null;
+  const own = (a) => !!d.source?.qitemId && a.workQitemId === d.source.qitemId && (a.readerSession === writer || /@external$/.test(a.readerSession ?? ""));
+  const list = r.body.history.filter((a) => a?.action === "act" && a.workQitemId && !own(a))
     .map((a) => ({ agent: a.readerSession, at: a.actedAt, qitemId: a.workQitemId }));
   const ret = r.body.history.filter((a) => a?.action === "decline" && typeof a.reason === "string" && a.reason.startsWith(RETIRED_BY)).at(-1);
   return { ok: true, list, retired: ret ? { name: ret.reason.slice(RETIRED_BY.length).trim(), at: ret.actedAt } : null };
@@ -96,20 +107,28 @@ export async function markRetired(daemon, id, name, actor) {
   return { ok: r.status === 201 || r.status === 200 };
 }
 
-/** The citing sentence for one citation: the row's text that names the decision (its title or id), one sentence, else null. */
+/** A long sentence, shortened at a word and marked "…": cut at a fixed length, the page read "prints cleanly on A4 for the noticeboar". */
+const SENTENCE_MAX = 400;
+export function clip(s) {
+  if (s.length <= SENTENCE_MAX) return s;
+  // The cut never splits a surrogate pair: half an emoji before the "…" shows as a replacement mark. Still at most 400 UTF-16 units.
+  const end = SENTENCE_MAX - 1, split = /[\uD800-\uDBFF]/.test(s[end - 1] ?? "") && /[\uDC00-\uDFFF]/.test(s[end] ?? "");
+  const cut = s.slice(0, split ? end - 1 : end), at = cut.lastIndexOf(" ");
+  return `${(at > SENTENCE_MAX / 2 ? cut.slice(0, at) : cut).replace(/[\s,;:—–-]+$/, "")}…`;
+}
+
+/** The citing sentence for one citation: words the citing agent itself wrote on the row that name the decision (its title or id), one
+ *  sentence, else null (the page then says it was cited on this work). Only its own notes (`rig queue update --note`), newest first: their
+ *  author is recorded. Never the row's body, summary, answers or resolution: a lead's body can name the decision, a later note can carry a
+ *  closed state, and a resolution can keep earlier closers' words, so none of them is proof the agent wrote it. */
 export async function sentenceFor(daemon, cite, d) {
   const r = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}`);
   if (r.status !== 200) return null;
-  const texts = [r.body?.resolution, r.body?.body, r.body?.summary, ...(Array.isArray(r.body?.answers) ? r.body.answers.map((a) => a?.text) : [])].filter((t) => typeof t === "string");
-  const find = (list) => { for (const t of list) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return s.trim().slice(0, 400); return null; };
-  const hit = find(texts);
-  if (hit) return hit;
-  // An agent's own words on a row are usually its notes (`rig queue update --note`, what it says when it closes or parks), not the row's
-  // body or resolution: on a real Studio every agent citation read "(no sentence names it)". Read them only when the
-  // row's own text names nothing: the citing agent's notes, newest first. One more read, on the detail only.
   const tr = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}/transitions`);
-  const notes = (Array.isArray(tr.body) ? tr.body : []).filter((x) => x?.actorSession === cite.agent && typeof x.transitionNote === "string").map((x) => x.transitionNote).reverse();
-  return find(notes);
+  const list = Array.isArray(tr.body) ? tr.body : [];
+  const notes = list.filter((x) => x?.actorSession === cite.agent && typeof x.transitionNote === "string").map((x) => x.transitionNote).reverse();
+  for (const t of notes) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim());
+  return null;
 }
 
 /** What was weighed: the source row's ask, each question with its options and which the person chose, and
@@ -174,9 +193,27 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
   // counted as not told (`skipped`), never read one by one inside the request.
   const all = [...new Set(cites.map((c) => c.qitemId))].filter((q) => QITEM.test(q)), rows = all.slice(0, max);
   let told = 0, missed = 0;
-  for (const q of rows) {
-    const one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
-    if (one.status !== 200 || !["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
+  const seen = new Set(), unread = new Set();
+  for (const cited of rows) {
+    // A cited row handed on since is followed to the open row that carries its work now (8 hops at most), so the seat holding the
+    // work, not the one that handed it on, is told; work done under the old version came with it.
+    let q = cited, one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    // Core lays the successors over a handed-on row (GET /api/queue/:id `successors`; its handedOffTo and closureTarget name a seat).
+    // A row superseded by another (canceled, or closed, with closure reason superseded) is followed the same way to its replacement.
+    const onward = (b) => b?.state === "handed-off" || (b?.state === "done" && b?.closureReason === "handed_off_to") || b?.closureReason === "superseded";
+    for (let hop = 0; hop < 8 && one.status === 200 && onward(one.body); hop++) {
+      const succ = (Array.isArray(one.body.successors) ? one.body.successors : []).filter((x) => typeof x?.qitemId === "string" && QITEM.test(x.qitemId));
+      const next = (succ.find((x) => ["pending", "in-progress", "blocked"].includes(x.state)) ?? succ.find((x) => ["handed-off", "done", "canceled"].includes(x.state)))?.qitemId;
+      if (!next) break;
+      q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    }
+    // A row is set aside as seen only once it's read: one that couldn't be read is counted as not told (once), and another citation
+    // that reaches it is still tried.
+    if (one.status !== 200) { if (!unread.has(q)) { unread.add(q); missed++; } continue; }
+    if (seen.has(q)) continue;
+    seen.add(q);
+    if (unread.delete(q)) missed--;
+    if (!["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
     const own = (typeof forRow === "function" && forRow(one.body)) || null, rowText = own?.text ?? text, rowSubject = own?.subject ?? subject;
     const a = await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: q, actorSession: actor, annotation: rowText, auditNotes: { operationId: `${opBase}-${q}`.slice(0, 80) } });
     const owner = typeof one.body.destinationSession === "string" ? one.body.destinationSession : "";
@@ -185,7 +222,7 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
     const what = typeof one.body.summary === "string" && one.body.summary ? ` ("${one.body.summary.slice(0, 120)}")` : "";
     const r = await daemon.post("/api/queue/create", {
       sourceSession: actor, destinationSession: owner, priority: "routine", tags: [...scope, NOTICE_TAG], summary: rowSubject.slice(0, 160),
-      body: `${rowText}\n\nYour open row ${q}${what} cited it. Check what you've done on that row against this, and say there what you changed.`,
+      body: `${rowText}\n\nYour open row ${q}${what} ${q === cited ? "cited it" : `carries work handed on from ${cited}, which cited it`}. Check what you've done on that row against this, and say there what you changed.`,
     });
     if (r.status >= 200 && r.status < 300) told++; else missed++;
   }

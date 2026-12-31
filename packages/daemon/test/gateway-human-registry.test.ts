@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringify as stringifyYaml } from "yaml";
@@ -13,9 +13,11 @@ import {
   loadHumanRegistry,
   humansDir,
   projectionPath,
+  participantsPath,
   OPERATOR_HUMAN_DEFAULT_SLOT,
   type HumanFragment,
 } from "../src/domain/gateway/human-registry.js";
+import { setSharedChannel } from "../src/domain/gateway/participants.js";
 
 // M1 A3 — human fragments + generated registry projection. Schema b2a2594b
 // (prefs per-ENTITY, role per-BINDING). Proof-5: two fragments -> projection;
@@ -162,6 +164,38 @@ describe("A3 proof-5 — fragments -> generated projection; re-project; hand-edi
       noHumans: true,
     });
     expect(existsSync(projectionPath(home))).toBe(false); // a load never creates the projection
+  });
+
+  // existsSync says false for a path it can't reach (its folder has no search permission), as for one that isn't there,
+  // so a registry that can't be read must not read as nobody registered, whether it's projected or loaded. Skipped for
+  // uid 0, which ignores file modes.
+  const cantRead = (path: string) => ({ ok: false, error: `can't read the person registry at ${path} (EACCES), so whether anyone is `
+    + "registered isn't known: give the daemon's user access to it and the folders above it" });
+  /** `read`, with the gateway folder unsearchable for the call, then put back. */
+  const unsearchable = <T>(read: () => T): T => {
+    chmodSync(join(home, "gateway"), 0o600);
+    try { return read(); } finally { chmodSync(join(home, "gateway"), 0o755); }
+  };
+  it.skipIf(process.getuid?.() === 0)("a registry that can't be read isn't nobody registered: the error names the path, its code and the fix", () => {
+    expect(addHumanFragment(fragment({ entityId: "mike" }), home).ok).toBe(true);
+    expect(unsearchable(() => projectHumans(home))).toEqual(cantRead(humansDir(home)));
+    expect(unsearchable(() => loadHumanRegistry(home))).toEqual(cantRead(humansDir(home)));
+    expect(loadHumanRegistry(home)).toMatchObject({ ok: true, entities: [{ entityId: "mike" }] });
+  });
+
+  // A writer that checks against the registry first passes on what's wrong with it, and never calls a registry it can't
+  // read invalid.
+  it.skipIf(process.getuid?.() === 0)("adding a person, or a shared channel, against a registry it can't read says so, not that it's invalid", () => {
+    expect(addHumanFragment(fragment({ entityId: "mike" }), home).ok).toBe(true);
+    const [person, channel] = unsearchable(() => [
+      addHumanFragment(fragment({ entityId: "sam", displayName: "Sam" }), home),
+      setSharedChannel("ops-room", { displayName: "Ops Room",
+        channel: { connector: "slack", connectorRef: "slack-main", secretsRef: "vault://slack/bot", channelId: "COPSROOM" } }, {}, home),
+    ]);
+    expect(person).toEqual({ ok: false, error: `cannot validate handle uniqueness against the existing registry: ${cantRead(humansDir(home)).error}` });
+    expect(channel).toEqual({ ok: false, error: `can't check participants against the person registry: ${cantRead(humansDir(home)).error}` });
+    expect(existsSync(join(humansDir(home), "sam.yaml"))).toBe(false);
+    expect(existsSync(participantsPath(home))).toBe(false);
   });
 
   it("fragments present but the projection missing keeps the projection repair message", () => {

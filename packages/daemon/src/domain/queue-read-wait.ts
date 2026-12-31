@@ -26,8 +26,10 @@ export function queueWaitsEnded(): boolean {
 
 /** A read waits only while its own item remains actionable; a claim or progress note is not an answer. */
 export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: string, seconds: number,
-  signal: AbortSignal): Promise<{ item: QueueItem | null; parked: boolean; waited?: { outcome: "timeout"; seconds: number } }> {
-  if (seconds === 0 || queueWaitsEnded()) return Promise.resolve({ item: repo.getById(qitemId), parked: false });
+  signal: AbortSignal): Promise<{ item: QueueItem | null; filingTransitionId: number | null; parked: boolean; waited?: { outcome: "timeout"; seconds: number } }> {
+  // The item's filing version is read beside the item, in the same step, so the two always describe one moment: a write that lands
+  // before the caller resumes can't pair these tags with a later version.
+  if (seconds === 0 || queueWaitsEnded()) return Promise.resolve({ item: repo.getById(qitemId), filingTransitionId: repo.filingTransitionId(qitemId), parked: false });
   return new Promise((resolve, reject) => {
     let parked = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -43,13 +45,14 @@ export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: 
     const read = (timedOut = false) => {
       try {
         const item = repo.getById(qitemId);
+        const filingTransitionId = repo.filingTransitionId(qitemId);
         const active = item?.state === "pending" || item?.state === "in-progress";
         if (active && !timedOut) {
           parked = true;
           return;
         }
         cleanup();
-        resolve({ item, parked, ...(active && timedOut ? { waited: { outcome: "timeout" as const, seconds } } : {}) });
+        resolve({ item, filingTransitionId, parked, ...(active && timedOut ? { waited: { outcome: "timeout" as const, seconds } } : {}) });
       } catch (error) { cleanup(); reject(error); }
     };
     // Subscribe before the first read: completion between the two cannot be lost.
@@ -58,5 +61,35 @@ export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: 
     timer = setTimeout(() => read(true), seconds * 1000);
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort(); else read();
+  });
+}
+
+/** A conversation reads its next unconfirmed question on native queue events, without polling or consuming answers. */
+export function waitForAnswerConversation(conversation: import("./queue-answer-conversation.js").QueueAnswerConversation,
+  bus: EventBus, seconds: number, signal: AbortSignal) {
+  const read = () => conversation.next();
+  type Result = ReturnType<typeof read> | { conversationId: string; outcome: "timeout" | "interrupted" };
+  return new Promise<Result>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe = () => {};
+    let untrack = () => {};
+    const cleanup = () => { clearTimeout(timer); unsubscribe(); untrack(); signal.removeEventListener("abort", abort); };
+    const abort = () => { cleanup(); reject(signal.reason ?? new Error("Conversation wait canceled")); };
+    const check = (end?: "timeout" | "interrupted") => {
+      try {
+        const result = read();
+        if (result.outcome === "waiting" && seconds > 0 && !end) return;
+        cleanup();
+        resolve(result.outcome === "waiting" && end ? { conversationId: result.conversationId, outcome: end } : result);
+      } catch (error) { cleanup(); reject(error); }
+    };
+    unsubscribe = bus.subscribe(event => {
+      try { if (conversation.acceptsEvent(event)) check(); }
+      catch (error) { cleanup(); reject(error); }
+    });
+    untrack = trackQueueWait(() => check("interrupted"));
+    timer = setTimeout(() => check("timeout"), seconds * 1000);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort(); else check(seconds > 0 && queueWaitsEnded() ? "interrupted" : undefined);
   });
 }

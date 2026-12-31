@@ -10,10 +10,9 @@ import {
   ATOM_PRIORITIES,
   ATOM_PURPOSES,
   ATOM_REGIONS,
-  ATOM_RUNTIMES,
   ATOM_SITUATIONS,
   ATOM_TAXONOMIES,
-  CONTEXT_PROFILE_RUNTIMES,
+  isContextProfileRuntime,
   CONTEXT_PROFILE_SOURCES,
   TAXONOMY_TEACHING,
   ContextPackError,
@@ -30,7 +29,12 @@ import { parseSourceRef, SourceResolutionError } from "./profile-source-resolver
 // served prose references — inert text content, never executed. An unlisted
 // suffix still rejects loud, so a genuinely new pack file type fails at ingest
 // rather than serving a silently-incomplete bundle.
-const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"];
+const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"];
+
+function hasAllowedSuffix(path: string, allowed: readonly string[]): boolean {
+  const lower = path.toLowerCase();
+  return allowed.some((suffix) => lower.endsWith(suffix));
+}
 
 export function parseManifest(rawYaml: string, sourcePath: string): ContextPackManifest {
   let parsed: unknown;
@@ -151,7 +155,7 @@ export function parseManifest(rawYaml: string, sourcePath: string): ContextPackM
         { sourcePath, index: i, path },
       );
     }
-    if (!ALLOWED_FILE_SUFFIXES.some((s) => path.endsWith(s))) {
+    if (!hasAllowedSuffix(path, ALLOWED_FILE_SUFFIXES)) {
       throw new ContextPackError(
         "manifest_invalid",
         `manifest at ${sourcePath} files[${i}].path '${path}' has an unsupported suffix; allowed: ${ALLOWED_FILE_SUFFIXES.join(", ")}`,
@@ -274,14 +278,17 @@ function parseAtoms(raw: unknown, files: ContextPackManifestFile[], sourcePath: 
     if (sourceRef.kind === "library" && !declaredFiles.has(parsedAddr.ref)) {
       throw atomError(sourcePath, i, `'address' references '${parsedAddr.ref}', which is not a declared pack file — a library atom addresses INTO the pack's own files (tree sources use the project:/seat:/mission: prefix)`);
     }
-    if (parsedAddr.headerPath.length > 0 && !MARKDOWN_SUFFIXES.some((s) => sourceRef.rel.endsWith(s))) {
+    if (parsedAddr.headerPath.length > 0 && !hasAllowedSuffix(sourceRef.rel, MARKDOWN_SUFFIXES)) {
       throw atomError(sourcePath, i, `'address' uses a header path on '${parsedAddr.ref}' — header addressing only applies to markdown files (${MARKDOWN_SUFFIXES.join(", ")})`);
     }
 
     const taxonomy = enumField(a["taxonomy"], ATOM_TAXONOMIES, "taxonomy", sourcePath, i);
     const purpose = enumField(a["purpose"], ATOM_PURPOSES, "purpose", sourcePath, i);
     const priority = enumField(a["priority"], ATOM_PRIORITIES, "priority", sourcePath, i);
-    const runtime = a["runtime"] === undefined ? "any" : enumField(a["runtime"], ATOM_RUNTIMES, "runtime", sourcePath, i);
+    const runtime = a["runtime"] === undefined ? "any" : a["runtime"];
+    if (runtime !== "any" && !isContextProfileRuntime(runtime)) {
+      throw atomError(sourcePath, i, `'runtime' must name a built-in profile runtime, community harness, or any (got: ${JSON.stringify(runtime)})`);
+    }
     if (a["profile_only"] !== undefined && typeof a["profile_only"] !== "boolean") {
       throw atomError(sourcePath, i, `'profile_only' must be a boolean when present (got: ${JSON.stringify(a["profile_only"])})`);
     }
@@ -475,9 +482,14 @@ function parseProfiles(raw: unknown, atoms: ContextPackAtom[], sourcePath: strin
 
     const runtimesRaw = profile["runtimes"];
     if (!Array.isArray(runtimesRaw) || runtimesRaw.length === 0) {
-      throw profileError(sourcePath, i, `'runtimes' must be a non-empty array of ${CONTEXT_PROFILE_RUNTIMES.join(" | ")}`);
+      throw profileError(sourcePath, i, "'runtimes' must be a non-empty array of built-in profile runtime or community harness names");
     }
-    const runtimes = runtimesRaw.map((value) => profileEnumField(value, CONTEXT_PROFILE_RUNTIMES, "runtimes", sourcePath, i));
+    const runtimes = runtimesRaw.map((value: unknown) => {
+      if (!isContextProfileRuntime(value)) {
+        throw profileError(sourcePath, i, `'runtimes' must name built-in profile runtimes or community harnesses (got: ${JSON.stringify(value)})`);
+      }
+      return value;
+    });
     if (new Set(runtimes).size !== runtimes.length) throw profileError(sourcePath, i, "'runtimes' must not repeat values");
 
     const phasesRaw = profile["phases"];

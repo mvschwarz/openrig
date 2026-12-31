@@ -5,11 +5,12 @@
 import { html, render, nothing, mount } from "../../shell/tpl.mjs";
 import { api } from "../../shell/api.mjs";
 import { FWORDS } from "../work/fleet.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two senders with one short name read apart
 // The most one send through machinetalk carries: Core's 4000 less the line machinetalk adds to every send (machinetalk's ANSWER_HERE, 86
 // characters, plus a blank line), so no send takes words the server then refuses as too long. machine-talk.test pins the two together.
 export const TALK_MAX = 3909;
 // Ask's box: the same rule for the line machineask adds to every Ask: the answer goes on the row. machine-ask.test pins the two.
-export const ASK_MAX = 3780;
+export const ASK_MAX = 3608;
 
 // The section is Needs you, as in Studio; the outcomes match the composer's.
 export const SWORDS = Object.freeze({
@@ -131,12 +132,14 @@ export function rowLine(i, now = Date.now()) {
 }
 /** Who a row is from, as the person knows them: the seat's name, never its raw address; a sender on another machine says so (Studio
  *  can't name that machine from the sender's address, which carries that machine's own id). @param {unknown} from @param {string} machine */
-export function fromWords(from, machine, me = "") {
+export function fromWords(from, machine, me = "", named = null) {
   const parts = typeof from === "string" ? from.split("@") : [];
   if (!parts[0]) return "";
   // The viewer's own Ask ('From <id>…', their raw entity id): said as theirs.
   if (me && parts[1] === "external" && parts[0] === me) return WWORDS.fromYou;
-  return parts.length >= 3 && parts[2] && parts[2] !== machine && parts[1] !== "external" ? WWORDS.fromAway(parts[0]) : WWORDS.from(parts[0]);
+  // A sender read apart from a namesake in the same list (named: Live's namesOf over the list's senders), as Live names it.
+  const apart = named && parts[1] !== "external" ? named(from) : "", name = apart.includes(" · ") ? apart : parts[0];
+  return parts.length >= 3 && parts[2] && parts[2] !== machine && parts[1] !== "external" ? WWORDS.fromAway(name) : WWORDS.from(name);
 }
 
 /** What the Work panel shows for the place server's answer (a pure model, so each state is tested).
@@ -192,22 +195,56 @@ export const sentBy = (m, /** @type {string | null} */ typedAs = null) => {
  *  protected one, the verified sender). Answers come back in the local page's shapes, so it draws the same bubbles, Not sent with Retry and
  *  Not confirmed yet. Paths in its messages are that machine's, never links here. @param {any} ctx
  *  @param {{ machine: string, seat: string, agent: string, machineName?: string }} who */
+/** A windowed answer's olderFrom and generation, when it has them. @param {any} c */
+const windowOf = (c) => ({ ...(Number.isSafeInteger(c?.olderFrom) && c.olderFrom >= 0 ? { olderFrom: c.olderFrom } : {}),
+  ...(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) ? { generation: c.generation } : {}) });
+/** The query a page back adds, on both earlier routes and /current: before, after and generation (server/host.mjs pageBack). index.mjs uses
+ *  it too. @param {any} page */
+export const pageQuery = (page) => (page && Number.isSafeInteger(page.before) ? `before=${page.before}${Number.isSafeInteger(page.after) ? `&after=${page.after}` : ""}${
+  typeof page.generation === "string" ? `&generation=${encodeURIComponent(page.generation)}` : ""}` : "");
+/** A search's query: find, and where the last scan stopped (findUntil), the record's token, tools. @param {any} ask */
+export const searchQuery = (ask) => (ask && typeof ask.find === "string" && ask.find ? `find=${encodeURIComponent(ask.find)}${Number.isSafeInteger(ask.findUntil) ? `&findUntil=${ask.findUntil}` : ""}${
+  typeof ask.generation === "string" ? `&generation=${encodeURIComponent(ask.generation)}` : ""}${ask.tools === true ? "&tools=1" : ""}` : "");
+/** A page forward's query (a search hit opened in place, then Show later messages): forward, forwardUntil, the record's token. @param {any} page */
+export const forwardQuery = (page) => (page && Number.isSafeInteger(page.forward) ? `forward=${page.forward}${Number.isSafeInteger(page.forwardUntil) ? `&forwardUntil=${page.forwardUntil}` : ""}${
+  typeof page.generation === "string" ? `&generation=${encodeURIComponent(page.generation)}` : ""}` : "");
 export function pairedConversationApi(ctx, who, { onSession = /** @type {null | (() => void)} */ (null) } = {}) {
   const enc = encodeURIComponent, base = `/api/studio/machines/${enc(who.machine)}/agents/${enc(who.seat)}`;
   const talk = `/api/places/machinetalk/${enc(who.machine)}/${enc(who.seat)}/talk`;
   let canSend = /** @type {boolean | null} */ (null), session = /** @type {string | null} */ (null), typedAs = /** @type {string | null} */ (null);
   return {
+    machineName: who.machineName ?? who.machine,   // the page names it in a slow link's words
     read: async (/** @type {any} */ o) => {
       const [c, t] = await Promise.all([Promise.resolve(ctx.api(`${base}/current`, o)).catch(() => null),
         canSend !== true ? Promise.resolve(ctx.api(`${talk}?only=typing`, o)).catch(() => null) : null]);
-      if (t) { canSend = t.typing === "on"; if (typeof t.typedAs === "string") typedAs = t.typedAs; }
-      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine) };
+      // Only a check that answers on or off decides; one with no answer (or "unknown") leaves it unknown, so the box stays open (fail open).
+      if (t && (t.typing === "on" || t.typing === "off")) canSend = t.typing === "on";
+      if (typeof t?.typedAs === "string") typedAs = t.typedAs;
+      // box-chat's code passes on (a read too slow for the link has its own words on the page).
+      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine), ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
-      return { canSend: canSend === true, messages };
+      // Its read is the current session's newest window: olderFrom says where it goes further back (the page's Show earlier messages).
+      return { ...(canSend === null ? {} : { canSend }), messages, ...windowOf(c) };
+    },
+    // A page back through the current session: the window ending at page.before (index.mjs olderPage). A seat that stopped since has no
+    // current session to page through: said as the record that changed.
+    older: async (/** @type {any} */ page, /** @type {any} */ o) => {
+      const c = await Promise.resolve(ctx.api(`${base}/current?${pageQuery(page)}`, o)).catch(() => null);
+      if (!c || c.ok === false) return { ok: false, ...(typeof c?.error === "string" ? { error: c.error } : {}) };
+      if (c.none === true || !Array.isArray(c.messages)) return { ok: false, error: "record_changed" };
+      // A page sent without its token (an older reader there) is kept marked unconfirmed, so it's shown and never counts as read.
+      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...windowOf(c), ...(c.unconfirmed === true ? { unconfirmed: true } : {}) };
+    },
+    // Search in the current session, and a page forward from a hit (index.mjs conversation()): the same answers as a local agent's.
+    search: async (/** @type {any} */ ask, /** @type {any} */ o) => (await Promise.resolve(ctx.api(`${base}/current?${searchQuery(ask)}`, o)).catch(() => null)) ?? { ok: false },
+    later: async (/** @type {any} */ page, /** @type {any} */ o) => {
+      const c = await Promise.resolve(ctx.api(`${base}/current?${forwardQuery(page)}`, o)).catch(() => null);
+      if (!c || c.ok === false || !Array.isArray(c.messages)) return { ok: false, ...(typeof c?.error === "string" ? { error: c.error } : {}) };
+      return { ok: true, messages: c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)), ...(Number.isSafeInteger(c.laterFrom) ? { laterFrom: c.laterFrom } : {}), ...(c.unconfirmed === true ? { unconfirmed: true } : {}) };
     },
     send: async (/** @type {{ text: string }} */ { text }) => {
       const r = await Promise.resolve(ctx.api(talk, { method: "POST", body: { text } })).catch(() => null);
@@ -218,7 +255,7 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       return { ok: false, why: talkWords(r, { agent: who.agent, machine: who.machineName ?? who.machine }).words };
     },
     sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
-    earlier: (/** @type {string} */ id, /** @type {any} */ o) => ctx.api(`${base}/earlier?session=${enc(id)}`, o),
+    earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${enc(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
     // machinetalk adds its own lines to what's sent, so the box takes no more than that send can carry.
     // No delivery id crosses machines yet, so a repeat can't be told apart: the page says so before a second send.
     // Its messages' paths, files and app links are that machine's: never looked up or linked here.
@@ -295,10 +332,11 @@ async function drawWorkList(/** @type {Element} */ list, who, ctx, /** @type {Ab
   if (signal.aborted) return;
   const v = workView(r, { agent: who.agent, machine: machineName });
   const me = typeof r?.me === "string" ? r.me : "";
+  const named = namesOf((v.items ?? []).map((/** @type {any} */ i) => i.from).filter((/** @type {unknown} */ f) => typeof f === "string"));
   const row = (/** @type {any} */ i) => html`<li class="v2a-workrow" data-work-item=${i.id} style="padding:8px 0;border-top:1px solid var(--line)">
     <div class="row sb"><span><b>${i.summary || i.id}</b> <span class="sub" data-work-state>${rowLine(i)}</span></span>
       <button class="or-act" type="button" data-work-open=${i.id} aria-expanded="false">${WWORDS.open}</button></div>
-    ${fromWords(i.from, who.machine, me) ? html`<p class="sub" style="margin:2px 0 0">${fromWords(i.from, who.machine, me)}</p>` : nothing}<div data-work-detail=${i.id} hidden></div></li>`;
+    ${fromWords(i.from, who.machine, me, named) ? html`<p class="sub" style="margin:2px 0 0">${fromWords(i.from, who.machine, me, named)}</p>` : nothing}<div data-work-detail=${i.id} hidden></div></li>`;
   render(html`<div class="card" data-seat-work data-stale=${v.stale ? "1" : "0"} style="padding:12px 16px">
       <h3 class="lab" style="margin:0 0 8px">${WWORDS.heading(who.agent, machineName)}</h3>
       ${v.line ? html`<p class="muted" role="status" data-work-line>${v.line}</p>` : nothing}

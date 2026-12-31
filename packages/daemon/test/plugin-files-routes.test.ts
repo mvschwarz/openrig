@@ -162,6 +162,29 @@ describe("GET /api/plugins/:id/files/list (slice 28)", () => {
     expect(body.entries.every((e) => e.type === "dir")).toBe(true);
   });
 
+  it("sorts dirs, then files, then other entries (symlinks) alphabetically", async () => {
+    const pluginDir = makePluginWithFolders(env.openrigPluginsDir, "openrig-core");
+    const mixed = join(pluginDir, "mixed");
+    mkdirSync(join(mixed, "z-dir"), { recursive: true });
+    mkdirSync(join(mixed, "a-dir"), { recursive: true });
+    writeFileSync(join(mixed, "z-file.txt"), "z");
+    writeFileSync(join(mixed, "a-file.txt"), "a");
+    symlinkSync(join(mixed, "a-file.txt"), join(mixed, "m-link"));
+    symlinkSync(join(mixed, "z-file.txt"), join(mixed, "a-link"));
+
+    const res = await createApp(env.service).request("/api/plugins/openrig-core/files/list?path=mixed");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { entries: Array<{ name: string; type: string }> };
+    expect(body.entries.map((e) => [e.type, e.name])).toEqual([
+      ["dir", "a-dir"],
+      ["dir", "z-dir"],
+      ["file", "a-file.txt"],
+      ["file", "z-file.txt"],
+      ["other", "a-link"],
+      ["other", "m-link"],
+    ]);
+  });
+
   it("returns 404 when plugin id unknown", async () => {
     const res = await createApp(env.service).request("/api/plugins/missing/files/list?path=");
     expect(res.status).toBe(404);

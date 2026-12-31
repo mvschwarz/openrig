@@ -6,6 +6,7 @@ import { detectCodexLimitBanner, type CodexLimitBanner } from "./provider/codex-
 import { IDLE_FULL_CAPTURE_MS, windowSnapshot } from "./transcript-rotation.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
+import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentCodexCommandApproval } from "./codex-command-approval.js";
 
 /** A cached STRUCTURAL pane observation: the classifyPaneActivity verdict plus WHEN the pane was read
@@ -170,11 +171,14 @@ export class SeatStructuralActivityService {
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
-    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification.
+    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
+    // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
+    // Otherwise the seat's known runtime goes as seatRuntime, which only Claude-only readings (its held message) consult.
     const c = communityHarnessPaneActivity(classifyPaneActivity(content,
       communityHarness ? { runtime: communityHarness }
-        : runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null)
-          ? { runtime } : {}), communityHarness, content);
+        : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
+          || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
+          ? { runtime } : { seatRuntime: runtime }), communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.
     // Keep positive work and attention visible; native hooks are resolved separately by the activity fold.
     const unrecognizedVersion = runtime === "codex" && c.state !== "attention" && c.state !== "agent_active" && namesAnotherClientVersion(content, "codex");
@@ -310,7 +314,11 @@ export class SeatStructuralActivityService {
     if (this.timer) return; // idempotent
     this.pollDb = db;
     this.pollIntervalMs = intervalMs;
-    this.timer = setInterval(() => { void this.pollAllRunningTmuxSeats(db); }, intervalMs);
+    this.timer = setInterval(() => {
+      void this.pollAllRunningTmuxSeats(db).catch((error) => {
+        console.error("[seat-structural-activity] poll failed", error);
+      });
+    }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }

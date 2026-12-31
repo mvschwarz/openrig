@@ -21,6 +21,8 @@ beforeAll(async () => {
       startPipePane: async () => ({ ok: true }),
       stopPipePane: async () => ({ ok: true }),
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async () => ({ ok: true }),
       resizeWindow: async () => ({ ok: true }),
     });
@@ -114,6 +116,8 @@ describe("terminal WebSocket DNS rebinding and origin protection", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -244,6 +248,8 @@ describe("terminal WebSocket input ordering", () => {
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async (name: string) => name === "failed-target"
           ? { ok: false, code: "guard_target_changed", message: "target changed" } : { ok: true },
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => {
           await new Promise((resolve) => setTimeout(resolve, text === "e" ? 30 : 0));
           textCompletions.push(text);
@@ -317,6 +323,8 @@ describe("terminal WebSocket lifecycle (session death)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -390,6 +398,8 @@ describe("terminal WebSocket broker (multi-subscriber route)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -485,6 +495,8 @@ describe("terminal WebSocket detach-during-attach race", () => {
         },
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -549,6 +561,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => { sentTexts.push(text); return { ok: true }; },
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -593,6 +607,402 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     expect(evt.code).toBe(1009);
     expect(sentTexts).toEqual([]);
   }, 10000);
+
+  // Serve the route on its own port with this tmux stub, counting the frames that reach the route's onMessage.
+  async function serveCounted(tmux: Record<string, unknown>) {
+    let frames = 0;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("tmuxAdapter" as never, tmux as never);
+      await next();
+    });
+    const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const counted = (createEvents: (c: any) => any) => (upgradeWebSocket as any)((c: any) => {
+      const events = createEvents(c);
+      return {
+        ...events,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        onMessage: (evt: any, ws: any) => { frames += 1; return events.onMessage(evt, ws); },
+      };
+    });
+    // These are raw-input tests (what reaches the pane, in what order): Full terminal, so Talk's gate (its own tests in
+    // terminal-ws-talk.test.ts) doesn't judge the input, and the machine's own setting doesn't decide.
+    registerTerminalWs(app, counted as never, { bearerToken: EARLY_TOKEN, terminalMode: () => "full" });
+    const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
+    injectWebSocket(server);
+    await new Promise<void>((resolve) => {
+      if (server.listening) resolve();
+      else server.once("listening", resolve);
+    });
+    const port = (server.address() as { port: number }).port;
+    return {
+      open: (session: string) => new WebSocket(`ws://127.0.0.1:${port}/api/terminal/${session}?token=${EARLY_TOKEN}`),
+      frames: () => frames,
+      close: () => server.close(),
+    };
+  }
+
+  it("a frame that arrives while early frames drain waits behind them", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "E1") await firstHeld;
+        return { ok: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("early-drain");
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "E1" }));
+        ws.send(JSON.stringify({ type: "text", text: "E2" }));
+      };
+      // The attach is held until the route has both frames, so E1 and E2 are queued as early frames.
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      expect(order).toEqual([]);
+      releaseAttach();
+      // E1 is being written: the drain is in progress. A new frame now must not pass E2.
+      await vi.waitFor(() => { expect(order).toEqual(["E1"]); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "N1" }));
+      // The route has handled N1 (onMessage queues or forwards it synchronously) before E1 is released.
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      releaseFirst();
+      await vi.waitFor(() => { expect(order).toHaveLength(3); }, { timeout: 2000 });
+      expect(order).toEqual(["E1", "E2", "N1"]);
+    } finally {
+      releaseAttach();
+      releaseFirst();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  it("an early frame still waiting for the input queue is dropped when every viewer closes during the drain", async () => {
+    const order: string[] = [];
+    const stopped: string[] = [];
+    let cursorReads = 0;
+    let captures = 0;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseSecondSeed!: () => void;
+    const secondSeedHeld = new Promise<void>((resolve) => { releaseSecondSeed = resolve; });
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { ok: true };
+      },
+      stopPipePane: async (name: string) => { stopped.push(name); return { ok: true }; },
+      sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
+      sendText: async (_name: string, text: string) => {
+        order.push(text);
+        if (text === "A1") await firstHeld;
+        return { ok: true };
+      },
+      // The second viewer's seed is held, so its at-open frame stays early until the test releases it.
+      capturePaneScreen: async () => {
+        captures += 1;
+        if (captures === 2) await secondSeedHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => { cursorReads += 1; return null; },
+    });
+    const a = served.open("early-close");
+    let b: WebSocket | null = null;
+    try {
+      a.onopen = () => { a.send(JSON.stringify({ type: "text", text: "A1" })); };
+      // A1 holds the broker's input queue.
+      await vi.waitFor(() => { expect(order).toEqual(["A1"]); }, { timeout: 2000 });
+      b = served.open("early-close");
+      const second = b;
+      second.onopen = () => { second.send(JSON.stringify({ type: "text", text: "B1" })); };
+      // B's seed is held: B1 reaches the route while B's attach is still in flight, so it is an early frame.
+      await vi.waitFor(() => { expect(captures).toBe(2); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseSecondSeed();
+      // B's seed has read the cursor, its last read: by this later check its drain has queued B1 behind A1.
+      await vi.waitFor(() => { expect(cursorReads).toBe(2); }, { timeout: 2000 });
+      second.close();
+      a.close();
+      // Both viewers detached, so the broker tears down while A1 is still held.
+      await vi.waitFor(() => { expect(stopped).toEqual(["early-close"]); }, { timeout: 1000 });
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(order).toEqual(["A1"]);
+    } finally {
+      releaseFirst();
+      releaseSecondSeed();
+      a.close();
+      b?.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Native Windows: a failed text can leave keys in the console, and an Enter after it could run them in the pane's
+  // shell. Frames buffered at open, and frames that wait behind them during the drain, are cancelled after it too.
+  it("on native Windows, a failed early text cancels the keys buffered and queued behind it", async () => {
+    const keys: string[] = [];
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "private input" }));
+        ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
+      };
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseAttach();
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      // Sent while the drain writes the text, so it waits behind the buffered Enter.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-m"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(messages.join("").split("terminal_input_cancelled")).toHaveLength(3); }, { timeout: 2000 });
+      // Input after the drain goes through. (The empty keys are the broker's redraw nudge at attach.)
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      const shown = messages.join("");
+      expect(shown).toContain("terminal input may have been typed. Check the pane (unknown)");
+      expect(shown).not.toContain("private input");
+    } finally {
+      releaseAttach();
+      failText();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // After attach too: a live frame keeps the broker's failure count from when it arrived, through the route's own input queue, so an
+  // Enter sent while a text write is still in flight is cancelled when that text fails, never sent after it.
+  it("on native Windows, after attach, an Enter sent while a text write is in flight is cancelled when the text fails", async () => {
+    const keys: string[] = [];
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-live-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
+      // Attached: the broker's redraw nudge (empty keys) has gone.
+      await vi.waitFor(() => { expect(keys.length).toBeGreaterThan(0); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "private input" }));
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-m"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(messages.join("")).toContain("terminal_input_cancelled"); }, { timeout: 2000 });
+      expect(keys).not.toContain("C-m");
+      // A later key still goes through.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      expect(messages.join("")).not.toContain("private input");
+    } finally {
+      failText();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Viewers share the broker's input queue. Red when B's Enter, buffered before A's text fails, is sent after it.
+  it("on native Windows, a text that fails while another viewer attaches cancels that viewer's buffered Enter", async () => {
+    const keys: string[] = [];
+    let captures = 0;
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    let releaseSecondSeed!: () => void;
+    const secondSeedHeld = new Promise<void>((resolve) => { releaseSecondSeed = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      // The second viewer's seed is held, so its Enter stays buffered until the test releases it.
+      capturePaneScreen: async () => {
+        captures += 1;
+        if (captures === 2) await secondSeedHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => null,
+    });
+    const a = served.open("windows-two-viewers");
+    let b: WebSocket | null = null;
+    const aMessages: string[] = [];
+    const bMessages: string[] = [];
+    a.onmessage = (event) => { aMessages.push(String(event.data)); };
+    try {
+      a.onopen = () => { a.send(JSON.stringify({ type: "text", text: "private input" })); };
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      b = served.open("windows-two-viewers");
+      const second = b;
+      second.onmessage = (event) => { bMessages.push(String(event.data)); };
+      second.onopen = () => { second.send(JSON.stringify({ type: "keys", keys: ["Enter"] })); };
+      await vi.waitFor(() => { expect(captures).toBe(2); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(aMessages.join("")).toContain("may have been typed"); }, { timeout: 2000 });
+      releaseSecondSeed();
+      await vi.waitFor(() => { expect(bMessages.join("")).toContain("terminal_input_cancelled"); }, { timeout: 2000 });
+      expect(keys.filter(Boolean)).toEqual([]);
+    } finally {
+      failText();
+      releaseSecondSeed();
+      a.close();
+      b?.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Red when a key sent after the failure, while an earlier scroll still holds the drain, is cancelled too.
+  it("on native Windows, input sent after a failed early text goes through, even while the drain runs", async () => {
+    const keys: string[] = [];
+    let captured = false;
+    let releaseScroll!: () => void;
+    const scrollHeld = new Promise<void>((resolve) => { releaseScroll = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => {
+        await attachHeld;
+        return { ok: true };
+      },
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      capturePaneScreen: async () => null,
+      capturePaneContent: async () => {
+        captured = true;
+        await scrollHeld;
+        return null;
+      },
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-after-failure");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "text", text: "private input" }));
+        ws.send(JSON.stringify({ type: "scroll", offset: 5 }));
+      };
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseAttach();
+      await vi.waitFor(() => { expect(messages.join("")).toContain("may have been typed"); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(captured).toBe(true); }, { timeout: 2000 });
+      // The drain is still on the scroll: this key waits behind it, sent after the failure.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(3); }, { timeout: 2000 });
+      releaseScroll();
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      expect(messages.join("")).not.toContain("terminal_input_cancelled");
+    } finally {
+      releaseAttach();
+      releaseScroll();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
+  // Elsewhere a failed text keeps main's wording. Red when it reads "may have been typed" off Windows.
+  it("off native Windows, a failed text is reported as not sent, as before", async () => {
+    const served = await serveCounted({
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async () => ({ ok: true }),
+      sendText: async () => ({ ok: false, code: "unknown", message: "paste lost", inputIssued: true }),
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("posix-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      ws.onopen = () => { ws.send(JSON.stringify({ type: "text", text: "private input" })); };
+      await vi.waitFor(() => { expect(messages.join("")).toContain("(unknown)"); }, { timeout: 2000 });
+      expect(messages.join("")).toContain("[OpenRig: terminal input was not sent (unknown).]");
+    } finally {
+      ws.close();
+      served.close();
+    }
+  }, 10000);
 });
 
 // Exercise the real WebSocket callback: node-ws does not await async onOpen.
@@ -615,6 +1025,8 @@ describe("terminal WebSocket attach rejection", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText,
         capturePaneScreen: async () => "ready",
         getPaneCursorPosition: async () => null,
@@ -671,6 +1083,8 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => "screen",
         getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 132, height: 41 }),

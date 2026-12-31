@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import type { NodeInventoryEntry } from "./types.js";
@@ -35,6 +36,18 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && seat.restoreOutcome !== "awaiting-decision" && seat.startupStatus === "ready" && seat.lifecycleState === "running"
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
     && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"
+    // A built-in Pi seat has no resume token until Pi writes its conversation (#5224): there is nothing for the reap's
+    // capture to match, and a stop would leave it waiting for a decision at its next start. Not a seat to reap yet. The
+    // same holds while its stored token's file is gone, since the capture reads only a session file on disk.
+    && (seat.runtime !== "pi" || (!!session?.resume_token && existsSync(session.resume_token)))
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
+}
+
+/** The runtimes whose input box the guard's composer reader can read (Claude's and Codex's prompts). A stop that would end
+ *  a seat's agent waits for that box to read empty; on any other runtime (Pi, OMP and the rest) the box can't be read yet,
+ *  so no input-box condition applies there, and a draft in it isn't protected until its prompt can be read. */
+export const INPUT_BOX_RUNTIMES: ReadonlySet<string> = new Set(["claude-code", "codex"]);
+export function inputBoxMustReadEmpty(runtime: string | null | undefined): boolean {
+  return !!runtime && INPUT_BOX_RUNTIMES.has(runtime);
 }

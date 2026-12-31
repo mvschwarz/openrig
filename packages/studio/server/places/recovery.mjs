@@ -61,7 +61,8 @@ export async function conditionsOf({ here, machines = [], openOf = async () => n
   // its terminal; askKey and last let Needs you drop it when the agent's own ask card already answers it (askedAlready below).
   const prompts = (/** @type {any[]} */ agents, /** @type {string} */ key, /** @type {string} */ machine, /** @type {string | null} */ mid) => {
     for (const a of agents) {
-      if (recoveryOf(a)?.reason !== "prompt" || typeof a.id !== "string") continue;
+      // A shell's prompt in an agent's pane (Core: the agent dropped to its shell, about.agentGone) is no agent waiting on an answer.
+      if (recoveryOf(a)?.reason !== "prompt" || typeof a.id !== "string" || a.about?.agentGone === true) continue;
       const name = String(a.name ?? a.seat ?? a.id), cmd = typeof (a.about?.promptCommand ?? a.promptCommand) === "string" ? String(a.about?.promptCommand ?? a.promptCommand) : "";
       const prog = !cmd && typeof (a.about?.promptProgram ?? a.promptProgram) === "string" ? String(a.about?.promptProgram ?? a.promptProgram) : "";
       out.push({ id: `recovery:prompt:${key}:${a.id}`, kind: "prompt", where: machine, agents: [name], agent: a.id, ...(cmd ? { command: cmd } : prog ? { program: prog } : {}),
@@ -150,9 +151,10 @@ export function createConditionHistory({ now = Date.now, store = null } = {}) {
       dismissed.set(String(id), { cause: causeOf(e.card), at: now(), by: by ? String(by).slice(0, 120) : null }); keep();
       return { ok: true };
     },
-    /** @param {any[]} cards the conditions read now @param {string[]} [unknown] ids or id prefixes not read this time */
+    /** @param {any[]} cards the conditions read now @param {string[]} [unknown] not read this time: an id prefix ends with ":" (a whole
+     *  machine or kind), anything else is one card's exact id (one agent: lead@team never covers lead@team2; CodeRabbit 5031458556) */
     note(cards, unknown = []) {
-      const t = now(), ids = new Set(cards.map((c) => c.id)), unread = (/** @type {string} */ id) => unknown.some((u) => id.startsWith(u));
+      const t = now(), ids = new Set(cards.map((c) => c.id)), unread = (/** @type {string} */ id) => unknown.some((u) => (u.endsWith(":") ? id.startsWith(u) : id === u));
       // A prompt card's Since is when its wait began (Core's last activity, the time Agents counts its minutes from), not when Studio first
       // read it (a 12-minute wait showed "Since" the moment Needs you was opened). Never later than now.
       const began = (/** @type {any} */ c) => { const b = c?.kind === "prompt" ? Date.parse(String(c.last ?? "")) : NaN; return Number.isFinite(b) && b <= t ? b : t; };

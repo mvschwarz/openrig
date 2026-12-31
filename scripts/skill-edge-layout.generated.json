@@ -98,6 +98,12 @@
       ],
       "category": null
     },
+    "decisions": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "development-team": {
       "edges": [
         "canonical",
@@ -160,6 +166,12 @@
       "category": "core"
     },
     "mission-slice-sop": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
+    "needs-notes": {
       "edges": [
         "plugin"
       ],

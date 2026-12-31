@@ -45,7 +45,7 @@ test("the local page needs no sign-in; a foreign Host or Origin is still refused
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   // A Studio whose Core has no network bindings route (this fake, or an older Core): its network is unknown, never "No network".
   // home: false: this host has no Files root, so no folder for the Press, and Home stays hidden (network-only).
-  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   assert.equal((await get("/api/studio/agents")).status, 200);
   assert.equal((await get("/api/studio/agents/lead%40team/send", { method: "POST", body: "{}", headers: { origin: "https://evil.example" } })).status, 403);
 });
@@ -60,7 +60,7 @@ test("info names the team's saved time zone, and nothing when none is set or it 
 test("agents and their capabilities come from the backend: no conversation for an agent that isn't running", async (t) => {
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
-  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   const { agents } = await (await get("/api/studio/agents")).json();
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.conversation, a.capabilities.terminal]), [["lead@team", true, true], ["dev-qa@team", false, false]]);
   assert.deepEqual(agents.map((a) => a.conversationWhy ?? null), [null, "not-running"], "no conversation says why, so the tab can");
@@ -210,6 +210,12 @@ test("the app is served for every place path; assets only from web/; nothing out
     assert.match(r.headers.get("content-security-policy"), /script-src 'self';/); assert.doesNotMatch(r.headers.get("content-security-policy"), /script-src[^;]*unsafe/);
   }
   assert.equal((await get("/shell/app.mjs")).status, 200);
+  for (const p of ["/live.mjs", "/live-log.mjs"]) {
+    const r = await get(p);
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /javascript/);
+    assert.doesNotMatch(await r.text(), /<!doctype html>/i, "Live's imported modules must not fall through to the app page");
+  }
   assert.equal((await get("/shell/missing.mjs")).status, 404);
   // A path that tries to climb out is just a place path: the app page, never the file it names.
   for (const p of ["/..%2fserver/host.mjs", "/%2e%2e/package.json", "/shell/..%2f..%2fserver/host.mjs"]) {
@@ -235,7 +241,7 @@ test("Files: a path outside its root is refused before studio-host is asked", as
 
 test("Terminal watches THIS agent's own screen (its key), never another's", async (t) => {
   const log = []; const get = await serve(t, CFG, { boxChat: fakeChat(log) });
-  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null, herdr: null });
+  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null });   // no herdr: the info route never waits on the Herdr check (#5241)
   assert.equal(log.at(-1).verb, "agent-aaa/curtain");
 });
 
@@ -568,4 +574,36 @@ test("this Studio has no sign-in of its own, so it offers no OpenRig sign-out", 
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
   assert.equal(info.signOut, undefined);
+});
+
+// #5102: a runtime whose conversation Studio can't read (Pi) says so instead of trying. A resume token alone doesn't make the
+// conversation readable: no Conversation capability is offered (the tab opens on the Terminal, with the no-record line), and no
+// conversation read is attempted for it, so the generation-record 409 never happens.
+test("#5102: a Pi seat with a resume token gets no Conversation read — the tab's no-record state, and no read attempted", async (t) => {
+  const pi = { key: "agent-ccc", seat: "build@team", runtime: "pi", logicalId: "build.impl", available: true, conversation: "conv-pi", state: "running" };
+  const log = [];
+  const chat = { handle: async (req, verb) => {
+    log.push({ verb, method: req.method });
+    if (!req.viewer?.owner) return [403, { reason: "no" }];
+    if (verb === "roster") return [200, { groups: [{ agents: [...AGENTS, pi] }] }];
+    if (req.method === "POST") return [200, { result: "accepted", delivery: "delivered" }];
+    return [200, { messages: [{ from: "user", text: "hi", at: "t1" }] }];
+  } };
+  const get = await serve(t, CFG, { boxChat: chat });
+  const { agents } = await (await get("/api/studio/agents")).json();
+  const row = agents.find((a) => a.id === "build@team");
+  assert.ok(row, "the Pi seat is on the wall");
+  assert.equal(row.capabilities.conversation, false, "a resume token alone doesn't make a Pi conversation readable");
+  assert.equal(row.capabilities.terminal, true, "Core's terminal needs no Chat record");
+  assert.equal(row.app, "pi");
+  assert.equal(row.conversationWhy, "no-record");
+  const leadRow = agents.find((a) => a.id === "lead@team");
+  assert.equal(leadRow.capabilities.conversation, true, "a chat runtime's conversation is still offered");
+  assert.equal(leadRow.conversationWhy, undefined);
+  // The wall's batch read: the Pi seat comes back as no-chat-record and no conversation read was made of it.
+  const latest = await (await get("/api/studio/agents/latest?ids=lead@team,build@team")).json();
+  const piChat = (latest.agents ?? []).find((a) => a.id === "build@team")?.chat;
+  assert.deepEqual(piChat, { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" });
+  assert.ok(log.some((e) => e.verb === "agent-aaa"), "the chat runtime's conversation was read");
+  assert.ok(!log.some((e) => e.verb === "agent-ccc"), "no conversation read was attempted for the Pi seat");
 });
