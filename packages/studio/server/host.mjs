@@ -52,7 +52,7 @@ import { protectedSeats, readProtected, watchFrame } from "./places/lib/protecte
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -741,7 +741,9 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) ,
+      // It ships its own agent skill(s) (app.json skills, provisional): the pick step then says so. Core reads and checks the folders.
+      ...(Array.isArray(m?.skills) && m.skills.some((x) => typeof x === "string" && x) ? { skills: true } : {}) });
   }
   return out;
 }
@@ -867,6 +869,11 @@ export function signinAttempt(cur, runtime) {
   const p = { "claude-code": "claude", codex: "codex" }[runtime];
   const since = cur && cur !== "failed" && p ? cur[p]?.since : null;
   return typeof since === "string" && since.length > 0 && since.length <= 64 && Number.isFinite(Date.parse(since)) ? since : null;
+}
+/** Whether this Studio answers on this computer alone: every origin it answers at is a loopback name (People's "Only this computer").
+ *  A tailnet or local network origin (Core's own `origins`) means other devices can open it. @param {{ port: number, origins?: unknown[] }} cfg */
+export function localOnly(cfg) {
+  return [...originsOf(cfg)].every((o) => { try { const h = new URL(String(o)).hostname; return h === "localhost" || h === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(h); } catch { return false; } });
 }
 export function originsOf(cfg) { return new Set([`http://127.0.0.1:${cfg.port}`, `http://localhost:${cfg.port}`, ...cfg.origins]); }
 export function requestGuard(req, cfg, { write = false, socket = false } = {}) {
@@ -1275,7 +1282,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,3} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,100}\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,9} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80})+\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1308,7 +1315,9 @@ const NUDGES = [
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
   [new RegExp(`^Blocker ${BLOCKER} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
-  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,3} parked qitems are pending:(?:\\n- ${QID}){1,100}\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), a list of the rows, as many as it releases
+  // (Core sets no cap on the group, so neither does this: any count, one row line each).
+  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,9} parked qitems are pending:(?:\\n- ${QID})+\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·
@@ -1367,10 +1376,13 @@ export function deliveredBlocks(text, { person = null } = {}) {
     const body = typed, q = /^Queue handoff: (qitem-[A-Za-z0-9-]{8,80}) - check your queue\. Summary: ([^\n]*)/.exec(body);
     // daemon@kernel, an OpenRig-sent footer, or a From: line with no seat ('<unknown sender>') all read 'From OpenRig'.
     const seat = /^([^\s@]{1,120})@(\S{1,120})$/.exec(m[1].trim());
-    // Core's own wake notices (queue-repository: a resolved blocker, or a fired wake timer) are sent with the resolving SEAT as From:, but
+    // Core's own wake notices (queue-repository: a resolved blocker, one row or several grouped into one wake, or a fired wake timer) are sent with the resolving SEAT as From:, but
     // the words are OpenRig's, so they read 'From OpenRig' too.
     // "Sent by OpenRig" counts only as the envelope's own footer line (its last), never words anywhere in the body.
-    const openrig = !seat || seat[2] === "kernel" || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
+    // The kernel's own members (the Operator, the Advisor) are the person's team, named as Agents names them: "From Operator", never
+    // "From OpenRig" (a first build's Operator hand-offs read as OpenRig's). Only daemon@kernel, or a kernel seat Studio has no name for, is OpenRig.
+    const member = seat && seat[2] === "kernel" && !/^daemon$/i.test(seat[1]) ? kernelNameOf(m[1].trim()) : null;
+    const openrig = !seat || (seat[2] === "kernel" && !member) || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
     const summary = (q ? q[2] : body.split("\n").find((l) => l.trim()) ?? "").trim().replace(/^From \S+ via network hub: /, "");
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
@@ -1379,7 +1391,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
     // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
     const exact = !!q && !body.slice(q[0].length).trim();
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    out.push({ sender: openrig ? "OpenRig" : member ?? seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
@@ -1620,9 +1632,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Studio with it on (this host restarts with it, so it never waits on that); the page then waits for the app to be listed.
   const appTurnOn = (p, b) => p === "/api/studio/apps/enable" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id", "wait"])
     && typeof b.id === "string" && APP_ID.test(b.id) && b.wait === false;
+  // Apps (places/apps): an app's agent (the app skills contract), exactly { seat, by } with seat an agent's session or null and by the
+  // viewer's name (attribution only). Core moves the app's skills from the old agent to the new one.
+  const appAgentSet = (p, b) => /^\/api\/studio\/app-agents\/[a-z0-9][a-z0-9._-]{0,63}$/i.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat", "by"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))
+    && typeof b.by === "string" && b.by.length <= 200;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -1648,7 +1665,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
-  // A person's Needs you notes (places/settings.mjs, What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
+  // A person's Needs you notes (places/people.mjs, People › What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
   // and POST .../notes/undo with exactly { of }, each as the person acting (<id>@external), which the place has checked.
   // No other path, body or session.
   const NOTES_PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -1663,7 +1680,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }
   };
-  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null),
+  // Each place gets only its own writes: Settings its config writes, People the notes writes (never the other's).
+  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null) };
+  const peopleCore = { get: daemon,
     notes: { put: (/** @type {string} */ id, /** @type {any} */ b, /** @type {string} */ session) => notesCall("PUT", id, b, session),
       undo: (/** @type {string} */ id, /** @type {string} */ of, /** @type {string} */ session) => notesCall("POST", id, { of }, session) } };
   const mfCore = {
@@ -3058,7 +3077,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "<address> answered:" summary. An agent's or OpenRig's block is as it was.
   const personSender = (b, labels) => {
     const a = typeof b.address === "string" ? b.address : "";
-    if (!a.endsWith("@external")) return { sender: b.sender, text: b.summary };
+    // An agent's (a member's) address goes with its name, for the name's tooltip as #5216 shows it elsewhere; a person's address never
+    // does, in any form PERSON_FROM knows (name@external, its relayed name@external@<host>, human@host).
+    if (!a.endsWith("@external")) return { sender: b.sender, ...(shownAddress(a) && !PERSON_FROM.test(a) ? { address: a } : {}), text: b.summary };
     const who = labels?.mine && a === labels.mine ? "You" : labels?.nameOf?.(a) || "Someone";
     const ans = new RegExp(`^${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} answered: `).exec(b.summary);
     return { sender: who === "You" ? "you" : who, text: ans ? `${who} answered: ${b.summary.slice(ans[0].length)}` : b.summary };
@@ -3696,7 +3717,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1 || (!person && (list?.length ?? 0) > 0), ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...ownerZoneInfo(cfg), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.door ? { door: true } : {}), ...(localOnly(cfg) && !exposed().length ? { localOnly: true } : {}), ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1 || (!person && (list?.length ?? 0) > 0), ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...ownerZoneInfo(cfg), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -3837,7 +3858,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck(), networkChats: () => (typeof net?.chats === "function" ? net.chats() : null) } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : pm[1] === "people" ? peopleCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck(), networkChats: () => (typeof net?.chats === "function" ? net.chats() : null) } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
@@ -3975,7 +3996,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const known = (registeredApps(cfg) ?? cfg.apps).some((x) => x.id === am[1]);
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
-        return r.ok ? json(res, 200, { ok: true, archived: r.archived }) : json(res, 409, { ok: false, why: r.why });
+        // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
+        // The archive stands either way. A clear not confirmed (refused, or no answer, when Core may still have done it) is said as
+        // agentCleared: false, and the page says only that it wasn't confirmed. A Studio that makes no changes archives here and never asks
+        // Core to clear the agent (agentUnchanged: true): Archive is this Studio's own, and its agent is Core's.
+        if (r.ok && am[2] === "archive" && cfg.writes !== true) return json(res, 200, { ok: true, archived: r.archived, agentUnchanged: true });
+        const cleared = r.ok && am[2] === "archive" ? await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null) : null;
+        const clearFailed = !!(r.ok && am[2] === "archive") && !(cleared?.status === 200 && cleared.body?.ok === true);
+        return r.ok ? json(res, 200, { ok: true, archived: r.archived, ...(clearFailed ? { agentCleared: false } : {}) }) : json(res, 409, { ok: false, why: r.why });
       }
       // About this app: its README's text (appReadme), for the Apps place's About drawer.
       const rm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/readme$/);
@@ -3984,15 +4012,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // An app's agent (the app skills contract): { seat: <agent's session> | null }. Any admitted person may pick or change it; Core records
+      // who did (attribution only) and moves the app's skill from the old agent to the new one. The answer says what moved, for the line.
+      const agm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9._-]{0,63})\/agent$/i);
+      if (agm && req.method === "POST") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { b = null; }
+        if (!(b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))))
+          return json(res, 400, { ok: false, why: "Give one agent, or none." });
+        if (!(registeredApps(cfg) ?? cfg.apps).some((x) => x.id === agm[1])) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
+        const r = await daemonPost(`/api/studio/app-agents/${agm[1]}`, { seat: b.seat, by: String((await personId(req)) ?? "").slice(0, 200) }, 30000);
+        if (r.status === 200 && r.body?.ok) return json(res, 200, { ok: true, seat: b.seat, removedFrom: r.body.removedFrom?.seat ?? null, givenTo: r.body.givenTo?.seat ?? null,
+          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true,
+          // Whether each seat's skills folder was changed: the record can move while a folder couldn't be, and the line says only what happened.
+          removedDisk: r.body.removedFrom ? r.body.removedFrom.disk?.ok !== false : null, givenDisk: r.body.givenTo ? r.body.givenTo.disk?.ok !== false : null, skills: Array.isArray(r.body.skills) ? r.body.skills : [],
+          // Skills the agent didn't get that the person should hear about, for the pick's line: one it already has a skill named like
+          // (clash). Other refusals (a path that isn't a skill folder) are the app's to fix.
+          notGiven: Array.isArray(r.body.refused) ? r.body.refused.filter((x) => typeof x?.path === "string" && typeof x?.why === "string")
+            .map((x) => ({ skill: x.path.split("/").pop().slice(0, 64), kind: /already this agent's/.test(x.why) ? "clash" : "" }))
+            .filter((x) => x.kind).slice(0, 32) : [] });
+        return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app's agent couldn't be changed just now." });
+      }
       if (p === "/api/studio/apps" && req.method === "GET") {
         // Registered apps keep same-origin frames. Only the project preview may frame its exact own https URL.
         const reg = registeredApps(cfg);
         const arch = archive.read();
-        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, archived: arch.ok ? arch.archived.has(x.id) : null }));
+        // Each app's agent is Core's record (the app skills contract); an unread record leaves by as the registry has it.
+        const agentsRead = await daemon("/api/studio/app-agents", 3000).catch(() => null);
+        const agentOf = new Map(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents)
+          ? agentsRead.body.agents.filter((g) => typeof g?.app === "string" && typeof g?.seat === "string").map((g) => [g.app, g.seat]) : []);
+        const agentsUnread = !(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents));
+        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, ...(agentOf.has(x.id) ? { by: agentOf.get(x.id) } : {}), archived: arch.ok ? arch.archived.has(x.id) : null }));
         return json(res, 200, { apps: appsList.map((x) => {
           const own = x.id === "local-preview" && x.own === true && typeof x.url === "string" && x.frame === x.url && HTTPS_ORIGIN.test(originOf(x.url));
           const localFrame = typeof x.frame === "string" && x.frame.startsWith("/") && !x.frame.startsWith("//");
-          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, folder: x.folder ?? "", archived: x.archived,
+          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, ...(agentsUnread ? { agentUnread: true } : {}), folder: x.folder ?? "", archived: x.archived,
             url: webUrl(x.url), frame: own || localFrame ? x.frame : null, ...(own ? { own: true } : {}), ...appMark({ icon: x.icon, surface: { glyph: x.glyph } }),
             // The project app's id for the SDK project-app server's sign-in round trip: its --app, the local surface.
             ...(own && typeof x.surface === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x.surface) ? { surface: x.surface } : {}),
@@ -4002,6 +4056,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
             ...(x.readme === true ? { readme: true } : {}),
+            // It ships an agent skill: the pick step says so.
+            ...(x.skills === true ? { skills: true } : {}),
             // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
             ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),

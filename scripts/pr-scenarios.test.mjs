@@ -16,6 +16,10 @@ const mcp = {
   instructions: 'OPENRIG_SESSION_NAME\nrig_queue_create\nnot idle\nrig_queue_wait\nreserved for a person\nrig_queue_claim',
 };
 
+// #5108: the plain send at the real prompt comes back kept as a queue row, nothing typed.
+const kept = { ok: true, outcome: 'queued', sent: false, verified: false, qitemId: 'qitem-kept', reason: 'target_needs_input' };
+const keptSend = changes => JSON.stringify({ ...kept, ...changes });
+
 // Pure result-admission fixture; not a pane/daemon execution claim.
 function promptStateProof() {
   const codex = 'dev-codex@prompt-state';
@@ -29,7 +33,7 @@ function promptStateProof() {
     attention: seen(true), clear: seen(false),
     working: ['quoted-selector', 'quoted-permission'].map(kind => ({ kind, marker: kind, before: ['Frame', '❯ ', '⏵⏵ accept edits on (shift+tab to cycle) · ← for agents', ...Array(42).fill('')].join('\n') + '\n',
       send: { code: 0 }, pane: kind, wake: { id: 'wake-' + kind, pane: 'wake-' + kind } })),
-    waiting: { marker: 'must-not-type', send: { code: 1, stdout: 'target_needs_input', stderr: '' },
+    waiting: { marker: 'must-not-type', send: { code: 0, stdout: JSON.stringify(kept), stderr: '' },
       pane: 'real prompt', wake: { id: 'must-not-wake', fired: false, delivery: 'failed', pane: 'real prompt', jobId: 'watchdog-waiting',
         job: { state: 'active', lastFireAt: null },
         retryNote: 'park wake failed: occurrence remains owed; retry at 2026-01-01T00:05:00.000Z',
@@ -409,7 +413,10 @@ test('prompt-state result rejects every escaped regression and missing control',
     p => { p.working[0].send.code = 1; },
     p => { p.working[1].pane = ''; },
     p => { p.working[0].wake.pane = ''; },
-    p => { p.waiting.send.code = 0; },
+    p => { p.waiting.send = { code: 1, stdout: 'target_needs_input', stderr: '' }; },
+    p => { p.waiting.send.stdout = keptSend({ outcome: 'delivered' }); },
+    p => { p.waiting.send.stdout = keptSend({ sent: true }); },
+    p => { p.waiting.send.stdout = keptSend({ qitemId: undefined }); },
     p => { p.waiting.pane += p.waiting.marker; },
     p => { p.waiting.wake.fired = true; },
     p => { delete p.waiting.wake.fired; },

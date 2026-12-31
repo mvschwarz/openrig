@@ -56,12 +56,13 @@ test("a person-notes update carries the change to undo; any other row, or one wi
 
 test("its card: Undo it and See what I bring you, then what came of the Undo", () => {
   const i = { id: "qitem-20261226020000-bbbbbbbbbbbbbbbb", notesChange: { person: "maya", revision: "def456" } }, notes = new Map();
-  const h = toHtml(notesChangeRow(i, notes, { href: () => "/settings/notes" }));
-  assert.match(h, /data-notes-undo="qitem-20261226020000-bbbbbbbbbbbbbbbb" data-person="maya" data-of="def456">Undo it<\/button> <a class="or-link" href="\/settings\/notes">See what I bring you<\/a>/);
+  const h = toHtml(notesChangeRow(i, notes, { href: () => "/people/you/notes" }));
+  assert.match(h, /data-notes-undo="qitem-20261226020000-bbbbbbbbbbbbbbbb" data-person="maya" data-of="def456">Undo it<\/button> <a class="or-link" href="\/people\/you\/notes">See what I bring you<\/a>/);
   notes.set(`notes-undo:${i.id}`, { ok: true });
+  // With no page router, the link is People's own (moved from Settings).
   assert.match(toHtml(notesChangeRow(i, notes, null)), new RegExp(`${escapeRe(NOTES_CHANGE_WORDS.undone)} <a`));
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(ds\.notesUndo\) \{[^\n]*writeApi\("\/api\/places\/settings\/notes\/undo", \{ method: "POST", body: \{ person: ds\.person, of: ds\.of \} \}\)/);
+  assert.match(src, /if \(ds\.notesUndo\) \{[^\n]*writeApi\("\/api\/places\/people\/notes\/undo", \{ method: "POST", body: \{ person: ds\.person, of: ds\.of \} \}\)/);
   assert.match(src, /i\.notesChange && i\.assignee\?\.kind === "you" && data\.canWrite !== false \? notesChangeRow\(i, notes, ctx\) : nothing/);
 });
 

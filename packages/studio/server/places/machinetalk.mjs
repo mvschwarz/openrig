@@ -84,6 +84,8 @@ export function talkOutcome(r) {
   const b = r?.body;
   if (!r || !r.status || r.status >= 500 && b?.outcome === undefined) return "unknown";
   if (r.status === 202 || b?.outcome === "unconfirmed") return "unknown";
+  // Refused at a prompt with nothing typed, and kept as a queue row there for the seat's next turn (#5108): not delivered.
+  if (r.status === 200 && b?.outcome === "queued") return "queued";
   if (r.status === 200 && b?.ok === true) return "delivered";
   if (b?.outcome === "auth-failed") return "auth";
   if (b?.outcome === "unavailable") return "unavailable";
