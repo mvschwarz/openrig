@@ -246,6 +246,28 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
     expect(h.repo.getById(source.qitemId)?.resolution).toBe("Earlier outcome\nAccepted");
   });
 
+  it.each(["handoff", "handoff-and-complete"])("a cross-host %s that adds a gate forwards the source's project, mission and slice; a named mission and slice replace them and keep the project", async (verb) => {
+    const forwarded: unknown[] = [];
+    h = makeHarness({
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const b = (init?.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
+        if (String(url).includes("/api/queue/create")) forwarded.push(b["tags"]);
+        return jsonResponse({ qitemId: b["qitemId"] }, 201);
+      }) as unknown as typeof fetch,
+    });
+    const place = ["project:p", "mission:m", "slice:s"];
+    await seedSource(h.repo, { tags: ["needs:tests", ...place] });
+    await seedSource(h.repo, { qitemId: "qitem-source-2", tags: ["needs:tests", ...place] });
+    const gated = await post(h.app, `/api/queue/qitem-source-1/${verb}`, { ...HANDOFF, hostId: "vps-b", nudge: false, tags: ["gate:review"] });
+    const moved = await post(h.app, `/api/queue/qitem-source-2/${verb}`, { ...HANDOFF, hostId: "vps-b", nudge: false,
+      tags: ["gate:review", "mission:b", "slice:b1"] });
+    expect([gated.status, moved.status]).toEqual([201, 201]);
+    expect(forwarded).toEqual([
+      crossHostProvenanceTags([...place, "gate:review"]),
+      crossHostProvenanceTags(["project:p", "gate:review", "mission:b", "slice:b1"]),
+    ]);
+  });
+
   it("NEVER-DROP: forward fails (unreachable) → 502 structured, source UNTOUCHED (still pending, no close transition)", async () => {
     h = makeHarness({ fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch });
     await seedSource(h.repo);
