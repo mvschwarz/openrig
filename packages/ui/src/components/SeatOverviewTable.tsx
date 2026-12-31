@@ -39,6 +39,7 @@ import {
 } from "../lib/token-format.js";
 import {
   getActivityLabel,
+  withHeldUsageLimit,
   isCurrentUsageLimit,
   getActivityStateWithSource,
   getTimeInState,
@@ -67,7 +68,7 @@ function placeholderOrValue(value: ReactNode | null | undefined): ReactNode {
 }
 
 function activityLabelFromState(state: ActivityState, activity: NodeDetailData["agentActivity"], usageLimit?: UsageLimitSummary | null): string {
-  if (state === "running") return "active";
+  if (state === "running") return withHeldUsageLimit("active", usageLimit);
   return getActivityLabel(state, activity, usageLimit);
 }
 
@@ -82,9 +83,10 @@ export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOv
     && recentVisual?.state !== "needs_input" && recentVisual?.state !== "blocked" ? null : recentVisual;
   const { state: fallbackActivityState, source: fallbackActivitySource } = getActivityStateWithSource(data.agentActivity, data.terminalActive);
   const activityState = activityVisual?.state ?? fallbackActivityState;
+  const heldLimit = data.activityState?.usageLimit ?? null;
   const activityLabel = activityVisual
-    ? activityLabelFromVisualState(activityVisual.state)
-    : activityLabelFromState(fallbackActivityState, data.agentActivity, data.activityState?.usageLimit);
+    ? withHeldUsageLimit(activityLabelFromVisualState(activityVisual.state), heldLimit)
+    : activityLabelFromState(fallbackActivityState, data.agentActivity, heldLimit);
   const activityIsActive = activityVisual
     ? activityVisual.state === "active"
     : fallbackActivityState === "running";

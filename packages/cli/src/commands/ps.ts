@@ -690,6 +690,11 @@ function selectFanOutFields(entries: Array<Record<string, unknown>>, fields: str
   });
 }
 
+/** The full table's notes: its selected diagnostic, with a served held limit's reset after it. */
+function fullNotesWithLimit(n: NodeEntry, notes: string): string {
+  return n.activityState?.usageLimit ? withUsageLimitReset(notes, n.activityState.usageLimit) : notes;
+}
+
 function hasCurrentUsageLimit(node: NodeEntry): boolean {
   // The oracle's held limit (any runtime, Claude's included), else Codex's current at_limit hook as before.
   if (node.activityState?.usageLimit) return true;
@@ -1765,13 +1770,12 @@ async function handleNodes(
         formatActivity(n),
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
-        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
+        // #99: the diagnostic the column selects, with a held limit's reset after it (as the compact table does), or alone.
+        fullNotesWithLimit(n, missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
-          : n.activityState?.usageLimit ? withUsageLimitReset(n.inputHolds ? truncate(n.inputHolds, 30)
-            : n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error" ? n.agentActivity.reason : null,
-            n.activityState.usageLimit)
           : n.inputHolds ? truncate(n.inputHolds, 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
+          : n.activityState?.usageLimit && (n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error") ? n.agentActivity.reason
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—")),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }

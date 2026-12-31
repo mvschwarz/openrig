@@ -142,7 +142,15 @@ export function usageLimitResetLabel(limit: UsageLimitSummary, now: Date = new D
 
 export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null, usageLimit?: UsageLimitSummary | null): string {
   if (state === "unknown" && isCurrentUsageLimit(activity)) return usageLimit ? `usage limit · ${usageLimitResetLabel(usageLimit)}` : "usage limit";
-  return ACTIVITY_LABELS[state];
+  return withHeldUsageLimit(ACTIVITY_LABELS[state], usageLimit);
+}
+
+/** A label with the daemon's served hold beside it (activityState.usageLimit): whichever label won (a counted question, a
+ *  sign-in or billing failure, a recent visual), the held limit's reset is added, since the question or failure doesn't
+ *  clear it. Only the served hold adds it: a cached legacy limit alone doesn't. */
+export function withHeldUsageLimit(label: string, usageLimit?: UsageLimitSummary | null): string {
+  if (!usageLimit || label.startsWith("usage limit")) return label;
+  return `${label} · usage limit, ${usageLimitResetLabel(usageLimit)}`;
 }
 
 export function getActivityBgClass(state: ActivityState): string {

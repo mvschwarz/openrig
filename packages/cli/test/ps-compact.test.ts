@@ -513,6 +513,27 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // The full table keeps its diagnostic first (a recorded error here) and adds the held limit's reset after it, as the compact
+  // table does, with or without a counted question.
+  it.each([[0], [1]])("the full table keeps a recorded error and adds the held reset (counted questions: %i)", async (questions) => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2020-01-01T00:00:00.000Z", resetsAt: null, reset: "unknown" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: questions ? "needs-input" : "unknown", needsInput: { count: questions, reason: questions ? "permission_prompt" : null },
+        decidedBy: "lifecycle-hooks", usageLimit },
+      latestError: "startup failure", needsAttention: true,
+    });
+    try {
+      const full = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--full"]).then(() => {}));
+      const row = full.logs.find((l) => l.includes(node.canonicalSessionName!))!;
+      expect(row).toContain("startup failure; reset not stated");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+    }
+  });
+
   // -- AC-5: --rig and --session filters compose --
   it("AC-5: --rig narrows to nodes of that rig", async () => {
     const { logs } = await captureLogs(async () => {

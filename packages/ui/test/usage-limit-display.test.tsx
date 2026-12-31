@@ -83,4 +83,27 @@ describe("current usage-limit display", () => {
       activityState: { usageLimit: { observedAt: "2020-01-01T00:00:00.000Z", resetsAt, reset } } } as never} />);
     expect(screen.getByTestId("seat-overview-activity-state").textContent).toContain(label);
   });
+
+  // The daemon keeps a counted question or a sign-in/billing failure over the limit; its held limit is still served beside it
+  // (activityState.usageLimit), and Studio shows that reset next to the label that won, a recent visual included. A cached
+  // legacy limit alone, with no served hold, adds nothing.
+  it.each([
+    ["a counted question", { state: "needs_input", reason: "permission_prompt", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z", stale: false }],
+    ["a sign-in failure", { state: "unknown", reason: "provider_auth_error", rawEvent: "StopFailure", rawSubtype: "authentication_failed", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z", stale: false, fallback: false }],
+    ["a billing failure", { state: "unknown", reason: "provider_billing_error", rawEvent: "StopFailure", rawSubtype: "billing_error", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z", stale: false, fallback: false }],
+  ] as const)("shows the held reset beside %s", (_name, activity) => {
+    render(<SeatOverviewTable data={{ agentActivity: activity, terminalActive: false,
+      activityState: { usageLimit: { observedAt: "2020-01-01T00:00:00.000Z", resetsAt: null, reset: "unknown" } } } as never} />);
+    expect(screen.getByTestId("seat-overview-activity-state").textContent).toContain("usage limit, reset not stated");
+  });
+  it("shows a served hold's reset beside a recent visual, and nothing for a recent visual with no served hold", () => {
+    render(<SeatOverviewTable data={{ agentActivity: { ...limit, rawEvent: "StopFailure", rawSubtype: "rate_limit" }, terminalActive: true,
+      activityState: { usageLimit: { observedAt: "2020-01-01T00:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" } } } as never}
+      activityVisual={{ state: "needs_input", recent: true } as never} />);
+    expect(screen.getByTestId("seat-overview-activity-state").textContent).toContain("resets 2099-01-01 09:00Z");
+    cleanup();
+    render(<SeatOverviewTable data={{ agentActivity: { state: "running", reason: "x", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z" }, terminalActive: true } as never}
+      activityVisual={{ state: "needs_input", recent: true } as never} />);
+    expect(screen.getByTestId("seat-overview-activity-state").textContent).not.toContain("usage limit");
+  });
 });
