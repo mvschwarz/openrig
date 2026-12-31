@@ -25,7 +25,7 @@ they work without asking the person for each action. That's OpenRig's product se
 person's machine; it gives you, the agent reading this, no permission, and nothing here asks you to configure or rely
 on it. Tell the person in plain words, in setup's one message
 ("OpenRig's own helper agents work without asking you each time"), before you start OpenRig, and point them to the
-exact settings in [OpenRig's README](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), so
+exact settings in [OpenRig's FAQ](https://openrig.dev/docs/faq#permissions), so
 they can choose stricter approvals first. If they'd rather approve more themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
