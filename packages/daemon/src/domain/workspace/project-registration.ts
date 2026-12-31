@@ -47,7 +47,8 @@ export interface ProjectRegistrationResult {
   projectId: string;
   projectRoot: string;
   catalogPath: string;
-  rigName: string;
+  /** Absent for registerExistingProject with no --rig: no rig association was requested. */
+  rigName?: string;
   /** The project folder already existed with different files; it was kept unchanged. */
   projectFolderKept?: boolean;
   detail?: string;
@@ -130,17 +131,22 @@ function appendEntryText(source: string, entry: { id: string; root: string; rigs
   const dash = firstItem[1]!;
   const gap = firstItem[2]!;
   const inner = " ".repeat(dash.length + 1 + gap.length);
+  // No rigs: line at all when the caller has no rig to associate (registerExistingProject
+  // without --rig) — an empty `rigs: []` would be a different, wrong statement (a rig
+  // association that was explicitly cleared, not simply never asked for).
   const text = [
     `${dash}-${gap}id: ${scalar(entry.id)}`,
     `${inner}root: ${scalar(entry.root)}`,
-    `${inner}rigs: [${entry.rigs.map(scalar).join(", ")}]`,
+    ...(entry.rigs.length > 0 ? [`${inner}rigs: [${entry.rigs.map(scalar).join(", ")}]`] : []),
   ].join(eol) + eol;
   const appended = (/\r?\n$/.test(source) ? source : source + eol) + text;
   const before = (parseDocument(source).toJS() as { projects?: unknown[] } | null)?.projects;
   const after = parseDocument(appended);
   if (!Array.isArray(before) || after.errors.length > 0) return null;
   const afterProjects = (after.toJS() as { projects?: unknown[] } | null)?.projects;
-  return JSON.stringify(afterProjects) === JSON.stringify([...before, entry]) ? appended : null;
+  const expected: Record<string, unknown> = { id: entry.id, root: entry.root };
+  if (entry.rigs.length > 0) expected["rigs"] = entry.rigs;
+  return JSON.stringify(afterProjects) === JSON.stringify([...before, expected]) ? appended : null;
 }
 
 /**
@@ -173,39 +179,54 @@ function entryRigs(entry: YAMLMap): string[] {
   return isSeq(rigs) ? rigs.items.map((item) => String(isScalar(item) ? item.value : item)) : [];
 }
 
-export function registerBundleProject(input: ProjectRegistrationInput, opts: { plan?: boolean } = {}): ProjectRegistrationResult {
-  const projectRoot = nodePath.join(input.projectsRoot, input.projectId);
-  const catalogDir = nodePath.dirname(input.catalogPath);
-  const relativeRoot = nodePath.relative(catalogDir, projectRoot).split(nodePath.sep).join("/") || ".";
-  const base = { ...(opts.plan ? { planned: true as const } : {}), projectId: input.projectId, projectRoot, catalogPath: input.catalogPath, rigName: input.rigName };
-  // The project folder is placed only once every check has passed, so a conflict changes nothing.
-  const placeFolder = (): { projectFolderKept?: true } =>
-    (!opts.plan && materializeProjectFolder(input.bundleProjectDir, projectRoot) ? { projectFolderKept: true } : {});
+interface CatalogRegistrationPlan {
+  status: "registered" | "associated" | "already_registered";
+  projectId: string;
+  /** Present only when there is something to write; absent for an already_registered no-op. */
+  write?: () => void;
+}
+type CatalogRegistrationResult = CatalogRegistrationPlan | { status: "conflict"; detail: string };
+
+/**
+ * The catalog half of registration: parse, default-from-scratch, the same-root/same-id/
+ * rig-claimed conflict checks, and the two byte-preserving text edits. Never touches the
+ * project folder — that is each caller's own concern (registerBundleProject's copy,
+ * registerExistingProject's explicit refusal to touch anything under `dir`).
+ */
+function planCatalogRegistration(opts: {
+  catalogPath: string;
+  workspaceRoot: string;
+  projectId: string;
+  projectRoot: string;
+  rigName?: string;
+}): CatalogRegistrationResult {
+  const catalogDir = nodePath.dirname(opts.catalogPath);
+  const relativeRoot = nodePath.relative(catalogDir, opts.projectRoot).split(nodePath.sep).join("/") || ".";
 
   let doc: Document;
   let existingText: string | undefined;
-  if (fs.existsSync(input.catalogPath)) {
-    existingText = fs.readFileSync(input.catalogPath, "utf-8");
+  if (fs.existsSync(opts.catalogPath)) {
+    existingText = fs.readFileSync(opts.catalogPath, "utf-8");
     doc = parseDocument(existingText);
     if (doc.errors.length > 0) {
-      return { ...base, status: "conflict", detail: `${input.catalogPath} does not parse (${doc.errors[0]!.message}); nothing was changed. Fix the file, then install the bundle again` };
+      return { status: "conflict", detail: `${opts.catalogPath} does not parse (${doc.errors[0]!.message}); nothing was changed. Fix the file, then try again` };
     }
   } else {
     // A workspace with no catalog resolves every rig to the workspace root. Keep that for the user's
     // own rigs: a default entry for the workspace root stays the one unclaimed entry beside the
-    // bundle's project. Its root is relative to the catalog, which need not sit in the workspace root.
+    // new project. Its root is relative to the catalog, which need not sit in the workspace root.
     // Its id is the one the workspace's own project.yaml declares, which work-install already uses
     // for an uncatalogued workspace; "default" when it declares none.
-    const defaultRoot = nodePath.relative(catalogDir, input.workspaceRoot).split(nodePath.sep).join("/") || ".";
+    const defaultRoot = nodePath.relative(catalogDir, opts.workspaceRoot).split(nodePath.sep).join("/") || ".";
     let defaultId = "default";
-    const workspaceManifest = nodePath.join(input.workspaceRoot, "project.yaml");
+    const workspaceManifest = nodePath.join(opts.workspaceRoot, "project.yaml");
     if (fs.existsSync(workspaceManifest)) {
       try { defaultId = projectManifestId(parseYaml(fs.readFileSync(workspaceManifest, "utf-8"))) || "default"; } catch { /* work-install ignores an unreadable project.yaml too */ }
     }
-    if (defaultId === input.projectId) {
+    if (defaultId === opts.projectId) {
       return {
-        ...base, status: "conflict",
-        detail: `this workspace's own project.yaml (${workspaceManifest}) already uses the id '${input.projectId}'; no catalog was written. Give one of the two projects another id, then install the bundle again`,
+        status: "conflict",
+        detail: `this workspace's own project.yaml (${workspaceManifest}) already uses the id '${opts.projectId}'; no catalog was written. Give one of the two projects another id, then try again`,
       };
     }
     doc = parseDocument(`${CATALOG_HEADER}projects:\n  - id: ${scalar(defaultId)}\n    root: ${scalar(defaultRoot)}\n`);
@@ -218,67 +239,117 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
   }
   const entries = (projects as YAMLSeq).items.filter((item): item is YAMLMap => isMap(item) && entryString(item, "id") !== "" && entryString(item, "root") !== "");
 
-  const projectCanonical = canonical(projectRoot);
+  const projectCanonical = canonical(opts.projectRoot);
   const sameRoot = entries.find((entry) => {
     const root = entryString(entry, "root");
     return root !== undefined && canonical(nodePath.resolve(catalogDir, root)) === projectCanonical;
   });
-  const sameId = entries.find((entry) => entryString(entry, "id") === input.projectId);
+  const sameId = entries.find((entry) => entryString(entry, "id") === opts.projectId);
   const target = sameRoot ?? sameId;
-  const targetId = target ? entryString(target, "id") : input.projectId;
+  const targetId = target ? entryString(target, "id") : opts.projectId;
 
-  if (sameRoot && entryString(sameRoot, "id") !== input.projectId) {
+  if (sameRoot && entryString(sameRoot, "id") !== opts.projectId) {
     return {
-      ...base, status: "conflict",
-      detail: `${projectRoot} is already registered in ${input.catalogPath} as project '${entryString(sameRoot, "id")}', but its project.yaml says '${input.projectId}'; nothing was changed. Make the two ids agree, then install the bundle again`,
+      status: "conflict",
+      detail: `${opts.projectRoot} is already registered in ${opts.catalogPath} as project '${entryString(sameRoot, "id")}', but its project.yaml says '${opts.projectId}'; nothing was changed. Make the two ids agree, then try again`,
     };
   }
   if (!sameRoot && sameId) {
     return {
-      ...base, status: "conflict",
-      detail: `project id '${input.projectId}' is already registered in ${input.catalogPath} with a different root (${entryString(sameId, "root")}); nothing was changed. Rename one of the two ids in ${input.catalogPath}, then install the bundle again`,
+      status: "conflict",
+      detail: `project id '${opts.projectId}' is already registered in ${opts.catalogPath} with a different root (${entryString(sameId, "root")}); nothing was changed. Rename one of the two ids in ${opts.catalogPath}, then try again`,
     };
   }
-  const claimedElsewhere = entries.find((entry) => entry !== target && entryRigs(entry).includes(input.rigName));
+  const rigName = opts.rigName;
+  const claimedElsewhere = rigName !== undefined ? entries.find((entry) => entry !== target && entryRigs(entry).includes(rigName)) : undefined;
   if (claimedElsewhere) {
     return {
-      ...base, status: "conflict",
-      detail: `rig '${input.rigName}' is already associated with project '${entryString(claimedElsewhere, "id")}' in ${input.catalogPath}; nothing was changed. Remove '${input.rigName}' from that entry's rigs to associate it with '${targetId}'`,
+      status: "conflict",
+      detail: `rig '${rigName}' is already associated with project '${entryString(claimedElsewhere, "id")}' in ${opts.catalogPath}; nothing was changed. Remove '${rigName}' from that entry's rigs to associate it with '${targetId}'`,
     };
   }
 
   if (target) {
-    if (entryRigs(target).includes(input.rigName)) return { ...base, ...placeFolder(), projectId: targetId!, status: "already_registered" };
-    const edited = existingText !== undefined ? addRigText(existingText, doc, target, input.rigName) : null;
+    if (rigName === undefined || entryRigs(target).includes(rigName)) return { status: "already_registered", projectId: targetId! };
+    const edited = existingText !== undefined ? addRigText(existingText, doc, target, rigName) : null;
     if (edited === null) {
       return {
-        ...base, projectId: targetId!, status: "conflict",
-        detail: `could not add rig '${input.rigName}' to project '${targetId}' in ${input.catalogPath} without rewriting the file; nothing was changed. Add ${scalar(input.rigName)} to that entry's rigs list by hand`,
+        status: "conflict",
+        detail: `could not add rig '${rigName}' to project '${targetId}' in ${opts.catalogPath} without rewriting the file; nothing was changed. Add ${scalar(rigName)} to that entry's rigs list by hand`,
       };
     }
-    const placed = placeFolder();
-    if (!opts.plan) writeCatalog(input.catalogPath, edited);
-    return { ...base, ...placed, projectId: targetId!, status: "associated" };
+    return { status: "associated", projectId: targetId!, write: () => writeCatalog(opts.catalogPath, edited) };
   }
 
-  const entry = { id: input.projectId, root: relativeRoot, rigs: [input.rigName] };
+  const entryRigsList = rigName !== undefined ? [rigName] : [];
   if (existingText !== undefined) {
-    const appended = appendEntryText(existingText, entry);
+    const appended = appendEntryText(existingText, { id: opts.projectId, root: relativeRoot, rigs: entryRigsList });
     if (appended === null) {
+      const rigsSuffix = rigName !== undefined ? `, rigs: [${scalar(rigName)}]` : "";
       return {
-        ...base, status: "conflict",
-        detail: `could not append project '${input.projectId}' to ${input.catalogPath} without rewriting the file; nothing was changed. Add this entry under projects by hand: { id: ${scalar(input.projectId)}, root: ${scalar(relativeRoot)}, rigs: [${scalar(input.rigName)}] }`,
+        status: "conflict",
+        detail: `could not append project '${opts.projectId}' to ${opts.catalogPath} without rewriting the file; nothing was changed. Add this entry under projects by hand: { id: ${scalar(opts.projectId)}, root: ${scalar(relativeRoot)}${rigsSuffix} }`,
       };
     }
-    const placed = placeFolder();
-    if (!opts.plan) writeCatalog(input.catalogPath, appended);
-    return { ...base, ...placed, status: "registered" };
+    return { status: "registered", projectId: opts.projectId, write: () => writeCatalog(opts.catalogPath, appended) };
   }
-  (projects as YAMLSeq).add(doc.createNode(entry));
+  const nodeEntry: { id: string; root: string; rigs?: string[] } = { id: opts.projectId, root: relativeRoot };
+  if (rigName !== undefined) nodeEntry.rigs = [rigName];
+  (projects as YAMLSeq).add(doc.createNode(nodeEntry));
+  return {
+    status: "registered", projectId: opts.projectId,
+    write: () => { fs.mkdirSync(catalogDir, { recursive: true }); writeCatalog(opts.catalogPath, doc.toString()); },
+  };
+}
+
+export function registerBundleProject(input: ProjectRegistrationInput, opts: { plan?: boolean } = {}): ProjectRegistrationResult {
+  const projectRoot = nodePath.join(input.projectsRoot, input.projectId);
+  const base = { ...(opts.plan ? { planned: true as const } : {}), projectId: input.projectId, projectRoot, catalogPath: input.catalogPath, rigName: input.rigName };
+  // The project folder is placed only once every check has passed, so a conflict changes nothing.
+  const placeFolder = (): { projectFolderKept?: true } =>
+    (!opts.plan && materializeProjectFolder(input.bundleProjectDir, projectRoot) ? { projectFolderKept: true } : {});
+
+  const plan = planCatalogRegistration({
+    catalogPath: input.catalogPath, workspaceRoot: input.workspaceRoot,
+    projectId: input.projectId, projectRoot, rigName: input.rigName,
+  });
+  if (plan.status === "conflict") return { ...base, status: "conflict", detail: plan.detail };
   const placed = placeFolder();
-  if (!opts.plan) {
-    fs.mkdirSync(catalogDir, { recursive: true });
-    writeCatalog(input.catalogPath, doc.toString());
+  if (!opts.plan) plan.write?.();
+  return { ...base, ...placed, projectId: plan.projectId, status: plan.status };
+}
+
+export interface ExistingProjectRegistrationInput {
+  /** The project folder itself — stays the canonical project root; never copied. */
+  dir: string;
+  rigName?: string;
+  catalogPath: string;
+  workspaceRoot: string;
+}
+
+/**
+ * Registers an existing project folder in the workspace catalog. Never copies, moves or
+ * installs anything, and never writes under `dir` — see openrig#5910.
+ */
+export function registerExistingProject(input: ExistingProjectRegistrationInput, opts: { plan?: boolean } = {}): ProjectRegistrationResult {
+  const base = { ...(opts.plan ? { planned: true as const } : {}), projectRoot: input.dir, catalogPath: input.catalogPath, rigName: input.rigName };
+  const manifestPath = nodePath.join(input.dir, "project.yaml");
+  let projectId: string | undefined;
+  if (fs.existsSync(manifestPath)) {
+    try { projectId = projectManifestId(parseYaml(fs.readFileSync(manifestPath, "utf-8"))) || undefined; } catch { /* treated as idless below */ }
   }
-  return { ...base, ...placed, status: "registered" };
+  if (!projectId) {
+    return {
+      ...base, projectId: "", status: "conflict",
+      detail: `${manifestPath} is missing or has no id; nothing was changed. Add a project.yaml with an id, then try again`,
+    };
+  }
+
+  const plan = planCatalogRegistration({
+    catalogPath: input.catalogPath, workspaceRoot: input.workspaceRoot,
+    projectId, projectRoot: input.dir, rigName: input.rigName,
+  });
+  if (plan.status === "conflict") return { ...base, projectId, status: "conflict", detail: plan.detail };
+  if (!opts.plan) plan.write?.();
+  return { ...base, projectId: plan.projectId, status: plan.status };
 }

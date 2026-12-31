@@ -52,6 +52,55 @@ keeps an entry for the workspace root beside the bundle's, under the id from the
 workspace's own `project.yaml` (`default` when it declares none); if that id is the
 bundle's project id, install reports a conflict and writes no catalog.
 
+## Registering an existing project
+
+A project that didn't come from a bundle — a folder you already have, with its own
+`project.yaml` — is registered in `workspace.yaml`'s catalog with:
+
+```text
+rig workspace register <dir> [--rig <name>] [--plan] [--json]
+```
+
+`<dir>` stays the project's root: nothing is copied, moved or installed, and nothing
+under `<dir>` is read or written beyond `project.yaml` (for the id). The catalog entry
+is added or edited with the same byte-preserving text edits bundle install uses — every
+byte already in the file stays. Without `--rig`, no rig line is added at all (not an
+empty `rigs: []`); adding or changing an existing rig association is always an explicit,
+separate request. Running it again when the id, root and rig association already match
+reports `already_registered` and changes nothing. `--plan` shows what would change and
+writes nothing. The command exits 0 for `registered`/`associated`/`already_registered`,
+non-zero for a conflict or refusal.
+
+A result is a **conflict**, left for you to resolve by hand, when:
+
+- the folder's root is already registered under a different id;
+- the id is already registered under a different root;
+- the rig you're associating is already listed under a different project (moving a rig
+  between entries isn't something this command does; edit the file);
+- the catalog has a shape the writer can't edit as text (for example a flow-style
+  `projects: [...]` list) — the command's own output names the exact line to add by hand.
+
+### Hand-editing the catalog directly
+
+When the command's own conflict message isn't enough, or you'd rather edit
+`workspace.yaml` yourself, an entry is:
+
+```yaml
+projects:
+  - id: my-project        # from the project's own project.yaml
+    root: ../my-project    # relative to workspace.yaml's own directory, or absolute
+    rigs: [my-rig]          # optional; omit entirely for no rig association
+```
+
+`id` is whatever the project's `project.yaml` declares. `root` is resolved the same way
+the catalog reader resolves every entry: relative to `workspace.yaml`'s own directory
+(matching the examples above) or as an absolute path. `rigs` is optional — leave the key
+out entirely rather than writing `rigs: []` when there's no rig to list yet.
+
+`rig workspace doctor` can point out a project folder that's missing a catalog entry
+using this same reader, as a follow-up; it doesn't register anything on its own, and
+neither does `rig scope mission create`.
+
 ## Project scope IDs
 
 The optional `scope.idPrefix` in `project.yaml` sets this project's mission and slice ID prefix: two or three uppercase
