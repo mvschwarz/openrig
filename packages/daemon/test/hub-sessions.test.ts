@@ -18,6 +18,28 @@ function fakeHub() {
 }
 
 describe("hub sessions kept per binding", () => {
+  it("a following pass does not inherit an opening connection whose look was canceled", async () => {
+    const { connect: ready } = fakeHub();
+    let attempts = 0, releaseOld!: () => void;
+    const connect: HubConnect = (...args) => {
+      if (++attempts === 1) return new Promise((_resolve, reject) => {
+        releaseOld = () => reject(new HubError("unavailable", "Opening look was canceled"));
+      });
+      return ready(...args);
+    };
+    const pool = new HubSessionPool(connect), look = new AbortController();
+    try {
+      const old = pool.acquire("b1", "https://hub/mcp", "key-1", 1, look.signal).catch(error => error);
+      look.abort();
+      const next = pool.acquire("b1", "https://hub/mcp", "key-1", 1, new AbortController().signal).catch(() => null);
+      releaseOld();
+      expect(await old).toBeInstanceOf(HubError);
+      expect(await next).toMatchObject({ kept: true });
+      expect(attempts).toBe(2);
+      expect(pool.size).toBe(1);
+    } finally { releaseOld(); pool.endAll(); }
+  });
+
   it("a binding's looks and passes share one session; another binding has its own", async () => {
     const { made, connect } = fakeHub();
     const pool = new HubSessionPool(connect);

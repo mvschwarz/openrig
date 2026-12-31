@@ -22,7 +22,7 @@ import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueReposito
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { HubSessionPool, sessionSpent } from "./hub-sessions.js";
+import { HubSessionPool } from "./hub-sessions.js";
 import { hubFingerprint, ReportWatch } from "./report-watch.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
@@ -179,7 +179,6 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [], listed: items.length };
   } catch (error) {
-    if (deps.sessions && sessionSpent(error)) deps.sessions.drop(binding.id);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     return { error: error instanceof HubError ? error.kind : "unavailable" };
   } finally {
@@ -473,8 +472,6 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     return result;
   } catch (error) {
-    // A session the error spent (a refused key, one the hub forgot, a transport that failed) is made again by the next look or pass.
-    if (deps.sessions && sessionSpent(error)) deps.sessions.drop(binding.id);
     // A late failure belongs to the credential used by this pass, never its replacement.
     if (!currentRevision()) return { ...result, error: "credential_changed" };
     if (deadline.expired()) return endedByDeadline();
@@ -837,6 +834,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
   const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE local_qitem_id = ?")
     .run(GIVEN_BACK, now().toISOString(), receipt.local_qitem_id);
+  const watchBinding = [binding.id, binding.hubUrl, binding.credentialRevision ?? 0];
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
     if (pastShare()) break;
@@ -862,10 +860,12 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       const givenBack = receipt.outcome === GIVEN_BACK;
       if (givenBack || wakeRefused(local)) {
         // Watched, not acted on: read again only when due (an unchanged item waits longer each time).
-        const watchKey = `given-back ${receipt.hub_qitem_id}`;
+        const watchedLocal = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+        const watchKey = JSON.stringify([...watchBinding, "given-back", receipt.hub_qitem_id,
+          local.qitemId, local.state, local.claimedAt, local.tsUpdated,
+          watchedLocal?.qitemId, watchedLocal?.state, watchedLocal?.claimedAt, watchedLocal?.tsUpdated]);
         if (deps.watch && !deps.watch.due(watchKey, now().getTime())) continue;
         const shown = await hub.show(receipt.hub_qitem_id);
-        deps.watch?.saw(watchKey, hubFingerprint(shown), now().getTime());
         // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
         const current = deps.queueRepo.getById(local.qitemId) ?? local;
         const custody = custodyOf(shown, binding.connectionId ?? null);
@@ -881,6 +881,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
           // Status lists it with the hub items closed elsewhere (networkClosedElsewhere), saying how.
           mark("settled_at", receipt, "closed_on_hub", `The hub item was ${HUB_CLOSED.has(shown.state) ? "closed" : "taken by someone else"} on the network (${shown.state}) while this seat couldn't be woken for it. ${current.qitemId} was closed here.`);
+          deps.watch?.forget(watchKey);
           deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was taken or closed elsewhere while its seat couldn't be woken; ${current.qitemId} stands down`);
           continue;
         }
@@ -890,11 +891,13 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             result.released = (result.released ?? 0) + 1;
             giveBack(receipt);
           } else if (shown.state === "pending" && !givenBack) giveBack(receipt);
+          deps.watch?.saw(watchKey, hubFingerprint(shown), now().getTime());
           continue;
         }
         // Taken here (or woken) since it was given back: reported as usual once the hub item is this connector's again
         // (the take loop claims it back from pending), with its queued stage said afresh.
-        if (custody !== "ours") continue;
+        if (custody !== "ours") { deps.watch?.saw(watchKey, hubFingerprint(shown), now().getTime()); continue; }
+        deps.watch?.forget(watchKey);
         if (givenBack) {
           deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
           receipt.queued_sent_at = null;
@@ -934,11 +937,12 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
           if (!advertised) throw new HubError("refused", "This hub does not advertise requester-question waits; the wait remains local.");
           // Watched, as above; the local wait is part of what's watched, so a change here is read at once.
-          const watchKey = `question ${receipt.hub_qitem_id} ${question.hub_qitem_id} ${end.blockedOn} ${deps.queueRepo.getById(end.blockedOn)?.state ?? "-"}`;
+          const watchedQuestion = deps.queueRepo.getById(end.blockedOn);
+          const watchKey = JSON.stringify([...watchBinding, "question", receipt.hub_qitem_id, question.hub_qitem_id,
+            end.blockedOn, end.tsUpdated, watchedQuestion?.state, watchedQuestion?.tsUpdated]);
           if (!deps.watch || deps.watch.due(watchKey, now().getTime())) try {
             const shown = await hub.show(receipt.hub_qitem_id);
             const hubQuestion = await hub.show(question.hub_qitem_id);
-            deps.watch?.saw(watchKey, hubFingerprint(shown, hubQuestion), now().getTime());
             const current = deps.queueRepo.getById(end.qitemId);
             const localQuestion = deps.queueRepo.getById(end.blockedOn);
             if (live() && localQuestion && !FINAL.has(localQuestion.state) && !HUB_CLOSED.has(hubQuestion.state) && current?.state === "blocked" && current.blockedOn === end.blockedOn && !HUB_CLOSED.has(shown.state)
@@ -946,6 +950,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               && (shown.state !== "blocked" || shown.blockedOn !== question.hub_qitem_id)) {
               await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
             }
+            deps.watch?.saw(watchKey, hubFingerprint(shown, hubQuestion), now().getTime());
           } catch (error) {
             if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
             // Wait reporting is optional; a failed read or write cannot prevent other answers returning.

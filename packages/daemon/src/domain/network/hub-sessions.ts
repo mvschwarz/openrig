@@ -7,14 +7,14 @@ import { connectMcpHub, HubError, type HubConnect, type HubSession } from "./hub
 // knows the session (404), the transport failed, or the binding's hub, key or credential revision changed. Never shared between
 // bindings: each speaks with its own key.
 
-/** Whether an error means this binding's session can't be used again: a refused key, a session the hub has forgotten, or a transport
- *  that failed (an unreachable hub, a call cut off by its deadline). A refusal of one call (a bad argument) keeps the session. */
+/** Classify a non-canceled call's error: a refused key, a session the hub has forgotten, or a failed transport spends the session.
+ *  Check the call's signal first: cancellation alone doesn't spend it. A refusal of one call (a bad argument) keeps it. */
 export function sessionSpent(error: unknown): boolean {
   if (!(error instanceof HubError)) return true;
   return error.kind === "revoked" || error.kind === "unavailable" || error.answered?.status === 404;
 }
 
-interface Entry { key: string; session: Promise<HubSession> }
+interface Entry { key: string; session: Promise<HubSession>; opening: boolean; opener: AbortSignal | undefined }
 
 export class HubSessionPool {
   private readonly entries = new Map<string, Entry>();
@@ -27,15 +27,31 @@ export class HubSessionPool {
   async acquire(bindingId: string, hubUrl: string, token: string, revision: number, signal?: AbortSignal): Promise<{ hub: HubSession; kept: boolean }> {
     const key = `${hubUrl}\n${revision}\n${createHash("sha256").update(token).digest("hex")}`;
     let entry = this.entries.get(bindingId);
-    if (entry && entry.key !== key) { this.drop(bindingId); entry = undefined; }
+    // A first contact still belongs to the scope opening it. Once that scope canceled it, a following pass needs its own attempt,
+    // rather than awaiting the same doomed connection. An already open connection is kept when its opening scope ends.
+    if (entry && (entry.key !== key || (entry.opening && entry.opener?.aborted))) { this.drop(bindingId); entry = undefined; }
     if (!entry) {
-      const made: Entry = { key, session: this.connect(hubUrl, token, signal, { keep: true }) };
+      const made: Entry = { key, session: this.connect(hubUrl, token, signal, { keep: true }), opening: true, opener: signal };
       this.entries.set(bindingId, made);
-      made.session.catch(() => { if (this.entries.get(bindingId) === made) this.entries.delete(bindingId); });
+      made.session.then(() => { made.opening = false; made.opener = undefined; },
+        () => { if (this.entries.get(bindingId) === made) this.entries.delete(bindingId); });
       entry = made;
     }
     const session = await entry.session;
-    if (session.scoped) return { hub: session.scoped(signal), kept: true };
+    if (session.scoped) {
+      const acquired = entry;
+      // Observe errors at the hub call, before reconciliation or discovery turns one into a returned outcome. A late error belongs
+      // to this exact entry, and canceling one scope says nothing about whether the shared connection is healthy.
+      const hub = new Proxy(session.scoped(signal), { get: (target, property, receiver) => {
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== "function" || property === "end" || property === "scoped") return value;
+        return (...args: unknown[]) => Promise.resolve().then(() => Reflect.apply(value, target, args)).catch(error => {
+          if (!signal?.aborted && sessionSpent(error) && this.entries.get(bindingId) === acquired) this.drop(bindingId);
+          throw error;
+        });
+      } });
+      return { hub, kept: true };
+    }
     if (this.entries.get(bindingId) === entry) this.entries.delete(bindingId);
     return { hub: session, kept: false };
   }

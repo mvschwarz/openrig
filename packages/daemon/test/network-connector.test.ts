@@ -485,6 +485,156 @@ describe("network connector", () => {
     // Still waiting on the hub, still given back: nothing else changed for it.
     expect(hub.items.get("hub-quiet")!.state).toBe("pending");
   });
+  it("kept sessions: a send-only pass retires a spent show even when reconciliation returns the error", async () => {
+    const b = bind();
+    const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-kept-answer", body: "Send the answer." });
+    let made = 0, expired = false;
+    const connect: HubConnect = async (url, token) => {
+      const session = await hub.connect(url, token), generation = ++made;
+      const scoped = (): HubSession => ({ ...session, offers: async () => false, end: async () => {}, show: async (id) => {
+        if (expired && generation === 1) throw new HubError("unavailable", "Session gone", undefined, undefined, { status: 404 });
+        return session.show(id);
+      } });
+      return { ...session, scoped };
+    };
+    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
+    try {
+      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
+      expired = true;
+      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Answered." });
+      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBe("unavailable");
+      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
+      expect([made, repo.getById("qitem-kept-answer")!.state]).toEqual([2, "done"]);
+    } finally { sessions.endAll(); }
+  });
+
+  it("kept sessions: a spent discovery error returned by a pass retires its acquired session", async () => {
+    const b = bind(); let made = 0;
+    const connect: HubConnect = async (url, token) => {
+      const session = await hub.connect(url, token), generation = ++made;
+      return { ...session, scoped: () => ({ ...session, end: async () => {}, offers: async () => {
+        if (generation === 1) throw new HubError("unavailable", "Session gone", undefined, undefined, { status: 404 });
+        return false;
+      } }) };
+    };
+    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
+    try {
+      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBe("unavailable");
+      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
+      expect(made).toBe(2);
+    } finally { sessions.endAll(); }
+  });
+
+  it("kept sessions: a deliberately canceled look cannot close the healthy session its following pass acquired", async () => {
+    const b = bind(); let made = 0, scopes = 0, closed = 0;
+    let lookAsked!: () => void, releaseLook!: () => void, passAsked!: () => void, releasePass!: () => void;
+    const looking = new Promise<void>(r => { lookAsked = r; });
+    const looked = new Promise<void>(r => { releaseLook = r; });
+    const passing = new Promise<void>(r => { passAsked = r; });
+    const passed = new Promise<void>(r => { releasePass = r; });
+    const connect: HubConnect = async (url, token) => {
+      made++; const session = await hub.connect(url, token);
+      return { ...session, end: async () => { closed++; }, scoped: () => {
+        const scope = ++scopes;
+        return { ...session, end: async () => {}, listOwned: async (state, limit) => {
+          if (scope === 2) { lookAsked(); await looked; throw new HubError("unavailable", "Scoped request canceled"); }
+          if (closed) throw new HubError("unavailable", "Shared transport closed");
+          return session.listOwned(state, limit);
+        }, offers: async (tool, property) => {
+          if (scope === 3) { passAsked(); await passed; }
+          if (closed) throw new HubError("unavailable", "Shared transport closed");
+          return session.offers(tool, property);
+        } };
+      } };
+    };
+    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions }, abort = new AbortController();
+    try {
+      await checkNetworkInbound(pooled, bindings.get(b.id)!);
+      const look = checkNetworkInbound(pooled, bindings.get(b.id)!, { signal: abort.signal });
+      await looking; abort.abort();
+      const pass = runNetworkBindingPass(pooled, bindings.get(b.id)!);
+      await passing; releaseLook();
+      expect(await look).toEqual({ error: "ended" });
+      releasePass();
+      expect((await pass).error).toBeUndefined();
+      expect([made, closed]).toEqual([1, 0]);
+    } finally { releaseLook(); releasePass(); sessions.endAll(); }
+  });
+
+  it("kept sessions: a late old-credential failure cannot retire the replacement entry", async () => {
+    const b = bind(); let made = 0, rejectLook!: () => void, lookAsked!: () => void;
+    const asked = new Promise<void>(r => { lookAsked = r; });
+    const released = new Promise<void>(r => { rejectLook = r; });
+    const closed: number[] = [];
+    const connect: HubConnect = async (url, token) => {
+      const session = await hub.connect(url, token), generation = ++made;
+      return { ...session, end: async () => { closed.push(generation); }, scoped: () => ({ ...session, end: async () => {}, listOwned: async (state, limit) => {
+        if (generation === 1) { lookAsked(); await released; throw new HubError("unavailable", "Old transport failed late"); }
+        return session.listOwned(state, limit);
+      } }) };
+    };
+    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
+    try {
+      const look = checkNetworkInbound(pooled, bindings.get(b.id)!);
+      await asked;
+      const current = bindings.rotateCredential(b.id, { expectedRevision: b.credentialRevision, token: "tok-2" });
+      await sessions.acquire(b.id, b.hubUrl, "tok-2", current.credentialRevision);
+      rejectLook(); expect(await look).toEqual({ error: "ended" });
+      await sessions.acquire(b.id, b.hubUrl, "tok-2", current.credentialRevision);
+      expect(made).toBe(2);
+      expect(closed).not.toContain(2);
+    } finally { rejectLook(); sessions.endAll(); }
+  });
+
+  for (const change of ["claim", "result", "successor result"] as const) it(`given-back watch: ${change} is reported before the old 15-minute read deadline`, async () => {
+    refusingRepo();
+    let at = Date.now(), hidePending = false; const { connect } = counting();
+    const watched = { ...deps, connect: (async (...args) => {
+      const session = await connect(...args);
+      return { ...session, listOwned: (state, limit) => hidePending && state === "pending" ? Promise.resolve([]) : session.listOwned(state, limit) };
+    }) as HubConnect, watch: new ReportWatch(), now: () => new Date(at) };
+    const b = bind(); hub.add("hub-watched-result");
+    const pass = () => runNetworkBindingPass(watched, bindings.get(b.id)!);
+    await pass();
+    const local = runs("hub-watched-result")[0]!;
+    if (change === "successor result") {
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      const { created } = await repo.handoff({ qitemId: local.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false });
+      // Keep the old receipt waiting on custody, as if the hub had not yet accepted the pickup.
+      hidePending = true;
+      hub.items.get("hub-watched-result")!.state = "pending";
+      for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await pass(); }
+      repo.claim({ qitemId: created.qitemId, destinationSession: "review@lab" });
+      await repo.update({ qitemId: created.qitemId, actorSession: "review@lab", state: "done", closureReason: "no-follow-on", resolution: "Ready." });
+      Object.assign(hub.items.get("hub-watched-result")!, { state: "in-progress", claimedByConnection: CONNECTION });
+    } else {
+      for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await pass(); }
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      if (change === "result") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Ready." });
+    }
+    await pass();
+    const remote = hub.items.get("hub-watched-result")!;
+    if (change === "claim") expect(remote.notes.some(n => n.startsWith("Picked up by the local seat"))).toBe(true);
+    else expect(remote).toMatchObject({ state: "done", resolution: "Ready." });
+  });
+
+  it("watch scope: independent hubs with the same item id never inherit another binding's backoff", async () => {
+    refusingRepo(); let at = Date.now();
+    const a = bind(), other = new FakeHub(); other.you = { address: PARTICIPANT, connection: "con_other", network: "net_other" };
+    const rigs = new RigRepository(db), rig = rigs.listRigs().find(r => r.name === "lab")!;
+    const node = rigs.addNode(rig.id, "impl2", { runtime: "claude-code" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'dev-impl2@lab', 'running')").run(node.id);
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-impl2', ?, 'dev-impl2@lab', '%2')").run(node.id);
+    occupants.set("dev-impl2@lab", "gen-1");
+    const b = bindings.create({ session: "dev-impl2@lab", hubUrl: "https://other.example/mcp", hubSeat: PARTICIPANT, token: "tok-2", connection: "con_other", network: "net_other" });
+    const watched = { ...deps, watch: new ReportWatch(), now: () => new Date(at), connect: ((url, ...args) => url === a.hubUrl ? hub.connect(url, ...args) : other.connect(url, ...args)) as HubConnect };
+    hub.add("q-1");
+    for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await runNetworkBindingPass(watched, bindings.get(a.id)!); }
+    other.add("q-1"); await runNetworkBindingPass(watched, bindings.get(b.id)!);
+    expect(other.items.get("q-1")!.state).toBe("pending");
+    expect(other.items.get("q-1")!.notes).toContain(NOT_WOKEN_NOTE);
+  });
+
   it("a pass told the hub's waiting list was just read empty doesn't read it again, unless a take given back waits there", async () => {
     const { calls, connect } = counting();
     const b = bind();
@@ -3126,6 +3276,25 @@ describe("network connector", () => {
       if (kind === "unavailable") expect(repo.getById("other-answer")).toMatchObject({ state: "done", resolution: "Other answer" });
       else expect(repo.getById("other-answer")!.state).toBe("blocked");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "optional-question" });
+    });
+
+    it("watched wait: a failed hub block write stays due on the next pass", async () => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "watch-question", body: "Which audience?" });
+      let attempts = 0;
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, block: async (...input) => {
+          if (++attempts === 1) throw new HubError("refused", "The write was not accepted");
+          return session.block(...input);
+        } };
+      };
+      const watched = { ...deps, connect, watch: new ReportWatch() };
+      await runNetworkBindingPass(watched, binding);
+      await runNetworkBindingPass(watched, binding);
+      expect(attempts).toBe(2);
+      expect(hub.items.get("hub-work")).toMatchObject({ state: "blocked", blockedOn: sent.hubQitemId });
     });
 
     it("CR wait reporting preserves another hub dependency", async () => {
