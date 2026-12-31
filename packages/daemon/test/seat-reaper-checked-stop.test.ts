@@ -281,3 +281,20 @@ it("E2: activity that moves during the adapter's own reads, just before the sign
   expect(s.f.events()).toContainEqual(expect.objectContaining({ decision: "activity-moved" }));
   expect(s.terminal()).toBe(null);
 });
+
+it("E3: a draft typed during the adapter's own reads, just before the signal, with no new turn, keeps the seat up: no signal", async () => {
+  // A Claude seat. Its box reads empty through the stop's earlier checks; the person types while the adapter reads the
+  // pane's pid for TERM, and no turn starts.
+  let held = false, typed = false;
+  const s = standbyStop({ on: command => {
+    if (command.includes("set-option") && command.includes("remain-on-exit on")) held = true;
+    if (held && !typed && command.includes("#{pane_pid}")) { typed = true; s.setBox("typed"); }
+    return undefined;
+  } });
+  s.f.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = 'a'").run();
+  await s.run();
+  expect(typed).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.f.events()).toContainEqual(expect.objectContaining({ decision: "input-not-empty" }));
+  expect(s.terminal()).toBe(null);
+});
