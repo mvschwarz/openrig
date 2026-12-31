@@ -578,6 +578,31 @@ describe("urgent text route beside the primary channel: whole capability through
       expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
     });
 
+    it("readiness retains archived acceptance receipts with the same person, item, notification-key and connector scope", async () => {
+      const f = await setupPat();
+      const alert = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1); textOf(f, alert.qitemId);
+      const key = `${baseKeyOf(f, alert.qitemId)}#text:${PHONE}`;
+      const own = f.queueRepo.listTransitions(alert.qitemId).find((t) => (t.transitionNote ?? "").startsWith(`relay-owner-notification-accepted notification_key=${key} `))!;
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own.ts });
+      const db = f.queueRepo.db;
+      db.transaction(() => {
+        db.prepare(`INSERT INTO queue_transitions_archive (transition_id,qitem_id,ts,state,actor_session,transition_note,archived_at)
+          SELECT transition_id,qitem_id,ts,state,actor_session,transition_note,? FROM queue_transitions WHERE transition_id=?`).run("2099-01-01T00:00:00.000Z", own.transitionId);
+        db.prepare("DELETE FROM queue_transitions WHERE transition_id=?").run(own.transitionId);
+      })();
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own.ts });
+      // Later unrelated receipts in the archive must not replace this person's acceptance.
+      const insert = db.prepare("INSERT INTO queue_transitions_archive(qitem_id,ts,state,actor_session,transition_note,archived_at) VALUES (?,?,'done','daemon@kernel',?,?)");
+      for (const [item, notification] of [[alert.qitemId, `${key}2`], [alert.qitemId, `other-key#text:${PHONE}`], ["other-item", key]]) {
+        insert.run(item, "2099-02-01T00:00:00.000Z", `relay-owner-notification-accepted notification_key=${notification} delivery_id=other`, "2099-03-01T00:00:00.000Z");
+      }
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own.ts });
+      db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,transition_note) VALUES (?,?,'done','daemon@kernel',?)")
+        .run(alert.qitemId,"2099-04-01T00:00:00.000Z", `relay-owner-notification-accepted notification_key=${key} delivery_id=newer`);
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: "2099-04-01T00:00:00.000Z" });
+    });
+
     it("readiness: a route whose record can't be read is indeterminate, with the reason, never awaiting-join", async () => {
       const f = await setupPat();
       const unreadable = vi.spyOn(TextRouteStore.prototype, "verification").mockImplementation(() => { throw new Error("database is locked"); });

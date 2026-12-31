@@ -58,6 +58,9 @@ one that others can read.
    ```
    `daemonUrl` is this machine's OpenRig daemon (port 7433 unless it was changed). The modem's `bus` is the id the
    router's admin page gives the modem. Leave `people` empty: the join step below fills it in, so nobody types the number.
+   The HTTP router example assumes a trusted local network between the bridge and router: its session, phone numbers
+   and texts travel on that leg. An untrusted network leg needs a separately verified encrypted route; this example
+   does not establish router HTTPS support.
 4. **Connect it to the person.** Choose an alias for them (letters, digits, `.`, `_`, `-`) and add the bridge as a
    secondary binding, then turn the route on. The binding's slot number is how many bindings they have now
    (`rig gateway human show <id>` lists them from `binding.0`), so with only Slack it's `binding.1`:
@@ -87,9 +90,10 @@ Until the route is verified, nothing else is texted to them.
 | The whole question in the text, not a one-line summary | `rig gateway human set <id> text-route.content full` (back: `summary`). Only on their own choice: a text message is less private than Slack. |
 | A pause | `rig gateway human set <id> text-route.paused true` (resume: `false`) |
 | No texts at all | `rig gateway human set <id> text-route none` |
-| Texts on a new phone | Step 6 again, with the same alias: they text the new phrase from the new phone. The route stays verified, so no test text comes. |
+| Texts on a new phone | Step 6 again with the same alias: they text the new phrase from the new phone. The route stays verified, so no automatic test text comes. Send an urgent test question with `--alert` through the existing route and have them answer its code from the new phone. Only that coded reply checks its receiving-and-replying round trip; the verified label or bridge acceptance alone does not. |
 
-Their quiet hours and availability apply to texts exactly as they do to Slack.
+Their quiet hours and availability suppress texts as they suppress Slack mentions. A question held by quiet hours
+goes to the main channel when quiet hours end; it is not texted at that point.
 
 ## How their replies are read
 

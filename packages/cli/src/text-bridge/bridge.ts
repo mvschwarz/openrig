@@ -33,6 +33,7 @@ import { canonicalSha256, JsonlLog, sha256Hex } from "./state-log.js";
 
 export const SEND_LOG_FILE = "send-log.jsonl";
 export const SEEN_LOG_FILE = "seen-log.jsonl";
+export const INBOUND_ALIAS_LOG_FILE = "inbound-aliases.jsonl";
 export const BRIDGE_LOG_FILE = "bridge.log";
 export const POSSIBLY_REPEATED_PREFIX = "(possibly repeated) ";
 export const MAX_OUTBOUND_BYTES = 256 * 1024;
@@ -63,7 +64,17 @@ export interface SeenRecord {
   fp: string;
   derived?: true;
   alias?: string;
+  /** The first test payload, saved before sending so join retries do not regenerate different words. */
+  testPayload?: { deliveryId: string; text: string };
   detail?: string;
+}
+
+/** The first attribution of an inbound event, durable before posting and separate from its completed/seen state. */
+interface InboundAliasRecord {
+  eventId: string;
+  fp: string;
+  alias: string;
+  at: string;
 }
 
 export type DeliverResult =
@@ -203,10 +214,14 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
 
   const sendLog = new JsonlLog<SendRecord>(join(config.stateDir, SEND_LOG_FILE));
   const seenLog = new JsonlLog<SeenRecord>(join(config.stateDir, SEEN_LOG_FILE));
+  const inboundAliasLog = new JsonlLog<InboundAliasRecord>(join(config.stateDir, INBOUND_ALIAS_LOG_FILE));
   const sends = new Map<string, SendRecord>();
   for (const r of sendLog.readAll((n) => log(`send log line ${n} couldn't be read and was skipped`))) sends.set(r.deliveryId, r);
   const seen = new Map<string, SeenRecord>();
   for (const r of seenLog.readAll((n) => log(`seen log line ${n} couldn't be read and was skipped`))) seen.set(r.eventId, r);
+
+  const inboundAliases = new Map<string, InboundAliasRecord>();
+  for (const r of inboundAliasLog.readAll((n) => log(`inbound alias log line ${n} couldn't be read and was skipped`))) inboundAliases.set(r.eventId, r);
 
   const locks = new Map<string, Promise<unknown>>();
   const withLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
@@ -371,15 +386,29 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
       log(`'${alias}' joined; the daemon says this text route is already verified, so no test text`);
       return;
     }
-    const { deliveryId, text } = reply.body;
-    if (reply.status !== 200 || reply.body.joined !== true || typeof deliveryId !== "string" || !deliveryId || typeof text !== "string" || !text) {
+    const { deliveryId: offeredId, text: offeredText } = reply.body;
+    if (reply.status !== 200 || reply.body.joined !== true || typeof offeredId !== "string" || !offeredId || typeof offeredText !== "string" || !offeredText) {
       log(`the daemon didn't take the join for '${alias}' (${describeReply(reply)}); trying again next poll`);
       return;
     }
+    let payload = record.testPayload;
+    if (!payload) {
+      payload = { deliveryId: offeredId, text: offeredText };
+      const pending: SeenRecord = { ...record, testPayload: payload, at: now().toISOString() };
+      try {
+        seenLog.append(pending);
+        seen.set(pending.eventId, pending);
+        record = pending;
+      } catch (error) {
+        log(`the test text for '${alias}' couldn't be saved (${(error as Error).message}); nothing sent, trying again next poll`);
+        return;
+      }
+    }
+    const { deliveryId, text } = payload;
     const sent = await deliver({ deliveryId, handle: alias, text, payloadSha256: canonicalSha256({ join: true, deliveryId, handle: alias, text }) });
-    if (sent.kind === "sent" || sent.kind === "deduplicated" || sent.kind === "conflict") {
+    if (sent.kind === "sent" || sent.kind === "deduplicated") {
       markSeen({ ...record, status: "joined" });
-      log(`'${alias}' joined; test text ${deliveryId} ${sent.kind === "conflict" ? "was already sent with other words" : "handed to the backend"}`);
+      log(`'${alias}' joined; test text ${deliveryId} handed to the backend`);
       return;
     }
     log(`the test text for '${alias}' wasn't sent (${sent.kind === "failed" || sent.kind === "log-unavailable" ? sent.detail : sent.kind}); trying again next poll`);
@@ -402,7 +431,7 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
     const derived = ids.derived ? { derived: true as const } : {};
     // The backend reused an id for a different message (a storage slot, say): give this one its own id, rather than
     // treating a new reply as one already forwarded.
-    const sameId = seen.get(eventId);
+    const sameId = seen.get(eventId) ?? inboundAliases.get(eventId);
     if (sameId && sameId.fp !== fp) eventId = `${eventId}.r-${fp.slice(0, 12)}`;
     if (seen.has(eventId)) return;
     if (!text.trim()) {
@@ -430,11 +459,22 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
       }
     }
 
-    const alias = aliasFor(msg.from);
+    const firstAlias = inboundAliases.get(eventId);
+    const alias = firstAlias?.alias ?? aliasFor(msg.from);
     if (!alias) {
       markSeen({ eventId, status: "unknown-sender", fp, ...derived });
       log(`a text from an unregistered number ending in ${numberTail(msg.from)} was not forwarded (event ${eventId}); it stays in the phone's inbox`);
       return;
+    }
+    if (!firstAlias) {
+      const pinned: InboundAliasRecord = { eventId, fp, alias, at: now().toISOString() };
+      try {
+        inboundAliasLog.append(pinned);
+        inboundAliases.set(eventId, pinned);
+      } catch (error) {
+        log(`the sender of text ${eventId} couldn't be saved (${(error as Error).message}); not forwarded, trying again next poll`);
+        return;
+      }
     }
     const reply = await postDaemon("/api/gateway/relay/inbound", {
       eventId,
