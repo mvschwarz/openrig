@@ -3467,6 +3467,41 @@ describe("draft-held retry integration", () => {
     expect(f.submissions.filter(s => s.includes("held, then the seat left draft-aware"))).toHaveLength(1);
   });
 
+  // #5722 on a draft-aware seat: a plain message the hook bridge handed back for typing, whose paste met a tmux server that
+  // didn't answer at its buffer step, typed nothing. Its sender already has the bridge's receipt, so it's held for the
+  // held-message pass, which types it once when tmux answers and the input is clear. Before, it was held with no retry.
+  it("holds a handed-back message whose paste met a frozen tmux for the held-message pass, which delivers it once", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    let clock = Date.now();
+    const bridge = new HookBridge(f.db, { now: () => clock, lease: (node, fn) => f.guard.exclusive(node, fn), drained: name => f.repo.deliveryDrains.holds(name) });
+    (f.transport as unknown as { hookBridge: unknown }).hookBridge = bridge;
+    bridge.setPreference("a", true, "human@test", "wake at turn boundaries");
+    const { armId } = bridge.arm({ nodeId: "a", sessionName: "worker@test", generation: "g1", hookEvent: "SessionStart" });
+    const queued = await f.transport.send("worker@test", "handed back, then tmux froze", { actorSession: "pm@test" });
+    expect(queued.outcome).toBe("bridged");
+    const id = queued.outboxIds![0]!;
+    // Its waiter goes; past the bound the sweep hands it back for typing, and tmux doesn't answer at the paste's buffer step.
+    bridge.expired("a", "worker@test", armId);
+    clock += HOOK_BRIDGE_LIVE_BOUND_MS;
+    f.hooks.load = () => {
+      throw Object.assign(new Error("tmux did not answer this call, nor a quick check, so its client was ended after 10 s. The command may still run when tmux answers again."),
+        { [TMUX_DEADLINE_MARK]: 10_000, [TMUX_NOT_ANSWERING_MARK]: { since: "2026-12-31T06:00:00.000Z", cause: "tmux did not answer within 5 s" } });
+    };
+    const [typed] = await f.transport.sweepHookBridge();
+    expect(typed!.result).toMatchObject({ reason: "tmux_unavailable", sent: false, inputPhase: "not_reached", outcome: "retained" });
+    expect(typed!.result.warning).toContain("tmux server didn't answer");
+    expect(f.writes).toEqual([]);
+    expect(stateOf(f, id)).toBe("retained");
+    expect(f.outbox.getById(id)!.tags).toContain("delivery:draft-eligible");
+    // tmux answers again: the pass delivers it once, and nothing types it again.
+    f.hooks.load = undefined;
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(stateOf(f, id)).toBe("delivered");
+    await f.transport.sweepHookBridge();
+    await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
+    expect(f.submissions.filter(s => s.includes("handed back, then tmux froze"))).toHaveLength(1);
+  });
+
   // #3991 r5: an activity read that fails is uncertainty, not a draft the guard saw, so it never stops the periodic offer.
   it("two failed activity reads on an unchanged pane don't stop the offers: once the reader recovers, the next offer delivers once", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
