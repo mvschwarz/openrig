@@ -13,7 +13,7 @@
 // says so before sending; it never invents an author for typed input. The network's PEOPLE aren't on the hub (rig_team lists agent
 // seats), so they're never read from here.
 import crypto from "node:crypto";
-import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
@@ -466,7 +466,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return { requests: rows.map((q) => {
         const full = answerText(q.resolution), answer = shorten(full, Math.min(ANSWER_MAX, budget)); budget -= answer.length;
         const said = requestText(q), message = shorten(said, ANSWER_MAX);
-        return { id: q.qitemId, summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
+        // hubKey: the request's key as the hub's ref ends (from the hub item Core recorded it under), so the agent's history can match it.
+        const hubItem = Array.isArray(q.tags) ? q.tags.find((x) => typeof x === "string" && x.startsWith("network-hub-item:"))?.slice(17) : null;
+        return { id: q.qitemId, ...(hubItem ? { hubKey: hubKeyOf(hubItem) } : {}), summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
           at: iso(q.tsCreated), claimedAt: iso(q.waiting?.networkWait?.claimedAt ?? q.claimedAt), answeredAt: q.state === "done" ? iso(q.tsUpdated) : null,
           closureReason: typeof q.closureReason === "string" && /^[a-z_]{1,40}$/.test(q.closureReason) ? q.closureReason : null,
           ...(said ? { text: message, textLength: said.length, textTruncated: message.length < said.length } : { textNotLoaded: true }),

@@ -56,6 +56,7 @@ import { deriveCanonicalSessionName, isHumanSeatSessionRef, parseSessionName } f
 import { resolveExternal } from "./domain/gateway/external-admission.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "./domain/queue-destination-check.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./domain/gateway/human-registry.js";
+import { personNotifier } from "./domain/model-divergence/notify-person.js";
 import { readRosters } from "./domain/rosters.js";
 import { recordedSuccessorNotice } from "./domain/destination-successor.js";
 import { EventBus } from "./domain/event-bus.js";
@@ -1046,6 +1047,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
+  // A managed Claude launch builds its own environment; this gives it the seat rig link every other seat launch puts first.
+  claudeManagedLaunch.seatRigBin = () => seatLaunchEnvironment.seatRigBin();
   // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
   claudeManagedLaunch.seatStartExecutable = (nodeId) => {
     const start = seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId));
@@ -3585,8 +3588,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
     // B8 / slice-07 A3 — the MODEL-DIVERGENCE MONITOR: cause-agnostic effective-vs-pinned
     // comparison at the earliest reliable per-runtime read, one verdict per occupant generation,
-    // LOUD four-channel proclamation on divergence (orch seats + operator + oversight + the named
-    // Slack deferral per DS2). Channel targets per the desk ruling 2026-08-21: orch = the seat's
+    // LOUD four-channel proclamation on divergence (orch seats + operator + oversight + an alert row
+    // to the default person). Channel targets per the desk ruling 2026-08-21: orch = the seat's
     // own rig's orch.* seats; operator = derived from workspace.operator_seat_name (never
     // hardcoded); oversight = the fleet judgment seat, locally resolvable or a NAMED deferral
     // (no daemon-side cross-host send seam exists yet — the deferral names that, never silence).
@@ -3632,6 +3635,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           const row = db.prepare("SELECT session_name FROM sessions WHERE session_name = ? AND status = 'running' LIMIT 1").get(OVERSIGHT_SEAT);
           return row ? OVERSIGHT_SEAT : null;
         },
+        // One alert row to the default person per occurrence (model-divergence/notify-person.ts).
+        notifyPerson: personNotifier({ loadRegistry: () => loadHumanRegistry(), queue: queueRepoInstance }),
         recordProclamation: (proclamation) => {
           eventBus.emit({
             type: "seat.model_divergence",
