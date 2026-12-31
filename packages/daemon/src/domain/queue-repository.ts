@@ -883,6 +883,8 @@ interface QueueItemRow {
  */
 export interface QueueNudgeTransport {
   deliveryTarget?(session: string): import("./seat-delivery-guard.js").GuardTarget | null;
+  /** Whether the seat's delivery target is a live pane: false for no target, or a pane that's dead or gone. */
+  deliveryTargetLive?(session: string): Promise<boolean>;
   retentionTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
   /** With an input, whether that input is delivered with the draft-aware checks at the seat; without one, its mode. */
   draftAwareTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
@@ -3748,6 +3750,10 @@ export class QueueRepository {
           // The woken seat is the same seat in a new pane: the message follows it, never another seat.
           const live = this.transport.deliveryTarget?.(entry.destinationSession) ?? null;
           if (live && live.nodeId === nodeId && JSON.stringify(live) !== JSON.stringify(entry.guardBinding)) this.outbox.rebindHeld(outbox_id, live);
+          // Only into a live pane: a failed wake leaves the seat's old pane dead, and a message typed there is lost. No
+          // target, or a dead or missing pane: the message stays kept, and so do the ones after it. The send reads it again
+          // under its delivery lease (below), since a stop can finish while it waits.
+          if (this.transport.deliveryTargetLive && !await this.transport.deliveryTargetLive(entry.destinationSession)) return "held";
         }
         const input = admission(urgentBy !== null);
         if (!standby) {
@@ -3768,7 +3774,11 @@ export class QueueRepository {
             committedOutboxIds: [outbox_id], actorSession: entry.senderSession,
             ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
             ...(urgentBy !== null ? { urgent: { by: urgentBy } } : {}),
-            ...(standby ? {} : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
+            // A kept message reads again, under the delivery lease, that its seat is still awake with a live pane: a stop
+            // that finished while the send waited keeps it (and the ones after it) kept, nothing written.
+            ...(standby ? { retryAdmission: () => !readStandbyStop(this.db, nodeId!),
+              ...(this.transport.deliveryTargetLive ? { retryAdmissionAsync: async () => !!await this.transport?.deliveryTargetLive?.(entry.destinationSession) } : {}) }
+              : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
           });
           heldFor = result.reason;
           if ((result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true
@@ -3779,6 +3789,9 @@ export class QueueRepository {
             // refusal first. A changed occupant leaves later messages for the current one free to go; the others stop.
             this.outbox.retainUnwritten(outbox_id);
             if (result.reason === HELD_RETRY_NOT_ADMITTED) return "paused";
+            // A kept message is the seat's own (it follows the seat to its woken pane, above): one that didn't go holds the
+            // ones after it, so they're typed in send order; the next pass binds it to the seat's pane again.
+            if (standby) return "held";
             continue;
           }
           // A kept message the transport positively didn't write (refused before input: the seat not running yet, say)
