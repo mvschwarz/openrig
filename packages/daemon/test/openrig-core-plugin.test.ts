@@ -58,7 +58,7 @@ const EXPECTED_SKILLS = [
   "running-a-service",
   "seat-continuity-and-handover",
   "session-compaction-and-restore",
-  // One-release compatibility redirect. The editable doctrine lives only in
+  // A compatibility redirect for the former name. The editable doctrine lives only in
   // agent-operated-software.
   "software-for-agents",
 ];
