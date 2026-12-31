@@ -226,10 +226,21 @@ function writeRecord(file: string, record: ServerRecord): void {
   }
 }
 
+/** Why an inheriting home kept its previous server: what `rig status` shows under its Kernel line, and the daemon log. */
+function keptInheritedServerNote(kept: string, inherited: string, seats: readonly string[]): string {
+  const named = seats.length > 3 ? `${seats.slice(0, 3).join(", ")} and ${seats.length - 3} more` : seats.join(", ");
+  return `This home's seats (${named}) still run on the tmux server ${kept}, so the daemon kept that server instead of the `
+    + `one it would have inherited where it was started (${inherited}): their capture, saved transcripts and input stay with `
+    + `them. To move this home to ${inherited}, stop its seats, then restart the daemon from there.`;
+}
+
 /**
  * Choose once, before reconciliation or launch. A different requested server is
- * deferred while registered sessions survive on the previous one, or while that
- * server cannot be inspected. No pane is moved, restarted or killed here.
+ * deferred while registered sessions survive on the previous one, or, for isolation,
+ * while that server cannot be inspected. An inherited server that changed with the
+ * launching environment (a restart inside another home's tmux session) is deferred
+ * the same way while this home's seats are listed on the previous one. No pane is
+ * moved, restarted or killed here.
  */
 export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxServerSelection> {
   const env = options.env ?? process.env;
@@ -296,7 +307,13 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
   let note: string | undefined;
 
   const isolation = requested === "isolated" || previous?.pinned;
-  if (isolation && oldSocket !== desired && options.registeredSessions.length > 0) {
+  // Inherit, too, keeps the server this home's seats still run on. A daemon restarted from inside another home's tmux
+  // session would otherwise follow TMUX onto that home's server, where every seat's session name is the other home's
+  // seat: capture, transcripts, input and stops would all reach it. Unlike isolation, only positive evidence keeps the old
+  // server (this home's seats listed on it): one that's gone or can't be inspected leaves the start following its launching
+  // environment, as before, and the record stays advisory. Native Windows (psmux) is unchanged.
+  const moving = isolation ? oldSocket !== desired : !windows && canonical(oldSocket) !== canonical(desired);
+  if (moving && options.registeredSessions.length > 0) {
     const observation = await (options.inspect ?? inspectTmuxServer)(oldSocket);
     const registered = new Set(options.registeredSessions);
     if (observation.state === "available") {
@@ -306,15 +323,19 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
         .filter(session => registered.has(session.name) && (!session.home || canonical(session.home) === home))
         .map(session => session.name);
     }
-    if (observation.state === "unavailable" || blockingSessions.length > 0) {
+    if ((isolation && observation.state === "unavailable") || blockingSessions.length > 0) {
       socketPath = oldSocket;
       mode = previous?.mode ?? "inherit";
       migrationPending = true;
       note = observation.state === "unavailable"
         ? "The previous tmux server could not be inspected; it remains selected. Retry the daemon restart when it is reachable."
-        : "Registered sessions still use the previous tmux server. Stop those sessions deliberately, then restart the daemon to apply the requested server.";
+        : isolation
+          ? "Registered sessions still use the previous tmux server. Stop those sessions deliberately, then restart the daemon to apply the requested server."
+          : keptInheritedServerNote(oldSocket, desired, blockingSessions);
     }
   }
+  // A server kept only because inherit found this home's seats on it: no person chose a fixed server.
+  const keptInherited = migrationPending && !isolation;
 
   if (automatic) {
     note = `This home runs its seats on a tmux server of its own (${socketPath}), chosen by itself at its first kernel boot `
@@ -328,7 +349,8 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
   // server: its socket's folder can't be made or can't take the socket, or its record can't be written. Isolation a person chose, or one this home
   // already runs on, still stops the start.
   const newlyAutomatic = !!automatic && !previous?.automatic;
-  if (executionArgs.length > 0 && !windows) {
+  // A kept inherited server just answered on its socket: its folder is there, and nothing here may stop the start.
+  if (executionArgs.length > 0 && !windows && !keptInherited) {
     // -S does not create tmux's usual per-user directory. The inherited path
     // keeps tmux's own directory and length handling, as it did before selection.
     if (Buffer.byteLength(socketPath) >= socketLimit) {
@@ -345,7 +367,9 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
     }
   }
   if (options.persist !== false && readableRecord) {
-    const pinned = executionArgs.length > 0;
+    // Inheritance stays advisory while it keeps a server (keptInherited): its record names that server for the next start
+    // and pins nothing, so a missing or unreadable record never stops a later one.
+    const pinned = executionArgs.length > 0 && !keptInherited;
     const strict = pinned || previous?.pinned || marker.active;
     try {
       writeRecord(stateFile, { version: 1, home, mode, pinned, socketPath,

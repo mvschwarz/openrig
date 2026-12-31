@@ -21,3 +21,17 @@ export function resolveReadinessTimeoutMs(
     return DEFAULT_READINESS_TIMEOUT_SECONDS * 1000;
   }
 }
+
+/** A Codex seat's opt-in PermissionRequest pre-review window, in whole seconds.
+ *  A settings read that throws (e.g. config.json edited into invalid JSON while the daemon runs)
+ *  costs a warning and 0 (off), never a launch - this feature is opt-in, so failing closed to off
+ *  is the byte-identical pre-feature path, not a degraded one. */
+export function resolveCodexPrereviewWindowSeconds(settings: Pick<SettingsStore, "resolveOne"> = new SettingsStore()): number {
+  try {
+    return settings.resolveOne("runtime.codex.prereview_window_seconds").value as number;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[openrig-settings] read of runtime.codex.prereview_window_seconds failed: ${reason}; falling back to 0 (off)\n`);
+    return 0;
+  }
+}
