@@ -39,3 +39,10 @@ test("the held route's answers keep went, retired and unknown", async () => {
   const r = await api("/h", { method: "POST", body: {} });
   assert.equal(r.retired, true); assert.equal(r.unknown, true); assert.equal(r.unreached, undefined);
 });
+
+
+test("a valid held reference above 600 characters survives the adapter", async () => {
+  const about = "About proposed slice (/" + "a".repeat(900) + ")\n\n";
+  answer(409, { ok: false, held: true, waits: true, about });
+  assert.equal((await api("/s", { method: "POST", body: {} })).about, about);
+});

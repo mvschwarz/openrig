@@ -177,6 +177,7 @@ test("a held queue conversion uses the admitted actor, not the person selected f
     });
     assert.equal(r.status, 200, await r.text());
     const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.deepEqual(queued?.body.tags, person === "guest" ? ["studio-ask", "acted-by:guest@example.test"] : ["studio-ask"]);
     assert.equal(queued?.body.sourceSession, expected, `${person}: a view pick or configured customer never supplies the actor behind a door`);
     const retired = s.core.writes.find(w => w.p.startsWith("/api/seat/retire-held-message/"));
     assert.ok(retired?.body.reason.endsWith(`by ${expected}.`), retired?.body.reason);

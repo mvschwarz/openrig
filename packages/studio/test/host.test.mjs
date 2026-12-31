@@ -830,3 +830,42 @@ test("#5102: a Pi seat with a resume token gets no Conversation read — the tab
   assert.ok(log.some((e) => e.verb === "agent-aaa"), "the chat runtime's conversation was read");
   assert.ok(!log.some((e) => e.verb === "agent-ccc"), "no conversation read was attempted for the Pi seat");
 });
+
+
+test("sending off keeps held input cancellable but conversion has no side effects", async (t) => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname; calls.push(p);
+    if (p.startsWith("/api/queue/qitem-")) return new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const post = await serve(t, { ...CFG, writes: false }, { boxChat: fakeChat(), fetchImpl });
+  const held = (body) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-sendoff00", ...body }) });
+  const before = calls.length;
+  const denied = await held({ as: "request", text: "Please check" });
+  assert.equal(denied.status, 403);
+  assert.equal(calls.length, before, "conversion neither retires input nor creates work when sending is off");
+  assert.equal((await held({})).status, 200, "Cancel remains available");
+  assert.ok(calls.some(p => p.startsWith("/api/seat/retire-held-message/")));
+});
+
+test("Cancel reconciles a request filed after an earlier Cancel, even when the retirement reason stayed unchanged", async (t) => {
+  let earlier, filed = false, unreadable = false;
+  const fetchImpl = async (url, init = {}) => {
+    const p = new URL(String(url)).pathname;
+    if (p.startsWith("/api/seat/retire-held-message/")) {
+      earlier ??= JSON.parse(init.body).reason;
+      return new Response(JSON.stringify({ entry: { retirementReason: earlier } }), { status: 200 });
+    }
+    if (p === "/api/queue/create") { filed = true; return new Response(JSON.stringify({ qitemId: "qitem-held-cancel0000" }), { status: 201 }); }
+    if (p.startsWith("/api/queue/qitem-")) return new Response(JSON.stringify(filed ? { qitemId: "qitem-held-cancel0000" } : { error: "qitem_not_found" }), { status: unreadable ? 503 : filed ? 200 : 404 });
+    return new Response("null", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: fakeChat(), fetchImpl });
+  const held = async (body = {}) => (await post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId: "guard-send-cancel0000", ...body }) })).json();
+  assert.equal((await held()).ok, true);
+  assert.equal((await held({ as: "request", text: "Please check" })).ok, true);
+  assert.deepEqual(await held(), { ok: true, converted: true, request: "qitem-held-cancel0000" });
+  unreadable = true;
+  assert.equal((await held()).unknown, true, "an unreadable queue never becomes a false cancellation");
+});
