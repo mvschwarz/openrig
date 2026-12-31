@@ -565,6 +565,29 @@ agent that takes the address later never receives it:
       same binding reads it once the connection's owner reconnects it on the account page; with a hub URL, a new binding
       for the same seat and connection does. A new request whose credential is refused is `refused`.
 
+### A person's request: who asked goes with it
+
+When the request's sender (its `X-OpenRig-Session`) is a person registered on this machine, such as Studio's person
+sending through a seat's binding, the request is theirs, and the seat's binding only carries it:
+- **The local item's source is the person.** It parks no "Resume network request" item on the bound seat, as
+  `continuation: false` would. The answer closes the person's own item.
+- **The hub hears who asked.** The words sent open with one line, `Requested by Maya, a person on mac-mini; sent through
+  <the seat's address>.` The name is the person's registered name, and it's left out when it's an address. A hub whose
+  `rig_queue_create` lists `requestedBy` also gets `requestedBy: { address, name }`. Elsewhere only the line goes, and nothing
+  is refused for it.
+- **It's recorded when the request is.** Every retry sends the same words, even after a rename.
+- **Only to a peer pinned from this binding's own network team read.** A requester question, a notice to a person and a
+  question to your person carry neither. A peer on another network is refused (`crossing_networks`), and nothing is sent.
+- **Nothing is sent for anyone else.** The bound seat itself, another agent, an unregistered address and `human@host` send
+  no line and no field, and keep the continuation.
+
+**On the receiving machine, who asked is display-only.** For a hub item that names `requestedBy`, the local item gets the tag
+`network-requested-by:<address>@<location>`, with the location taken from the requester's own network address, and
+`network-requested-by-name:<name>`. The item shows them in words as `networkRequestedBy` ("Maya, a person on mac-mini"),
+and the seat's wake adds `Requested by: Maya, a person on mac-mini` under `Requester:`. The address never leaves the tag.
+It isn't the item's source, destination or answerer, and nothing resolves it to a person here, even when the location is
+this machine's own id. To ask back, use `rig network request --requester-of <work-id>`.
+
 ### Requests recorded before 0.8.2
 
 A request recorded before 0.8.2 has no pinned recipient. OpenRig reads its hub item by the id it was saved under, and

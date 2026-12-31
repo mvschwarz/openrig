@@ -34,6 +34,23 @@ export interface HubItem {
   attachments?: HubAttachment[];
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** Who the sending participant says it carried this request for (hubRequestedBy): display only, never an address here. */
+  requestedBy?: HubRequestedBy;
+}
+
+/** A person a participant carried a request for, as the hub names them: their address on that participant's machine, and
+ *  their name in words when it gave one. It's that participant's own statement, for display. */
+export interface HubRequestedBy { address: string; name: string | null }
+
+/** requestedBy as a hub item names it: an address of two parts with no spaces (`<id>@<domain>`, at most 200 characters), and
+ *  a name on one line of at most 100 characters, kept only when it isn't an address itself. Anything else is dropped whole. */
+export function hubRequestedBy(value: unknown): HubRequestedBy | null {
+  const given = (value ?? null) as { address?: unknown; name?: unknown } | null;
+  if (!given || typeof given !== "object" || Array.isArray(given) || typeof given.address !== "string") return null;
+  const address = given.address.trim();
+  if (address.length > 200 || !/^[^@\s]+@[^@\s]+$/.test(address)) return null;
+  const name = typeof given.name === "string" ? given.name.replace(/\s+/g, " ").trim().slice(0, 100) : "";
+  return { address, name: name && !name.includes("@") ? name : null };
 }
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
@@ -127,7 +144,10 @@ export interface HubSession {
    *  item, and `createWarning` when the retry's body wasn't saved. */
   create(input: { qitemId: string; body: string; summary?: string | null; attachments?: HubAttachmentInput[];
     /** A question to this participant's own person (askPerson): its 1-4 questions with options, and the tags the caller gave it. */
-    humanQuestions?: readonly HumanQuestion[]; tags?: readonly string[] } &
+    humanQuestions?: readonly HumanQuestion[]; tags?: readonly string[];
+    /** Who a person's request is for, where the hub's create lists it (rig_queue_create's requestedBy): their address here, and
+     *  their name in words when they have one. */
+    requestedBy?: { address: string; name?: string } } &
     ({ destination: string; requesterOf?: never; askPerson?: never } | { requesterOf: string; destination?: never; askPerson?: never }
       /** A standalone question to this participant's own person: no destination, and the hub routes it to that person. */
       | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
@@ -376,6 +396,7 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
+  const requestedBy = hubRequestedBy(row.requestedBy);
   return {
     qitemId: row.qitemId,
     sourceSession: String(row.sourceSession ?? ""),
@@ -391,6 +412,7 @@ const item = (value: unknown): HubItem => {
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    ...(requestedBy ? { requestedBy } : {}),
   };
 };
 
@@ -478,7 +500,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
         body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
-        ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
+        ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}),
+        ...(input.requestedBy ? { requestedBy: input.requestedBy } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
       // A create says what became of its file as the hub's file outcome does: each kept one by its id,

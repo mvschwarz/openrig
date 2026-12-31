@@ -21,7 +21,7 @@ import path from "node:path";
 import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, HubError, hubRequestedBy, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { carriedRequesterWaitNote, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
@@ -660,6 +660,13 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
     fileLines = networkFileLines(received, "Files with this request (saved on this machine: open them from these paths):");
   }
   if (!live()) return false;
+  // Who the carrier says it asked for (a person's request through its seat's binding): display only. Their address is qualified
+  // with the carrier's location, the machine the hub says this came from, never with anything in the request, and it stays in
+  // the tag; the row and the seat's wake name them in words (queue-repository.ts networkRequestedBy). It's never this row's
+  // source, destination or answerer, and nothing here resolves it, even when that location is this machine's own id.
+  const asked = hubRequestedBy(full.requestedBy ?? item.requestedBy);
+  const from = isNetworkAddress(item.sourceSession) ? item.sourceSession.split("@")[2] : null;
+  const askedTags = asked && from ? [`network-requested-by:${asked.address}@${from}`, ...(asked.name ? [`network-requested-by-name:${asked.name}`] : [])] : [];
   let outcome: string | null = null;
   try {
     await deps.queueRepo.create({
@@ -695,7 +702,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
       tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`,
-        ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : [])],
+        ...(item.sourceConnection ? [`network-requester-connection:${item.sourceConnection}`] : []), ...askedTags],
     });
   } catch (error) {
     const code = error instanceof QueueRepositoryError ? error.code : null;

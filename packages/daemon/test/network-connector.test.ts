@@ -24,7 +24,7 @@ import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type
 import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { connectMcpHub, HubError, hubAttachments, hubFailure, hubRequestedBy, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -35,6 +35,7 @@ import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 
 /** The participant's address on the network (`pod-seat@rig@location`), which a rename moves, and the ids the hub issued it,
  *  which never change: its connection, which its work is matched by, and its network. */
@@ -60,6 +61,10 @@ class FakeHub {
   askPersonOffered = false;
   /** Each person question's create input, as it was sent. */
   readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
+  /** The hub's create lists requestedBy (who asked, for a person's request through a seat's binding). */
+  requestedByOffered = false;
+  /** Every create's id, words and requestedBy, as each attempt sent them (a refused attempt included). */
+  readonly createInputs: Array<{ qitemId: string; body: string; requestedBy?: unknown }> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -265,6 +270,8 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
+        const asked = (input as { requestedBy?: unknown }).requestedBy;
+        this.createInputs.push({ qitemId: input.qitemId, body: input.body, ...(asked !== undefined ? { requestedBy: asked } : {}) });
         // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
         if (input.askPerson) {
           this.creates++;
@@ -319,7 +326,8 @@ class FakeHub {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
         if (tool === "rig_queue_list" && property === undefined && !this.listOffered) return false;
         return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && (tool === "rig_queue_create" ? this.createTakesFiles : this.takesFiles))
-          || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered);
+          || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered)
+          || (property === "requestedBy" && tool === "rig_queue_create" && this.requestedByOffered);
       },
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
@@ -376,6 +384,23 @@ describe("the hub's rig_policy answer", () => {
     // Red before: each of these read as an owner who wrote nothing.
     for (const answer of [null, "Share logs.", [], { note: "No guidance yet." }, { text: 3 }]) {
       expect(() => readHubPolicy(answer)).toThrow(HubError);
+    }
+  });
+});
+
+describe("who asked, as a hub item names it (requestedBy)", () => {
+  // The sending participant's own statement of the person it carried a request for: an address on its machine, and a name in
+  // words. Display only; anything that isn't that shape is dropped whole.
+  it("is a two-part address and an optional name in words; a name that is an address isn't kept, and anything else is dropped", () => {
+    expect(hubRequestedBy({ address: "maya@external", name: "Maya" })).toEqual({ address: "maya@external", name: "Maya" });
+    expect(hubRequestedBy({ address: " maya@external ", name: "  Maya \n Rivera " })).toEqual({ address: "maya@external", name: "Maya Rivera" });
+    expect(hubRequestedBy({ address: "maya@external" })).toEqual({ address: "maya@external", name: null });
+    expect(hubRequestedBy({ address: "maya@external", name: "maya@example.com" })).toEqual({ address: "maya@external", name: null });
+    expect(hubRequestedBy({ address: "maya@external", name: 7 })).toEqual({ address: "maya@external", name: null });
+    expect(hubRequestedBy({ address: "maya@external", name: "M".repeat(300) })).toEqual({ address: "maya@external", name: "M".repeat(100) });
+    for (const malformed of [undefined, null, "maya@external", [], { name: "Maya" }, { address: "maya" }, { address: "maya@external@mac-mini" },
+      { address: "ma ya@external" }, { address: "@external" }, { address: "maya@" }, { address: 3 }, { address: `${"m".repeat(200)}@external` }]) {
+      expect(hubRequestedBy(malformed)).toBeNull();
     }
   });
 });
@@ -5531,7 +5556,7 @@ describe("network connector", () => {
      *  (packages/cli/src/mcp-server.ts, externalTools and offered), a tool the grant doesn't name isn't listed, and a call
      *  to it gets the answer McpServer gives an unknown tool (the SDK's server/mcp.js: "Tool <name> not found", as a tool
      *  error). */
-    async function grantHub(offered: string[], requesterQuestions = false) {
+    async function grantHub(offered: string[], requesterQuestions = false, createTakes: string[] = []) {
       const { createServer } = await import("node:http");
       const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
       const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
@@ -5570,7 +5595,8 @@ describe("network connector", () => {
       const server = createServer((req, res) => {
         const mcp = new Server({ name: "grant hub", version: "1" }, { capabilities: { tools: {} } });
         mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: offered.map((name) => ({ name, inputSchema: { type: "object" as const, additionalProperties: false,
-          ...(name === "rig_queue_create" && requesterQuestions ? { properties: { requesterOf: { type: "string" } } } : {}) } })) }));
+          ...(name === "rig_queue_create" && (requesterQuestions || createTakes.length) ? { properties: { ...(requesterQuestions ? { requesterOf: { type: "string" } } : {}),
+            ...Object.fromEntries(createTakes.map((property) => [property, { type: "object" }])) } } : {}) } })) }));
         mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
           calls.push({ name: request.params.name, args: request.params.arguments ?? {} });
           return (offered.includes(request.params.name) ? tools[request.params.name]!(request.params.arguments ?? {})
@@ -5642,6 +5668,34 @@ describe("network connector", () => {
         expect(repo.getById("req-40")).toMatchObject({ state: "done", resolution: "Looks good." });
         expect(runs("hub-in-40")).toHaveLength(offered.includes("rig_queue_list") ? 1 : 0);
         expect(real.items.get("hub-in-40")!.state).toBe(offered.includes("rig_queue_list") ? "in-progress" : "pending");
+      } finally {
+        await real.close();
+      }
+    });
+
+    // Who asked, over the wire: a person's request sends requestedBy where the hub's create lists it, and an item the hub names
+    // its requestedBy on comes in tagged with it at the carrier's location.
+    it("a person's request sends requestedBy to a hub whose create lists it, and an item that names one comes in with it, through a real MCP hub", async () => {
+      humanEntities.push({ entityId: "maya", class: "human", displayName: "Maya", address: "maya@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+      const real = await grantHub(["rig_team", "rig_queue_create", "rig_queue_show", "rig_queue_list", "rig_queue_claim", "rig_queue_update"], false, ["requestedBy"]);
+      try {
+        const first = bind();
+        bindings.disconnect(first.id);
+        const b = bindings.create({ session: first.localSession, hubUrl: real.url, hubSeat: PARTICIPANT, token: "tok-grant", allowHttp: true, ...IDS });
+        const viaHub = { ...deps, connect: connectMcpHub };
+        expect(await originateNetworkRequest(viaHub, bindings.get(b.id)!, { peer: PEER, requestId: "req-wire-maya", body: "Which day works?",
+          caller: { sourceSession: "maya@external" } })).toMatchObject({ state: "sent" });
+        const create = real.calls.filter((call) => call.name === "rig_queue_create");
+        expect(create).toHaveLength(1);
+        expect(create[0]!.args).toMatchObject({ destination: PEER_CONNECTION, requestedBy: { address: "maya@external", name: "Maya" },
+          body: `Requested by Maya, a person on host-1a2b3c4d; sent through ${PARTICIPANT}.\n\nWhich day works?` });
+        real.items.set("hub-in-maya", { qitemId: "hub-in-maya", sourceSession: PEER, sourceConnection: PEER_CONNECTION, destinationSession: PARTICIPANT,
+          destinationConnection: CONNECTION, state: "pending", body: "Pick a day", summary: "Pick a day", resolution: null, closureReason: null,
+          requestedBy: { address: "sam@external", name: "Sam" } } as HubItem);
+        expect((await runNetworkBindingPass(viaHub, bindings.get(b.id)!)).error).toBeUndefined();
+        const [local] = runs("hub-in-maya");
+        expect(local?.tags).toEqual(expect.arrayContaining(["network-requested-by:sam@external@host-1a2b3c4d", "network-requested-by-name:Sam"]));
+        expect(local).toMatchObject({ networkRequester: PEER, networkRequestedBy: "Sam, a person on host-1a2b3c4d" });
       } finally {
         await real.close();
       }
@@ -8182,6 +8236,253 @@ describe("network connector", () => {
     for (const code of ["daemon_unreachable", "daemon_timeout", "request_failed"]) expect(failure({ code })).toMatchObject({ kind: "unavailable", code });
     expect(failure({ code: "destination_not_found" })).toMatchObject({ kind: "refused", code: "destination_not_found" });
     expect(parseHubToolResult({ content: [{ type: "text", text: "{\"qitemId\":\"x\"}" }] })).toEqual({ qitemId: "x" });
+  });
+
+  // studio-ui/08: a person's request through a seat's network binding goes out as theirs. The seat's binding only carries it:
+  // the hub item names who asked (requestedBy, where the hub's create lists it) and its words open with one plain line saying so.
+  // That goes only to a peer pinned from this binding's own network team read. The receiving side records who asked as a tag
+  // and shows it in words; it's never an address, a destination, a Needs-you ask or anyone's answer authority there.
+  describe("who asked: a person's network request carries its author, and the receiving side keeps it display-only", () => {
+    const MAYA = "maya@external", SAM = "sam@external";
+    const person = (id: string, name: string, slack = false): HumanFragment => ({ entityId: id, class: "human", displayName: name, address: `${id}@external`,
+      connectorBindings: slack ? [{ kind: "slack", connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary", handle: `U${id.toUpperCase()}` }] : [],
+      prefs: { deliveryClass: "A" } });
+    const LOCATION = PARTICIPANT.split("@")[2]!;
+    const line = (name: string | null) => `Requested by ${name ? `${name}, a person` : "a person"} on ${LOCATION}; sent through ${PARTICIPANT}.`;
+    const continuations = (id: string) => repo.list({ limit: 500 }).filter((item) => item.tags?.includes("network-request:" + id));
+    /** The wakes staged, other than the seat's standing instructions for the network, which its binding's first pass gives it. */
+    const outbox = () => (db.prepare("SELECT audit_pointer FROM outbox_entries").all() as Array<{ audit_pointer: string | null }>)
+      .filter(({ audit_pointer }) => !audit_pointer || !repo.getById(audit_pointer)?.tags?.includes(NETWORK_INSTRUCTIONS_TAG)).length;
+    const asPerson = (bindingId: string, requestId: string, source: string | undefined, peer = PEER, body = "Which day works?") =>
+      originateNetworkRequest(deps, bindings.get(bindingId)!, { peer, requestId, body, summary: "Pick a day", ...(source ? { caller: { sourceSession: source } } : {}) });
+    const answerOnHub = (hubId: string, resolution: string) => Object.assign(hub.items.get(hubId)!, { state: "done", closureReason: "no-follow-on", resolution });
+    const ports = () => makeQueuePorts(repo, { loadHumanRegistry: () => ({ ok: true, entities: humanEntities }), sharedChannels: () => [] });
+    const alerted = async () => (await ports().listHumanAlerts({})).map((alert) => (alert as { qitemId: string }).qitemId);
+    beforeEach(() => {
+      repo.attachOutbox(new OutboxHandler(db));
+      humanEntities.push(person("maya", "Maya"), person("sam", "Sam"));
+    });
+
+    it("T1: through the route, a person's request is recorded as theirs, goes to the hub with requestedBy and the line, and parks nothing on the bound seat", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      const res = await app.request(`/api/network/bindings/${b.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": MAYA },
+        body: JSON.stringify({ peer: PEER, requestId: "req-maya", body: "Which day works?", summary: "Pick a day" }) });
+      expect(res.status).toBe(201);
+      const response = await res.json() as { hubQitemId: string; continuationQitemId?: string };
+      expect(response).toMatchObject({ localQitemId: "req-maya", state: "sent", sourceSession: MAYA });
+      // Red before: the bound seat held a "Resume network request" item for work it never asked for.
+      expect(response.continuationQitemId).toBeUndefined();
+      expect(continuations("req-maya")).toEqual([]);
+      expect(repo.listTransitions("req-maya")[0]).toMatchObject({ identityProvenance: "transport:v1" });
+      // Red before: the hub got the words alone, with nothing naming who asked.
+      expect(hub.createInputs).toEqual([{ qitemId: response.hubQitemId, body: `${line("Maya")}\n\nWhich day works?`, requestedBy: { address: MAYA, name: "Maya" } }]);
+      // The summary goes as it is.
+      expect(hub.items.get(response.hubQitemId)).toMatchObject({ summary: "Pick a day" });
+      // Her answer closes her own row, which her Studio conversation reads, and wakes no one.
+      answerOnHub(response.hubQitemId, "Saturday");
+      await pass(b.id);
+      expect(repo.getById("req-maya")).toMatchObject({ state: "done", resolution: "Saturday", sourceSession: MAYA });
+      expect(outbox()).toBe(0);
+    });
+
+    it("T2: two people through one binding get a row each, each with their own author, and each answer closes only its own row", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      const maya = await asPerson(b.id, "req-m", MAYA);
+      const sam = await asPerson(b.id, "req-s", SAM);
+      expect(hub.createInputs.map((input) => [input.body.split("\n")[0], input.requestedBy]))
+        .toEqual([[line("Maya"), { address: MAYA, name: "Maya" }], [line("Sam"), { address: SAM, name: "Sam" }]]);
+      answerOnHub(maya.hubQitemId, "Saturday");
+      await pass(b.id);
+      expect(repo.getById("req-m")).toMatchObject({ state: "done", resolution: "Saturday", sourceSession: MAYA });
+      expect(repo.getById("req-s")).toMatchObject({ state: "blocked", sourceSession: SAM });
+      answerOnHub(sam.hubQitemId, "Sunday");
+      await pass(b.id);
+      expect(repo.getById("req-s")).toMatchObject({ state: "done", resolution: "Sunday", sourceSession: SAM });
+      expect(repo.getById("req-m")?.resolution).toBe("Saturday");
+      expect(continuations("req-m")).toEqual([]);
+      expect(continuations("req-s")).toEqual([]);
+    });
+
+    it.each([
+      ["the bound seat itself", undefined],
+      ["an agent on this machine", "reviewer@lab"],
+      ["a person address nobody registered here", "person@external"],
+      ["the unattributed actor", "human@host"],
+    ])("T3: a request from %s names no author: no field, no line, and the bound seat's continuation as before", async (_label, source) => {
+      hub.requestedByOffered = true;
+      const b = bind(), id = `req-noauthor-${_label.replace(/\W+/g, "-")}`;
+      const sent = await asPerson(b.id, id, source);
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: "Which day works?" }]);
+      expect(continuations(id)).toHaveLength(1);
+      expect(sent.continuationQitemId).toBe(continuations(id)[0]!.qitemId);
+      expect(repo.getById(id)!.tags!.filter((tag) => tag.startsWith("network-request-author"))).toEqual([]);
+    });
+
+    it("T4: a hub whose create doesn't list requestedBy gets the line alone; a retry sends the same words, even after the person is renamed", async () => {
+      const b = bind();
+      let attempts = 0;
+      // The first create doesn't reach the hub, so its outcome is unknown and the next pass creates it again under the same id.
+      hub.refuseCreate = () => (++attempts === 1 ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null);
+      const sent = await asPerson(b.id, "req-retry", MAYA);
+      expect(sent.state).toBe("unknown");
+      humanEntities.splice(humanEntities.findIndex((entity) => entity.address === MAYA), 1, person("maya", "Maya Rivera"));
+      await pass(b.id);
+      const words = `${line("Maya")}\n\nWhich day works?`;
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: words }, { qitemId: sent.hubQitemId, body: words }]);
+      expect(hub.items.get(sent.hubQitemId)).toMatchObject({ body: words });
+      expect(continuations("req-retry")).toEqual([]);
+    });
+
+    it("T4: a tool list that can't be read when the field is checked still sends the request, with the line and without the field", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      hub.failToolList = true;
+      const sent = await asPerson(b.id, "req-no-list", MAYA);
+      hub.failToolList = false;
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: `${line("Maya")}\n\nWhich day works?` }]);
+    });
+
+    it("T5: a retry with the same id and author returns the stored request; another person's retry under it keeps the first author and sends nothing", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      const sent = await asPerson(b.id, "req-same", MAYA);
+      expect(await asPerson(b.id, "req-same", MAYA)).toMatchObject({ localQitemId: "req-same", hubQitemId: sent.hubQitemId, state: "sent" });
+      // Today's same-id rule, unchanged: the stored request answers, and nothing about it changes.
+      expect(await asPerson(b.id, "req-same", SAM)).toMatchObject({ localQitemId: "req-same", hubQitemId: sent.hubQitemId, state: "sent" });
+      expect(repo.getById("req-same")).toMatchObject({ sourceSession: MAYA });
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: `${line("Maya")}\n\nWhich day works?`, requestedBy: { address: MAYA, name: "Maya" } }]);
+    });
+
+    it("C1: a peer naming another network is still refused with crossing_networks: nothing is recorded or sent, with no line or field", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      await expect(asPerson(b.id, "req-cross", MAYA, `${PEER}@net-elsewhere`)).rejects.toMatchObject({ code: "crossing_networks" });
+      expect(hub.creates).toBe(0);
+      expect(hub.createInputs).toEqual([]);
+      expect(repo.getById("req-cross")).toBeNull();
+      expect(db.prepare("SELECT COUNT(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+      // The same peer named with this binding's own network goes, with the line and the field.
+      const sent = await asPerson(b.id, "req-same-network", MAYA, `${PEER}@${NETWORK}`);
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: `${line("Maya")}\n\nWhich day works?`, requestedBy: { address: MAYA, name: "Maya" } }]);
+    });
+
+    it("C1: a notice to a person (person:owner) isn't a peer pinned from the team read: no line, no field, and its continuation as before", async () => {
+      hub.requestedByOffered = true;
+      const b = bind();
+      const sent = await asPerson(b.id, "req-notice", MAYA, "person:owner");
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: "Which day works?" }]);
+      expect(continuations("req-notice")).toHaveLength(1);
+    });
+
+    it("a person's name that is an address isn't sent: the line says a person, and the field carries the address alone", async () => {
+      hub.requestedByOffered = true;
+      humanEntities.splice(humanEntities.findIndex((entity) => entity.address === MAYA), 1, person("maya", "maya@example.com"));
+      const b = bind();
+      const sent = await asPerson(b.id, "req-email-name", MAYA);
+      expect(hub.createInputs).toEqual([{ qitemId: sent.hubQitemId, body: `${line(null)}\n\nWhich day works?`, requestedBy: { address: MAYA } }]);
+    });
+
+    it("alert check: a person's request that closes raises nothing for a person beyond its own row: no Slack post, no Needs-you item, no wake", async () => {
+      humanEntities.splice(0, humanEntities.length, person("maya", "Maya", true));
+      const b = bind();
+      const sent = await asPerson(b.id, "req-alert", MAYA);
+      answerOnHub(sent.hubQitemId, "Saturday");
+      await pass(b.id);
+      expect(repo.getById("req-alert")).toMatchObject({ state: "done", resolution: "Saturday", sourceSession: MAYA });
+      // No owner notification on any of its transitions, so nothing for the Slack gateway to post.
+      expect(repo.transitionLog.listForQitem("req-alert").filter((transition) => transition.ownerNotificationKind)).toEqual([]);
+      expect(await alerted()).toEqual([]);
+      // Nothing in her Needs you, open or closed.
+      expect(repo.listAttention({ limit: 500 })).toEqual([]);
+      expect(repo.listAttention({ limit: 500, destinationSession: MAYA, state: ["pending", "in-progress", "blocked", "done"] })).toEqual([]);
+      // Red before: the bound seat's continuation was released and its wake staged.
+      expect(continuations("req-alert")).toEqual([]);
+      expect(outbox()).toBe(0);
+    });
+
+    describe("on the receiving side", () => {
+      const CARRIER = "operator-agent@kernel@mac-mini";
+      const arrive = async (hubId: string, requestedBy: unknown, carrier = CARRIER) => {
+        const b = bind();
+        hub.add(hubId, "Which day works?");
+        Object.assign(hub.items.get(hubId)!, { sourceSession: carrier, ...(requestedBy !== undefined ? { requestedBy } : {}) });
+        await pass(b.id);
+        const [local] = runs(hubId);
+        expect(local).toBeDefined();
+        return { b, local: local! };
+      };
+      const authorTags = (item: { tags: string[] | null }) => (item.tags ?? []).filter((tag) => tag.startsWith("network-requested-by"));
+
+      it("T6: who asked is tagged with the carrier's location, projected in words, and the summary is unchanged", async () => {
+        const { local } = await arrive("hub-asked", { address: MAYA, name: "Maya" });
+        // Red before: no tag and no projection; only the carrier was named.
+        expect(authorTags(local)).toEqual(["network-requested-by:maya@external@mac-mini", "network-requested-by-name:Maya"]);
+        expect(local).toMatchObject({ sourceSession: OPENRIG_SENDER, networkRequester: CARRIER, networkRequestedBy: "Maya, a person on mac-mini",
+          summary: `From ${CARRIER} via network hub: Which day works?` });
+        expect(local.body).toContain("\n\nWhich day works?\n");
+      });
+
+      it("T6: with no name, the words say a person on the carrier's machine", async () => {
+        const { local } = await arrive("hub-asked-unnamed", { address: MAYA });
+        expect(authorTags(local)).toEqual(["network-requested-by:maya@external@mac-mini"]);
+        expect(local.networkRequestedBy).toBe("a person on mac-mini");
+      });
+
+      it.each([
+        ["an item without the field (history)", undefined, CARRIER],
+        ["a field that isn't an object", MAYA, CARRIER],
+        ["an address that isn't one", { address: "maya", name: "Maya" }, CARRIER],
+        ["an address already qualified", { address: "maya@external@elsewhere", name: "Maya" }, CARRIER],
+        ["a carrier address without a location", { address: MAYA, name: "Maya" }, "assistant@team"],
+      ])("T6: %s records and projects no author", async (_label, requestedBy, carrier) => {
+        const { local } = await arrive(`hub-none-${_label.replace(/\W+/g, "-")}`, requestedBy, carrier);
+        expect(authorTags(local)).toEqual([]);
+        expect(local.networkRequestedBy).toBeUndefined();
+        expect(local.networkRequester).toBe(carrier);
+      });
+
+      it("T6/C3: a carrier at this machine's own id, with maya@external registered here: no resolution, no Needs-you row, no answer rights, no address of hers in the envelope", async () => {
+        const before = getSelfHostId();
+        setSelfHostId("mac-mini");
+        try {
+          humanEntities.splice(0, humanEntities.length, person("maya", "Maya", true));
+          const { b, local } = await arrive("hub-collide", { address: MAYA, name: "Maya" });
+          // The tag's qualified address would read as the local Maya with this machine's id; nothing reads it as an address.
+          expect(authorTags(local)).toContain("network-requested-by:maya@external@mac-mini");
+          expect(local).toMatchObject({ sourceSession: OPENRIG_SENDER, destinationSession: b.localSession, networkRequestedBy: "Maya, a person on mac-mini" });
+          expect(local.networkRequestedBy).not.toContain("@");
+          expect(local.humanIntent ?? null).toBeNull();
+          expect(local.replyTo ?? null).toBeNull();
+          expect(local.returnRoute ?? null).toBeNull();
+          expect(repo.isPersonAddress(local.destinationSession)).toBe(false);
+          // No Needs-you row and no alert, for her or anyone.
+          expect(repo.listAttention({ limit: 500 })).toEqual([]);
+          expect(await alerted()).toEqual([]);
+          expect(repo.transitionLog.listForQitem(local.qitemId).filter((transition) => transition.ownerNotificationKind)).toEqual([]);
+          expect(repo.list({ limit: 500 }).filter((item) => [item.sourceSession, item.destinationSession, item.blockedOn].includes(MAYA))).toEqual([]);
+          // No answer rights: it isn't an ask, so neither her address nor the tag's value answers it, and it stays the seat's work.
+          for (const actor of [MAYA, "maya@external@mac-mini"]) {
+            expect(repo.resolveDirectHumanReply({ qitemId: local.qitemId, actorSession: actor, decision: "Saturday" })).toBe(false);
+          }
+          expect(repo.getById(local.qitemId)).toMatchObject({ state: "pending", destinationSession: b.localSession });
+          // The seat's frozen wake names who asked in words, beside the carrier, with no address of hers to reply to.
+          const stored = db.prepare("SELECT body FROM outbox_entries WHERE audit_pointer = ?").get(local.qitemId) as { body: string };
+          const head = stored.body.split("\n---\n")[0]!;
+          expect(head).toContain(`Requester: ${CARRIER} (via network hub)`);
+          expect(head).toContain("Requested by: Maya, a person on mac-mini");
+          expect(stored.body).not.toContain(MAYA);
+        } finally { setSelfHostId(before); }
+      });
+    });
   });
 });
 

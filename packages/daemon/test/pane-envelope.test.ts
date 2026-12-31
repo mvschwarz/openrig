@@ -29,6 +29,22 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
     expect(out.split("\n---\n")[1]).toBe("Check your queue.");
   });
 
+  // T8: who asked, in words, beside the hub requester that carried it. MIRRORED in packages/cli/test/send-header.test.ts
+  // against wrapSendBody (byte-identity contract).
+  it("names who asked in words under the hub requester, with or without a name, and never as an address", () => {
+    const carrier = "operator-agent@kernel@mac-mini";
+    const head = (out: string) => out.split("\n---\n")[0];
+    expect(head(wrapPaneEnvelope("daemon@kernel", "worker@rig", "Check your queue.", { networkRequester: carrier, networkRequestedBy: "Maya, a person on mac-mini" })))
+      .toBe(`From: daemon@kernel\nTo: worker@rig\nRequester: ${carrier} (via network hub)\nRequested by: Maya, a person on mac-mini`);
+    expect(head(wrapPaneEnvelope("daemon@kernel", "worker@rig", "x", { networkRequester: carrier, networkRequestedBy: "a person on mac-mini" })))
+      .toBe(`From: daemon@kernel\nTo: worker@rig\nRequester: ${carrier} (via network hub)\nRequested by: a person on mac-mini`);
+    expect(wrapPaneEnvelope("daemon@kernel", "worker@rig", "x", { networkRequestedBy: "Maya\r\nRivera, a person on mac-mini" }))
+      .toContain("\nRequested by: Maya  Rivera, a person on mac-mini\n");
+    // Without it, the envelope is as before.
+    expect(wrapPaneEnvelope("daemon@kernel", "worker@rig", "x", { networkRequester: carrier })).not.toContain("Requested by");
+    expect(wrapPaneEnvelope("daemon@kernel", "worker@rig", "x", { networkRequester: carrier, networkRequestedBy: "" })).not.toContain("Requested by");
+  });
+
   it.each([false, true, undefined])("routes an issued conversation's reply through its queue (reachable=%s)", (senderReachable) => {
     const sender = "conversation-0123456789ab@kernel";
     const body = "Question from the person's conversation.";
