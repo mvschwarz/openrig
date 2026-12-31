@@ -491,8 +491,10 @@ selects that agent's binding sends as that agent, as with any peer. A contact th
 and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
 the hub's words in `message`. Its history says when the wait starts and when it ends.
 
-Work that comes from an outside contact is for the seat's own network to decide about: its footer sends a decision or an
-OK to the network's owner (`rig network request person:owner`, which reaches their Needs you), not to the requester. When
+Work that comes from an outside contact is for the seat's own network to decide about: its footer asks for a decision or
+an OK in the computer's own Needs you (`rig queue create --destination <your person's address> --human-intent decision`, with
+the question in a file), not from the requester. The computer's Studio then sends the network's owner one link to that ask;
+`person:owner` takes only such a link, so the question itself never goes there. When
 the connection ends, the hub refuses a request to that address with `outside_ended`. The refusal says the connection won't
 come back, since a reconnect is a new contact, so the work it was for should be closed with that reason or taken to the
 owner. An answer closed after the requester's side canceled its request at the cut isn't delivered, and the answering

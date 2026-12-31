@@ -1316,7 +1316,7 @@ function writeLocal(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Da
 }
 
 /** Said after the hub's own words when it refuses a request because its outside connection ended. */
-export const OUTSIDE_ENDED_MEANING = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your network's owner (rig network request person:owner) whether to connect again.";
+export const OUTSIDE_ENDED_MEANING = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your own person in this computer's Needs you (rig queue create --destination <your person's address> --human-intent decision) whether to connect again.";
 
 /** The hub refused the request: the local item closes failed with the hub's words, and nothing more is read. A requester
  *  question's work first goes back to the state it had when the question was asked. Returns the explanation it recorded. */

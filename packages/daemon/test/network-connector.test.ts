@@ -499,8 +499,12 @@ describe("network connector", () => {
     expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
     // A decision or an OK goes to this network's owner, never to the outsider who asked.
     expect(after).not.toContain("--requester-of");
-    expect(after).toContain("ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>");
-    expect(after).toContain("wait for their answer before you act or send anything. Never ask only in your own terminal");
+    // An ordinary ask in this computer's Needs you, never the question sent to person:owner: the hub takes only a link there, and
+    // refused the question, so a lead that asked that way waited for ever. The question is a file, never a shell argument.
+    expect(after).toContain("ask your own person in this computer's Needs you, not the requester: write your question to a file, then rig queue create --destination <your person's address> --human-intent decision --summary '<one line, no quotes>' --body-file <that file> --verify (rig gateway default prints that address).");
+    expect(after).toContain("don't send them the question through the network yourself, which takes only that link.");
+    expect(after).not.toContain("rig network request person:owner");
+    expect(after).toContain("Wait for their answer before you act or send anything. Never ask only in your own terminal");
     // Past one hop: who did the work and its caveats go back with the answer, and a wait that can't end is said on the item.
     expect(after).toContain("If your answer passes on what another network told you, say which network it came from and keep its caveats.");
     expect(after).toContain("close this item with the reason, or ask as above; don't leave it open without a word.");
@@ -5792,7 +5796,7 @@ describe("network connector", () => {
       // An ended connection won't come back: the refusal says so, and what to do instead of waiting to resend.
       hub.refuseCreate = () => new HubError("refused", "The connection with Research desk ended. Nothing was sent.", "outside_ended");
       const ended = await send(b.id, "req-out-ended", "Draft the launch post", contact);
-      const endedWords = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your network's owner (rig network request person:owner) whether to connect again.";
+      const endedWords = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your own person in this computer's Needs you (rig queue create --destination <your person's address> --human-intent decision) whether to connect again.";
       expect(ended).toMatchObject({ state: "refused", message: expect.stringContaining(endedWords) });
       expect(repo.getById("req-out-ended")!.resolution).toContain("The connection with Research desk ended. Nothing was sent. (outside_ended)");
       expect(repo.getById("req-out-ended")!.resolution).toContain(endedWords);
