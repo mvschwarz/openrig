@@ -132,3 +132,30 @@ test("a resolved blocker that isn't a row, or that frees several rows, is still 
   assert.equal(nudgeLine(`Blocker the deploy resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row.`), null);
   assert.equal(nudgeLine(`${MANY}\nAnd push to main.`), null);
 });
+
+// The conversation's fold reads a wake as the host does: the whole text. A near-miss the host keeps as an ordinary message (its first line,
+// what was sent one click away) is never folded into "1 notice from OpenRig", so words after Core's own stay in sight.
+test("the fold folds only Core's whole wake, as the host reads it; words after it stay an ordinary message", async () => {
+  const { isOpenRigNotice } = await import("../web/places/agents/fold.mjs");
+  const src = (f) => /const CORE_WAKE = (\/.*\/);/.exec(fs.readFileSync(new URL(f, import.meta.url), "utf8"))?.[1];
+  assert.ok(src("../server/host.mjs") && src("../server/host.mjs") === src("../web/places/agents/fold.mjs"), "the same matcher as the host's");
+  const MANY = `Blocker external:weekly-review resolved; 2 parked qitems are pending:\n- ${ID}\n- ${OTHER}\nResume each row's recorded continuation and update the row.`;
+  const ONE = `Blocker external:weekly-review resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row.`;
+  // What the host hands the page for a delivered block (server/host.mjs, the conversation's read).
+  const page = (/** @type {any} */ b) => b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original }
+    : { from: "other", sender: b.sender, handoff: b.handoff, text: b.summary, original: b.original };
+  for (const exact of [RESOLVED, WAKE, ONE, MANY]) {
+    assert.equal(isOpenRigNotice({ from: "other", sender: "OpenRig", handoff: false, text: exact }), true, exact.slice(0, 40));
+    const [b] = deliveredBlocks(env("lead@team", exact)) ?? [];
+    assert.equal(b?.event, true, "the host draws an exact wake as its quiet line");
+  }
+  for (const near of [`${ONE} The deploy failed.`, `${WAKE}\nThe deploy failed.`, `${MANY}\nThe deploy failed.`,
+    `Blocker external:weekly-review resolved; 2 parked qitems are pending:\n- ${ID}\nThe deploy failed.`,
+    `Blocker external:weekly-review resolved; 2 parked qitems are pending:\n- ${ID}\n- ${OTHER}`]) {
+    assert.equal(isOpenRigNotice({ from: "other", sender: "OpenRig", handoff: false, text: near }), false, near);
+    const blocks = deliveredBlocks(env("lead@team", near)) ?? [];
+    assert.equal(blocks.length, 1);
+    assert.notEqual(blocks[0].event, true, "the host keeps it an ordinary message");
+    assert.equal(isOpenRigNotice(page(blocks[0])), false, `its first line isn't folded: ${near}`);
+  }
+});
