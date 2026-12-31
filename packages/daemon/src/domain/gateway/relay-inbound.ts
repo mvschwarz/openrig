@@ -99,8 +99,8 @@ export interface RelayInboundHandlerDeps {
 
 export interface RelayInboundHandler {
   handle(input: RelayInboundRequestInput): Promise<RelayInboundResponse>;
-  /** A text bridge saw a person's join phrase from their phone: `{ handle }` (the alias it mapped that phone to). The
-   *  route records the join and returns the test text, with its reply code, for the bridge to send to that phone. */
+  /** A text bridge saw a person's join phrase: `{ handle, eventId }`, with the persisted inbound join event's id.
+   *  Each event gets its own test and reply code; retries keep them. Older bridges may omit eventId. */
   textRouteJoined?(input: RelayInboundRequestInput): Promise<RelayInboundResponse>;
   listOutbox?(input: RelayOutboxListInput): Promise<RelayInboundResponse>;
   ackOutbox?(input: RelayOutboxAckInput): Promise<RelayInboundResponse>;
@@ -1092,9 +1092,12 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       const auth = authenticateRequest(input.authorizationHeader, "text route join");
       if (!auth.ok) return auth.response;
       const { connectorRef, entities } = auth;
-      let handle: unknown;
-      try { handle = (JSON.parse(input.rawBody) as { handle?: unknown }).handle; } catch { handle = undefined; }
+      let handle: unknown, eventId: unknown;
+      try { ({ handle, eventId } = JSON.parse(input.rawBody) as { handle?: unknown; eventId?: unknown }); } catch { handle = undefined; }
       if (typeof handle !== "string" || !handle) return { status: 400, body: { error: "invalid_envelope", message: "body must be { handle: <the alias the bridge mapped the phone to> }" } };
+      if (eventId !== undefined && (typeof eventId !== "string" || !EVENT_ID_PATTERN.test(eventId))) {
+        return { status: 400, body: { error: "invalid_envelope", message: "eventId must name the persisted join event (1-256 letters, digits, dots, underscores, colons or hyphens)" } };
+      }
       const sender = resolveRelayHandle(connectorRef, handle, entities);
       if (sender.kind !== "registered") return { status: 403, body: { error: "sender_not_bound", message: textRouteSenderNotBound(connectorRef, handle) } };
       const routes = readTextRoutesFile(deps.home);
@@ -1107,8 +1110,10 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       if (before.verifiedAt) return { status: 200, body: { ok: true, joined: false, alreadyVerified: true, verifiedAt: before.verifiedAt } };
       store.recordJoined(sender.entityId, connectorRef);
       const joined = store.verification(sender.entityId, connectorRef);
-      // One test text per join: a repeated join (the person texted the phrase again before replying) gets the same one.
-      const deliveryId = `text-verify:${sender.entityId}:${connectorRef}:${joined.joinedAt}`;
+      // A freshly consumed phrase is a new enrollment, even if the first test was accepted but never arrived.
+      // The bridge's persisted event id keeps retries/restarts on one test; handle-only older bridges keep their old id.
+      const testId = typeof eventId === "string" ? `join-${createHash("sha256").update(eventId).digest("hex")}` : joined.joinedAt;
+      const deliveryId = `text-verify:${sender.entityId}:${connectorRef}:${testId}`;
       const record = store.allocateReplyCode({ entityId: sender.entityId, connectorRef, deliveryId, purpose: "verify", notificationKey: null, qitemId: null, replyRef: null });
       store.recordTestDelivery(sender.entityId, connectorRef, deliveryId);
       const name = entities.find((entity) => entity.entityId === sender.entityId)?.displayName ?? sender.entityId;

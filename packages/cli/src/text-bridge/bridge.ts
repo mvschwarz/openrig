@@ -380,7 +380,7 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
       log(`the join for '${alias}' is waiting: '${alias}' has no number in the config any more`);
       return;
     }
-    const reply = await postDaemon("/api/gateway/relay/text-route/joined", { handle: alias });
+    const reply = await postDaemon("/api/gateway/relay/text-route/joined", { handle: alias, eventId: record.eventId });
     if (reply.status === 200 && reply.body.alreadyVerified === true) {
       markSeen({ ...record, status: "joined" });
       log(`'${alias}' joined; the daemon says this text route is already verified, so no test text`);

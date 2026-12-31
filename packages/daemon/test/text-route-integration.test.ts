@@ -363,6 +363,47 @@ describe("urgent text route beside the primary channel: whole capability through
   });
 
   describe("setup and verification", () => {
+    it.each([null, "", "join/invalid", "x".repeat(257)])("refuses an invalid join event identity without recording an enrollment (%j)", async (eventId) => {
+      const f = await setupPat({ verified: false });
+      expect(await postJson(`${f.running.baseUrl}/api/gateway/relay/text-route/joined`, TOKENS.phoneIn,
+        { handle: PAT_PHONE_HANDLE, eventId })).toMatchObject({ status: 400, body: { error: "invalid_envelope" } });
+      expect(f.store.verification(PAT, PHONE)).toEqual({ joinedAt: null, testDeliveryId: null, verifiedAt: null });
+    }, 30_000);
+
+    it("a new consumed join event gets a fresh test and code, while each event's retries survive a daemon restart", async () => {
+      const f = await setupPat({ verified: false });
+      const joined = (eventId: string) => postJson(`${f.running.baseUrl}/api/gateway/relay/text-route/joined`, TOKENS.phoneIn,
+        { handle: PAT_PHONE_HANDLE, eventId });
+      const first = await joined("glinet:101");
+      expect(first).toMatchObject({ status: 200, body: { joined: true, deliveryId: expect.any(String), replyCode: expect.stringMatching(CODE_SHAPE) } });
+      const firstJoinedAt = f.store.verification(PAT, PHONE).joinedAt;
+      // The bridge accepted this test, but the person didn't receive it or reply. A fresh phrase is a fresh event.
+      const second = await joined("glinet:102");
+      expect(second.status).toBe(200);
+      expect(second.body.deliveryId).not.toBe(first.body.deliveryId);
+      expect(second.body.replyCode).not.toBe(first.body.replyCode);
+      expect(String(second.body.text)).toContain(String(second.body.replyCode));
+      expect(f.store.verification(PAT, PHONE)).toMatchObject({ joinedAt: firstJoinedAt, testDeliveryId: second.body.deliveryId, verifiedAt: null });
+
+      await f.running.stop();
+      const rebooted = await bootProductionDaemon({ dbPath: f.dbPath });
+      f.running = rebooted; f.daemon = rebooted.daemon;
+      f.queueRepo = rebooted.daemon.deps.queueRepo!; f.store = new TextRouteStore(f.queueRepo.db);
+      expect(await joined("glinet:102")).toMatchObject({ status: 200, body: second.body });
+      expect(await joined("glinet:101")).toMatchObject({ status: 200, body: first.body });
+      expect(await joined("glinet:102")).toMatchObject({ status: 200, body: second.body });
+      expect(f.store.findByCode(PAT, String(second.body.replyCode))).toMatchObject({ deliveryId: second.body.deliveryId, purpose: "verify" });
+
+      // Enrollment still gates only texts: the existing main channel works until the new test's actual code returns.
+      const alert = await askPat(f, { summary: "Ship while texts are unverified?", alert: true });
+      await deliver(f, 1);
+      expect(mainPostFor(f, alert.qitemId).envelope.recipient.handle).toBe(PAT_MAIN_HANDLE);
+      expect(f.phone.getSanitizedStats().relayPostCount).toBe(0);
+      expect(await sendText(f, { eventId: "evt-new-join-verified", text: `${String(second.body.replyCode)} OK` }))
+        .toMatchObject({ status: 200, body: { ok: true, verified: true } });
+      expect(await joined("glinet:103")).toMatchObject({ status: 200, body: { alreadyVerified: true } });
+    }, 30_000);
+
     it("P26/P32: an unverified route texts nothing; the join returns one test text with its code, a repeat join the same one, and the reply verifies the route", async () => {
       const f = await setupPat({ verified: false });
       // Failure: no textRoute on the readiness report, or a route reading as verified before anyone joined.

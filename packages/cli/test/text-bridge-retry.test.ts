@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createTextBridge, POSSIBLY_REPEATED_PREFIX, SEEN_LOG_FILE } from "../src/text-bridge/bridge.js";
 import { createGlinetBackend } from "../src/text-bridge/backend-glinet.js";
-import { loadBridgeConfig } from "../src/text-bridge/config.js";
+import { loadBridgeConfig, setJoinPhrase } from "../src/text-bridge/config.js";
 import { canonicalSha256 } from "../src/text-bridge/state-log.js";
 import { INBOUND_TOKEN, OUTBOUND_TOKEN, JOIN_DELIVERY_ID, JOIN_TEXT, PAT_NUMBER, ROUTER_PASSWORD, ROUTER_USER,
   received, startHarness, stubCrypt, writePrivate, type Harness } from "./text-bridge-fakes.js";
@@ -25,6 +25,51 @@ describe("text bridge: durable retry custody", () => {
       backend: createGlinetBackend({ url: h.router.url, username: ROUTER_USER, password: () => ROUTER_PASSWORD, bus: "1-1.2", crypt: stubCrypt, timeoutMs: 3000, sendTimeoutMs: 3000 }) });
   };
   const renamedJoin = () => ({ status: 200, body: { joined: true, deliveryId: JOIN_DELIVERY_ID, text: JOIN_TEXT.replace("Pat", "Renamed Pat") } });
+
+  it("a newly consumed join phrase sends a fresh test after the first was accepted, including after restart", async () => {
+    h = await startHarness({ people: {}, join: { alias: "pat-phone", phrase: "openrig join 4821" } });
+    const tests = new Map<unknown, { deliveryId: string; text: string }>();
+    const joined = (_path: string, body: Record<string, unknown>) => {
+      if (!tests.has(body.eventId)) {
+        const code = tests.size === 0 ? "A2" : "A3";
+        tests.set(body.eventId, { deliveryId: `test-join-${tests.size}`, text: `Reply ${code} OK to confirm.` });
+      }
+      return { status: 200, body: { joined: true, ...tests.get(body.eventId)! } };
+    };
+    h.daemon.script.push(joined);
+    h.router.inbox.push(received({ id: 101, body: "openrig join 4821" }));
+    await h.bridge.pollOnce();
+    expect(h.router.sent.map((s) => s.body)).toEqual(["Reply A2 OK to confirm."]);
+
+    // The backend accepted the first test, but the person never received it. They use a NEW setup phrase.
+    setJoinPhrase(h.configPath, "pat-phone", "openrig join 5932");
+    await restart();
+    h.daemon.script.push(joined);
+    h.router.inbox.push(received({ id: 102, body: "openrig join 5932" }));
+    await h.bridge.pollOnce();
+    // Failure: the first test's id is deduplicated and the new enrollment sends nothing.
+    expect(h.router.sent.map((s) => s.body)).toEqual(["Reply A2 OK to confirm.", "Reply A3 OK to confirm."]);
+    expect(h.daemon.requests.map((r) => r.body.eventId)).toEqual(["glinet:101", "glinet:102"]);
+    await h.bridge.pollOnce();
+    expect(h.router.sent).toHaveLength(2);
+  });
+
+  it("retries one persisted join event with the same identity and test code across refusal and restart", async () => {
+    h = await startHarness({ people: {}, join: { alias: "pat-phone", phrase: "openrig join 4821" } });
+    h.router.inbox.push(received({ id: 103, body: "openrig join 4821" }));
+    h.router.refuseNextSend();
+    await h.bridge.pollOnce();
+    expect(h.router.sent).toHaveLength(0);
+    await restart();
+    h.daemon.script.push(renamedJoin);
+    await h.bridge.pollOnce();
+    expect(h.daemon.requests.map((r) => r.body.eventId)).toEqual(["glinet:103", "glinet:103"]);
+    expect(h.router.sent.map((s) => s.body)).toEqual([JOIN_TEXT]);
+    const sent = readFileSync(join(h.stateDir, "send-log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(new Set(sent.map((r) => r.deliveryId))).toEqual(new Set([JOIN_DELIVERY_ID]));
+    await h.bridge.pollOnce();
+    expect(h.router.sent).toHaveLength(1);
+  });
 
   it("replays the first join test payload after definite refusal, a display-name edit and restart", async () => {
     h = await startHarness({ people: {}, join: { alias: "pat-phone", phrase: "openrig join 4821" } });
