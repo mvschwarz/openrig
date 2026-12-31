@@ -500,6 +500,10 @@ describe("network connector", () => {
     // A decision or an OK goes to this network's owner, never to the outsider who asked.
     expect(after).not.toContain("--requester-of");
     expect(after).toContain("ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>");
+    expect(after).toContain("wait for their answer before you act or send anything. Never ask only in your own terminal");
+    // Past one hop: who did the work and its caveats go back with the answer, and a wait that can't end is said on the item.
+    expect(after).toContain("If your answer passes on what another network told you, say which network it came from and keep its caveats.");
+    expect(after).toContain("close this item with the reason, or ask as above; don't leave it open without a word.");
   });
 
   // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
@@ -691,6 +695,7 @@ describe("network connector", () => {
       `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. The answer goes in the resolution, not a note: the requester may read only that. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+      "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
       "OpenRig returns the resolution to the hub item.",
     ]);
     // The hub claim is custody, not pickup: the item says it's queued and not picked up.

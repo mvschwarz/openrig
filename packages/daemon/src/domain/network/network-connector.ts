@@ -734,8 +734,11 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         // A decision about a request from another network is this network's owner's to make: the requester there isn't
         // anyone this seat answers to. The hub's reserved person:owner lands it in the owner's Needs you.
         item.sourceSession.startsWith("outside:")
-          ? "If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>. It reaches their Needs you. Never substitute your own answer for the owner's decision."
+          ? "If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>. It reaches their Needs you: wait for their answer before you act or send anything. Never ask only in your own terminal, where nobody looks, and never substitute your own answer for the owner's decision."
           : `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        // Past one hop, the answer is often another network's: who did the work and its caveats go back with it. A wait that
+        // can't end (a deadlock, an ended connection) is said on the item, so the person never reads it as work going on.
+        "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
