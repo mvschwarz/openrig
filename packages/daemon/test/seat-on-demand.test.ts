@@ -267,6 +267,17 @@ describe("an on_demand seat sleeps once its work is done", () => {
     expect(f.events().find(e => e.phase === "decision" && e.decision === "pending-work")).toMatchObject({ onDemand: true, reason: "work_done" });
   });
 
+  it("at idle reaping's daily cap, idle reaping pauses, and an on_demand seat still sleeps after its work", async () => {
+    const f = onDemandFixture(); f.result(stopped);
+    // Idle reaping has used its day's budget: one idle reap, with the cap at one.
+    f.settings.maxReapsPer24h = 1;
+    f.db.transaction(() => f.bus.persistWithinTransaction({ type: "seat.reaped", phase: "effect", reason: "idle_reap", budgetConsumed: true,
+      timestampMs: 0, operator: "daemon:seat-reaper", passId: "earlier" } as never))();
+    for (let i = 0; i < 4; i++) await f.tick();
+    expect(f.stops).toEqual([expect.objectContaining({ reason: "work_done" })]);
+    expect(f.events().some(e => e.phase === "terminal")).toBe(false);
+  });
+
   it("the reaper's latest reason for leaving a seat awake is readable (a draft in its box)", async () => {
     const f = onDemandFixture(); f.result(stopped);
     f.input.empty = false;
