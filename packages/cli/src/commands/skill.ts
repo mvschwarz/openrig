@@ -95,7 +95,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     .command("loadout")
     .description("Inspect or reconcile the composed managed skill loadout for one Claude/Codex working directory, or (with --seat) one seat's own skills")
     .option("--runtime <runtime>", "Target runtime: claude-code, codex or omp-tui (folder mode; required there)")
-    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME). Shows each skill as declared by its spec today, resolved, projected into its storage and loaded (unknown while it runs). With --apply, the skills its agent spec declares today: new ones copied in, OpenRig's unedited copies brought up to their source, an edited copy kept; OpenRig's unchanged copy of a skill no longer declared is removed, an edited one kept and named")
+    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME). Shows each skill as declared by its spec today, resolved, projected into its storage and loaded (unknown while it runs), and names a skill its stored selection still selects that its spec no longer declares; a copy OpenRig's records of writing it can't vouch for, because a record is missing or can't be read, reads projected unknown. With --apply, the skills its agent spec declares today: new ones copied in, OpenRig's unedited copies brought up to their source, an edited copy kept; OpenRig's unchanged copy of a skill no longer declared is removed, an edited one kept and named")
     .option("--wait-for-idle <ms>", "Seat mode with --apply: wait up to this long for the seat to be idle before telling it")
     .option("--resend", "Seat mode with --apply: send this list again after an earlier attempt that failed or wasn't confirmed, once you've checked the seat")
     .option("--cwd <path>", "Target working directory (default: current directory)")
@@ -294,9 +294,13 @@ whether it is a byte-identical copy of a bundled plugin skill. "stale" is a date
 different hashes have different bytes; that alone doesn't say which is newer or that either was edited on purpose.
 
 Seats (discussion #5420): for each seat whose skills OpenRig keeps in its own storage, the skills its spec declares today
-compared with that storage: declared but not projected, declared but not resolved, behind their source, and no longer
-declared. What a running agent loaded is never read from a file, so it stays unknown. This section is reported apart and
-doesn't change the audit's result or exit code. rig skill loadout --seat <session> shows one seat skill by skill.
+compared with that storage and with the seat's stored selection: declared but not projected, declared but not resolved,
+behind their source, no longer declared, and still in the stored selection but no longer declared. Whether a copy is
+OpenRig's comes from its records of writing it (skill-loadout.json and skill-projections.json in the seat's storage).
+When skill-projections.json is missing, or either record can't be read, a copy no readable record covers reads projected
+unknown, and a stored selection that is missing or can't be read is named, never compared as if it were empty. What a
+running agent loaded is never read from a file, so it stays unknown. This section is reported apart and doesn't change
+the audit's result or exit code. rig skill loadout --seat <session> shows one seat skill by skill.
 
 What it doesn't say: whether a copy is safe to refresh or overwrite. For a managed copy in a working folder, run the
 read-only loadout check first (no --apply):

@@ -135,7 +135,14 @@ project (0.7.1 and later), are listed with where they're stored by
 of them with what the seat's spec declares today, in four separate states:
 declared, resolved to a source, projected into the seat's storage (OpenRig's
 copy as it wrote it, behind its source, edited, or absent), and loaded, which
-OpenRig can't read from a file and so reports as unknown while the seat runs. A
+OpenRig can't read from a file and so reports as unknown while the seat runs.
+Projected comes from OpenRig's records of writing each copy (`skill-loadout.json`
+and `skill-projections.json` in the seat's storage): when `skill-projections.json`
+is missing, or either record can't be read, a copy no readable record covers is
+reported as projected unknown. The read compares the seat's stored selection too:
+a skill it still selects that the spec no longer declares is named, with or
+without a folder in the storage, and a stored selection that is missing or can't
+be read is reported as such, never compared as if it were empty. A
 skill declared but absent is named, and so is one no longer declared: `--apply`
 removes OpenRig's unchanged copy of it and keeps a copy someone edited, naming
 both. Only `--apply` removes a copy for that reason, and a fresh launch keeps it.

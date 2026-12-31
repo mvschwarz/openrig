@@ -11,7 +11,7 @@ import {
 import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
-import { followSeatSkills, removeSeatSkillCopies, scanSeatSkills, seatCatalogSkillFiles, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
+import { followSeatSkills, readStoredSeatSelection, removeSeatSkillCopies, scanSeatSkills, seatCatalogSkillFiles, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 import { appOfOwner, appSkillOwner } from "./studio-app-skills.js";
 
@@ -368,11 +368,9 @@ function noLongerDeclaredRemoval(paths: SeatSkillPaths, found: SeatSkillStates["
  * deselected loadout skill is.
  */
 function reconcileDeclaredSelection(seat: SeatRef, paths: SeatSkillPaths, today: SeatSkillSelection): SeatSkillApplyResult["disk"] {
-  let owner = seat.sessionName;
-  try {
-    const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> };
-    owner = Object.keys(manifest.topologySelections ?? {})[0] ?? owner;
-  } catch { /* no stored selection yet: the seat's own name owns it */ }
+  // The seat's own owner, as the stored selection names it (an app's owner is never the seat's); with none yet, its own name.
+  const stored = readStoredSeatSelection(paths);
+  const owner = (stored.state === "read" ? stored.owners[0] : undefined) ?? seat.sessionName;
   const projection = today.loadout
     ? reconcileSkillLoadout({ loadout: today.loadout, runtime: seat.runtime as SkillRuntime, cwd: seat.cwd, apply: true, topologyOwner: owner,
       location: seatSkillLocation(paths, seat.runtime) })
@@ -399,28 +397,16 @@ const systemOf = (manifestPath: string) => { const sys = recordedSystemSkills(ma
 /** The seat's stored selection, from its own record: the catalog skills it selected (re-resolved against the catalog as it
  *  is now) and its plugin skills (re-inspected at their recorded sources), reconciled into its storage. */
 function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogRoot: string, appSkills?: AppSkillsResolver): SeatSkillApplyResult["disk"] {
-  let manifest: { topologySelections?: Record<string, string[]>; projectSelection?: string[]; skills?: Array<Record<string, unknown>> };
-  let raw: string;
-  try { raw = fs.readFileSync(paths.manifestPath, "utf8"); } catch (err) {
-    // No record at all: the seat has no stored selection, which is its own outcome. Any other read failure is not.
-    return (err as NodeJS.ErrnoException).code === "ENOENT"
-      ? { ok: true, selection: "none", receipts: [], removed: [], errors: [] }
-      : { ok: false, selection: "unreadable", receipts: [], removed: [], errors: [`${paths.manifestPath}: ${(err as Error).message}`] };
-  }
-  try {
-    manifest = JSON.parse(raw);
-    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw new Error("not a selection record");
-  } catch (err) {
-    return { ok: false, selection: "unreadable", receipts: [], removed: [], errors: [`${paths.manifestPath}: ${(err as Error).message}`] };
-  }
+  const stored = readStoredSeatSelection(paths);
+  // No record at all: the seat has no stored selection, which is its own outcome. A record that can't be read is not.
+  if (stored.state === "none") return { ok: true, selection: "none", receipts: [], removed: [], errors: [] };
+  if (stored.state === "unreadable") return { ok: false, selection: "unreadable", receipts: [], removed: [], errors: [stored.error] };
   // An app's owner (app:<id>) is reconciled on its own, from the app as it is now (below): never folded into the seat's own selection.
-  const selections = manifest.topologySelections ?? {};
-  const owners = Object.keys(selections).filter((o) => !appOfOwner(o));
-  const appOwners = Object.keys(selections).filter((o) => !!appOfOwner(o));
-  const owner = owners[0] ?? seat.sessionName;
-  const selected = new Set(owners.flatMap((o) => selections[o] ?? []));
+  const { appOwners } = stored;
+  const owner = stored.owners[0] ?? seat.sessionName;
+  const selected = new Set(stored.selected);
   const pluginEntries: CatalogSkill[] = [];
-  for (const skill of manifest.skills ?? []) {
+  for (const skill of stored.skills) {
     const pluginId = /^plugin:([^@]+)/.exec(String(skill["revision"] ?? ""))?.[1];
     if (!pluginId || typeof skill["sourceDir"] !== "string") continue;
     try {
@@ -429,7 +415,7 @@ function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogR
       selected.delete(String(skill["id"]));
     } catch {}
   }
-  const resolved = resolveSkillLoadout({ catalogRoot, ...systemOf(paths.manifestPath), topologySkills: [...selected], projectSkills: manifest.projectSelection ?? [] });
+  const resolved = resolveSkillLoadout({ catalogRoot, ...systemOf(paths.manifestPath), topologySkills: [...selected], projectSkills: stored.project });
   if (!resolved.ok) return { ok: false, selection: "reconciled", receipts: [], removed: [], errors: resolved.errors.map((e) => `${e.code}: ${e.message}`) };
   const projection = reconcileSkillLoadout({
     loadout: { ...resolved.loadout, entries: [...resolved.loadout.entries, ...pluginEntries] },

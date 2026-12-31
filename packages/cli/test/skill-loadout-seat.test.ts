@@ -271,6 +271,39 @@ describe("rig skill loadout --seat", () => {
       expect(process.exitCode).toBeUndefined();
     });
 
+    it("says when a record it compares with can't be used, prints a copy it can't vouch for as projected unknown, and names a skill only the stored selection still selects", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const stored = "the seat's stored selection (skill-loadout.json) still selects it; today's spec doesn't declare it";
+      const unsure = { ...comparison,
+        projections: { read: false, reason: "/s/skill-projections.json is missing" },
+        storedSelection: { state: "read", selected: ["queue-handoff", "retro"], notDeclared: ["retro"] },
+        skills: [row("tdd", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "unknown",
+          notes: ["whether /s/skills/tdd is OpenRig's copy can't be told: a record of the files OpenRig wrote there can't be used (/s/skill-projections.json is missing)"] }),
+        row("retro", { declared: "not_declared", resolved: "not_declared", projected: "absent", notes: [stored] })] };
+      const { deps } = makeDeps({ status: 200, data: { ...inspection, comparison: unsure } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(logs).toContain("record      OpenRig's record of the skill files it wrote here can't be used (/s/skill-projections.json is missing); a copy only it could vouch for reads projected unknown");
+      expect(logs).toContain("  tdd: declared (agent spec), resolved, projected unknown (OpenRig's record of it can't be used), loaded unknown");
+      expect(logs).toContain("  retro: not declared, projected absent, loaded unknown");
+      expect(logs).toContain(`    ${stored}`);
+      expect(logs).toContain("stored      retro: the seat's stored selection still selects it, but today's spec doesn't declare it");
+      // A stored selection that is missing or can't be read is said, never compared as if it were empty.
+      for (const [state, said] of [["none", "the seat has no stored selection"], ["unreadable", "the seat's stored selection can't be read"]] as const) {
+        logs.length = 0;
+        const reason = state === "none" ? "/s/skill-loadout.json is missing" : "/s/skill-loadout.json: not a selection record";
+        const { deps: d } = makeDeps({ status: 200, data: { ...inspection, comparison: { ...comparison, storedSelection: { state, reason } } } });
+        await skillCommand(d).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+        expect(logs).toContain(`stored      ${said} (${reason}), so it isn't compared with today's spec`);
+      }
+      // Both records read: no line about them.
+      logs.length = 0;
+      const { deps: read } = makeDeps({ status: 200, data: { ...inspection, comparison: { ...comparison, projections: { read: true },
+        storedSelection: { state: "read", selected: ["queue-handoff"], notDeclared: [] } } } });
+      await skillCommand(read).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(logs.some((l) => l.startsWith("record ") || l.startsWith("stored "))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
+
     it("says when the seat's spec couldn't be read, and that declared and resolved are then unknown", async () => {
       process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
       const unread = { ...comparison, spec: { read: false, reason: "dev.impl has no launch recipe" }, declaredNotProjected: [], noLongerDeclared: { openrigs: [], kept: [] },

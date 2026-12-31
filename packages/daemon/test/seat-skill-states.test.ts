@@ -10,9 +10,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
-import { recordSeatSkillWrite, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter } from "../src/domain/seat-skill-storage.js";
-import { applySeatSkills, inspectSeatSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
+import { inspectSkillDirectory, reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { ensureSeatSkillPlugin, recordSeatSkillWrite, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, writeSeatSkillRouter } from "../src/domain/seat-skill-storage.js";
+import { applySeatSkills, inspectSeatSkills, reconcileAppSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { skillsRoutes } from "../src/routes/skills.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -245,6 +245,111 @@ describe("discussion #5420: a seat's skills in four separate states", () => {
   });
 });
 
+type Stored = { state: string; selected?: string[]; notDeclared?: string[]; reason?: string };
+
+describe("discussion #5420: what the comparison can't establish reads unknown, and the stored selection is compared too", () => {
+  it.each(["missing", "unreadable"] as const)("a %s projection record: a copy only it could vouch for reads projected unknown, the loadout's own record still counts, and the comparison says why", async (damage) => {
+    const f = seatFixture();
+    if (damage === "missing") rmSync(f.paths.projectionsPath);
+    else writeFileSync(f.paths.projectionsPath, "{ not a record");
+    const states = inspectSeatSkills(f.seat, "gen-1", f.db, null, f.today).comparison;
+    const rows = states?.skills as Row[] | undefined;
+    // The agent spec's copies, the startup file's and those no longer declared: only that record could say they're OpenRig's.
+    for (const id of ["tdd", "notes", "onboard", "old", "retired", "mine"]) {
+      expect(rowOf(rows, id), id).toMatchObject({ projected: "unknown" });
+      expect(rowOf(rows, id)?.notes.join(" "), id).toContain("can't be told");
+    }
+    expect(states?.projections).toEqual({ read: false, reason: expect.stringContaining(f.paths.projectionsPath) });
+    expect(rowOf(rows, "tdd")).toMatchObject({ declared: "declared", declaredBy: "agent_spec", resolved: "resolved" });
+    // The managed loadout's copy keeps what its own record (skill-loadout.json) shows, and says the other record can't be used.
+    expect(rowOf(rows, "queue-handoff")).toMatchObject({ declared: "declared", declaredBy: "loadout", projected: "current" });
+    expect(rowOf(rows, "queue-handoff")?.notes.join(" ")).toContain("the projection record can't be used");
+    // A declared skill with nothing on disk is still not projected: that's read from the storage, not from the record.
+    expect(states?.declaredNotProjected).toEqual(["aws", "ghost"]);
+    // Nothing reads as OpenRig's unchanged copy to remove: each copy it can't vouch for is kept, with why.
+    expect(states?.noLongerDeclared.openrigs).toEqual([]);
+    expect(states?.noLongerDeclared.kept).toEqual(expect.arrayContaining([
+      { id: "old", why: expect.stringContaining("can't be told") }, { id: "mine", why: expect.stringContaining("can't be told") }]));
+    // An apply then removes none of them.
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.catalog, sender: f.sender, today: f.today });
+    expect(out.disk.declared?.noLongerDeclared.removed).toEqual([]);
+    expect(existsSync(join(f.paths.skillsRoot, "old", "SKILL.md"))).toBe(true);
+  });
+
+  it("a skill the seat's stored selection still selects that today's spec doesn't declare is named, also once its folder is gone", () => {
+    const f = seatFixture();
+    // The seat launched with a second catalog skill, which its spec has since dropped (f.today declares queue-handoff alone).
+    put(join(f.catalog, "retro", "SKILL.md"), skill("retro", "Use when looking back."));
+    for (const args of [["add", "."], ["commit", "-qm", "retro"]]) execFileSync("git", ["-C", f.catalog, ...args]);
+    const launched = resolveSkillLoadout({ catalogRoot: f.catalog, topologySkills: ["queue-handoff", "retro"] });
+    if (!launched.ok) throw new Error(JSON.stringify(launched.errors));
+    expect(reconcileSkillLoadout({ loadout: launched.loadout, runtime: "codex", cwd: f.seat.cwd, apply: true, topologyOwner: f.seat.sessionName,
+      location: seatSkillLocation(f.paths, "codex") }).ok).toBe(true);
+    const read = () => inspectSeatSkills(f.seat, "gen-1", f.db, null, f.today).comparison;
+    const stored = "the seat's stored selection (skill-loadout.json) still selects it; today's spec doesn't declare it";
+    let states = read();
+    expect(states?.storedSelection).toEqual({ state: "read", selected: ["queue-handoff", "retro"], notDeclared: ["retro"] });
+    expect(rowOf(states?.skills as Row[] | undefined, "retro")).toMatchObject({ declared: "not_declared", projected: "current" });
+    expect(rowOf(states?.skills as Row[] | undefined, "retro")?.notes).toContain(stored);
+    // Its folder goes (removed by hand): nothing is on disk, and it still shows.
+    rmSync(join(f.paths.skillsRoot, "retro"), { recursive: true, force: true });
+    states = read();
+    expect(states?.storedSelection).toEqual({ state: "read", selected: ["queue-handoff", "retro"], notDeclared: ["retro"] });
+    expect(rowOf(states?.skills as Row[] | undefined, "retro")).toMatchObject({ declared: "not_declared", resolved: "not_declared", projected: "absent", notes: [stored] });
+    // It isn't a declared skill gone missing, nor a copy to remove.
+    expect(states?.declaredNotProjected).toEqual(["aws", "ghost"]);
+    expect(states?.noLongerDeclared.openrigs).toEqual(["old"]);
+  });
+
+  it.each(["missing", "unreadable"] as const)("a %s stored selection has its own status, never an empty selection, and the rest of the comparison still reads", (damage) => {
+    const f = seatFixture();
+    expect(inspectSeatSkills(f.seat, "gen-1", f.db, null, f.today).comparison?.storedSelection).toEqual({ state: "read", selected: ["queue-handoff"], notDeclared: [] });
+    if (damage === "missing") rmSync(f.paths.manifestPath);
+    else writeFileSync(f.paths.manifestPath, "{ not a selection");
+    const states = inspectSeatSkills(f.seat, "gen-1", f.db, null, f.today).comparison;
+    expect(states?.storedSelection).toEqual({ state: damage === "missing" ? "none" : "unreadable", reason: expect.stringContaining(f.paths.manifestPath) });
+    expect(states?.spec).toEqual({ read: true });
+    expect(states?.projections).toEqual({ read: true });
+    expect(rowOf(states?.skills as Row[] | undefined, "tdd")).toMatchObject({ declared: "declared", projected: "current" });
+    expect(states?.declaredNotProjected).toEqual(["aws", "ghost"]);
+    // A loadout record that's there but can't be read can't vouch for its copy: unknown, never "not OpenRig's".
+    if (damage === "unreadable") expect(rowOf(states?.skills as Row[] | undefined, "queue-handoff")).toMatchObject({ projected: "unknown" });
+  });
+
+  /** The fixture's seat given one app's skill (the app's own owner in its loadout record, which sorts before the seat's own). */
+  function withAppSkill(f: ReturnType<typeof seatFixture>) {
+    const app = scratch("seat-states-app-");
+    const dir = join(app, "skills", "drawing");
+    put(join(dir, "SKILL.md"), skill("drawing", "Use when drawing."));
+    const entry = { id: "drawing", sourceDir: dir, sourceRoot: app, revision: "app:sketch@1.0.0", ...inspectSkillDirectory(dir), selectedBy: ["topology" as const] };
+    expect(reconcileAppSkills(f.seat, "sketch", [entry], f.catalog).ok).toBe(true);
+    const selections = () => JSON.parse(readFileSync(f.paths.manifestPath, "utf8")).topologySelections as Record<string, string[]>;
+    expect(Object.keys(selections())).toEqual(["app:sketch", f.seat.sessionName]);
+    return selections;
+  }
+
+  it("an apply with today's spec reconciles the seat's own selection, never an app's that sorts first: the app's skill stays selected and on disk", async () => {
+    const f = seatFixture();
+    const selections = withAppSkill(f);
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.catalog, sender: f.sender, today: f.today });
+    expect(out.disk.ok).toBe(true);
+    expect(selections()).toEqual({ "app:sketch": ["drawing"], [f.seat.sessionName]: ["queue-handoff"] });
+    expect(out.disk.removed).not.toContain("drawing");
+    expect(existsSync(join(f.paths.skillsRoot, "drawing", "SKILL.md"))).toBe(true);
+  });
+
+  it("an app's copy reads as the app's, which an apply keeps, never as one the seat's own selection dropped", () => {
+    const f = seatFixture();
+    withAppSkill(f);
+    const states = inspectSeatSkills(f.seat, "gen-1", f.db, null, f.today).comparison;
+    const notes = rowOf(states?.skills as Row[] | undefined, "drawing")?.notes ?? [];
+    expect(notes).toContain("an app's skill (app:sketch in the seat's stored selection); an apply keeps it");
+    expect(notes.join(" ")).not.toContain("removes it");
+    expect(states?.storedSelection).toEqual({ state: "read", selected: ["queue-handoff"], notDeclared: [] });
+    expect(states?.noLongerDeclared.openrigs).not.toContain("drawing");
+  });
+});
+
 describe("discussion #5420: the seat routes and the audit carry the comparison", () => {
   function seatWithoutRecipe(name: string) {
     const db = createFullTestDb();
@@ -261,8 +366,9 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
     return { db, rig, node, paths, createTestApp, session: `dev-impl@${name}`, sessionId: registered.id };
   }
 
-  /** The audit route over the seat's database, with a seat resolution that can't read its spec. */
-  function auditApp(s: ReturnType<typeof seatWithoutRecipe>) {
+  /** The audit route over the seat's database, with a seat resolution that can't read its spec, or the one given. */
+  function auditApp(s: { db: ReturnType<typeof createFullTestDb> },
+    pod: unknown = { seatSkillSelection: async () => ({ ok: false, reason: "dev.impl has no launch recipe" }) }) {
     const home = scratch("seat-states-audit-home-");
     const app = new Hono();
     app.use("*", async (c, next) => {
@@ -272,7 +378,7 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
       c.set("pluginsDir" as never, join(home, "plugins") as never);
       c.set("mirrorRepoRoot" as never, join(home, "no-checkout") as never);
       c.set("db" as never, s.db as never);
-      c.set("podInstantiator" as never, { seatSkillSelection: async () => ({ ok: false, reason: "dev.impl has no launch recipe" }) } as never);
+      c.set("podInstantiator" as never, pod as never);
       await next();
     });
     app.route("/api/skills", skillsRoutes());
@@ -343,5 +449,58 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
     expect(body.seats?.[0]?.comparison.spec).toEqual({ read: false, reason: "dev.impl has no launch recipe" });
     expect(rowOf(body.seats?.[0]?.comparison.skills, "mine")).toMatchObject({ declared: "unknown", projected: "not_openrigs", loaded: "not_running" });
     expect(typeof body.totalFindings).toBe("number");
+  });
+
+  /** A Claude seat whose agent spec selects a plugin (uses.plugins) that delivers one skill, with its launch recipe, and its storage
+   *  holding today's selection as a launch projects it (the managed loadout's reconcile into the seat's own plugin). */
+  async function pluginSeat() {
+    const db = createFullTestDb();
+    dbs.push(db);
+    const home = scratch("seat-states-plugin-");
+    const rigRoot = join(home, "rig"), plugin = join(home, "plugins", "review-kit");
+    put(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-kit", version: "1.0.0" }));
+    put(join(plugin, "skills", "code-review", "SKILL.md"), skill("code-review", "Use when reviewing code."));
+    put(join(rigRoot, "agents", "impl", "agent.yaml"), `name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: review-kit\n      source: { kind: local, path: ${plugin} }\nprofiles:\n  default:\n    uses:\n      plugins: [review-kit]\n`);
+    const setup = createTestApp(db, { podInstantiatorFsOps: { exists: (p: string) => existsSync(p), readFile: (p: string) => readFileSync(p, "utf8") } });
+    const rig = setup.rigRepo.createRig("plugin-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run("pod-plugin", rig.id, "dev", "Development");
+    const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: "pod-plugin", cwd: rigRoot,
+      launchRecipe: { version: 1 as const, rigRoot, rigSpec: { version: "0.2", name: "plugin-rig",
+        pods: [{ id: "dev", label: "Development", members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }],
+        edges: [] } } });
+    const session = "dev-impl@plugin-rig";
+    new SessionRegistry(db).registerSession(node.id, session);
+    const today = await setup.podInstantiator.seatSkillSelection(rig.id, node.id);
+    if (!today.ok) throw new Error(today.reason);
+    expect(today.selection.loadout?.entries.find((entry) => entry.id === "code-review")?.pluginId).toBe("review-kit");
+    const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+    roots.push(paths.root);
+    ensureSeatSkillPlugin(paths);
+    const reconciled = reconcileSkillLoadout({ loadout: today.selection.loadout!, runtime: "claude-code", cwd: rigRoot, apply: true, topologyOwner: session,
+      location: seatSkillLocation(paths, "claude-code") });
+    if (!reconciled.ok) throw new Error(JSON.stringify(reconciled.errors));
+    writeSeatSkillRouter(paths);
+    type Comparison = { skills: Row[]; declaredNotProjected: string[]; noLongerDeclared: { openrigs: string[]; kept: Array<{ id: string }> }; storedSelection?: Stored };
+    const seatRead = await (await setup.app.request(`/api/skills/seat?session=${encodeURIComponent(session)}`, { headers: { Host: "127.0.0.1:7433" } }))
+      .json() as { comparison?: Comparison };
+    const audit = await (await auditApp({ db }, setup.podInstantiator).request("/api/skills/audit")).json() as { seats?: Array<{ session: string; comparison: Comparison }> };
+    return { surfaces: [["seat", seatRead.comparison], ["audit", audit.seats?.find((seat) => seat.session === session)?.comparison]] as const };
+  }
+
+  it("a skill a selected plugin delivers (uses.plugins) reads declared and current on the seat read and the audit, never missing or no longer declared", async () => {
+    const { surfaces } = await pluginSeat();
+    for (const [surface, comparison] of surfaces) {
+      expect(rowOf(comparison?.skills, "code-review"), surface).toMatchObject({ declared: "declared", declaredBy: "loadout", resolved: "resolved", projected: "current" });
+      expect(comparison?.declaredNotProjected, surface).not.toContain("code-review");
+      expect(comparison?.noLongerDeclared.openrigs, surface).not.toContain("code-review");
+      expect(comparison?.noLongerDeclared.kept.map((kept) => kept.id), surface).not.toContain("code-review");
+    }
+  });
+
+  it("the stored selection holds a plugin-delivered skill and never names it as no longer declared, on the seat read and the audit", async () => {
+    const { surfaces } = await pluginSeat();
+    for (const [surface, comparison] of surfaces) {
+      expect(comparison?.storedSelection, surface).toEqual({ state: "read", selected: expect.arrayContaining(["code-review"]), notDeclared: [] });
+    }
   });
 });

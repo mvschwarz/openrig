@@ -10,6 +10,7 @@ import { parseSkillFrontmatter, type SkillRejection } from "./skill-discovery.js
 import { MANAGED_BLOCK_APPEND_SEPARATOR, hasEditedManagedBlock, managedBlockText } from "./managed-blocks.js";
 import { createWindowsPrivateDirectory } from "./private-text-file.js";
 import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
+import { appOfOwner } from "./studio-app-skills.js";
 
 // OPR.0.7.0.13 — where a team seat's skills live: storage OpenRig owns, outside the person's project and their own
 // skill folders, so a person's own agent opened in the project sees none of the team's skills.
@@ -559,12 +560,20 @@ interface ProjectionRecord {
   partial?: Record<string, true>;
 }
 
-const readProjections = (path: string): ProjectionRecord => {
+/** The seat's projection record, and why it can't be used when it can't (missing, unreadable, or not a projection record).
+ *  Every writer and reader but the comparison (`seatSkillsHeld`) takes such a record as empty, as before. */
+const readProjectionRecord = (path: string): { record: ProjectionRecord; problem?: string } => {
+  let text: string;
+  try { text = fs.readFileSync(path, "utf8"); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { record: { files: {} }, problem: code === "ENOENT" ? `${path} is missing` : `${path} can't be read (${code ?? (error as Error).message})` };
+  }
   try {
-    const value = JSON.parse(fs.readFileSync(path, "utf8")) as ProjectionRecord;
-    return value && typeof value.files === "object" && value.files ? value : { files: {} };
-  } catch { return { files: {} }; }
+    const value = JSON.parse(text) as ProjectionRecord;
+    return value && typeof value.files === "object" && value.files ? { record: value } : { record: { files: {} }, problem: `${path} isn't a projection record` };
+  } catch (error) { return { record: { files: {} }, problem: `${path} can't be parsed (${(error as Error).message})` }; }
 };
+const readProjections = (path: string): ProjectionRecord => readProjectionRecord(path).record;
 
 /** Persist ownership and following-policy metadata within the seat storage boundary. */
 function writeProjections(root: string, record: ProjectionRecord): void {
@@ -1270,27 +1279,79 @@ export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly st
 /** What the seat's storage holds for one skill folder, by OpenRig's record of writing it, never by a file being there. */
 export type SeatSkillHeld =
   | { state: "absent" | "current" | "behind_source" }
-  | { state: "edited" | "not_openrigs" | "unreadable"; detail: string };
+  | { state: "edited" | "not_openrigs" | "unreadable" | "unknown"; detail: string };
+
+/** Why OpenRig's records of writing a seat's skills can't all be used: its projection record (every file outside the managed
+ *  loadout) missing or unreadable, or its loadout record there but unreadable. A seat with no loadout record has none to lose. */
+function seatSkillRecordProblems(paths: Pick<SeatSkillPaths, "manifestPath" | "projectionsPath">): string[] {
+  const problems = [readProjectionRecord(paths.projectionsPath).problem];
+  const stored = readStoredSeatSelection(paths);
+  if (stored.state === "unreadable") problems.push(stored.error);
+  return problems.filter((problem): problem is string => problem !== undefined);
+}
 
 /**
  * A reader of what the seat's storage holds for a skill folder: nothing (`absent`); OpenRig's copy, still as it wrote it, of a
  * source that hasn't changed (`current`) or has changed since (`behind_source`, as `seatSkillsBehindSource` finds it); or a
  * copy that isn't as OpenRig wrote it (`edited`; `not_openrigs`, never recorded as OpenRig's or reached through a link;
- * `unreadable`), with why (`seatSkillCopyNotOurs`, the rule a restore, a relaunch and `rig down` use). Reads only.
+ * `unreadable`), with why (`seatSkillCopyNotOurs`, the rule a restore, a relaunch and `rig down` use). When a record that
+ * could list the copy's files can't be used (`seatSkillRecordProblems`), a copy no usable record lists is `unknown`, never
+ * not OpenRig's: what the managed loadout's own record shows is kept. Reads only.
  */
 export function seatSkillsHeld(paths: SeatSkillPaths): (folder: string) => SeatSkillHeld {
   const files = Object.fromEntries(recordedSeatSkillFiles(paths));
   const behind = new Set(seatSkillsBehindSource(paths).map((name) => nodePath.resolve(paths.skillsRoot, name)));
+  const problems = seatSkillRecordProblems(paths);
+  const unknown = (dir: string): SeatSkillHeld => ({ state: "unknown",
+    detail: `whether ${dir} is OpenRig's copy can't be told: a record of the files OpenRig wrote there can't be used (${problems.join("; ")})` });
   return (folder) => {
     const dir = nodePath.resolve(folder);
     if (!lexists(dir)) return { state: "absent" };
     const why = seatSkillCopyNotOurs(paths, dir, files);
-    if (why) return { state: why.endsWith(" was edited") ? "edited" : why.endsWith(" can't be read") ? "unreadable" : "not_openrigs", detail: why };
+    if (why) {
+      if (problems.length > 0 && why.endsWith(" is not a file OpenRig wrote")) return unknown(dir);
+      return { state: why.endsWith(" was edited") ? "edited" : why.endsWith(" can't be read") ? "unreadable" : "not_openrigs", detail: why };
+    }
     if (!Object.keys(files).some((file) => file.startsWith(dir + nodePath.sep))) {
-      return { state: "not_openrigs", detail: `${dir} holds no file OpenRig recorded writing` };
+      return problems.length > 0 ? unknown(dir) : { state: "not_openrigs", detail: `${dir} holds no file OpenRig recorded writing` };
     }
     return { state: behind.has(dir) ? "behind_source" : "current" };
   };
+}
+
+/** A seat's stored selection, as its loadout record (skill-loadout.json) holds it: the seat's own topology owners and the
+ *  skills they select, each app's owner apart (`app:<id>`, reconciled from the app, never folded into the seat's own), the
+ *  project selection, and the recorded skills. `none` when the seat has no record; `unreadable`, with why, when it exists but
+ *  can't be read, parsed or taken as a selection. An apply's reconcile and the comparison both read it here. */
+export type StoredSeatSelection =
+  | { state: "none" }
+  | { state: "unreadable"; error: string }
+  | { state: "read"; selections: Record<string, string[]>; owners: string[]; appOwners: string[]; selected: string[]; project: string[];
+    skills: Array<Record<string, unknown>> };
+
+export function readStoredSeatSelection(paths: Pick<SeatSkillPaths, "manifestPath">): StoredSeatSelection {
+  let raw: string;
+  try { raw = fs.readFileSync(paths.manifestPath, "utf8"); } catch (err) {
+    // No record at all: the seat has no stored selection, which is its own outcome. Any other read failure is not.
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "none" } : { state: "unreadable", error: `${paths.manifestPath}: ${(err as Error).message}` };
+  }
+  let manifest: { topologySelections?: unknown; projectSelection?: unknown; skills?: unknown };
+  try {
+    manifest = JSON.parse(raw);
+    const ids = (value: unknown) => Array.isArray(value) && value.every((id) => typeof id === "string");
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)
+      || (manifest.topologySelections !== undefined && (!manifest.topologySelections || typeof manifest.topologySelections !== "object"
+        || Array.isArray(manifest.topologySelections) || !Object.values(manifest.topologySelections).every(ids)))
+      || (manifest.projectSelection !== undefined && !ids(manifest.projectSelection))
+      || (manifest.skills !== undefined && !Array.isArray(manifest.skills))) throw new Error("not a selection record");
+  } catch (err) {
+    return { state: "unreadable", error: `${paths.manifestPath}: ${(err as Error).message}` };
+  }
+  const selections = (manifest.topologySelections ?? {}) as Record<string, string[]>;
+  const owners = Object.keys(selections).filter((owner) => !appOfOwner(owner));
+  return { state: "read", selections, owners, appOwners: Object.keys(selections).filter((owner) => !!appOfOwner(owner)),
+    selected: [...new Set(owners.flatMap((owner) => selections[owner]!))], project: (manifest.projectSelection ?? []) as string[],
+    skills: (manifest.skills ?? []) as Array<Record<string, unknown>> };
 }
 
 /** One of a seat's skills, its states kept apart (discussion #5420): what today's spec declares, whether that resolves to a
@@ -1320,6 +1381,14 @@ export interface SeatSkillStates {
    *  apply removes (`noLongerDeclaredRemoval`, seat-skill-apply.ts), and the copies it keeps, each with why. Empty when
    *  the spec couldn't be read. */
   noLongerDeclared: { openrigs: string[]; kept: Array<{ id: string; why: string }> };
+  /** Whether OpenRig's projection record (skill-projections.json: every file it wrote here outside the managed loadout, whose
+   *  own record is skill-loadout.json) could be read. When it couldn't, a copy no usable record lists reads projected unknown. */
+  projections: { read: true } | { read: false; reason: string };
+  /** The seat's stored selection (`readStoredSeatSelection`: the skills its own topology and project selections name, an
+   *  app's apart) compared with today's declarations: `notDeclared`, each skill it selects that today's spec doesn't declare,
+   *  with a folder in the storage or not (empty when the spec couldn't be read). `none` when the seat has no loadout record and
+   *  `unreadable` when it can't be read: neither is an empty selection. */
+  storedSelection: { state: "read"; selected: string[]; notDeclared: string[] } | { state: "none" | "unreadable"; reason: string };
 }
 
 /**
@@ -1328,10 +1397,24 @@ export interface SeatSkillStates {
  * judges it. A skill only in the storage is listed as not declared, unless today's spec may still declare it although its
  * resolution couldn't say so (an automatic startup file that couldn't be read, or a spelling of a declared skill whose folder
  * name can't be resolved): that one is declared unknown, and never no longer declared. With `unavailable` (the spec couldn't
- * be read), only what the storage holds is listed, as declared unknown. Reads only.
+ * be read), only what the storage holds is listed, as declared unknown. The seat's stored selection is compared too: a skill
+ * it still selects that today's spec doesn't declare is listed, with no folder in the storage as well. Reads only.
  */
 export function seatSkillStates(paths: SeatSkillPaths, today: SeatSkillSelection | { unavailable: string }): SeatSkillStates {
   const held = seatSkillsHeld(paths);
+  const projectionProblem = readProjectionRecord(paths.projectionsPath).problem;
+  const stored = readStoredSeatSelection(paths);
+  // The seat's own stored selection, and the folders an app's owner alone selects (an app's skills follow the app, not the spec).
+  const storedOwn = stored.state === "read" ? [...new Set([...stored.selected, ...stored.project])].sort() : [];
+  const appFolders = new Map<string, string>();
+  if (stored.state === "read") {
+    for (const owner of stored.appOwners) {
+      for (const id of stored.selections[owner]!) {
+        const folder = storedOwn.includes(id) ? null : folderOf(paths.skillsRoot, id);
+        if (folder) appFolders.set(folder, owner);
+      }
+    }
+  }
   const rows = new Map<string, SeatSkillStateRow>();
   const keyOf = (row: Pick<SeatSkillStateRow, "id" | "folder">) => row.folder ?? `\0${row.id}`;
   const heldBy = (folder: string | null): Pick<SeatSkillStateRow, "projected" | "notes"> => {
@@ -1393,12 +1476,36 @@ export function seatSkillStates(paths: SeatSkillPaths, today: SeatSkillSelection
     const doubt = doubtful.get(folder) ?? (unresolvedNames.has(spelled)
       ? `its name is a spelling of ${spelled}, which today's spec declares but whose folder can't be resolved (${unresolvedNames.get(spelled)}); an apply keeps this copy` : undefined);
     const unknown = unavailable !== undefined || doubt !== undefined;
+    const app = appFolders.get(folder);
     rows.set(folder, { id: name, folder, declared: unknown ? "unknown" : "not_declared", resolved: unknown ? "unknown" : "not_declared",
       projected: h.projected, notes: [...h.notes, ...(doubt ? [doubt] : []),
-        ...(owned && !unavailable ? ["the seat's managed loadout holds this copy; an apply's loadout step removes it while it's unchanged, as before"] : [])] });
+        ...(owned && !unavailable ? [app ? `an app's skill (${app} in the seat's stored selection); an apply keeps it`
+          : "the seat's managed loadout holds this copy; an apply's loadout step removes it while it's unchanged, as before"] : [])] });
     if (unknown || owned) continue;
     if (h.projected === "current" || h.projected === "behind_source") noLongerDeclared.openrigs.push(name);
     else noLongerDeclared.kept.push({ id: name, why: h.notes[0] ?? h.projected });
+  }
+  // The seat's stored selection against today's declarations: a skill it still selects that today's spec doesn't declare is
+  // listed, and one with no folder left gets its own row, so it's never missed for having nothing on disk.
+  const notDeclared: string[] = [];
+  if (stored.state === "read" && unavailable === undefined) {
+    for (const id of storedOwn) {
+      const folder = folderOf(paths.skillsRoot, id);
+      const row = rows.get(keyOf({ id, folder }));
+      if (row && row.declared !== "not_declared") continue;
+      notDeclared.push(id);
+      const note = "the seat's stored selection (skill-loadout.json) still selects it; today's spec doesn't declare it";
+      if (row) row.notes.push(note);
+      else { const h = heldBy(folder); rows.set(keyOf({ id, folder }), { id, folder, declared: "not_declared", resolved: "not_declared", projected: h.projected, notes: [...h.notes, note] }); }
+    }
+  }
+  // A copy the managed loadout's own record vouches for keeps that evidence when the projection record can't be read; say so.
+  if (projectionProblem) {
+    for (const row of rows.values()) {
+      if (row.folder && loadoutOwned.has(row.folder) && (row.projected === "current" || row.projected === "behind_source" || row.projected === "edited")) {
+        row.notes.push(`this reads from the managed loadout's own record (skill-loadout.json); the projection record can't be used (${projectionProblem})`);
+      }
+    }
   }
   const skills = [...rows.values()];
   return {
@@ -1406,6 +1513,9 @@ export function seatSkillStates(paths: SeatSkillPaths, today: SeatSkillSelection
     skills,
     declaredNotProjected: skills.filter((row) => row.declared === "declared" && row.projected === "absent").map((row) => row.id),
     noLongerDeclared,
+    projections: projectionProblem ? { read: false, reason: projectionProblem } : { read: true },
+    storedSelection: stored.state === "read" ? { state: "read", selected: storedOwn, notDeclared }
+      : stored.state === "none" ? { state: "none", reason: `${paths.manifestPath} is missing` } : { state: "unreadable", reason: stored.error },
   };
 }
 
