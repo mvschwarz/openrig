@@ -21,7 +21,7 @@ import { createMcpHandler, type AuthInfo } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { DaemonClient } from "./client.js";
-import { createMcpServer, mintUnknownSender, type McpAccess, type UnfilledSeat, type McpInstructionExtension } from "./mcp-server.js";
+import { createMcpServer, mintUnknownSender, toolCallReporter, type McpAccess, type UnfilledSeat, type McpInstructionExtension } from "./mcp-server.js";
 import { getOpenRigHome } from "./openrig-compat.js";
 import { MCP_PRESENCE_FILE, presenceRecorder } from "./mcp-presence.js";
 import { resolveRigHandle } from "./rig-handle.js";
@@ -685,6 +685,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   // the caller decided below, handed over as the request's authInfo. A caller with no seat writes as this process's one
   // unknown sender, so its later requests carry the label rig_whoami named and a same-id create retry matches.
   const unknownSender = mintUnknownSender();
+  // Each call's tool and outcome, counted by this machine's daemon (no caller, grant or principal is reported).
+  const countToolCall = toolCallReporter(new DaemonClient(opts.daemonUrl));
   // Legacy HTTP is stateless: cancellation arrives on a separate request/server instance.
   // Bind only active queue waits to the authenticated credential and RPC id, never another caller's wait.
   const queueWaits = new Map<string, Set<AbortController>>();
@@ -697,7 +699,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     const client = makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access));
     const proofSeat = caller.credential && caller.access?.external ? caller.seat : undefined;
     return createMcpServer(client, { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
-      requestSignal: caller.signal, instructions: opts.instructions,
+      requestSignal: caller.signal, instructions: opts.instructions, countToolCall,
       taskDestination: opts.taskDestination, presenceFile: () => presenceFile, frontDoor: opts.frontDoor === true,
       unknownSender, ...(opts.unfilledSeat ? { unfilledSeat: opts.unfilledSeat } : {}),
       ...(opts.queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds: opts.queueWaitCeilingSeconds } : {}),
