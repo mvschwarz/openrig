@@ -65,10 +65,13 @@ test("the socket hands fit frames to onFit and sends control frames only while o
 
 test("Core's held-input frame reaches onRefused; a fit or geometry frame doesn't, and onFit never hears it", async () => {
   const { inputFrame } = await import("../web/places/agents/term-socket.mjs");
-  assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "choice_waiting" })), { why: "choice_waiting" });
+  assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "choice_waiting" })), { why: "choice_waiting", staged: false, id: null });
   assert.equal(inputFrame(bin({ type: "input", sent: true, why: "choice_waiting" })), null);
   assert.equal(inputFrame(bin({ type: "input", sent: false, why: "something else" })), null);
-  for (const why of ["draft_waiting", "words_changed"]) assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why })), { why });
+  for (const why of ["draft_waiting", "words_changed"]) assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why })), { why, staged: false, id: null });
+  // Any other failure of a composer submit comes through too, with whether its words reached the prompt and the submit's own id.
+  assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "input_guard_refused", staged: false, id: "s1" })), { why: "input_guard_refused", staged: false, id: "s1" });
+  assert.deepEqual(inputFrame(bin({ type: "input", sent: false, why: "unknown", staged: true, id: "s2" })), { why: "unknown", staged: true, id: "s2" });
   assert.equal(inputFrame(bin({ type: "fit", holder: null, you: false })), null);
   const sockets = [], fits = [], held = [];
   const term = { options: {}, onData() {}, write() {}, focus() {}, blur() {} };

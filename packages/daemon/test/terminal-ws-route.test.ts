@@ -1003,7 +1003,7 @@ describe("terminal WebSocket attach rejection", () => {
 
 // `?geometry=1` opts a viewer in to the pane's size as a binary frame; terminal output stays in text frames.
 describe("terminal WebSocket pane size (?geometry=1)", () => {
-  async function serveSized(): Promise<{ port: number; close: () => void }> {
+  async function serveSized(over: Record<string, unknown> = {}): Promise<{ port: number; close: () => void }> {
     const app = new Hono();
     app.use("*", async (c, next) => {
       c.set("tmuxAdapter" as never, {
@@ -1016,6 +1016,7 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => "screen",
         getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 132, height: 41 }),
+        ...over,
       });
       await next();
     });
@@ -1070,4 +1071,29 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
       s.close();
     }
   }, 5000);
+
+  // A composer submit that didn't go, for any reason, comes back to that composer under its own id, with whether its words are already at
+  // the prompt: the page puts back only words that never left it.
+  it("a failed composer submit comes back as an input frame with its id and whether the words reached the prompt", async () => {
+    let enterFails = false;
+    const s = await serveSized({
+      sendText: async () => (enterFails ? { ok: true } : { ok: false, code: "input_guard_refused", message: "refused" }),
+      sendKeys: async (_n: string, keys: string[]) => (keys[0] === "Enter" && enterFails ? { ok: false, code: "unknown", message: "tmux timed out" } : { ok: true }),
+    });
+    const ws = new WebSocket(`ws://127.0.0.1:${s.port}/api/terminal/held@rig?token=${TOKEN}&geometry=1`);
+    ws.binaryType = "arraybuffer";
+    const frames: unknown[] = [];
+    ws.onmessage = (e) => { if (typeof e.data !== "string") frames.push(JSON.parse(new TextDecoder().decode(e.data as ArrayBuffer))); };
+    try {
+      await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("ws failed to open")); });
+      const inputs = () => frames.filter((f) => (f as { type?: string }).type === "input");
+      ws.send(JSON.stringify({ type: "text", text: "never typed", submit: true, id: "s1", pictures: 0 }));
+      await vi.waitFor(() => expect(inputs()).toHaveLength(1), { timeout: 2000 });
+      expect(inputs()[0]).toEqual({ type: "input", sent: false, why: "input_guard_refused", staged: false, id: "s1" });
+      enterFails = true;
+      ws.send(JSON.stringify({ type: "text", text: "pasted, then no Enter", submit: true, id: "s2", pictures: 0 }));
+      await vi.waitFor(() => expect(inputs()).toHaveLength(2), { timeout: 2000 });
+      expect(inputs()[1]).toEqual({ type: "input", sent: false, why: "unknown", staged: true, id: "s2" });
+    } finally { ws.close(); s.close(); }
+  }, 8000);
 });

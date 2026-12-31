@@ -65,13 +65,13 @@ const OPEN = 1;
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
  * onFit: who holds "Fit to my phone" (./term-fit-phone.mjs), from Core's fit frame on the same binary channel.
- * onRefused: Core held input from this socket back (its binary frame {"type":"input","sent":false,"why":"choice_waiting"}: the composer's
- * words and Enter would have answered a menu on the screen); the page keeps the words and says why.
+ * onRefused: a composer submit from this socket didn't go (its binary frame {"type":"input","sent":false,"why":"choice_waiting",...}: a
+ * menu on the screen, text in the input box, or any other failure), with whether its words are already at the prompt; the page says why.
  * onScroll: where this viewer's scroll-back landed (./term-scroll.mjs), from Core's scroll frame on the same binary channel.
  * onFound: what this viewer's Find found (./term-find.mjs), from Core's found frame on the same binary channel.
  * onInput: typing went out on this socket (a key, the key row, a character xterm dropped, a paste); never a control frame. The page uses
  * it so whoever is typing takes the size (term-fit-phone.mjs typingTakes).
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onFound?: ((f: { total: number, index: number, offset: number, row: number, searched: number, text?: string, asked?: number }) => void) | null, onInput?: (() => void) | null }} o
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null, onRefused?: ((why: string, o?: { staged: boolean, id: string | null }) => void) | null, onScroll?: ((where: { offset: number, top: boolean }) => void) | null, onFound?: ((f: { total: number, index: number, offset: number, row: number, searched: number, text?: string, asked?: number }) => void) | null, onInput?: (() => void) | null }} o
  */
 export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null, onRefused = null, onScroll = null, onFound = null, onInput = null }) {
   let ws = null, gen = 0, state = "", opened = false;
@@ -98,7 +98,7 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
       const f = onFit ? fitFrame(m.data) : null;
       if (f) { onFit(f); return; }
       const i = onRefused ? inputFrame(m.data) : null;
-      if (i) { onRefused(i.why); return; }
+      if (i) { onRefused(i.why, i); return; }
       const s = onScroll ? scrollFrame(m.data) : null;
       if (s) { onScroll(s); return; }
       const found = onFound ? foundFrame(m.data) : null;
@@ -152,17 +152,17 @@ export function geometryFrame(data) {
   } catch { return null; }
 }
 
-/** Why Core held a composer submit back: a menu on the screen, text already in the input box, or other text that joined the words
- *  while they were pasted (then they're at the prompt, unsubmitted). */
-const HELD_WHY = new Set(["choice_waiting", "draft_waiting", "words_changed"]);
-/** Core's held-input frame (routes/terminal-ws.ts): { why } from a binary frame {"type":"input","sent":false,"why":"choice_waiting"}, or null
- *  for anything else. @param {any} data an ArrayBuffer or a typed array */
+/** Core's frame for a composer submit that didn't go (routes/terminal-ws.ts): { why, staged, id } from a binary frame
+ *  {"type":"input","sent":false,"why":"choice_waiting","staged":false,"id":"…"}, or null for anything else. `why` is Core's code: a menu
+ *  on the screen, text already in the input box, other text that joined the words, or any other failure. `staged`: the words are
+ *  already at the prompt without Enter. `id`: the submit's own id, when it sent one. @param {any} data an ArrayBuffer or a typed array */
 export function inputFrame(data) {
   try {
     const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
     if (!bytes || bytes.byteLength > 256) return null;
     const j = JSON.parse(new TextDecoder().decode(bytes));
-    return j?.type === "input" && j.sent === false && HELD_WHY.has(j.why) ? { why: j.why } : null;
+    if (j?.type !== "input" || j.sent !== false || typeof j.why !== "string" || !/^[a-z0-9_]{1,60}$/.test(j.why)) return null;
+    return { why: j.why, staged: j.staged === true, id: typeof j.id === "string" ? j.id : null };
   } catch { return null; }
 }
 

@@ -65,10 +65,10 @@ export interface TerminalSubscriber {
   /** Present only for a viewer that asked for geometry: who holds "Fit to my phone" now (null: nobody) and whether it's this
    *  viewer. Told on every change. */
   fit?(holder: string | null, you: boolean, why?: string): void;
-  /** Present only for a viewer that asked for geometry: a composer submit from this viewer that was held back, and why: choice_waiting
-   *  (a menu on the screen), draft_waiting (text already in the input box) or words_changed (other text joined the words, which stay at
-   *  the prompt without Enter). */
-  refused?(why: string): void;
+  /** Present only for a viewer that asked for geometry: a composer submit from this viewer that didn't go, and why: choice_waiting
+   *  (a menu on the screen), draft_waiting (text already in the input box), words_changed (other text joined the words) or any other
+   *  failure's code. `staged`: the words are already at the prompt, without Enter. `id`: the submit's own id, when it sent one. */
+  refused?(why: string, o?: { staged?: boolean; id?: string }): void;
   /** Present only for a viewer that asked for geometry: where its scroll-back landed, in lines above the live bottom (0: live again), and
    *  whether that's the top of the history, so a page counting wheel turns can't run past what there is. */
   scrolled?(offset: number, top: boolean): void;
@@ -90,6 +90,9 @@ const ATTACH_QUIET_S = 2;
 /** An input box holding only what the composer's picture put there: Claude's "[Image #N]" (one or more), or one image file's path. Matched
  *  on composerRegion's body, which has its spaces removed. */
 const PICTURE_ONLY = /^(?:(?:\[Image#\d+\])+|\/\S+\.(?:png|jpe?g|gif|webp))$/i;
+/** How many pictures a picture-only input box holds: Claude's "[Image #N]" labels, or picture paths run together. */
+const picturesIn = (body: string): number =>
+  body.match(/\[Image#\d+\]/gi)?.length ?? body.match(/\.(?:png|jpe?g|gif|webp)(?=\/|$)/gi)?.length ?? 0;
 /** Whether a native client takes the size from the current fit (option A): it gains focus, or its person types in it, after the fit began.
  *  With tmux's focus-events on, only a client focused now: a terminal that loses focus (a screen locking, another app or tile clicked)
  *  also bumps its activity (tmux reads the focus-out it reports), and must not take the size. A client that was focused when the fit
@@ -199,7 +202,8 @@ export const DEFAULT_FIT_LEASE_MS = 12_000, DEFAULT_FIT_IDLE_MS = 10 * 60_000;  
 /** Client-driven input. There is deliberately NO resize message (FR-7); "Fit to my phone" is its own request (fitTo). */
 export type TerminalInputMessage =
   | { type: "keys"; keys: string[] }
-  | { type: "text"; text: string; submit?: boolean };   // submit: Enter after the words, only once they were written
+  | { type: "text"; text: string; submit?: boolean; pictures?: number };   // submit: Enter after the words, only once they were written;
+  // pictures: how many pictures already at the prompt this submit covers (the composer's count when Send was pressed)
 
 /** ANSI 1-based absolute cursor move (terminal coords are 1-based; tmux is 0-based). */
 export function cursorPositionEscape(x: number, y: number): string {
@@ -380,6 +384,8 @@ export class TerminalSessionBroker {
   // resize a window with no client attached when its window-size comes back.
   private fit: { sub: TerminalSubscriber; label: string; gen: number; holder: string; window: string; before: { width: number; height: number } | null; size: { cols: number; rows: number }; timer: ReturnType<typeof setTimeout> | null; lastInputAt: number } | null = null;
   private fitGen = 0;
+  /** The newest fit request still being made (fitTo before it holds the fit): its viewer letting go cancels it. */
+  private fitPending: { sub: TerminalSubscriber; gen: number } | null = null;
   private readonly fitLeaseMs: number;
   private readonly fitIdleMs: number;
   private readonly fixedGeometry: boolean;
@@ -578,7 +584,9 @@ export class TerminalSessionBroker {
         // composer put there (its path, or "[Image #1]"), which the words are meant to go with ("Add words if you like, then Send").
         const before = screen ? composerRegion(screen).body : null;
         if (before && before !== QUEUED_PLACEHOLDER && !CLAUDE_TRY_SUGGESTION.test(before)) {
-          if (!PICTURE_ONLY.test(before)) {
+          // A picture is the composer's only when this Send covers it: one that reached the prompt after Send was pressed (`pictures`
+          // counts the ones it covers) waits for the next Send rather than going with this one.
+          if (!PICTURE_ONLY.test(before) || (msg.pictures !== undefined && picturesIn(before) > msg.pictures)) {
             throw Object.assign(new Error("The agent's input box already has text in it, so the words weren't sent."), { code: "draft_waiting" });
           }
           keep = before;
@@ -598,11 +606,20 @@ export class TerminalSessionBroker {
           // Enter only for the words as sent: where the input box can be read and holds something else (text that arrived while they
           // were pasted), Enter isn't pressed and the words stay there for the person to see. A box that can't be read (a shell, an
           // agent without one) has no evidence either way, as before.
-          if (!(await this.stagedAsSent(msg.text, keep))) {
-            throw Object.assign(new Error("Other text joined the words in the agent's input box, so Enter wasn't pressed."), { code: "words_changed" });
+          // From here on the words are at the prompt (inputIssued): a failure says so, so they're never put back in the composer too.
+          const staged = await this.stagedAsSent(msg.text, keep);
+          if (staged === "menu") {
+            throw Object.assign(new Error("A menu came up while the words were pasted, so Enter wasn't pressed."), { code: "choice_waiting", inputIssued: true });
+          }
+          if (!staged) {
+            throw Object.assign(new Error("Other text joined the words in the agent's input box, so Enter wasn't pressed."), { code: "words_changed", inputIssued: true });
+          }
+          // The last viewer left while the words were pasted: the terminal is closing, so Enter isn't pressed after it.
+          if (this.torndown) {
+            throw Object.assign(new Error("The terminal closed before Enter, so the words are at the prompt, unsent."), { code: "terminal_closed", inputIssued: true });
           }
           const enter = await this.tmux.sendKeys(this.sessionName, ["Enter"]);
-          if (!enter.ok) throw Object.assign(new Error(enter.message ?? "Enter was not sent."), { code: enter.code });
+          if (!enter.ok) throw Object.assign(new Error(enter.message ?? "Enter was not sent."), { code: enter.code, inputIssued: true });
         }
       };
       try {
@@ -618,14 +635,17 @@ export class TerminalSessionBroker {
   }
 
   /** Whether the input box shows exactly `text` (or Claude's collapsed label for it), read a few times while the agent draws the paste.
-   *  True as well when the box can't be read at all. False only on evidence: a readable box that settled on something else. */
-  private async stagedAsSent(text: string, keep = ""): Promise<boolean> {
+   *  True as well when the box can't be read at all. False only on evidence: a readable box that settled on something else. "menu": a
+   *  menu came up on the screen meanwhile (its screen has no input box to read), so Enter would pick an option. */
+  private async stagedAsSent(text: string, keep = ""): Promise<boolean | "menu"> {
     const sent = keep + text.replace(/\s+/g, "");
     let last: string | null | undefined;
     for (let i = 0; i < STAGED_READS; i++) {
       if (i) await new Promise((r) => setTimeout(r, STAGED_READ_MS));
       const screen = await this.readScreen();
       if (!screen) return true;
+      const seen = classifyPaneActivity(screen);
+      if (seen.state === "attention" && MENU_REASONS.has(seen.reason)) return "menu";
       const body = composerRegion(screen).body;
       if (body === sent) return true;
       // Claude shows a long paste as its label ("[Pasted text #2 +3 lines]"), with a count that can differ from the text's own: the
@@ -1193,6 +1213,12 @@ export class TerminalSessionBroker {
       throw Object.assign(new Error("A fit names whole columns and rows in range."), { code: "fit_bad_size" });
     }
     const gen = ++this.fitGen;
+    this.fitPending = { sub, gen };
+    try { return await this.fitToAs(gen, sub, cols, rows, label); }
+    finally { if (this.fitPending?.gen === gen) this.fitPending = null; }
+  }
+
+  private async fitToAs(gen: number, sub: TerminalSubscriber, cols: number, rows: number, label: string): Promise<boolean> {
     const shown = String(label).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40) || "a phone";
     const window = (await this.tmux.readWindow?.(this.sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id ?? null;
     if (!window) throw Object.assign(new Error("The window can't be read, so it can't be fitted."), { code: "fit_unavailable" });
@@ -1353,6 +1379,9 @@ export class TerminalSessionBroker {
    * fixed-geometry broker) keeps the window; with this broker's own fixed geometry, the window goes back to that size.
    */
   async releaseFit(by: TerminalSubscriber, reason: "given-back" | "released" | "lease" | "idle" | "disconnected" | "taken" = "released"): Promise<boolean> {
+    // This viewer letting go while its own newest fit request is still being made: that request won't take the window after all. A
+    // newer request from another viewer is left alone.
+    if (this.fitPending?.sub === by && this.fitPending.gen === this.fitGen) { this.fitGen++; this.fitPending = null; }
     const f = this.fit;
     if (!f) return false;
     // Only "Give the size back" (a person's explicit act, from any viewer) releases someone else's fit. Everything automatic,
@@ -1368,6 +1397,7 @@ export class TerminalSessionBroker {
     });
     if (!done) return false;
     const result = await releasePin(this.tmux, f.window, f.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    this.handSizeOn(f, result);
     // This broker's own fixed geometry still holds the window: put its size back (no other fit has started meanwhile).
     if (result === "kept-by-another-holder" && this.pinnedWindow === f.window && !this.fit) {
       await withWindowPin(f.window, async () => { if (!this.fit) await this.tmux.resizeWindow(f.window, this.cols, this.rows).catch(() => {}); });
@@ -1384,7 +1414,14 @@ export class TerminalSessionBroker {
     if (f.timer) clearTimeout(f.timer);
     this.fit = null;
     const result = await releasePin(this.tmux, f.window, f.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
+    this.handSizeOn(f, result);
     if (result === "failed") this.onCleanup?.(`window:${f.window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`));
+  }
+
+  /** A fit let go while a newer fit already held its window (it started between the two): that fit found the window pinned and had no
+   *  size from before to give back, so it takes this one's. Without it, the window would stay at a phone's size after its give-back. */
+  private handSizeOn(f: { window: string; before: { width: number; height: number } | null }, result: string): void {
+    if (result === "kept-by-another-holder" && f.before && this.fit && this.fit.window === f.window && !this.fit.before) this.fit.before = f.before;
   }
 
   /** Release a holder a superseded fit recorded (fitTo's orphan), outside the window's queue, which releasePin takes itself. While a newer
@@ -1394,7 +1431,7 @@ export class TerminalSessionBroker {
     const f = { window, before: o.before, size };
     const result = await releasePin(this.tmux, window, o.holder, this.clearFitBefore(f), { afterGiveBack: this.sizeBack(f) }).catch(() => "failed" as const);
     if (result === "failed") { this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`)); return; }
-    if (result === "kept-by-another-holder" && o.before && this.fit?.window === window && !this.fit.before) this.fit.before = o.before;
+    this.handSizeOn(f, result);
   }
 
   /** As the last holder, before the window gets its own sizing back: the record of the size from before the fit goes. */

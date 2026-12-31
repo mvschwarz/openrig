@@ -52,7 +52,8 @@ function composer({ open = true, waiting = false } = {}) {
   let reads = [];
   const io = { box, open: () => open, send: (f) => sent.push(f), live: () => {}, say: (w) => said.push(w), name: "dev-coder",
     fresh: () => new Promise((r) => reads.push(() => r({ state: waiting ? "waiting" : "running" }))) };
-  return { box, sent, said, sender: composerSender(io), answer: () => { const next = reads; reads = []; for (const r of next) r(); } };
+  return { box, sent, said, sender: composerSender(io), answer: () => { const next = reads; reads = []; for (const r of next) r(); },
+    frames: () => sent.map(({ id, ...f }) => { assert.match(id, /^[A-Za-z0-9_-]{1,40}$/); return f; }) };
 }
 
 test("Send sends what the box held when it was pressed: words written while the roster is read stay in the box", async () => {
@@ -61,10 +62,10 @@ test("Send sends what the box held when it was pressed: words written while the 
   const sending = c.sender.submit();
   c.box.value = "second thought";   // the person keeps writing before the roster answers
   c.answer(); await sending;
-  assert.deepEqual(c.sent, [{ type: "text", text: "first message", submit: true }]);
+  assert.deepEqual(c.frames(), [{ type: "text", text: "first message", submit: true, pictures: 0 }]);
   assert.equal(c.box.value, "second thought");
   // Core holds the first back (a menu came up): the box already has the newer words, so they stay; the next Send sends those.
-  c.sender.held("choice_waiting");
+  c.sender.held("choice_waiting", { id: c.sent[0].id });
   assert.equal(c.box.value, "second thought");
   assert.match(c.said.at(-1), /waiting on a choice/);
 });
@@ -73,9 +74,9 @@ test("Send with the box unchanged clears it; a held-back Send puts its words bac
   const c = composer();
   c.box.value = "go ahead";
   const sending = c.sender.submit(); c.answer(); await sending;
-  assert.deepEqual(c.sent, [{ type: "text", text: "go ahead", submit: true }]);
+  assert.deepEqual(c.frames(), [{ type: "text", text: "go ahead", submit: true, pictures: 0 }]);
   assert.equal(c.box.value, "");
-  c.sender.held("draft_waiting");
+  c.sender.held("draft_waiting", { id: c.sent[0].id });
   assert.equal(c.box.value, "go ahead");
 });
 
@@ -84,20 +85,23 @@ test("one Send at a time: a second tap while the first waits on the roster sends
   c.box.value = "once";
   const a = c.sender.submit(), b = c.sender.submit();
   c.answer(); await Promise.all([a, b]);
-  assert.deepEqual(c.sent, [{ type: "text", text: "once", submit: true }]);
+  assert.deepEqual(c.frames(), [{ type: "text", text: "once", submit: true, pictures: 0 }]);
 });
 
-test("a picture's Send: the picture waiting when Send was pressed goes; one delivered while the roster is read stays waiting", async () => {
+test("a picture's Send covers the pictures at the prompt when it was pressed; one delivered while the roster is read waits for the next", async () => {
   const c = composer();
   c.sender.pictureDelivered();
   const sending = c.sender.submit();
   c.sender.pictureDelivered();   // another picture reached the prompt meanwhile
   c.answer(); await sending;
-  assert.deepEqual(c.sent, [{ type: "text", text: "", submit: true }]);
+  assert.deepEqual(c.frames(), [{ type: "text", text: "", submit: true, pictures: 1 }], "it says it covers one picture, so Core holds it if the prompt has two");
   assert.equal(c.sender.pictureWaiting, true);
   const again = c.sender.submit(); c.answer(); await again;
-  assert.equal(c.sent.length, 2);
+  assert.deepEqual(c.frames()[1], { type: "text", text: "", submit: true, pictures: 1 });
   assert.equal(c.sender.pictureWaiting, false);
+  // Core held that one back: its picture is still at the prompt, waiting for the next Send.
+  c.sender.held("draft_waiting", { id: c.sent[1].id });
+  assert.equal(c.sender.pictureWaiting, true);
 });
 
 test("waiting on a choice: nothing is sent and the words stay in the box", async () => {
@@ -106,4 +110,32 @@ test("waiting on a choice: nothing is sent and the words stay in the box", async
   const sending = c.sender.submit(); c.answer(); await sending;
   assert.deepEqual(c.sent, []);
   assert.equal(c.box.value, "hold on");
+});
+
+test("any failure of a Send comes back: words that never left return to an empty box; words already at the prompt don't come back twice", async () => {
+  const c = composer();
+  c.box.value = "refused before typing";
+  let sending = c.sender.submit(); c.answer(); await sending;
+  c.sender.held("input_guard_refused", { staged: false, id: c.sent[0].id });
+  assert.equal(c.box.value, "refused before typing");
+  assert.equal(c.said.at(-1), COMPOSER_WORDS.notSent("dev-coder"));
+  c.box.value = "pasted, then no Enter";
+  sending = c.sender.submit(); c.answer(); await sending;
+  c.sender.held("unknown", { staged: true, id: c.sent[1].id });
+  assert.equal(c.box.value, "", "the words are at the prompt already: they don't come back to the box too");
+  assert.equal(c.said.at(-1), COMPOSER_WORDS.stagedWords("dev-coder"));
+});
+
+test("a refusal of an earlier Send changes nothing once a newer one went: the newer words or draft stay as they are", async () => {
+  const c = composer();
+  c.box.value = "first";
+  let sending = c.sender.submit(); c.answer(); await sending;
+  const firstId = c.sent[0].id;
+  c.box.value = "second";
+  sending = c.sender.submit(); c.answer(); await sending;
+  c.box.value = "a new draft";
+  const said = c.said.length;
+  c.sender.held("input_guard_refused", { staged: false, id: firstId });
+  assert.equal(c.box.value, "a new draft");
+  assert.equal(c.said.length, said, "nothing said about it");
 });

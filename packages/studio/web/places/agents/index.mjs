@@ -1719,7 +1719,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
     const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
-    let composerHeld = (/** @type {string} */ _why) => {};   // the composer (below) sets this: Core held its words back
+    let composerHeld = (/** @type {string} */ _why, /** @type {any} */ _o) => {};   // the composer (below) sets this: Core held its words back
     // Scrolling back (./term-scroll.mjs): the wheel or a swipe moves this viewer through the pane's history; a bar says so, with Back to live.
     const tback = el.querySelector("#tback");
     let lookingBack = false;
@@ -1749,7 +1749,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       onGeometry: (cols, rows) => { if (signal.aborted) return; sizeFromSocket = true; clearTimeout(sizeTimer); if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
       onFit: (f) => { if (!signal.aborted) drawFit(f); },
       // Core held the composer's words back: a menu was on the screen before the agent's state said so.
-      onRefused: (why) => { if (!signal.aborted) composerHeld(why); },
+      onRefused: (why, o) => { if (!signal.aborted) composerHeld(why, o); },
       onScroll: (where) => { if (!signal.aborted) back.heard(where); },
       onFound: (f) => { if (!signal.aborted) foundHeard(f); },
       // Whoever is typing sets the size: typing here takes it (takeSize, below).
@@ -1937,7 +1937,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const sender = composerSender({ box, open: () => conn.state === "open", fresh, send: (f) => conn.send(f), live: () => back.live(), say: sayC, name: a.name });
       // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
       // back, and they come back to the box (unless the person has started writing something else).
-      composerHeld = (why) => sender.held(why);
+      composerHeld = (why, o) => sender.held(why, o);
       form.onsubmit = (e) => { e.preventDefault(); return sender.submit({ pictureBusy }); };
       const sendPicture = async (file) => {
         if (!file) return;

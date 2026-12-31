@@ -264,12 +264,16 @@ export function registerTerminalWs(
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
+        // A composer submit: its outcome goes back to the composer that sent it, under the id it chose (never the words themselves).
+        const submit = msg.type === "text" && msg.submit === true;
+        const sendId = submit && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id) ? msg.id : undefined;
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined, generation);
           } else if (msg.type === "text" && typeof msg.text === "string") {
             // submit: the composer's words then Enter, as one guarded write (Enter only once the words landed).
-            await target.input({ type: "text", text: msg.text, ...(msg.submit === true ? { submit: true } : {}) }, subscriber ?? undefined, generation);
+            const pictures = submit && Number.isInteger(msg.pictures) && (msg.pictures as number) >= 0 && (msg.pictures as number) <= 50 ? msg.pictures as number : undefined;
+            await target.input({ type: "text", text: msg.text, ...(submit ? { submit: true } : {}), ...(pictures !== undefined ? { pictures } : {}) }, subscriber ?? undefined, generation);
           } else if (msg.type === "fit" && subscriber && typeof msg.cols === "number" && typeof msg.rows === "number") {
             // FR-7's one exception, "Fit to my phone": an explicit request by this viewer (the person chose it), held on a lease.
             // A refusal goes back to the asker as a fit frame with why, so the page can say it in words.
@@ -305,11 +309,13 @@ export function registerTerminalWs(
           const failure = error as { code?: unknown; cancelQueued?: boolean; inputIssued?: boolean } | undefined;
           const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
-          // A viewer that reads control frames hears a held-back submit there (its page says it in words and keeps the words).
-          if (code === "choice_waiting" || code === "draft_waiting" || code === "words_changed") {
+          // A composer submit that didn't go hears why on the control channel, whatever stopped it, and whether its words are already at
+          // the prompt (staged: an Enter that wasn't pressed after them), so the page puts back only words that never left it.
+          if (submit && subscriber?.refused) {
             // Which hold fired, once per held submit (the words themselves are never logged).
             console.warn(`[terminal] ${target.sessionName}: a composer send was held back (${code}).`);
-            if (subscriber?.refused) { subscriber.refused(code); return; }
+            subscriber.refused(code, { staged: failure?.inputIssued === true, ...(sendId ? { id: sendId } : {}) });
+            return;
           }
           // A failed native Windows text (cancelQueued) may already be in the console.
           const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane" : "was not sent";
@@ -338,8 +344,8 @@ export function registerTerminalWs(
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you, ...(why ? { why } : {}) }))); } catch { /* closed socket */ }
             };
             // Input this viewer sent that wasn't written (choice_waiting), on the same channel.
-            sub.refused = (why: string) => {
-              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why }))); } catch { /* closed socket */ }
+            sub.refused = (why: string, o?: { staged?: boolean; id?: string }) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why, staged: o?.staged === true, ...(o?.id ? { id: o.id } : {}) }))); } catch { /* closed socket */ }
             };
             // Where this viewer's scroll-back landed (lines above the live bottom, and whether that's the top of the history).
             sub.scrolled = (offset: number, top: boolean) => {

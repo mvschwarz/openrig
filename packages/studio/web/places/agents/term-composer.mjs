@@ -19,6 +19,8 @@ export const COMPOSER_WORDS = Object.freeze({
   waitingWords: (/** @type {string} */ n) => `${n} is waiting on a choice, so your words weren't sent: Enter would pick an option. Answer it first (Esc clears it), then Send.`,
   draftWords: (/** @type {string} */ n) => `${n}'s prompt already has text in it, so your words weren't sent: Enter would send both together. Clear it in the terminal, then Send.`,
   joinedWords: (/** @type {string} */ n) => `Your words reached ${n}'s prompt, but other text joined them there, so Enter wasn't pressed. Check the terminal: send it from there, or clear it.`,
+  stagedWords: (/** @type {string} */ n) => `Your words reached ${n}'s prompt, but Enter wasn't pressed. Check the terminal: send them from there, or clear them.`,
+  notSent: (/** @type {string} */ n) => `Your words didn't reach ${n}'s prompt. They're back in the box: Send again.`,
 });
 
 /** Whether the agent is waiting on a choice in its terminal: the roster's own "waiting" state, or the agent page's own rule for a
@@ -53,25 +55,26 @@ export function sendFrames(words, { pictureWaiting = false } = {}) {
 }
 
 /** Send's state and steps for one composer. What it sends is what the box held when Send was pressed: the box stays editable while
- *  the roster is read, and words written meanwhile stay there for the next Send. One Send at a time; a picture delivered while one
- *  waits stays waiting for the next. `held(why)` is Core holding a Send back: the words come back to an empty box.
+ *  the roster is read, and words written meanwhile stay there for the next Send. One Send at a time. Each Send says how many of the
+ *  pictures already at the prompt it covers, so a picture delivered after Send was pressed waits for the next one (Core holds a Send
+ *  whose prompt has more). `held(why, o)` is Core saying a Send didn't go: words that never left come back to an empty box; words
+ *  already at the prompt (staged) don't come back, and the page says where they are.
  *  @param {{ box: { value: string }, open: () => boolean, fresh: () => Promise<any>, send: (frame: any) => void, live: () => void,
  *    say: (words: string) => void, name: string }} io */
 export function composerSender(io) {
-  let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
-  let pictures = 0;   // pictures delivered so far, so a Send knows whether another arrived while it waited
-  let lastSent = { words: "", picture: false };   // what the last Send took from the box, so words Core held back come back
-  let submitting = false;
+  let pictures = 0;   // pictures delivered to the prompt that no Send has covered yet: an empty Send sends them on their own
+  let lastSent = { id: "", words: "", pictures: 0 };   // the last Send, so a held-back one puts back only its own words
+  let submitting = false, sends = 0;
   return {
-    get pictureWaiting() { return pictureWaiting; },
-    pictureDelivered() { pictureWaiting = true; pictures++; },
+    get pictureWaiting() { return pictures > 0; },
+    pictureDelivered() { pictures++; },
     /** @param {{ pictureBusy?: boolean }} [o] */
     async submit({ pictureBusy = false } = {}) {
       if (submitting) return;
       if (!io.open()) { io.say(COMPOSER_WORDS.down); return; }
       if (pictureBusy) { io.say(COMPOSER_WORDS.pictureBusy); return; }
-      const words = io.box.value, picture = pictureWaiting, picturesAt = pictures;
-      const frames = sendFrames(words, { pictureWaiting: picture });
+      const words = io.box.value, covered = pictures;
+      const frames = sendFrames(words, { pictureWaiting: covered > 0 });
       if (!frames.length) { io.say(COMPOSER_WORDS.empty); return; }
       submitting = true;
       try {
@@ -79,22 +82,25 @@ export function composerSender(io) {
         // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
         if (waitingOnChoice(await io.fresh())) { io.say(COMPOSER_WORDS.waitingWords(io.name)); return; }
         if (!io.open()) { io.say(COMPOSER_WORDS.down); return; }
+        const id = `s${Date.now().toString(36)}${++sends}`;
         io.live();   // the words go, and the view goes back to live to see them land
-        for (const f of frames) io.send(f);
-        lastSent = { words, picture };
-        if (pictures === picturesAt) pictureWaiting = false;
+        for (const f of frames) io.send({ ...f, id, pictures: covered });
+        lastSent = { id, words, pictures: covered };
+        pictures -= covered;
         if (io.box.value === words) io.box.value = "";
         io.say("");
       } finally { submitting = false; }
     },
-    /** @param {string} why */
-    held(why) {
-      // Joined by other text at the prompt: the words are there already (unsubmitted), so they don't come back to the box too.
+    /** @param {string} why @param {{ staged?: boolean, id?: string | null }} [o] */
+    held(why, { staged = false, id = null } = {}) {
+      if (id && id !== lastSent.id) return;   // about an earlier Send: this composer has moved on
+      pictures += lastSent.pictures;   // its pictures are still at the prompt, unsent
+      lastSent = { ...lastSent, pictures: 0 };
+      // Joined by other text, or otherwise stopped after the words were pasted: they're at the prompt already, so they don't come back.
       if (why === "words_changed") { io.say(COMPOSER_WORDS.joinedWords(io.name)); return; }
-      if (why !== "choice_waiting" && why !== "draft_waiting") return;
+      if (staged) { io.say(COMPOSER_WORDS.stagedWords(io.name)); return; }
       if (!io.box.value && lastSent.words) io.box.value = lastSent.words;
-      pictureWaiting = pictureWaiting || lastSent.picture;
-      io.say(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(io.name) : COMPOSER_WORDS.waitingWords(io.name));
+      io.say(why === "draft_waiting" ? COMPOSER_WORDS.draftWords(io.name) : why === "choice_waiting" ? COMPOSER_WORDS.waitingWords(io.name) : COMPOSER_WORDS.notSent(io.name));
     },
   };
 }

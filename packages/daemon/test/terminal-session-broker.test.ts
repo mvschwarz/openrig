@@ -364,6 +364,79 @@ describe("TerminalSessionBroker", () => {
     expect(calls).toEqual([]);
   });
 
+  it("a picture that reached the prompt after Send was pressed isn't sent with it: the Send says how many pictures it covers", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let shown = box("[Image #1] [Image #2] ");
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => shown }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true, pictures: 1 })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    await broker.input({ type: "text", text: "", submit: true, pictures: 2 });
+    expect(calls).toEqual(["keys:Enter"]);
+    shown = box("/home/a/up/one.png/home/a/up/two.png"); calls.length = 0;
+    await expect(broker.input({ type: "text", text: "and these", submit: true, pictures: 1 })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+  });
+
+  it("a menu that comes up while the words are pasted: no Enter, and the words are reported at the prompt", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: string[] = [];
+    const capturePaneScreen = async () => screens.shift() ?? native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0; screens = [box("")];   // an empty prompt when the Send arrives; the menu on every read after the paste
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "choice_waiting", inputIssued: true });
+    expect(calls).toEqual(["text:go on"]);
+    // A plain shell (no input box, no menu) still gets its Enter.
+    calls.length = 0; screens = ["$ ", "$ go on", "$ go on"];
+    await broker.input({ type: "text", text: "go on", submit: true });
+    expect(calls).toEqual(["text:go on", "keys:Enter"]);
+  });
+
+  it("the terminal closing while the words are pasted: no Enter after it, and the words are reported at the prompt", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let reads = 0, hold!: () => void;
+    const held = new Promise<void>((r) => { hold = r; });
+    let reached!: () => void;
+    const atStagedRead = new Promise<void>((r) => { reached = r; });
+    const capturePaneScreen = async () => {
+      reads += 1;
+      if (reads === 2) { reached(); await held; }   // the first read after the paste waits
+      return reads === 1 ? box("") : box("go on");
+    };
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 });
+    await broker.attach(makeSub());
+    calls.length = 0; reads = 0;
+    const sending = broker.input({ type: "text", text: "go on", submit: true });
+    await atStagedRead;
+    const disposing = broker.dispose();
+    hold();
+    await expect(sending).rejects.toMatchObject({ code: "terminal_closed", inputIssued: true });
+    await disposing;
+    expect(calls).toEqual(["text:go on"]);
+  });
+
+  it("an Enter that fails after the words were pasted is reported with the words at the prompt", async () => {
+    const sendKeys = vi.fn(async () => ({ ok: false as const, code: "unknown", message: "tmux timed out" }));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "unknown", inputIssued: true });
+  });
+
   it("a sizing setting that can't be read keeps the one last read and says so once; the liveness tick doesn't reject", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };

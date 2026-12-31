@@ -588,7 +588,8 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
       // already up in "Needs a look".
       const kernel = scope.kind === "all" ? here.filter((r) => r.rig === KERNEL_RIG) : [];
       const mine = here.filter((r) => !kernel.includes(r));
-      const cap = scope.kind === "all" ? CAP[/** @type {keyof typeof CAP} */ (size)] ?? 8 : Infinity;
+      // A search or a filter shows every card it found: "Show all" opens the location unfiltered, so a capped match would be out of reach.
+      const cap = scope.kind === "all" && whole ? CAP[/** @type {keyof typeof CAP} */ (size)] ?? 8 : Infinity;
       const machine = l.kind === "here" || l.kind === "machine", more = mine.length > cap;
       // The location's own count (its agents shown above under "Needs a look" too); a machine's rigs and how many work now; a
       // network location's whose and app ("Rosa's ChatGPT"), never "0 working" (a chat agent is Active, not Working); a machine's own page
@@ -919,8 +920,9 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     const first = !fa ? nothing : fa.kind === "talk" ? html`<a class="or-btn small v2-firstbtn" data-first-action href=${agentHref(ctx, fa.id)}>${bare(LWORDS.talkTo(fa.name, fa.team, fa.rig))}</a>`
       : html`<a class="or-btn small v2-firstbtn" data-first-action href=${agentHref(ctx, "add-machine")}>${trusted(icon("add", { size: 14 }))}${bare(LWORDS.addFirstTeam).replace(/ to get started$/, "")}</a>`;
     render(html`<div class="v2-page" data-scope=${scopeS || "all"} data-view=${view}>${headTpl({ crumbs, ic: scope.kind === "rig" ? treeIcon("rig") : nothing, title, sub, right: html`${first}${herdrHere}${switches(scopeS, view, size)}` })}${
-      // A phone's search, above the levels: while it holds words, the levels give way to what it finds.
-      all.length ? mainFindTpl(mainQuery, find) : nothing}${q ? nothing : drill}${all.length ? chips(found, filter, pick) : nothing}${content}</div>`, root);
+      // A phone's search, above the levels: while it holds words, the levels give way to what it finds. It stays while it holds words even
+      // with no agents left to search, so the person can clear it and have the levels back.
+      all.length || q ? mainFindTpl(mainQuery, find) : nothing}${q ? nothing : drill}${all.length ? chips(found, filter, pick) : nothing}${content}</div>`, root);
     // The kit's graph: its zoom (and its lines, when there are any), once per canvas; a redraw keeps the canvas, a new view makes a new one.
     const g = /** @type {any} */ (el.querySelector?.(".or-graph") ?? null);
     if (g && !g.__orGraph) { const undo = installGraph(g); signal.addEventListener("abort", undo, { once: true }); }

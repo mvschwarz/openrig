@@ -9,6 +9,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_pro
 import { promisify } from "node:util";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { TerminalSessionBroker, type TerminalSubscriber } from "../src/terminal/TerminalSessionBroker.js";
+import { withWindowPin } from "../src/terminal/window-pin.js";
 import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const pexec = promisify(execFile);
@@ -413,6 +414,82 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       expect(await record("fit-overtaken")).toBe("");
       expect(await size("fit-overtaken")).toBe("120x40");
       expect(await ownSizing("fit-overtaken").catch(() => "")).toBe("");
+    } finally { await b.dispose(); }
+  });
+
+  /** A TmuxAdapter whose next readWindow after arm() waits until the test lets it go (a fit's first read of its window). */
+  function heldFirstRead() {
+    const adapter = new TmuxAdapter(exec);
+    const read = adapter.readWindow.bind(adapter);
+    let release!: () => void, reached!: () => void;
+    let hold: Promise<void> | null = null;
+    const atRead = new Promise<void>((r) => { reached = r; });
+    adapter.readWindow = async (...args: Parameters<TmuxAdapter["readWindow"]>) => {
+      if (hold) { const h = hold; hold = null; reached(); await h; }
+      return read(...args);
+    };
+    const arm = () => { hold = new Promise<void>((r) => { release = r; }); };
+    return { adapter, atRead, arm, release: () => release() };
+  }
+
+  it("Undo while the fit is still being made: the fit never takes the window", async () => {
+    await tmux("new-session", "-d", "-s", "fit-undo-early", "-x", "120", "-y", "40");
+    const { adapter, atRead, arm, release } = heldFirstRead();
+    const b = new TerminalSessionBroker("fit-undo-early", adapter, { pollMs: 20, livenessMs: 1000, fitLeaseMs: 60_000 }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      arm();
+      const fitting = b.fitTo(phone.sub, 50, 30, "phone");
+      await atRead;
+      expect(await b.releaseFit(phone.sub, "released")).toBe(false);   // nothing held yet
+      release();
+      expect(await fitting).toBe(false);
+      expect(await size("fit-undo-early")).toBe("120x40");
+      expect(await record("fit-undo-early")).toBe("");
+    } finally { await b.dispose(); }
+  });
+
+  it("one viewer letting go never cancels another viewer's newer fit that is still being made", async () => {
+    await tmux("new-session", "-d", "-s", "fit-undo-other", "-x", "120", "-y", "40");
+    const { adapter, atRead, arm, release } = heldFirstRead();
+    const b = new TerminalSessionBroker("fit-undo-other", adapter, { pollMs: 20, livenessMs: 1000, fitLeaseMs: 60_000 }), first = viewer(), second = viewer();
+    try {
+      await b.attach(first.sub); await b.attach(second.sub);
+      arm();
+      const older = b.fitTo(first.sub, 50, 30, "first");
+      await atRead;
+      const newer = b.fitTo(second.sub, 60, 28, "second");
+      expect(await b.releaseFit(first.sub, "released")).toBe(false);
+      release();
+      expect(await older).toBe(false);
+      expect(await newer).toBe(true);
+      expect(await size("fit-undo-other")).toBe("60x28");
+      expect(await b.releaseFit(second.sub, "released")).toBe(true);
+      expect(await size("fit-undo-other")).toBe("120x40");
+    } finally { await b.dispose(); }
+  });
+
+  it("a fit that starts between a release's two steps takes the size from before both, so its own give-back restores it", async () => {
+    await tmux("new-session", "-d", "-s", "fit-between", "-x", "120", "-y", "40");
+    const b = broker("fit-between"), first = viewer(), second = viewer();
+    try {
+      await b.attach(first.sub); await b.attach(second.sub);
+      expect(await b.fitTo(first.sub, 50, 30, "first")).toBe(true);
+      const win = await tmux("display-message", "-p", "-t", "=fit-between:", "#{window_id}");
+      // Hold the window's queue, so the first fit's release (its clear, then its pin's release) and the second fit line up around it.
+      let open!: () => void;
+      const blocker = withWindowPin(win, () => new Promise<void>((r) => { open = r; }));
+      const releasing = b.releaseFit(first.sub, "released");   // its clear waits behind the blocker
+      const fitting = b.fitTo(second.sub, 60, 28, "second");    // queued after the clear, before the pin's release
+      await sleep(300);
+      open(); await blocker;
+      expect(await releasing).toBe(true);
+      expect(await fitting).toBe(true);
+      expect(await size("fit-between")).toBe("60x28");
+      expect(await b.releaseFit(second.sub, "released")).toBe(true);
+      expect(await size("fit-between")).toBe("120x40");
+      expect(await record("fit-between")).toBe("");
+      expect(await ownSizing("fit-between").catch(() => "")).toBe("");
     } finally { await b.dispose(); }
   });
 

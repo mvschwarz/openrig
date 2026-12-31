@@ -33,12 +33,12 @@ test("the search field is the kit's, on a phone only, said for a screen reader, 
   assert.match(h, new RegExp(`<input type="search" data-main-find placeholder="${VWORDS.find}" aria-label="${VWORDS.find}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">`));
 });
 
-async function drawMain(q, filter = "all") {
+async function drawMain(q, filter = "all", roster = ROSTER) {
   forgetMachines(); _setMainQuery(q);
   const store = new Map([["filter", filter]]);
   const ctx = { lead: "ferry.lead@voyage", workspace: "harbor-box", has: () => false, cloud: {}, live() {},
     href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
-    api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) } : p === "/api/places/machines/" ? { machines: [] }
+    api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(roster) } : p === "/api/places/machines/" ? { machines: [] }
       : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} };
   const el = fakeEl({}), ac = new AbortController();
   const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
@@ -76,4 +76,22 @@ test("the main view: the search above the chips; typing narrows the cards and th
   const nothing = await drawMain("zzz");
   assert.ok(nothing.includes(`<p class="v2-none" role="status" data-main-none>No agents match 'zzz'</p>`), "nothing found says what was typed");
   assert.equal(VWORDS.noneFound("zzz"), "No agents match 'zzz'");
+});
+
+test("a search shows every card it finds, past the location's usual cap; without one, the cap and its Show all stay", async () => {
+  // "Show all" opens the location without the search, so a capped match would be out of reach.
+  const many = [...Array.from({ length: 12 }, (_, i) => agent(`ferry.${String(i).padStart(2, "0")}`, "voyage")), agent("scout", "research")];
+  const fer = await drawMain("fer", "all", many);
+  for (let i = 0; i < 12; i++) assert.match(fer, new RegExp(`ferry\\.${String(i).padStart(2, "0")}`), `match ${i} is on the page`);
+  assert.doesNotMatch(fer, /scout/);
+  assert.doesNotMatch(fer, /\d+ more/, "nothing found is held back");
+  const all = await drawMain("", "all", many);
+  assert.match(all, /\d+ more/, "unfiltered, the location keeps its cap");
+});
+
+test("the search stays while it holds words, even when no agents are left to search: the person can clear it", async () => {
+  const gone = await drawMain("fer", "all", []);
+  assert.match(gone, /data-main-find/);
+  const none = await drawMain("", "all", []);
+  assert.doesNotMatch(none, /data-main-find/, "nothing typed and no agents: no search, as before");
 });
