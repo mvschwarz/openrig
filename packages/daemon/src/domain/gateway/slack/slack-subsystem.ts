@@ -984,27 +984,28 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   });
 
   const textStore = new TextRouteStore(opts.queueRepo.db);
+  const resolveOutcome = (p: OutboundPostPayload): "interrupt" | "digest" | "notify" => {
+    let ruled: DeliveryDecision | null = null;
+    try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
+    if (ruled) {
+      // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
+      const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+        && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
+      if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
+      if (ruled.outcome === "digest") return "digest";
+      return "notify";
+    }
+    const interrupt = Boolean(
+      p.ownerNotificationLevel && ownerNotificationLevelAtLeast(p.ownerNotificationLevel, cfg.minimumLevelThatInterrupts),
+    );
+    return interrupt ? "interrupt" : "notify";
+  };
   const prepareDecision = (decision: Parameters<SubsystemDeliverFn>[0]) =>
     prepareRelayDecision(decision, {
       loadHumanRegistry: () => registrySurface.loadHumanRegistry(opts.home),
       queueRepo: opts.queueRepo,
       allocateReplyCode: (input) => textStore.allocateReplyCode({ ...input, purpose: "ask" }).code,
-      resolveOutcome: (p) => {
-        let ruled: DeliveryDecision | null = null;
-        try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
-        if (ruled) {
-          // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
-          const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
-            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
-          if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
-          if (ruled.outcome === "digest") return "digest";
-          return "notify";
-        }
-        const interrupt = Boolean(
-          p.ownerNotificationLevel && ownerNotificationLevelAtLeast(p.ownerNotificationLevel, cfg.minimumLevelThatInterrupts),
-        );
-        return interrupt ? "interrupt" : "notify";
-      },
+      resolveOutcome,
     });
 
   /** The person's urgent text route, after the one delivery decision for this item said interrupt (or its deferred
@@ -1388,8 +1389,11 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         releaseRef(p.qitemId);
         return { ok: true as const };
       }
-      // The deferred interrupt fires: the person's text route gets it too, decided by this same fire.
-      mintTextDecision(decision, p as OutboundPostPayload & RelayPayloadCarry, true);
+      // An away deferral promises an interrupt. A permission-alert delay uses the person's current outcome,
+      // just like its primary post: notify-only alerts never mint a separate interrupting text.
+      if ((p as RelayPayloadCarry).permissionAlertDelay !== true || resolveOutcome(p) === "interrupt") {
+        mintTextDecision(decision, p as OutboundPostPayload & RelayPayloadCarry, true);
+      }
       // A deferred re-shown ask keeps its marks when the fire posts it: the fire checks nothing again.
       const marks = relay ? {} : rowMarks(p.qitemId, fireKey);
       return targetDeliver(Object.keys(marks).length > 0 ? { ...decision, payload: { ...p, ...marks } } : decision);

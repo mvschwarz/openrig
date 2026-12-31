@@ -48,7 +48,10 @@ import {
 import { DELIVERY_TERMINATION_PREFIX, isEscalationClass } from "../src/domain/gateway/delivery-rules-engine.js";
 import { setTextRoute, textRoutesPath } from "../src/domain/gateway/text-routes.js";
 import { TEXT_PROVENANCE, TextRouteStore } from "../src/domain/gateway/text-route-store.js";
-import { SlackOutboundDriver } from "../src/domain/gateway/slack/outbound-driver.js";
+import { SlackOutboundDriver, OUTBOUND_OP } from "../src/domain/gateway/slack/outbound-driver.js";
+import { buildDeferralFirePayload } from "../src/domain/gateway/operator-delivery-engine.js";
+import { fireDeliveryDeferralIfDue } from "../src/domain/policies/delivery-deferral.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { configPathFor, DEFAULT_CONFIG, loadConfig, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
@@ -542,6 +545,57 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(mainPostFor(f, escalation.qitemId).envelope.outcome).toBe("notify");
       expect(f.queueRepo.listTransitions(escalation.qitemId).some((t) => (t.transitionNote ?? "").startsWith(DELIVERY_TERMINATION_PREFIX))).toBe(true);
     });
+
+    it.each([
+      ["off", "off", true, "notify", 0],
+      ["available", "off", true, "notify", 0],
+      ["available", "available", true, "interrupt", 1],
+      ["away", "off", false, "interrupt", 1],
+    ] as const)("delayed alert text follows its outcome: %s -> %s, permission delay %s", async (initial, atFire, permissionDelay, outcome, textCount) => {
+      const f = await setupPat({ beforeBoot: () => {
+        expect(setHumanField(PAT, "delivery-class", "B", OPENRIG_HOME).ok).toBe(true);
+        expect(setHumanField(PAT, "availability", initial, OPENRIG_HOME).ok).toBe(true);
+        if (permissionDelay) expect(setHumanField(PAT, "permission-alert-delay", "10", OPENRIG_HOME).ok).toBe(true);
+      } });
+      const alert = await askPat(f, { summary: "Still waiting at a permission prompt", tags: ["escalation",
+        ...(permissionDelay ? ["wake-prompt-refusal", `prompt-destination:${READER}`,
+          `prompt-episode:${READER}|permission-hook:delay-occupant|after:start`] : [])] });
+      const jobs = new WatchdogJobsRepository(f.queueRepo.db);
+      const delays = () => (f.queueRepo.db.prepare("SELECT job_id AS jobId FROM watchdog_jobs WHERE policy = 'delivery-deferral'")
+        .all() as Array<{ jobId: string }>).filter(j => jobs.getById(j.jobId)!.specYaml.includes(alert.qitemId));
+      await sweepOutboundOnce(f.daemon);
+      await waitForCondition(() => delays().length === 1 && pendingDecisions().length === 0);
+      expect(f.main.getCustodyRecords()).toHaveLength(0);
+      expect(f.phone.getCustodyRecords()).toHaveLength(0);
+      expect(f.store.verification(PAT, PHONE).verifiedAt).not.toBeNull();
+      const arm = f.queueRepo.listTransitions(alert.qitemId).map(t => t.transitionNote ?? "")
+        .find(n => n.startsWith("delivery-deferral-armed "))!;
+      expect(arm.includes("kind=permission-alert-delay")).toBe(permissionDelay);
+      const fireAt = /fire_at=(\S+)/.exec(arm)![1]!;
+      const key = /notification_key=(\S+)/.exec(arm)![1]!;
+      expect(setHumanField(PAT, "availability", atFire, OPENRIG_HOME).ok).toBe(true);
+      await fireDeliveryDeferralIfDue({ jobsRepo: jobs, queueRepo: f.queueRepo, jobId: delays()[0]!.jobId,
+        now: new Date(Date.parse(fireAt) + 1_000),
+        // The fixture models a prompt still waiting; no native provider or real clock delay is needed.
+        permissionAlertState: () => "owed",
+        deliverInterrupt: async (qitemId, notificationKey, opts) => {
+          const payload = buildDeferralFirePayload(f.queueRepo.getById(qitemId)!, notificationKey, opts);
+          return { ok: f.daemon.deps.gatewaySubsystem!.dispatch(OUTBOUND_OP, PAT_ADDRESS, payload,
+            { decisionId: `deferral:${notificationKey}` }).ok };
+        } });
+      await waitForCondition(() => f.main.getCustodyRecords().length === 1 && pendingDecisions().length === 0);
+      expect(mainPostFor(f, alert.qitemId).envelope.outcome).toBe(outcome);
+      expect(textsFor(f, alert.qitemId)).toHaveLength(textCount);
+      const code = f.store.findByDeliveryId(`text:${key}#${PHONE}`);
+      if (textCount === 0) {
+        // No secondary decision or reply code is allocated for a notify-only permission alert.
+        expect(code).toBeNull();
+      } else {
+        expect(textOf(f, alert.qitemId).record.envelope.outcome).toBe("interrupt");
+        expect(code).not.toBeNull();
+      }
+      expect(delays()).toHaveLength(1); // The fire did not arm a second wait.
+    }, 30_000);
 
     it("P5 (focus): a class-B person in focus isn't texted for an --alert ask, but an escalation texts at once, each as the engine decided", async () => {
       const f = await setupPat();
