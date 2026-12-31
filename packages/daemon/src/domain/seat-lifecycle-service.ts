@@ -3043,16 +3043,17 @@ export class SeatLifecycleService {
       saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
         posture: (() => {
           try {
-            // Match the policy base used by the next managed launch without changing this restart's binding.
-            const posture = applied.launchPosture
-              ?? this.rigRepo.getNodePolicyProvenance(node.id)?.launchPosture
-              ?? this.rigRepo.getRigPolicyProvenance(seat.rigId)?.launchPosture
-              ?? "floor";
+            // An explicit mode wins without reading policy, as at launch; keep this restart's binding unchanged.
+            const posture = applied.permissionMode !== undefined ? undefined
+              : applied.launchPosture
+                ?? this.rigRepo.getNodePolicyProvenance(node.id)?.launchPosture
+                ?? this.rigRepo.getRigPolicyProvenance(seat.rigId)?.launchPosture
+                ?? "floor";
             const flag = claudePostureFlag(process.env, posture, applied.permissionMode, applied.claudeNativeDefault);
             return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
           } catch {
             couldNotSee.push("the saved permission selection for the next managed launch (it could not be resolved)");
-            return applied.permissionMode ?? null;
+            return null;
           }
         })() },
       couldNotSee,

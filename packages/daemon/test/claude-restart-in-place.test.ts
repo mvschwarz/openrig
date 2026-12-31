@@ -705,6 +705,25 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     } finally { fault.mockRestore(); }
   });
 
+  it.each(["getNodePolicyProvenance", "getRigPolicyProvenance"] as const)("keeps an explicit saved mode known without reading unused policy (%s)", async method => {
+    const w = world();
+    new NativePermissionStore(w.db).write(w.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit seat choice");
+    const fault = vi.spyOn(RigRepository.prototype, method).mockImplementation(() => { throw new Error("injected unused policy read failure"); });
+    try {
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan.savedNotApplied).toContainEqual(expect.stringContaining("saved permission selection (plan)"));
+      expect(plan.couldNotSee).not.toContainEqual(expect.stringContaining("saved permission selection"));
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+      const same = world({ runningOptions: ["--model", "opus", "--permission-mode", "plan"] });
+      new NativePermissionStore(same.db).write(same.node.id, { runtime: "claude-code", mode: "plan" }, "test", "explicit matching choice");
+      const matching = await same.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(matching.savedNotApplied).toEqual([]);
+      expect(matching.couldNotSee).not.toContainEqual(expect.stringContaining("saved permission selection"));
+      expect(fault).not.toHaveBeenCalled();
+    } finally { fault.mockRestore(); }
+  });
+
   it("names what it couldn't read", async () => {
     const plan = await world({ versionUnreadable: true, targetCtimeMs: null }).service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan.couldNotSee).toEqual([`the target's version (${CLAUDE} --version)`, `the target file's change time (${CLAUDE})`, "the seat's activity (no evidence)"]);
