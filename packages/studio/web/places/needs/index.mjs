@@ -7,7 +7,7 @@
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
 import { liveClient } from "../../live.mjs";
-import { DRAFT_CODES } from "../agents/machine-seat.mjs";   // the held reasons that mean a half-typed message
+import { DRAFT_CODES } from "../agents/machine-seat.mjs";   // the input-busy and input-changed held reasons
 import { kernelRole } from "../agents/names.mjs";
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { qs } from "../../shell/html.mjs";

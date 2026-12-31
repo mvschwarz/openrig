@@ -112,7 +112,7 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
   assert.equal(talkWords({ ok: false, outcome: "unavailable" }, w).words, "Build box couldn't be reached just now. Nothing was sent.");
   assert.equal(talkWords({ ok: false, outcome: "refused" }, w).words, SWORDS.failed);
   // Held by the agent's typing guard there: never "Delivered", never "failed". Waiting for its own input: it goes by itself, the box clears.
-  assert.deepEqual(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" }, w), { words: "lead has a half-typed message in its terminal on Build box, so this is waiting. It goes once that's sent or cleared.", keepText: false, poll: false });
+  assert.deepEqual(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" }, w), { words: "lead's terminal input on Build box is busy, so this is waiting. It goes once the input is clear and activity settles.", keepText: false, poll: false });
   // Not known to be a half-typed message: OpenRig couldn't read its input (or Core named no reason), or it waits behind an earlier one.
   for (const code of ["draft_input_unknown", undefined]) assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code }, w).words, "OpenRig couldn't confirm lead's input on Build box is free, so this is waiting. It goes once it is.", String(code));
   assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_held_behind_earlier" }, w).words, "An earlier message to lead on Build box is still waiting, so this one waits too. It goes after that one.");

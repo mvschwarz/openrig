@@ -122,6 +122,7 @@ export const TWORDS = Object.freeze({
   unchecked: (machine) => `Typing is off until ${machine} answers. Studio can't check this agent's settings right now.`,
   // Held by the agent's typing guard on its machine: for its own unsent text it goes by itself once that clears (the conversation's held
   // line, with the machine); otherwise it's held there and not typed later.
+  heldBusy: (agent, machine) => `${agent}'s terminal input on ${machine} is busy, so this is waiting. It goes once the input is clear and activity settles.`,
   heldDraft: (agent, machine) => `${agent} has a half-typed message in its terminal on ${machine}, so this is waiting. It goes once that's sent or cleared.`,
   // The same, when OpenRig couldn't read its input there, or it waits behind an earlier held message: never "a half-typed message" it doesn't know of.
   heldUnknown: (agent, machine) => `OpenRig couldn't confirm ${agent}'s input on ${machine} is free, so this is waiting. It goes once it is.`,
@@ -290,7 +291,7 @@ export function talkWords(r, { agent, machine }) {
   if (o === "older") return { words: TWORDS.older(agent, machine), keepText: true, poll: false };
   if (o === "unavailable") return { words: TWORDS.unavailable(machine), keepText: true, poll: false };
   if (o === "busy") return { words: TWORDS.busy(agent, machine), keepText: true, poll: false };
-  if (o === "held") return r?.waits === true ? { words: (DRAFT_CODES.has(r?.code) ? TWORDS.heldDraft : r?.code === "draft_held_behind_earlier" ? TWORDS.heldBehind : TWORDS.heldUnknown)(agent, machine), keepText: false, poll: false }
+  if (o === "held") return r?.waits === true ? { words: (r?.code === "draft_input_busy" ? TWORDS.heldBusy : r?.code === "draft_input_changed" ? TWORDS.heldDraft : r?.code === "draft_held_behind_earlier" ? TWORDS.heldBehind : TWORDS.heldUnknown)(agent, machine), keepText: false, poll: false }
     : { words: TWORDS.held(agent, machine), keepText: true, poll: false };
   if (o === "queued") return { words: TWORDS.queued(agent, machine), keepText: false, poll: false };
   if (o === "gone") return { words: TWORDS.gone(agent, machine), keepText: true, poll: false };

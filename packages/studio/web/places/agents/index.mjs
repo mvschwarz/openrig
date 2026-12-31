@@ -13,7 +13,7 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { splitRosterName, isTeamLeadLabel, listedName } from "./names.mjs";
 import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
-import { DRAFT_CODES } from "./machine-seat.mjs";   // the held reasons that mean a half-typed message
+import { DRAFT_CODES } from "./machine-seat.mjs";   // the input-busy and input-changed held reasons
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
