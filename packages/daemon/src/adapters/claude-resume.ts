@@ -204,8 +204,7 @@ export class ClaudeResumeAdapter {
     if (sentContinuation) {
       tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
     }
-    // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
-    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! }),
+    const packetEnv = { ...compactionPacketLaunchEnv(),
       ...claudeMcpLaunchEnv(claudeMcp, continuation?.openrigMcpOptOut) };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};

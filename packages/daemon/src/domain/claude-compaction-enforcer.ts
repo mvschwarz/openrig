@@ -14,6 +14,28 @@ import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./window
 import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createRequire } from "node:module";
+
+// The same immutable reading-copy writer used by the Claude hooks. Operational state never moves.
+const contextOutput = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/context-output.cjs") as {
+  saveFullText(base: string, text: string, options: { projectDir: string; reuse: true; fallbackToBase: false }): { fullPath: string | null; saveError: string | null };
+  projectCompactionDir(project: string, options?: { packets: boolean }): string | null;
+};
+
+function restoreReadingCopy(source: string, base: string, project: string | null | undefined, label: string): { filePath: string | null; gap?: string } {
+  if (!project) return { filePath: source };
+  const text = readRegularFileText(source);
+  if (text === null) return { filePath: null, gap: `${label} could not be read at ${source}; its contents are unavailable for this restore. Continue with the other delivered sources and report this named gap.` };
+  const saved = contextOutput.saveFullText(base, text, { projectDir: project, reuse: true, fallbackToBase: false });
+  return saved.fullPath
+    ? { filePath: saved.fullPath }
+    : { filePath: source, gap: `${label} reading copy could not be saved (${saved.saveError}); the original source named here may be blocked by Claude's read policy. If blocked, continue with the other delivered sources and report this named gap.` };
+}
+
+function realOrResolvedPath(value: string): string {
+  try { return fs.realpathSync.native(value); }
+  catch { return path.resolve(value); }
+}
 
 /**
  * Slice 27 — Claude auto-compaction policy enforcer.
@@ -393,6 +415,7 @@ function resolvePostCompactExtra(
   openrigHome: string,
   globalPath: string | null | undefined,
   userHome?: string,
+  launchProjectDir?: string | null,
 ): ResolvedExtra {
   const seatKey = sanitizeSessionKey(sessionName);
   const perSeatPath = path.join(openrigHome, "compaction", "post-compact-extra", `${seatKey}.md`);
@@ -403,7 +426,7 @@ function resolvePostCompactExtra(
     }
     return { filePath: perSeatPath, ignoredWrongSeat: false };
   }
-  const trimmed = postCompactExtraSetting(globalPath, openrigHome, userHome);
+  const trimmed = postCompactExtraSetting(globalPath, openrigHome, userHome, launchProjectDir);
   if (!trimmed) return { filePath: null, ignoredWrongSeat: false };
   const global = readExtraDeclaredSeat(trimmed);
   // Configured-but-absent: keep the path (the operator may populate it before restore;
@@ -418,6 +441,8 @@ function resolvePostCompactExtra(
 export function buildPostCompactRestorePrompt(input: {
   sessionName: string;
   openrigHome: string;
+  /** Registered launch workspace, not the hook's current working directory. */
+  launchProjectDir?: string | null;
   /** This attempt's restore map, when the /compact command could not name it (too long for the budget). */
   attemptMapPath?: string | null;
   /** The compaction instruction, when it was too long for the /compact command. */
@@ -442,6 +467,7 @@ export function buildPostCompactRestorePrompt(input: {
     "restore-pending",
     `${sanitizeSessionKey(input.sessionName)}.json`,
   );
+  const marker = restoreReadingCopy(markerPath, markerPath, input.launchProjectDir, "Pending restore marker");
   // The seat reported a compaction of its own: no managed /compact ran, so no compact summary names this request, and there
   // is no doubt to settle about whether it compacted.
   const own = input.compactedOnItsOwn === true;
@@ -452,7 +478,8 @@ export function buildPostCompactRestorePrompt(input: {
     "Restoration is the current task. Do not wait for a future user request or task assignment before reading the required files.",
     own ? "You compacted on your own after this compaction was requested and before OpenRig sent /compact, so OpenRig sent no /compact and won't send one."
       : "If you did not compact (your earlier context is still present), say so and skip the restore reading.",
-    `First, look for the pending restore marker at ${markerPath}.`,
+    ...(marker.filePath ? [`First, look for the pending restore marker at ${marker.filePath}.${marker.filePath !== markerPath ? ` This is a reading copy of ${markerPath}; the operational marker stays there.` : ""}`] : []),
+    ...(marker.gap ? [marker.gap] : []),
   ];
   if (input.attemptMapPath) pieces.push(`This attempt's restore map is ${input.attemptMapPath}; read it.`);
   else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the source named below.");
@@ -462,6 +489,12 @@ export function buildPostCompactRestorePrompt(input: {
   const claim = input.packetClaim ?? null;
   const refused = claim && "refused" in claim ? claim.refused : null;
   const held = claim && "source" in claim ? claim : null;
+  if (held && input.launchProjectDir) {
+    const relative = path.relative(realOrResolvedPath(input.launchProjectDir), realOrResolvedPath(held.outputDir));
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      pieces.push("The recorded packet is outside the launch project (an explicit root, an older pending packet, or home fallback). Claude's working-directory read block may prevent reading it. If blocked, report that gap and continue with the available restore sources; do not widen access or copy the packet elsewhere.");
+    }
+  }
   // The request names the packet it holds by its path, job and session, so a later compaction rewriting the marker cannot make
   // the hold and the instruction name different packets.
   const heldName = held ? `${held.outputDir} (job ${held.jobId}, session ${held.session})` : "";
@@ -490,17 +523,19 @@ export function buildPostCompactRestorePrompt(input: {
   } else if (input.transcriptPath) {
     pieces.push(`If the marker is missing and you have no restore map, ${transcriptRebuild}`);
   } else if (input.sessionId) {
-    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for session id ${input.sessionId}.`);
+    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${restorePacketSearchRoot(input)}/ for session id ${input.sessionId}.`);
   } else {
-    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for this Claude session.`);
+    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${restorePacketSearchRoot(input)}/ for this Claude session.`);
   }
   const inlineInstruction = input.postCompactInstruction?.trim();
-  const instructionFilePath = postCompactExtraSetting(input.postCompactInstructionFilePath, input.openrigHome, input.userHome);
+  const instructionFilePath = postCompactExtraSetting(input.postCompactInstructionFilePath, input.openrigHome, input.userHome, input.launchProjectDir);
   if (inlineInstruction) {
     pieces.push(`Operator post-compaction instruction: ${inlineInstruction}`);
   }
   if (instructionFilePath) {
-    pieces.push(`Additional post-compaction instruction file: ${instructionFilePath}. Read it before restoring; it may contain mission-specific reading lists or file paths.`);
+    const extra = restoreReadingCopy(instructionFilePath, `${markerPath}.extra`, input.launchProjectDir, "Additional post-compaction instructions");
+    if (extra.filePath) pieces.push(`Additional post-compaction instruction file: ${extra.filePath}. Read it before restoring; it may contain mission-specific reading lists or file paths.${extra.filePath !== instructionFilePath ? ` Reading copy of ${instructionFilePath}.` : ""}`);
+    if (extra.gap) pieces.push(extra.gap);
   } else if (input.ignoredWrongSeatExtra) {
     // OPR.0.4.1.09: a post-compact extra declaring a DIFFERENT seat was present and
     // refused at the source. Tell the seat NOT to seek it out (it is not its state).
@@ -526,6 +561,13 @@ export function buildPostCompactRestorePrompt(input: {
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
   return pieces.join("\n");
+}
+
+function restorePacketSearchRoot(input: { openrigHome: string; launchProjectDir?: string | null }): string {
+  // Explicit roots are an operator choice. Older pending packets are named by the marker/claim, never relocated.
+  const local = !process.env.OPENRIG_COMPACTION_OUT_ROOT && input.launchProjectDir
+    ? contextOutput.projectCompactionDir(input.launchProjectDir, { packets: true }) : null;
+  return local ?? compactionPacketRoot(input.openrigHome);
 }
 
 function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null, mapFolder?: string | null): string {
@@ -2132,7 +2174,7 @@ export class ClaudeCompactionEnforcer {
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
       if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
-      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
+      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome, input.cwd);
       // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
       // attempt and occupant, so it gets its claim back instead of taking another.
       const packetClaim = claimRestorePacket({
@@ -2146,6 +2188,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactRestorePrompt({
           sessionName: input.sessionName,
           openrigHome: this.openrigHome,
+          launchProjectDir: input.cwd,
           ...this.restoreMapFields(input.sessionName),
           overflowCompactInstruction: this.restoreCarry.get(input.sessionName)?.compactInstruction ?? null,
           compactedOnItsOwn: this.restoreCarry.get(input.sessionName)?.compactedOnItsOwn === true,

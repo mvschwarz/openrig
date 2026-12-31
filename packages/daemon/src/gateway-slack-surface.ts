@@ -5,11 +5,13 @@
 
 export {
   loadConfig,
+  readConfig,
   saveConfig,
   configPathFor,
   staticReadiness,
   DEFAULT_CONFIG,
   type SlackConnectorConfig,
+  type SlackConfigProblem,
   type ReadinessItem,
 } from "./domain/gateway/slack/config.js";
 export { resolveSecret, checkEnvFilePermissions } from "./domain/gateway/slack/secrets.js";
