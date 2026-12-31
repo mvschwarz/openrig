@@ -3075,6 +3075,11 @@ describe("network connector", () => {
     hub.items.get("hub-cut")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
     await pass(b.id);
     const [local] = runs("hub-cut");
+    // What the answering lead reads before it closes promises no delivery: the requester's side can close the request first
+    // (an ended connection cancels it), and the lead is told where the outcome is said.
+    const footer = local!.body!.split("\n---\n")[1]!;
+    expect(footer).not.toContain("OpenRig returns the resolution to the hub item.");
+    expect(footer).toContain(`OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${local!.qitemId} before you say it was delivered.`);
     Object.assign(hub.items.get("hub-cut")!, { state: "canceled", closureReason: null, resolution: "The connection ended before team-lead answered. This request is closed." });
     await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
     await pass(b.id);
