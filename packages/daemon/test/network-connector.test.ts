@@ -674,7 +674,7 @@ describe("network connector", () => {
         ["hub-g3", (writeFileSync(join(root, "PROOF.docx"), "# proof"), join(root, "PROOF.docx")), "The answer went without PROOF.docx: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can go with an answer.",
           "PROOF.docx didn't go: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can travel with an answer. The answer went without it."],
         ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
-          "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
+          "big.png didn't go: it's 2.1 MiB, and a file can travel with an answer up to 2 MiB. The answer went without it."],
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: it's missing or can't be read.",
           `missing.png didn't go: it couldn't be read on host-1a2b3c4d. The answer went without it.`],
         ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
@@ -3972,6 +3972,14 @@ describe("network connector", () => {
       expect(odd.status).toBe(400);
       expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
       expect(repo.getById("route-odd")).toBeNull();
+      // askPerson with a peer: refused in this route's own field names. Red before: it named an --ask-person flag no command has.
+      const both = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, requestId: "route-both", body: "x", peer: PEER }) });
+      expect(both.status).toBe(400);
+      expect(await both.json()).toEqual({ error: "invalid_request_route",
+        message: "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson." });
+      expect(repo.getById("route-both")).toBeNull();
       expect(hub.creates).toBe(creates);
     });
 
@@ -5038,15 +5046,19 @@ describe("network connector", () => {
       const five = Array.from({ length: 5 }, (_, n) => ({ ...humanQuestions[0], id: `q${n}` }));
       await expect(ask("req-p7", { humanQuestions: five })).rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("Nothing was recorded.") });
       await expect(ask("req-p8", { askPerson: 1 })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route" });
+      // askPerson comes only in the route's body, so the refusal names the body's fields, never a CLI flag that doesn't exist.
+      // Red before: it named --requester-of and an --ask-person flag.
+      const notBoth = "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.";
+      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p10", { requesterOf: "work-1" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
       await expect(ask("req-p3", { tags: ["network-binding:x"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(ask("req-p4", { tags: ["openrig:asks-person"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(originateNetworkRequest(deps, bindings.get(b.id)!, { peer: PEER, requestId: "req-p5", body: "x", tags: ["piece:a"] }))
         .rejects.toMatchObject({ code: "invalid_request_route" });
       hub.askPersonOffered = false;
       await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "ask_person_unsupported" });
-      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9"]) expect(repo.getById(id)).toBeNull();
+      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9", "req-p10"]) expect(repo.getById(id)).toBeNull();
       expect(hub.personAsks).toHaveLength(0);
       // Questions are optional: a plain askPerson goes with its words and tags, and no buttons.
       hub.askPersonOffered = true;
@@ -8233,7 +8245,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).not.toMatch(/nothing wakes you/i);
     // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
     // resolution. Red before: it said the seat's notes stay on this computer.
-    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MiB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);

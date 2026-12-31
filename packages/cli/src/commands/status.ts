@@ -148,7 +148,8 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
     const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
       ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
-    // This home chose a tmux server of its own at its first kernel boot, beside another home's seats: why, and how to undo it.
+    // What the daemon says about this home's tmux server: one it chose itself at its first kernel boot or kept while its seats
+    // run there, and seats that aren't on it. Why, and what to do.
     const tmuxServerNote = kernelRes?.status === 200 && typeof kernelRes.data?.tmux_server_note === "string" && kernelRes.data.tmux_server_note
       ? kernelRes.data.tmux_server_note : null;
 
