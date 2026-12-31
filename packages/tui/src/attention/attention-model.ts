@@ -104,7 +104,7 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
           lines.push(listItem(`Send the recorded answers back to ${d.item.asker ?? "the asker"} and close this request`, { type: "act", act: "answer", qitemId, verb, actorSession }));
         } else {
           for (const q of open)
-            for (const o of q.options) lines.push(listItem(`Answer "${q.question}": ${o.label}${o.recommended ? " (recommended)" : ""}`,
+            for (const o of q.options) lines.push(listItem(`Answer "${q.question}"${q.irreversible ? " (can't be undone)" : ""}: ${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`,
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
@@ -212,7 +212,8 @@ function questionLines(item: AttentionItem): string[] {
     const answer = answerOf(item, q.id);
     const state = answer == null ? "unanswered" : typeof answer === "string"
       ? `answered: ${q.options.find(o => o.id === answer)?.label ?? answer}` : `answered in their words: ${answer.text}`;
-    return [`${n + 1}. ${q.question} (${state})`, `   Options: ${q.options.map(o => o.recommended ? `${o.label} (recommended)` : o.label).join(" · ")}`];
+    return [`${n + 1}. ${q.question}${q.irreversible ? " (can't be undone)" : ""} (${state})`,
+      `   Options: ${q.options.map(o => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`).join(" · ")}`];
   })];
 }
 

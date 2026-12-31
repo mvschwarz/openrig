@@ -148,6 +148,19 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).nativeInput).toEqual(nativeInput);
   });
+  it("shows where each declared Codex tool hook stands, and what its timing can do (#5208)", async () => {
+    const row = { written: "yes", trusted: "no", enabled: "yes", inEffect: "unknown", detail: "Codex skips it until a person trusts it" };
+    const codexToolHooks = [{ resource: "guards", event: "PreToolUse", matcher: "Bash", command: "guard.sh", ...row },
+      { resource: "guards", event: "PostToolUse", command: "audit.sh", ...row }];
+    const paths: string[] = [];
+    // One fixture answers both reads: the status, and the hooks' own route.
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, declaresCodexToolHooks: true, hooks: codexToolHooks } }, paths))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/status/dev-impl%40seat-rig", "/api/seat/codex-tool-hooks/dev-impl%40seat-rig"]);
+    expect(human.logs).toContain('Codex tool hook "guards" PreToolUse on "Bash" "guard.sh" (runs before the call and can stop it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain('Codex tool hook "guards" PostToolUse "audit.sh" (runs after the call and can\'t prevent it): written yes, trusted no, turned on yes, in effect unknown');
+    expect(human.logs).toContain("  Codex skips it until a person trusts it");
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
@@ -790,6 +803,33 @@ describe("rig seat status", () => {
     expect(shown).toContain("Agent: not verified: the pane's foreground is zsh, not a verified hermes agent (identity check at "
       + "2026-11-27T12:15:30.000Z). It may have exited to its shell, or run behind a wrapper; rig capture dev-impl@seat-rig shows the pane.");
     expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
+  });
+
+  // An agent proven exited into its shell: the step is true for any seat. rig launch --plan shows the snapshot it would
+  // use, and --snapshot-id brings it back on its conversation (without it, a non-pod seat starts a new session).
+  it("names the stop, the launch plan and the snapshot launch for an agent that exited to its shell", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", lifecycle_state: "running",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). "
+      + "To bring it back on its conversation: run rig snapshot seat-rig now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status dev-impl@seat-rig still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop dev-impl@seat-rig --reason \"<why>\", and rig launch seat-rig dev.impl --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows, or says what it would do instead (a seat set to relaunch_fresh starts a new one).");
+    expect(shown.join("\n")).not.toContain("rig seat restart");
+  });
+
+  // An adopted seat (origin=claimed) refuses rig seat stop: its exited line names rig unclaim instead, as its origin line does.
+  it("names rig unclaim, not stop and launch, for an adopted seat whose agent exited", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "claude-code", lifecycle_state: "running", origin: "claimed",
+      agent_liveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } } }, []);
+    const shown = (await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    })).logs;
+    expect(shown).toContain("Agent: exited: the pane holds an idle zsh with nothing running in it (identity check at "
+      + "2026-11-27T12:15:30.000Z). It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim dev-impl@seat-rig "
+      + "(it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+    expect(shown.join("\n")).not.toContain("rig seat stop dev-impl@seat-rig --reason");
   });
 
   // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
@@ -1920,9 +1960,10 @@ describe("seat request deadlines (#260)", () => {
     expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_refused" });
   });
 
+  // set-model left this list: it waits for a restart already holding the seat, so it takes the restart's deadline.
   it.each([
     ["dry-run handover", [...HANDOVER, "--dry-run"]],
-    ["set-model", ["seat", "set-model", "dev-impl@seat-rig", "--model", "m", "--reason", "r", "--json"]],
+    ["set-effort", ["seat", "set-effort", "dev-impl@seat-rig", "--effort", "high", "--reason", "r", "--json"]],
   ])("%s keeps the 5 s default deadline", async (_name, argv) => {
     vi.useFakeTimers();
     const { deps } = slowClient(null, () => Response.json({}));

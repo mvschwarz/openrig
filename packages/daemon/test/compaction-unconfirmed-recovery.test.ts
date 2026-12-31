@@ -435,10 +435,20 @@ it.each([false, true])('a restart keeps an older watch when a later attempt\'s /
   }
   const restarted = f.daemon(); await tick(restarted);
   expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: owed, reason: 'no_compact_boundary'});
-  // An attempt is still under way, so the late report owes nothing yet, as in memory.
   report(f);
-  for (let i = 0; i < 3; i++) await tick(restarted);
-  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  if (newer) {
+    // An attempt is still under way, so the late report owes nothing yet, as in memory.
+    for (let i = 0; i < 3; i++) await tick(restarted);
+    expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+    return;
+  }
+  // Changed on purpose with #5084's follow-up: the later attempt's map is complete and none of its /compact reached the seat, so
+  // the report says the seat compacted on its own. That attempt's restore goes once, naming its map, and the older watch owes
+  // no second one. Before, the report only stopped the later attempt and nothing was restored.
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(f.writes.find((t) => t.includes('restoring this Claude session after compaction'))).toContain(`This attempt's restore map is ${failed.mapPath}; read it.`);
+  expect(compacts(f)).toHaveLength(1);
 });
 
 // Red before: the cancelled stop lived only in memory, so after a restart the first high sample sent a new preparation request.
