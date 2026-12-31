@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localStudioComposition, type LocalStudioCompositionOptions, type TeamFolder } from "../src/domain/studio-local-composition.js";
+import { localStudioComposition, STUDIO_FILES_SETTING_NOTICE, type LocalStudioCompositionOptions, type TeamFolder } from "../src/domain/studio-local-composition.js";
 
 const mocks = vi.hoisted(() => ({
   serve: vi.fn(), createDaemon: vi.fn(), identity: vi.fn(), packagedStudio: vi.fn(), startManagedStudio: vi.fn(), zone: vi.fn(), teamRoots: vi.fn(),
@@ -525,4 +525,59 @@ it("clears only the Files warning on a valid refresh with unchanged identity and
   expect(studio.config().roots).toEqual(configured);
   expect(studio.restartUi).not.toHaveBeenCalled();
   warning.mockRestore();
+});
+
+it("broken Studio JSON warns without changing either map; repaired JSON applies and clears the warning", async () => {
+  const selected = { project: "/fixture/selected" }, next = { project: "/fixture/next" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const file = path.join(studio.studioDir, "studio.json");
+  fs.writeFileSync(file, '{"autoTeamRoots": false,');
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.entry()).toMatchObject({ state: "ready", notice: expect.stringMatching(/autoTeamRoots.*true or false/) }));
+  expect(studio.config().roots).toEqual(selected);
+  expect(studio.config().filesRoots).toEqual(selected);
+  fs.writeFileSync(file, JSON.stringify({ roots: next, autoTeamRoots: false }));
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.config()).toMatchObject({ roots: next, filesRoots: next }));
+  expect(studio.entry()).not.toHaveProperty("notice");
+});
+
+it("a missing Studio JSON file stays quiet and clears only the earlier Files warning", async () => {
+  const selected = { project: "/fixture/selected" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await studio.change(ADA);
+  expect(studio.entry()).not.toHaveProperty("notice");
+  const entry = studio.entry();
+  if (!entry) throw new Error("Expected a ready Studio");
+  Object.assign(entry, { notice: `An unrelated notice. ${STUDIO_FILES_SETTING_NOTICE}` });
+  fs.unlinkSync(path.join(studio.studioDir, "studio.json"));
+  await studio.change(ADA);
+  expect(studio.entry()).toMatchObject({ state: "ready", notice: "An unrelated notice." });
+  expect(studio.config()).toMatchObject({ roots: selected, filesRoots: selected });
+  expect(warning).not.toHaveBeenCalled();
+});
+
+it("one Studio JSON read error warns, then the unchanged file applies on the next refresh", async () => {
+  const selected = { project: "/fixture/selected" }, next = { project: "/fixture/next" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  await studio.change(ADA);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const file = path.join(studio.studioDir, "studio.json");
+  fs.writeFileSync(file, JSON.stringify({ roots: next, autoTeamRoots: false }));
+  const unchanged = fs.statSync(file);
+  // The refresh first reads its generated UI file, then studio.json. Only the latter read fails once.
+  const readFile = fs.promises.readFile;
+  const reads = vi.spyOn(fs.promises, "readFile").mockImplementationOnce(readFile)
+    .mockRejectedValueOnce(Object.assign(new Error("fixture read failure"), { code: "EIO" }));
+  studio.trigger(ADA);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
+  expect(studio.config()).toMatchObject({ roots: selected, filesRoots: selected });
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.config()).toMatchObject({ roots: next, filesRoots: next }));
+  expect(studio.entry()).not.toHaveProperty("notice");
+  expect(warning).toHaveBeenCalledWith("[studio]", STUDIO_FILES_SETTING_NOTICE);
+  expect(fs.statSync(file).mtimeMs).toBe(unchanged.mtimeMs);
+  expect(fs.statSync(file).size).toBe(unchanged.size);
 });

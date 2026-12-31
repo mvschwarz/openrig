@@ -742,7 +742,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           } else delete config.filesRoots;
           config.roots = studioFilesRoots(configured.roots ?? studioSeedRoots, teamRoots);
         }
-      } catch { /* the roots stay as composed */ }
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") validFilesSetting = true;
+        else {
+          filesNotice = STUDIO_FILES_SETTING_NOTICE;
+          console.warn("[studio]", filesNotice);
+          stamp = ""; // A failed read must retry even if the file's stamp stays unchanged.
+        }
+      }
       delete config.lead; delete config.customer;
       Object.assign(config, { owner: studioOwner(identity.ownerName ?? os.userInfo().username, ownerTimeZone), agentRigs: "all" },
         identity.lead ? { lead: identity.lead } : {}, identity.customer ? { customer: identity.customer } : {});
