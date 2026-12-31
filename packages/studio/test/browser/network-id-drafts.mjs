@@ -152,6 +152,34 @@ export async function run() {
     check("a late write keeps its originating workspace when the shell's live workspace getter changes", nextWorkspaceDraft === "" && kept(liveCtx).get("network-draft:" + id, "") === "A late write from the originating workspace");
     storageFull = false; storageReadsOff = false;
 
+    for (const action of ["send", "clear"]) {
+      reset(); put("network-draft:" + old, "Initially recovered draft A");
+      page = await open();
+      put("network-draft:" + old, "Updated recovered draft B");
+      page.root.querySelector("#ncheck").click();
+      await until(() => page.root.querySelector("textarea")?.value === "Updated recovered draft B");
+      check(`CodeRabbit on #5917: the composer recovers another tab's updated words before ${action}`, page.root.querySelector("textarea")?.value === "Updated recovered draft B");
+      if (action === "send") {
+        page.root.querySelector("#nreq button[type=submit]").click();
+        await until(() => posts.length === 1);
+      } else type(page, "");
+      check(`CodeRabbit on #5917: ${action} clears the legacy value actually recovered after opening`, saved("network-draft:" + old) === null && saved("network-draft:" + id) === null);
+      page.close(); tab.clear(); page = await open();
+      check(`CodeRabbit on #5917: the ${action} of updated recovered words stays cleared after reload`, page.root.querySelector("textarea")?.value === "" && (action === "send" ? posts.length === 1 && posts[0].text === "Updated recovered draft B" : posts.length === 0));
+      page.close();
+    }
+
+    reset(); put("network-draft:" + old, "Initially recovered draft A");
+    page = await open(); put("network-draft:" + old, "Updated recovered draft B");
+    page.root.querySelector("#ncheck").click();
+    await until(() => page.root.querySelector("textarea")?.value === "Updated recovered draft B");
+    put("network-draft:" + old, "Unrecovered newer draft C");
+    type(page, "");
+    check("CodeRabbit on #5917: clearing recovered B preserves newer legacy C written after recovery", saved("network-draft:" + old) === "Unrecovered newer draft C" && saved("network-draft:" + id) === null);
+    page.close(); tab.clear(); page = await open();
+    check("CodeRabbit on #5917: preserved unrecovered legacy words remain available after reload", page.root.querySelector("textarea")?.value === "Unrecovered newer draft C" && posts.length === 0);
+    page.close();
+
     reset(); put("network-draft:" + old, "Untouched recovered words");
     page = await open(); localStorage.removeItem(prefix + "network-draft:" + old);
     await page.root.querySelector("#ncheck").onclick();

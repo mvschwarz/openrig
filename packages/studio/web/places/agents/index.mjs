@@ -2699,14 +2699,15 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const oldDraft = legacyDraftKey ? ndrafts.get(legacyDraftKey, "", true) : "", currentDraft = ndrafts.get(draftKey, "");
   const earlierDraft = typeof oldDraft === "string" && oldDraft && currentDraft && oldDraft !== currentDraft ? oldDraft : "";
   // Untouched recovery is read-through, never a new durable copy that can outlive an old tab's clear.
-  let draftEdited = !!currentDraft;
+  let draftEdited = !!currentDraft, recoveredDraft = oldDraft;
   const readDraft = () => {
     const current = ndrafts.get(draftKey, "");
-    return draftEdited || current || !legacyDraftKey ? current : ndrafts.get(legacyDraftKey, "", true);
+    if (draftEdited || current || !legacyDraftKey) return current;
+    return recoveredDraft = ndrafts.get(legacyDraftKey, "", true);
   };
   // Keep the original until its replacement is saved, or the person deliberately clears/sends it. A different newer draft never erases the earlier one.
   // Re-read before clearing: an older tab may have replaced the legacy words since this page recovered them.
-  const saveDraft = (value) => { draftEdited = true; const saved = ndrafts.set(draftKey, value); if (legacyDraftKey && oldDraft && !earlierDraft && (value === "" || saved) && ndrafts.get(legacyDraftKey, "") === oldDraft) ndrafts.set(legacyDraftKey, ""); };
+  const saveDraft = (value) => { draftEdited = true; const saved = ndrafts.set(draftKey, value); if (legacyDraftKey && recoveredDraft && !earlierDraft && (value === "" || saved) && ndrafts.get(legacyDraftKey, "") === recoveredDraft) ndrafts.set(legacyDraftKey, ""); };
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
     html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
