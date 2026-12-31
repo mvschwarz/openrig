@@ -146,14 +146,19 @@ test('the pick step: Close works while the agents load, a closed step stays clos
   assert.doesNotMatch(src, /slot\.querySelector\("\[data-app-pick-none\]"\)\?\.addEventListener/);
 });
 
-test('a Studio that makes no changes refuses Archive before anything changes, and Core is never asked to clear the agent', async (t) => {
+test('a Studio that makes no changes still archives in itself, leaves the agent unchanged, and never asks Core to clear it', async (t) => {
   const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ok: true, removedFrom: null, givenTo: null, skills: [] } } });
   const ro = await world(t, c.url, { writes: false });
   const r = await ro.post('/api/studio/apps/sketch/archive', {});
-  assert.equal(r.status, 403);
-  assert.equal(c.seen.filter((x) => x.path.startsWith('/api/studio/app-agents/')).length, 0);
-  const listed = (await (await ro.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch');
-  assert.notEqual(listed.archived, true, 'not archived either');
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, archived: true, agentUnchanged: true });
+  assert.equal(c.seen.filter((x) => x.path.startsWith('/api/studio/app-agents/')).length, 0, 'no clear asked of Core');
+  assert.equal((await (await ro.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch').archived, true, 'archived in this Studio');
+  assert.deepEqual(await (await ro.post('/api/studio/apps/sketch/restore', {})).json(), { ok: true, archived: false }, 'Restore as before');
+  const { AWORDS } = await import('../web/places/apps/index.mjs');
+  assert.equal(AWORDS.archivedAgentUnchanged, "Moved to Archived in this Studio. Its agent was left unchanged, because this Studio can't change Core.");
+  const page = fs.readFileSync(new URL('../web/places/apps/index.mjs', import.meta.url), 'utf8');
+  assert.match(page, /r\.agentUnchanged === true \? AWORDS\.archivedAgentUnchanged/);
   const rw = await world(t, c.url);
   assert.equal((await rw.post('/api/studio/apps/sketch/archive', {})).status, 200);
   assert.equal((await rw.post('/api/studio/apps/sketch/restore', {})).status, 200);

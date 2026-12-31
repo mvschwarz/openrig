@@ -23,6 +23,8 @@ export const AWORDS = Object.freeze({
   find: "Find an app", all: "All apps", noMatch: "No app matches.", archived: "Archived",
   // An archive whose agent clear wasn't confirmed (refused, or no answer: Core may still have done it): said as only that.
   archivedAgentUnconfirmed: "Moved to Archived. Studio couldn't confirm the agent was cleared. Choose Change to check it.",
+  // An archive in a Studio that makes no changes: the app is archived here, and its agent (Core's) is as it was.
+  archivedAgentUnchanged: "Moved to Archived in this Studio. Its agent was left unchanged, because this Studio can't change Core.",
   newApp: "New app", ask: (/** @type {string} */ lead) => `ask ${lead}`, askTitle: (/** @type {string} */ lead) => `Ask ${lead} to build one`,
   open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`, talkChoose: "Talk to",
   newTab: "Open in a new tab", archive: "Archive", restore: "Restore", isArchived: "archived",
@@ -709,7 +711,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
       a.archived = r.archived;
-      const said = a.archived ? (r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
+      const said = a.archived ? (r.agentUnchanged === true ? AWORDS.archivedAgentUnchanged : r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
       ctx.refreshSidebar();
       // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
       // An unconfirmed clear redraws too: the header and Change then show Core's record as read now (or that it couldn't be read).

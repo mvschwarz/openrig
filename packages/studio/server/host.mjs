@@ -3767,14 +3767,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       const am = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/(archive|restore)$/);
       if (am && req.method === "POST") {
-        // Archiving clears the app's agent in Core: a Studio that makes no changes refuses it, as it refuses a pick, before anything is changed.
-        if (am[2] === "archive" && cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
         const known = (registeredApps(cfg) ?? cfg.apps).some((x) => x.id === am[1]);
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
         // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
         // The archive stands either way. A clear not confirmed (refused, or no answer, when Core may still have done it) is said as
-        // agentCleared: false, and the page says only that it wasn't confirmed.
+        // agentCleared: false, and the page says only that it wasn't confirmed. A Studio that makes no changes archives here and never asks
+        // Core to clear the agent (agentUnchanged: true): Archive is this Studio's own, and its agent is Core's.
+        if (r.ok && am[2] === "archive" && cfg.writes !== true) return json(res, 200, { ok: true, archived: r.archived, agentUnchanged: true });
         const cleared = r.ok && am[2] === "archive" ? await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null) : null;
         const clearFailed = !!(r.ok && am[2] === "archive") && !(cleared?.status === 200 && cleared.body?.ok === true);
         return r.ok ? json(res, 200, { ok: true, archived: r.archived, ...(clearFailed ? { agentCleared: false } : {}) }) : json(res, 409, { ok: false, why: r.why });
