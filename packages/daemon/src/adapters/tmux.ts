@@ -2230,7 +2230,7 @@ export class TmuxAdapter {
    *  once per adapter, not at every server start. */
   private async startServerInUserScope(): Promise<string | false> {
     if (process.platform !== "linux") return false;
-    const fallback = (reason: string) => {
+    const fallback = (reason: string): false => {
       console.warn(`[tmux] Seat terminal server not in a systemd user scope (${reason}); starting it in the daemon's cgroup as before.`);
       return false;
     };
