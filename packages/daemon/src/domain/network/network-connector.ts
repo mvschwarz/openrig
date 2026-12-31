@@ -739,7 +739,9 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         // Past one hop, the answer is often another network's: who did the work and its caveats go back with it. A wait that
         // can't end (a deadlock, an ended connection) is said on the item, so the person never reads it as work going on.
         "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
-        "OpenRig returns the resolution to the hub item.",
+        // Delivery isn't known when the seat closes: the requester's side may have closed the request first (an ended
+        // connection cancels it). reportBack then settles it as closed_on_hub and notes on this item that it wasn't delivered.
+        `OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${localId} before you say it was delivered.`,
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
       tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`,
