@@ -31,6 +31,9 @@ export const PWORDS = {
   // While Core moves the skill (it can take a while: the agent is told to read its skills again), said under the list.
   giving: (/** @type {string} */ agent, /** @type {string} */ app) => `Giving ${agent} ${poss(app)} skill…`,
   removing: (/** @type {string} */ app) => `Removing ${poss(app)} skill…`,
+  // Only when the seat's skills folder couldn't be changed (the pick itself was recorded).
+  diskNotGiven: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} works with ${app} now, but its skills folder couldn't be changed, so it doesn't have ${poss(app)} skill yet.`,
+  diskNotTaken: (/** @type {string} */ app, /** @type {string} */ old) => `${poss(app)} skill couldn't be taken from ${old}: its skills folder couldn't be changed.`,
 };
 
 /** The agents a person may pick: Claude Code and Codex agents from Studio's roster, as { id, name, kind }. null when the roster isn't read. */
@@ -61,15 +64,18 @@ export async function openPick(slot, a, ctx, signal, opts) {
   // back to that menu's own button instead.
   const back = () => (opener?.isConnected && opener.offsetParent !== null && !opener.closest("details:not([open])") ? opener
     : /** @type {HTMLElement | null} */ (opener?.closest?.("details")?.querySelector("summary") ?? null));
-  const close = () => { render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
+  // A closed step stays closed: a roster read still on its way when the person closed it draws nothing.
+  let closed = false;
+  const close = () => { closed = true; render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
   const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
   slot.addEventListener("keydown", onKey);
   signal.addEventListener("abort", () => slot.removeEventListener("keydown", onKey), { once: true });
   draw(html`<p class="ap-pick-sub" aria-busy="true">…</p>`);
   const title = /** @type {HTMLElement | null} */ (slot.querySelector("#ap-pick-t"));
   if (title) { title.tabIndex = -1; title.focus(); }
+  slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   const roster = await ctx.api("/api/studio/agents", { signal }).catch(() => null);
-  if (signal.aborted) return;
+  if (signal.aborted || closed) return;
   const list = pickable(roster);
   const pick = async (/** @type {string | null} */ seat) => {
     slot.querySelectorAll("button[data-app-pick-seat], button[data-app-pick-none]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
@@ -86,12 +92,15 @@ export async function openPick(slot, a, ctx, signal, opts) {
       return;
     }
     const name = seat ? (list?.find((x) => x.id === seat)?.name ?? short(seat)) : "", old = r.removedFrom ? (list?.find((x) => x.id === r.removedFrom)?.name ?? short(r.removedFrom)) : "";
-    const later = !!seat && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
+    const givenOk = r.givenDisk !== false, removedOk = r.removedDisk !== false;
+    const later = !!seat && givenOk && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
     // A skill it didn't get, said: one named like a skill it already has.
     const notGiven = seat && Array.isArray(r.notGiven) ? r.notGiven : [];
     const skipped = notGiven.filter((/** @type {any} */ x) => x.kind === "clash").map((/** @type {any} */ x) => PWORDS.clash(name, a.name, String(x.skill)));
-    const line = [!seat ? (old && a.skills === true ? PWORDS.unpicked(a.name, old) : "")
-      : old && a.skills === true ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), later, ...skipped].filter(Boolean).join(" ");
+    const notTaken = old && a.skills === true && !removedOk ? PWORDS.diskNotTaken(a.name, old) : "";
+    const line = [!seat ? (old && a.skills === true && removedOk ? PWORDS.unpicked(a.name, old) : "")
+      : a.skills === true && !givenOk ? PWORDS.diskNotGiven(name, a.name)
+      : old && a.skills === true && removedOk ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), notTaken, later, ...skipped].filter(Boolean).join(" ");
     close();
     opts.done(seat, line);
   };
@@ -100,7 +109,8 @@ export async function openPick(slot, a, ctx, signal, opts) {
     : html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === a.by ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === a.by ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
       a.by ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true
         ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul><p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
-  slot.querySelector("[data-app-pick-none]")?.addEventListener("click", () => pick(null));
+  // Only the No agent button clears: the empty roster's line (data-app-pick-none too) holds a link that only goes elsewhere.
+  slot.querySelector("button[data-app-pick-none]")?.addEventListener("click", () => pick(null));
   slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => b.addEventListener("click", () => {
     const seat = /** @type {HTMLElement} */ (b).dataset.appPickSeat ?? "";

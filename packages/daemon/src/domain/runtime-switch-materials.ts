@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import nodePath from "node:path";
+import { homedir } from "node:os";
 import type Database from "better-sqlite3";
 import type { AgentSpec, Node, RigSpec, RigSpecPod, RigSpecPodMember, StartupAction } from "./types.js";
 import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "./runtime-adapter.js";
@@ -10,14 +11,14 @@ import { resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
 import { resolveNodeConfig, selectedPluginPaths, RESTORE_POLICY_LEVEL, type ResolutionContext } from "./profile-resolver.js";
 import { claudeConflictTargetPath, filterProtectedProjections, planProjection, projectionConflictWarnings, type ProjectionPlan } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
-import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
+import { isKeptPluginSkill, reconcileSkillLoadout, resolveSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
 import { readSeatEffort } from "./seat-effort.js";
 import { reconcileAppOwner } from "./seat-skill-apply.js";
-import { AppAgentStore, appSkillsOf } from "./studio-app-skills.js";
+import { AppAgentStore, appOfOwner, appSkillsOf } from "./studio-app-skills.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
@@ -236,17 +237,30 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
           }
         }
         if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
-        // The apps whose agent this seat is (the app skills contract) give the new runtime their skills too: the record names the seat, not
-        // its runtime, and the target runtime's storage starts without them. A failure is a note; the switch goes on.
+        for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
+      }
+      // The apps whose agent this seat is (the app skills contract) give the new runtime their skills too, with or without an agent spec:
+      // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
+      // An app it held then that no longer names this seat loses its copy there. A failure is a note; the switch goes on.
+      if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
+        const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
+        const base = skillLoadout ?? (() => {
+          const r = resolveSkillLoadout({ catalogRoot: input.resolution?.skillsRoot ?? nodePath.join(input.resolution?.homedir ?? homedir(), ".openrig", "skills"),
+            ...(input.resolution?.systemSkills !== undefined ? { systemSkills: input.resolution.systemSkills } : {}) });
+          return r.ok ? r.loadout : null;
+        })();
         const studio = process.env.OPENRIG_STUDIO_DIR || nodePath.join(input.openrigHome ?? getOpenRigHome(), "studio");
-        let agents: Array<{ appId: string }> = [];
-        try { agents = new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId); }
+        let assigned = new Set<string>();
+        try { assigned = new Set(new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId).map((a) => a.appId)); }
         catch { /* no record table on this daemon yet */ }
-        for (const { appId } of agents) {
-          const app = reconcileAppOwner(skillLoadout, appId, appSkillsOf(studio, appId)?.entries ?? [], skillRuntime, cwd, seatSkillLocation(seatSkills, skillRuntime));
+        let held: string[] = [];
+        try { held = Object.keys((JSON.parse(readFileSync(location.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}).flatMap((o) => appOfOwner(o) ?? []); }
+        catch { /* no record in the target runtime's storage yet */ }
+        for (const appId of new Set([...assigned, ...held])) {
+          if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
+          const app = reconcileAppOwner(base, appId, assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [], skillRuntime, cwd, location);
           if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
         }
-        for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
       }
       const projected = await adapter.project(plan, binding);
       if (projected.failed.length) throw new Error(projected.failed.map((failure) => `${failure.effectiveId}: ${failure.error}`).join("; "));

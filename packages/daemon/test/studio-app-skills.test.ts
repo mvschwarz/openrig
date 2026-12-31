@@ -13,7 +13,8 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
-import { reconcileAppOwnersAtLaunch } from "../src/domain/seat-skill-apply.js";
+import { applySeatSkills, reconcileAppOwnersAtLaunch, resolveSeat } from "../src/domain/seat-skill-apply.js";
+import { planRuntimeSwitchMaterials } from "../src/domain/runtime-switch-materials.js";
 import { appFolder, appSkillsOf, AppAgentStore } from "../src/domain/studio-app-skills.js";
 import { appAgentDepsOf, refreshAppAgents, setAppAgent, type AppAgentDeps } from "../src/domain/studio-app-agent.js";
 
@@ -39,10 +40,11 @@ function workspaceWithSketch(skillText = "---\nname: drawing-in-sketch\ndescript
   });
   return ws;
 }
-/** A catalog with one system skill every seat keeps (so an app's reconcile is seen to leave it alone). */
+/** A catalog with one system skill every seat keeps (so an app's reconcile is seen to leave it alone), and one a System World may pick. */
 function catalogWithSystem() {
   const root = scratch("app-skills-cat-"), catalog = join(root, "skills");
   put(catalog, { "queue-handoff/SKILL.md": "---\nname: queue-handoff\ndescription: Use when handing work on.\n---\n\nbody\n",
+    "world-skill/SKILL.md": "---\nname: world-skill\ndescription: Use when the world says so.\n---\n\nbody\n",
     "catalog.yaml": "schema: openrig.skill-catalog/v1\nsystem: [queue-handoff]\n" });
   const git = (...a: string[]) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8" });
   git("init", "-q"); git("config", "user.email", "t@openrig.invalid"); git("config", "user.name", "T"); git("add", "."); git("commit", "-qm", "c");
@@ -63,7 +65,7 @@ function world() {
   const codexSkill = join(seatSkillPaths({ rigId: rig.id, logicalId: "dev.codex", runtime: "codex" }).skillsRoot, "drawing-in-sketch");
   const manifest = (logical: string, runtime: "claude-code" | "codex") =>
     JSON.parse(readFileSync(seatSkillPaths({ rigId: rig.id, logicalId: logical, runtime }).manifestPath, "utf8"));
-  return { db, ws, deps, rig, claudeSkill, codexSkill, manifest };
+  return { db, ws, deps, rig, claudeSkill, codexSkill, manifest, rigRepo, reg, claude, codex };
 }
 
 describe("an app's declared skills (app.json skills, provisional)", () => {
@@ -313,5 +315,144 @@ describe("a launch and a runtime switch carry an app's skills from the app as it
       expect(launch().ok).toBe(true);
       expect(existsSync(w.claudeSkill)).toBe(false);
     } finally { w.db.close(); }
+  });
+});
+
+describe("a pick's moves hold under failure, overlap and a switch", () => {
+  const skillOf = (w: ReturnType<typeof world>, logical: string, runtime: "claude-code" | "codex") =>
+    join(seatSkillPaths({ rigId: w.rig.id, logicalId: logical, runtime }).skillsRoot, "drawing-in-sketch");
+  // Prepares a runtime switch's target materials up to the adapter's projection, which stops it: what's on disk then is the switch's.
+  const switchTo = async (w: ReturnType<typeof world>, node: unknown, runtime: "claude-code" | "codex") => {
+    const m = planRuntimeSwitchMaterials({ db: w.db, node: node as never, rigName: "studio", canonicalSession: "dev-claude@studio", runtime, explicit: {}, saved: null,
+      openrigHome: process.env["OPENRIG_HOME"], resolution: { skillsRoot: w.deps.catalogRoot } });
+    await expect(m.prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
+  };
+
+  it("a switch gives an app's skill to a seat with no agent spec, and takes one the record no longer names", async () => {
+    const w = world(), studioDir = process.env["OPENRIG_STUDIO_DIR"];
+    process.env["OPENRIG_STUDIO_DIR"] = w.ws;
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      await switchTo(w, w.claude, "codex");
+      expect(existsSync(join(skillOf(w, "dev.claude", "codex"), "SKILL.md"))).toBe(true);
+      // Cleared while the seat ran on Codex: the Claude storage still holds its copy from before, and switching back takes it.
+      new AppAgentStore(w.db).set("sketch", null, "Rosa");
+      expect(existsSync(skillOf(w, "dev.claude", "claude-code"))).toBe(true);
+      await switchTo(w, w.claude, "claude-code");
+      expect(existsSync(skillOf(w, "dev.claude", "claude-code"))).toBe(false);
+    } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; w.db.close(); }
+  });
+
+  it("a launch keeps an app's skill only on the seat its record names", async () => {
+    const w = world();
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      new AppAgentStore(w.db).set("sketch", null, "Rosa");
+      const paths = seatSkillPaths({ rigId: w.rig.id, logicalId: "dev.claude", runtime: "claude-code" });
+      const base = resolveSkillLoadout({ catalogRoot: w.deps.catalogRoot, topologySkills: [], projectSkills: [] });
+      if (!base.ok) throw new Error("catalog");
+      const assigned = (id: string) => new AppAgentStore(w.db).get(id)?.logicalId === "dev.claude";
+      reconcileAppOwnersAtLaunch(base.loadout, paths.manifestPath, "claude-code", "/project", seatSkillLocation(paths, "claude-code"),
+        (id) => w.deps.appSkills(id)?.entries ?? null, assigned);
+      expect(w.manifest("dev.claude", "claude-code").topologySelections["app:sketch"]).toBeUndefined();
+      expect(existsSync(w.claudeSkill)).toBe(false);
+    } finally { w.db.close(); }
+  });
+
+  it("an explicit resend of a list whose send failed is sent again, even when that list was delivered before another one", async () => {
+    const w = world();
+    try {
+      let calls = 0;
+      const sender = { send: async () => { calls += 1; return calls === 3 ? { ok: false, outcome: "failed" as const } : { ok: true, outcome: "delivered" as const }; } };
+      const running = { ...w.deps, occupantOf: () => "gen-1", sender };
+      await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa");
+      await setAppAgent(running, "sketch", null, "Rosa");
+      await setAppAgent(running, "sketch", "dev-codex@studio", "Rosa");
+      expect(calls).toBe(3);
+      const r = resolveSeat(w.db, "dev-codex@studio");
+      if (!r.ok) throw new Error("seat");
+      const again = await applySeatSkills({ db: w.db, seat: r.seat, occupant: "gen-1", catalogRoot: w.deps.catalogRoot, sender, resend: true });
+      expect(again.delivery.state).toBe("sent");
+      expect(calls).toBe(4);
+    } finally { w.db.close(); }
+  });
+
+  it("an app's move keeps the system skills the seat launched with, not the catalog's default", async () => {
+    const w = world();
+    try {
+      const paths = seatSkillPaths({ rigId: w.rig.id, logicalId: "dev.claude", runtime: "claude-code" });
+      const launched = resolveSkillLoadout({ catalogRoot: w.deps.catalogRoot, systemSkills: ["world-skill"], topologySkills: [], projectSkills: [] });
+      if (!launched.ok) throw new Error("catalog");
+      expect(reconcileSkillLoadout({ loadout: launched.loadout, runtime: "claude-code", cwd: "/project", apply: true, topologyOwner: "dev-claude@studio",
+        location: seatSkillLocation(paths, "claude-code") }).ok).toBe(true);
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      const ids = () => w.manifest("dev.claude", "claude-code").skills.map((s: { id: string }) => s.id).sort();
+      expect(ids()).toEqual(["drawing-in-sketch", "world-skill"]);
+      await setAppAgent(w.deps, "sketch", null, "Rosa");
+      expect(ids()).toEqual(["world-skill"]);
+    } finally { w.db.close(); }
+  });
+
+  it("a copy the old seat couldn't lose (a file changed there) keeps the record on it, and trying again once it's put back moves it", async () => {
+    const w = world();
+    try {
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      const file = join(w.claudeSkill, "SKILL.md"), original = readFileSync(file, "utf8");
+      writeFileSync(file, original + "\nedited by hand\n");
+      const refused = await setAppAgent(w.deps, "sketch", "dev-codex@studio", "Noa");
+      expect(refused).toMatchObject({ ok: false, status: 409, error: "old_seat_not_cleared" });
+      expect(new AppAgentStore(w.db).get("sketch")).toMatchObject({ logicalId: "dev.claude" });
+      expect(readFileSync(file, "utf8")).toContain("edited by hand");
+      expect(existsSync(w.codexSkill)).toBe(false);
+      writeFileSync(file, original);
+      expect(await setAppAgent(w.deps, "sketch", "dev-codex@studio", "Noa")).toMatchObject({ ok: true, removedFrom: { seat: "dev-claude@studio" } });
+      expect(existsSync(w.claudeSkill)).toBe(false);
+      expect(existsSync(join(w.codexSkill, "SKILL.md"))).toBe(true);
+    } finally { w.db.close(); }
+  });
+
+  it("overlapping picks for one app end with its skills only on the seat the record names", async () => {
+    const w = world();
+    try {
+      const other = w.rigRepo.addNode(w.rig.id, "dev.other", { runtime: "claude-code", cwd: "/project" });
+      w.reg.registerSession(other.id, "dev-other@studio");
+      await setAppAgent(w.deps, "sketch", "dev-claude@studio", "Rosa");
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let first = true;
+      const slow = { ...w.deps, occupantOf: () => "gen-1",
+        reloadClaudePlugins: async () => { if (first) { first = false; await gate; } return true; } };
+      const x = setAppAgent(slow, "sketch", "dev-codex@studio", "Rosa");
+      await new Promise((r) => setTimeout(r, 20));
+      const y = setAppAgent(slow, "sketch", "dev-other@studio", "Noa");
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await Promise.all([x, y]);
+      expect(new AppAgentStore(w.db).get("sketch")).toMatchObject({ logicalId: "dev.other" });
+      expect(existsSync(w.codexSkill)).toBe(false);
+      expect(existsSync(w.claudeSkill)).toBe(false);
+      expect(existsSync(join(skillOf(w, "dev.other", "claude-code"), "SKILL.md"))).toBe(true);
+    } finally { w.db.close(); }
+  });
+
+  it("a malformed skills entry in app.json is refused, and the app's other skills are still read", () => {
+    const ws = workspaceWithSketch();
+    writeFileSync(join(ws, "extensions", "apps", "sketch", "app.json"),
+      JSON.stringify({ id: "sketch", version: "1", skills: [{ toString: null }, 7, "skills/drawing-in-sketch"] }));
+    const s = appSkillsOf(ws, "sketch")!;
+    expect(s.entries.map((e) => e.id)).toEqual(["drawing-in-sketch"]);
+    expect(s.refused.map((r) => r.path)).toEqual(['{"toString":null}', "7"]);
+  });
+
+  it("POST /api/studio/app-agents/:app refuses a body that isn't an object with 400, not 500", async () => {
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS);
+    try {
+      const { app } = createTestApp(db);
+      for (const body of [true, 1, "seat", [], null]) {
+        const r = await app.request("/api/studio/app-agents/sketch", { method: "POST", headers: { Host: "127.0.0.1:7433", "content-type": "application/json" }, body: JSON.stringify(body) });
+        expect(r.status, JSON.stringify(body)).toBe(400);
+      }
+    } finally { db.close(); }
   });
 });

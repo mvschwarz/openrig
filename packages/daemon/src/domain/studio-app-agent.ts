@@ -3,7 +3,7 @@
 // The old seat loses them, the new one gets them; no pick, no skill. Every other skill a seat has is untouched.
 import type Database from "better-sqlite3";
 import { applySeatSkills, appSkillsForSeat, reconcileAppSkills, resolveSeat, type SeatRef, type SeatSkillApplyResult, type SeatSkillSender } from "./seat-skill-apply.js";
-import { AppAgentStore, type AppAgent, type AppSkills } from "./studio-app-skills.js";
+import { AppAgentStore, appAssignedTo, type AppAgent, type AppSkills } from "./studio-app-skills.js";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 
 /** A seat by its rig and logical id (an app's record), at its latest session: null when it's gone. */
@@ -64,11 +64,26 @@ export function appAgentDepsOf(d: {
   };
 }
 
-const resolverFor = (deps: AppAgentDeps) => (appId: string) => deps.appSkills(appId)?.entries ?? null;
+// A seat's refresh gives it an app's skills only while the app's record names that seat: a copy left by a move or a clear goes.
+const resolverFor = (deps: AppAgentDeps, seat: SeatRef) => {
+  const here = appAssignedTo(deps.db, seat.rigId, seat.logicalId);
+  return (appId: string) => (here(appId) ? deps.appSkills(appId)?.entries ?? null : []);
+};
+
+// One change at a time for each app: a pick (its record and every seat move) or a refresh ends before the next for that app begins, so a
+// later pick never runs between an earlier one's moves.
+const appTurns = new Map<string, Promise<unknown>>();
+function oneAtATime<T>(appId: string, run: () => Promise<T>): Promise<T> {
+  const next = (appTurns.get(appId) ?? Promise.resolve()).catch(() => {}).then(run);
+  const held = next.catch(() => {});
+  appTurns.set(appId, held);
+  void held.then(() => { if (appTurns.get(appId) === held) appTurns.delete(appId); });
+  return next;
+}
 
 async function refresh(deps: AppAgentDeps, seat: SeatRef, disk: SeatSkillApplyResult["disk"]): Promise<SeatMove> {
   const applied = await applySeatSkills({
-    db: deps.db, seat, occupant: deps.occupantOf(seat.nodeId), catalogRoot: deps.catalogRoot, appSkills: resolverFor(deps),
+    db: deps.db, seat, occupant: deps.occupantOf(seat.nodeId), catalogRoot: deps.catalogRoot, appSkills: resolverFor(deps, seat),
     ...(deps.sender ? { sender: deps.sender } : {}), ...(deps.actorSession ? { actorSession: deps.actorSession } : {}),
   });
   const occupant = deps.occupantOf(seat.nodeId);
@@ -91,18 +106,25 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
     if (!r.ok) return { ok: false, status: r.unsupportedRuntime ? 409 : 404, error: r.unsupportedRuntime ? "unsupported_runtime" : "seat_not_found", message: r.error };
     seat = r.seat;
   }
-  const store = new AppAgentStore(deps.db, deps.now);
-  const before = store.set(appId, seat ? { rigId: seat.rigId, logicalId: seat.logicalId } : null, by);
-  const same = !!before && !!seat && before.rigId === seat.rigId && before.logicalId === seat.logicalId;
-  let removedFrom: SeatMove | null = null, givenTo: SeatMove | null = null;
-  if (before && !same) {
-    const old = seatOf(deps.db, before.rigId, before.logicalId);
-    if (old) removedFrom = await refresh(deps, old, reconcileAppSkills(old, appId, [], deps.catalogRoot));
-  }
-  // A skill whose name the agent already has is skipped and said (appSkillsForSeat); the app's others still go.
-  const fit = seat ? appSkillsForSeat(seat, appId, skills.entries, deps.catalogRoot) : { keep: skills.entries, refused: [] };
-  if (seat) givenTo = await refresh(deps, seat, reconcileAppSkills(seat, appId, skills.entries, deps.catalogRoot));
-  return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: fit.keep.map((e) => e.id), refused: [...skills.refused, ...fit.refused] };
+  return oneAtATime(appId, async (): Promise<SetAppAgentResult> => {
+    const store = new AppAgentStore(deps.db, deps.now);
+    const was = store.get(appId);
+    const same = !!was && !!seat && was.rigId === seat.rigId && was.logicalId === seat.logicalId;
+    // The old seat loses the skills first, and the record moves only once it has: a copy it couldn't lose (a file changed there, which is
+    // never deleted) keeps the record on it, so trying again once that's sorted out tries the old seat again.
+    const old = was && !same ? seatOf(deps.db, was.rigId, was.logicalId) : null;
+    const taken = old ? reconcileAppSkills(old, appId, [], deps.catalogRoot) : null;
+    if (old && taken && !taken.ok) {
+      return { ok: false, status: 409, error: "old_seat_not_cleared",
+        message: `${appId}'s skills couldn't be taken from ${old.sessionName} (${taken.errors.join("; ")}), so its agent wasn't changed. Try again once that's fixed.` };
+    }
+    const before = store.set(appId, seat ? { rigId: seat.rigId, logicalId: seat.logicalId } : null, by);
+    const removedFrom = old && taken ? await refresh(deps, old, taken) : null;
+    // A skill whose name the agent already has is skipped and said (appSkillsForSeat); the app's others still go.
+    const fit = seat ? appSkillsForSeat(seat, appId, skills.entries, deps.catalogRoot) : { keep: skills.entries, refused: [] };
+    const givenTo = seat ? await refresh(deps, seat, reconcileAppSkills(seat, appId, skills.entries, deps.catalogRoot)) : null;
+    return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: fit.keep.map((e) => e.id), refused: [...skills.refused, ...fit.refused] };
+  });
 }
 
 /** Re-project every recorded app's skills from the app as it is now (an update, a moved release, a removed app), on its agent's seat:
@@ -111,9 +133,13 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
 export async function refreshAppAgents(deps: AppAgentDeps): Promise<SeatMove[]> {
   const out: SeatMove[] = [];
   for (const agent of new AppAgentStore(deps.db, deps.now).list()) {
-    const seat = seatOf(deps.db, agent.rigId, agent.logicalId);
-    if (!seat) continue;
-    out.push(await refresh(deps, seat, reconcileAppSkills(seat, agent.appId, deps.appSkills(agent.appId)?.entries ?? [], deps.catalogRoot)));
+    const moved = await oneAtATime(agent.appId, async () => {
+      // Read again in the app's turn: a pick that ran first may have moved it.
+      const now = new AppAgentStore(deps.db, deps.now).get(agent.appId);
+      const seat = now ? seatOf(deps.db, now.rigId, now.logicalId) : null;
+      return seat ? refresh(deps, seat, reconcileAppSkills(seat, agent.appId, deps.appSkills(agent.appId)?.entries ?? [], deps.catalogRoot)) : null;
+    });
+    if (moved) out.push(moved);
   }
   return out;
 }

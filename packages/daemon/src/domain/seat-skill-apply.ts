@@ -240,11 +240,13 @@ export async function applySeatSkills(input: {
   const reserved = db.transaction((): { send: string } | { state: SeatSkillApplyResult["delivery"] } => {
     const all = attemptsFor(db, seat, occupant), attempts = all.filter((a) => a.digest === catalog.digest);
     // The seat's latest list is what it reads now. A list it had before but has since been sent another one in place of (a skill
-    // given, taken away, then given again) is new to it again: sent anew, never "already delivered" from the earlier time.
-    const latest = all.at(-1), superseded = !!latest && latest.digest !== catalog.digest;
-    const delivered = superseded ? undefined : attempts.find((a) => a.outcome === "delivered");
+    // given, taken away, then given again) is new to it again: only the attempts since the last different list count for it, so an
+    // earlier time's delivery never stands for this one, and a failed send of it can be sent again.
+    const since = all.length - 1 - [...all].reverse().findIndex((a) => a.digest !== catalog.digest);
+    const current = since >= all.length ? all : all.slice(since + 1);
+    const delivered = current.find((a) => a.outcome === "delivered");
     if (delivered) return { state: { state: "already-delivered", record: delivered } };
-    const last = superseded ? undefined : attempts.at(-1);
+    const last = current.at(-1);
     if (last?.outcome === "in-flight") return { state: { state: "attempt-in-flight", record: last } };
     if (last && !(input.resend && (last.outcome === "failed" || last.outcome === "unconfirmed"))) {
       return { state: { state: "earlier-attempt-unconfirmed", record: last } };
@@ -271,6 +273,17 @@ export async function applySeatSkills(input: {
     : transportOutcome === "failed" ? "failed" : transportOutcome === "retained" ? "retained" : "indeterminate");
   return result({ state: "sent", record: recordOf(finalized, occupant), transportOutcome, ...(sent.error || sent.reason ? { detail: sent.error ?? sent.reason } : {}) });
 }
+
+/** The system skills a seat's record holds (its launch's System World selection), so a refresh or an app's move keeps them; undefined
+ *  when the seat has no record yet (the catalog's own selection then). Plugin and app skills are never system ones. */
+export function recordedSystemSkills(manifestPath: string): string[] | undefined {
+  let m: { skills?: unknown };
+  try { m = JSON.parse(fs.readFileSync(manifestPath, "utf8")); } catch { return undefined; }
+  if (!m || typeof m !== "object" || !Array.isArray(m.skills)) return undefined;
+  return (m.skills as Array<Record<string, unknown>>).filter((k) => typeof k?.["id"] === "string" && Array.isArray(k["selectedBy"])
+    && (k["selectedBy"] as unknown[]).includes("system") && !/^(plugin|app):/.test(String(k["revision"] ?? ""))).map((k) => k["id"] as string);
+}
+const systemOf = (manifestPath: string) => { const sys = recordedSystemSkills(manifestPath); return sys ? { systemSkills: sys } : {}; };
 
 /** The seat's stored selection, from its own record: the catalog skills it selected (re-resolved against the catalog as it
  *  is now) and its plugin skills (re-inspected at their recorded sources), reconciled into its storage. */
@@ -305,7 +318,7 @@ function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogR
       selected.delete(String(skill["id"]));
     } catch {}
   }
-  const resolved = resolveSkillLoadout({ catalogRoot, topologySkills: [...selected], projectSkills: manifest.projectSelection ?? [] });
+  const resolved = resolveSkillLoadout({ catalogRoot, ...systemOf(paths.manifestPath), topologySkills: [...selected], projectSkills: manifest.projectSelection ?? [] });
   if (!resolved.ok) return { ok: false, selection: "reconciled", receipts: [], removed: [], errors: resolved.errors.map((e) => `${e.code}: ${e.message}`) };
   const projection = reconcileSkillLoadout({
     loadout: { ...resolved.loadout, entries: [...resolved.loadout.entries, ...pluginEntries] },
@@ -328,7 +341,7 @@ function reconcileStoredSelection(seat: SeatRef, paths: SeatSkillPaths, catalogR
  *  owner's selection is kept by its own record. The router, a Codex seat's catalog and its send are applySeatSkills', after this. */
 export function reconcileAppSkills(seat: SeatRef, appId: string, entries: CatalogSkill[], catalogRoot: string): SeatSkillApplyResult["disk"] {
   const paths = pathsOf(seat);
-  const resolved = resolveSkillLoadout({ catalogRoot, topologySkills: [], projectSkills: [] });
+  const resolved = resolveSkillLoadout({ catalogRoot, ...systemOf(paths.manifestPath), topologySkills: [], projectSkills: [] });
   if (!resolved.ok) return { ok: false, selection: "reconciled", receipts: [], removed: [], errors: resolved.errors.map((e) => `${e.code}: ${e.message}`) };
   const projection = reconcileAppOwner(resolved.loadout, appId, entries, seat.runtime as SkillRuntime, seat.cwd, seatSkillLocation(paths, seat.runtime));
   return { ok: projection.ok, selection: "reconciled", receipts: projection.receipts, removed: projection.removed, errors: projection.errors.map((e) => `${e.code}: ${e.message}`) };
@@ -369,7 +382,7 @@ export function appSkillClashes(base: SkillLoadout, appId: string, entries: Cata
 
 /** The app's skills a seat can take now, and why any can't (a clash with a skill the seat already has). */
 export function appSkillsForSeat(seat: SeatRef, appId: string, entries: CatalogSkill[], catalogRoot: string) {
-  const resolved = resolveSkillLoadout({ catalogRoot, topologySkills: [], projectSkills: [] });
+  const resolved = resolveSkillLoadout({ catalogRoot, ...systemOf(pathsOf(seat).manifestPath), topologySkills: [], projectSkills: [] });
   const base = resolved.ok ? resolved.loadout : { entries: [] } as unknown as SkillLoadout;
   return appSkillClashes(base, appId, entries, seatSkillLocation(pathsOf(seat), seat.runtime));
 }
@@ -378,7 +391,7 @@ export function appSkillsForSeat(seat: SeatRef, appId: string, entries: CatalogS
  *  on this seat is re-projected from the app as it is now (an update changed or moved its folder; a removed app gives none). A failure
  *  is a warning: the seat still starts. */
 export function reconcileAppOwnersAtLaunch(base: SkillLoadout, manifestPath: string, runtime: SkillRuntime, cwd: string, location: SkillLoadoutLocation,
-  appSkills: AppSkillsResolver): string[] {
+  appSkills: AppSkillsResolver, assignedHere: (appId: string) => boolean = () => true): string[] {
   let owners: string[] = [];
   try { owners = Object.keys((JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}); }
   catch { return []; }
@@ -386,7 +399,8 @@ export function reconcileAppOwnersAtLaunch(base: SkillLoadout, manifestPath: str
   for (const owner of owners) {
     const appId = appOfOwner(owner);
     if (!appId) continue;
-    const r = reconcileAppOwner(base, appId, appSkills(appId) ?? [], runtime, cwd, location);
+    // An app whose agent isn't this seat any more (cleared or moved while this runtime's copy wasn't reachable) gives it none.
+    const r = reconcileAppOwner(base, appId, assignedHere(appId) ? appSkills(appId) ?? [] : [], runtime, cwd, location);
     if (!r.ok) warnings.push(`app_skills_not_refreshed: ${appId}: ${r.errors.map((e) => `${e.code}: ${e.message}`).join("; ")}`);
   }
   return warnings;

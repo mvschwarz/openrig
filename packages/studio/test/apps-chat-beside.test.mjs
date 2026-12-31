@@ -195,6 +195,6 @@ test("a pick or an archive draws the app again from Core's record, with the draw
   assert.deepEqual(went, [["/apps/board", true]], "no drawer: the same address once");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(talk && seat\) TALK_AFTER\.set\(a\.id, seat\);\n\s+redrawApp\(\);/, "the pick's done redraws");
-  assert.match(src, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
+  assert.match(src, /if \(a\.archived && a\.by && r\.agentCleared !== false\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
 });
 

@@ -3771,8 +3771,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
         // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
-        if (r.ok && am[2] === "archive") await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null);
-        return r.ok ? json(res, 200, { ok: true, archived: r.archived }) : json(res, 409, { ok: false, why: r.why });
+        // The archive stands either way; a clear Core didn't take is said (agentCleared: false), so the page tells the person it's still owed.
+        const cleared = r.ok && am[2] === "archive" ? await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null) : null;
+        const clearFailed = !!(r.ok && am[2] === "archive") && !(cleared?.status === 200 && cleared.body?.ok === true);
+        return r.ok ? json(res, 200, { ok: true, archived: r.archived, ...(clearFailed ? { agentCleared: false } : {}) }) : json(res, 409, { ok: false, why: r.why });
       }
       // About this app: its README's text (appReadme), for the Apps place's About drawer.
       const rm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/readme$/);
@@ -3792,7 +3794,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (!(registeredApps(cfg) ?? cfg.apps).some((x) => x.id === agm[1])) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await daemonPost(`/api/studio/app-agents/${agm[1]}`, { seat: b.seat, by: String((await personId(req)) ?? "").slice(0, 200) }, 30000);
         if (r.status === 200 && r.body?.ok) return json(res, 200, { ok: true, seat: b.seat, removedFrom: r.body.removedFrom?.seat ?? null, givenTo: r.body.givenTo?.seat ?? null,
-          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true, skills: Array.isArray(r.body.skills) ? r.body.skills : [],
+          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true,
+          // Whether each seat's skills folder was changed: the record can move while a folder couldn't be, and the line says only what happened.
+          removedDisk: r.body.removedFrom ? r.body.removedFrom.disk?.ok !== false : null, givenDisk: r.body.givenTo ? r.body.givenTo.disk?.ok !== false : null, skills: Array.isArray(r.body.skills) ? r.body.skills : [],
           // Skills the agent didn't get that the person should hear about, for the pick's line: one it already has a skill named like
           // (clash). Other refusals (a path that isn't a skill folder) are the app's to fix.
           notGiven: Array.isArray(r.body.refused) ? r.body.refused.filter((x) => typeof x?.path === "string" && typeof x?.why === "string")

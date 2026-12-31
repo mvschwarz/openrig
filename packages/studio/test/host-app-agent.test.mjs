@@ -38,7 +38,7 @@ test('a pick goes to Core as exactly { seat, by } with the owner\'s token, and w
   const w = await world(t, c.url);
   const r = await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' });
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: true, seat: 'cx@studio', removedFrom: 'old@studio', givenTo: 'cx@studio', givenRuntime: 'codex', givenLive: false, skills: ['drawing-in-sketch'], notGiven: [] });
+  assert.deepEqual(await r.json(), { ok: true, seat: 'cx@studio', removedFrom: 'old@studio', givenTo: 'cx@studio', givenRuntime: 'codex', givenLive: false, removedDisk: true, givenDisk: true, skills: ['drawing-in-sketch'], notGiven: [] });
   const sent = c.seen.find((x) => x.path === '/api/studio/app-agents/sketch');
   assert.equal(sent.method, 'POST'); assert.equal(sent.authorization, 'Bearer synthetic-owner');
   assert.deepEqual(Object.keys(sent.body), ['seat', 'by']); assert.equal(sent.body.seat, 'cx@studio'); assert.equal(typeof sent.body.by, 'string');
@@ -108,4 +108,36 @@ test("a name ending in s takes only an apostrophe in the step's lines; any other
 test("while the skill moves, the step says so", () => {
   assert.equal(PWORDS.giving('Advisor', 'Sketch'), "Giving Advisor Sketch's skill…");
   assert.equal(PWORDS.removing('Northside deliveries'), "Removing Northside deliveries' skill…");
+});
+
+test('an archive whose agent clear Core didn\'t take still archives, and says the clear is owed', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 503, body: { error: 'unavailable' } } });
+  const w = await world(t, c.url);
+  const r = await w.post('/api/studio/apps/sketch/archive', {});
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, archived: true, agentCleared: false });
+  const ok = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ok: true, removedFrom: null, givenTo: null, skills: [] } } });
+  const w2 = await world(t, ok.url);
+  assert.deepEqual(await (await w2.post('/api/studio/apps/sketch/archive', {})).json(), { ok: true, archived: true }, 'a clear that went through says nothing more');
+  const src = fs.readFileSync(new URL('../web/places/apps/index.mjs', import.meta.url), 'utf8');
+  assert.match(src, /r\.agentCleared === false \? AWORDS\.archivedAgentKept/);
+});
+
+test('a pick whose skills folder couldn\'t be changed says so: the disk result comes back beside the move', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ok: true,
+    removedFrom: { seat: 'old@studio', runtime: 'claude-code', disk: { ok: false, errors: ['x'] } }, givenTo: { seat: 'cx@studio', runtime: 'codex', disk: { ok: true }, live: true }, skills: [] } } });
+  const w = await world(t, c.url);
+  const r = await (await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' })).json();
+  assert.equal(r.removedDisk, false); assert.equal(r.givenDisk, true);
+  assert.equal(PWORDS.diskNotTaken('Sketch', 'rosa'), "Sketch's skill couldn't be taken from rosa: its skills folder couldn't be changed.");
+  assert.equal(PWORDS.diskNotGiven('cx', 'Sketch'), "cx works with Sketch now, but its skills folder couldn't be changed, so it doesn't have Sketch's skill yet.");
+});
+
+test('the pick step: Close works while the agents load, a closed step stays closed, and only No agent clears', () => {
+  const src = fs.readFileSync(new URL('../web/places/apps/agent-pick.mjs', import.meta.url), 'utf8');
+  const beforeRoster = src.slice(0, src.indexOf('await ctx.api("/api/studio/agents"'));
+  assert.match(beforeRoster, /slot\.querySelector\("\[data-app-pick-close\]"\)\?\.addEventListener\("click", close\);/, 'Close is wired before the read');
+  assert.match(src, /if \(signal\.aborted \|\| closed\) return;/);
+  assert.match(src, /slot\.querySelector\("button\[data-app-pick-none\]"\)\?\.addEventListener\("click", \(\) => pick\(null\)\);/);
+  assert.doesNotMatch(src, /slot\.querySelector\("\[data-app-pick-none\]"\)\?\.addEventListener/);
 });

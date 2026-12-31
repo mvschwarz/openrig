@@ -8,6 +8,15 @@ import path from "node:path";
 import type Database from "better-sqlite3";
 import { inspectSkillDirectory, type CatalogSkill } from "./skill-catalog.js";
 
+/** Whether an app's record names this seat (its rig and logical id) as the app's agent. A daemon without the record table yet has no
+ *  record to check, so it says yes and the seat's copies stay as recorded. */
+export function appAssignedTo(db: Database.Database, rigId: string, logicalId: string): (appId: string) => boolean {
+  return (appId) => {
+    try { const a = new AppAgentStore(db).get(appId); return !!a && a.rigId === rigId && a.logicalId === logicalId; }
+    catch { return true; }
+  };
+}
+
 /** The owner key an app's skills are recorded under in a seat's loadout. */
 export const appSkillOwner = (appId: string) => `app:${appId}`;
 /** The app an owner key names, or null for any other owner. */
@@ -66,7 +75,8 @@ export function appSkillsOf(workspace: string, appId: string): AppSkills | null 
   try { real = fs.realpathSync(folder); } catch { return { appId, folder, version, entries, refused }; }
   for (const raw of declared) {
     const rel = typeof raw === "string" ? raw : "";
-    if (!rel || path.isAbsolute(rel) || rel.includes("\0")) { refused.push({ path: String(raw), why: "not a path inside the app's folder" }); continue; }
+    // Said as JSON text: a value from app.json is never asked to describe itself (an object's own toString can be anything).
+    if (!rel || path.isAbsolute(rel) || rel.includes("\0")) { refused.push({ path: typeof raw === "string" ? raw : (JSON.stringify(raw) ?? "").slice(0, 200), why: "not a path inside the app's folder" }); continue; }
     const dir = path.resolve(folder, rel), id = path.basename(dir);
     if (dir === path.resolve(folder) || !(dir + path.sep).startsWith(path.resolve(folder) + path.sep)) { refused.push({ path: rel, why: "not a folder inside the app's folder" }); continue; }
     if (!SKILL_ID.test(id)) { refused.push({ path: rel, why: "its folder name isn't a skill name (letters, digits, . _ -)" }); continue; }
