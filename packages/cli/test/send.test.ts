@@ -2228,7 +2228,7 @@ describe("Send CLI", () => {
     try { cmd.parse(["node", "send", "--help"]); } catch { /* exitOverride throws on --help */ }
     const text = helpText.replace(/\s+/g, " ");
     expect(text).toContain("Exit status: 0 The message was typed into the seat, including \"Typed into <seat>, unconfirmed\". Or it was kept as a queue row, not typed: exit 0, including with --verify. Nothing was typed in that queued case, so there is no pane check. 1 It was refused.");
-    expect(text).toContain("No exit status means the agent read the message.");
+    expect(text).toContain("An exit status never means the agent read the message.");
     expect(text).toContain("1 It was refused. Or it reached no seat's terminal and was kept only in the outbox (\"Recorded, not delivered\"; the Destination status line says why: no seat or rig by that name, an archived rig, a hosted member, a conversation that reads the queue, or a status that couldn't be read).");
     expect(text).toContain("Or the seat's own typing setting held it (\"Retained, not delivered\"): it's saved with its reason and outbox ids, and rig seat held-messages lists it.");
     expect(text).toContain("With --to, --pod or --rig, one held or failed recipient makes the command exit 1; the summary counts held ones apart (\"1/2 delivered, 1 held\"), and the other recipients' sends stand.");

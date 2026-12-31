@@ -476,7 +476,7 @@ Exit status:
   2  This machine's daemon answered with a server error (HTTP 5xx). A
      native receipt's server error, a --json fan-out's and a --host send's
      exit 1.
-No exit status means the agent read the message.
+An exit status never means the agent read the message.
 Exit 0 alone doesn't prove the agent took the message: it doesn't tell "Sent
 to <seat>" from "Typed into <seat>, unconfirmed". Read the printed result, or
 the JSON outcome.
