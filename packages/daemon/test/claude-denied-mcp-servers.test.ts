@@ -95,12 +95,12 @@ describe("a Claude seat's denied MCP servers", () => {
 
   it("T5 replaces and clears the captured list while preserving other settings", () => {
     const launch = { args: ["--settings", JSON.stringify({ keep: true, deniedMcpServers: [{ serverName: "old" }] })], warnings: [] };
-    const withList = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], names);
+    const withList = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, names);
     expect(settings(withList)).toEqual({ keep: true, deniedMcpServers: names.map(serverName => ({ serverName })) });
-    const cleared = resumedClaudeArguments({ ...launch, appliedDeniedMcpServers: ["old"] } as never, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], null);
+    const cleared = resumedClaudeArguments({ ...launch, appliedDeniedMcpServers: ["old"] } as never, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, null);
     expect(settings(cleared)).toEqual({ keep: true });
     const file = { args: ["--settings", "/tmp/foreign-settings.json"], warnings: [] };
-    expect(resumedClaudeArguments(file, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], names))
+    expect(resumedClaudeArguments(file, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, names))
       .toEqual(["--settings", "/tmp/foreign-settings.json", "--resume", "same"]);
     expect(sentClaudeDeniedMcpServers(withList)).toEqual(names);
     expect(sentClaudeDeniedMcpServers(cleared)).toBeNull();
@@ -111,7 +111,7 @@ describe("a Claude seat's denied MCP servers", () => {
 
   it("changes only the last of two settings values, and adds one when there is none", () => {
     const args = (launch: string[], list: string[] | null) =>
-      resumedClaudeArguments({ args: launch, warnings: [] }, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], list);
+      resumedClaudeArguments({ args: launch, warnings: [] }, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, list);
     const two = args(["--settings", JSON.stringify({ first: 1, deniedMcpServers: [{ serverName: "old" }] }), `--settings=${JSON.stringify({ second: 2 })}`], names);
     expect(two[1]).toBe(JSON.stringify({ first: 1, deniedMcpServers: [{ serverName: "old" }] }));
     expect(JSON.parse(two[2]!.slice("--settings=".length))).toEqual({ second: 2, deniedMcpServers: names.map(serverName => ({ serverName })) });
@@ -126,7 +126,7 @@ describe("a Claude seat's denied MCP servers", () => {
   const managedKeys = [
     { key: "deniedMcpServers", old: [{ serverName: "old" }], next: names.map(serverName => ({ serverName })),
       write: (args: string[], set: boolean) => resumedClaudeArguments({ args, warnings: [], appliedDeniedMcpServers: ["old"] } as never, [], "same",
-        undefined, undefined, undefined, undefined, undefined, [], [], set ? names : null),
+        undefined, undefined, undefined, undefined, undefined, [], [], undefined, set ? names : null),
       sent: (args: string[]) => sentClaudeDeniedMcpServers(args), saved: names as unknown },
     { key: "autoMode", old: { soft_deny: ["old"] }, next: { soft_deny: ["new"] },
       write: (args: string[], set: boolean) => resumedClaudeArguments({ args, warnings: [] }, [], "same",

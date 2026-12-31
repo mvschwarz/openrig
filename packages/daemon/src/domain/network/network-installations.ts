@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { cleanHubText, withoutToken } from "./hub-client.js";
-import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -187,6 +187,36 @@ export function awaitingReconnectWords(local: string, why: string): string {
   return `${why} It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${local} (or restart this daemon) and it takes its new key.`;
 }
 
+/** A binding the account still lists but gave no new key, after the network refused its last one: what it is, how to recover, then what's
+ *  kept. It's stored as the binding's last error, which keeps 500 characters (recordError), so the seat is named once, in the command
+ *  (`rig network status` lists the seat beside it), and the way back comes before the reassurance: with a seat name of any allowed length
+ *  (NETWORK_LOCAL_MAX, 128), the step ends by character 447, and only the reassurance can be cut. */
+export function noKeyWords(local: string): string {
+  return `This connection takes no network work here: the network refused its last key, and the account's answer gave no new one. `
+    + `Run rig network connect ${local} to ask the account for a new key. If it still has none, its owner disconnects and reconnects it on the `
+    + `account page, under the name shown there, then runs that command again. OpenRig keeps it listed, with its connection, work and history, `
+    + `and takes a new key when the account gives one.`;
+}
+
+/** The way out when the account gives no new key for a binding's connection: run connect again, which asks the account for
+ *  a fresh key (`rekey`); an account that doesn't give one then needs its owner's Disconnect and Reconnect on the account
+ *  page, under the name that page shows. */
+export function noKeyRemedy(local: string): string {
+  return `Run rig network connect ${local}: it asks the account for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${local} again.`;
+}
+
+/** The words for a binding whose key the network refused, though nobody may have acted: its owner disconnected it, another
+ *  copy of this OpenRig home took its connection, or a new key was lost before it was stored (a stop during a carry). */
+/** Why a removed or archived seat isn't connected, and what to do instead. */
+export function goneSeatWords(session: string, gone: "removed" | "archived"): string {
+  const why = gone === "removed" ? `${session} was removed here` : `${session} is in an archived rig here`;
+  return `${why}, so connecting it would make a network agent that takes requests nobody works on. If you renamed it, connect the seat the rename made: rig network connect <new seat>. A binding it had moves with rig network connect <new seat> --binding <id> (rig network status lists it).`;
+}
+
+export function keyRefusedWords(local: string, why: string): string {
+  return `${why} Its owner may have disconnected it on the account page, another copy of this OpenRig home may have taken its connection, or a new key was lost before it was stored (a stop during a carry). It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history. ${noKeyRemedy(local)}`;
+}
+
 /** An unenroll's answer: the enrollment as it now stands (ended), the bindings it ended, whether the account confirmed it
  *  ended the installation there, why not when it didn't, and any local cleanup that didn't finish. */
 export interface UnenrollResult extends NetworkInstallation {
@@ -266,13 +296,19 @@ interface Identities { participants: AnsweredParticipant[]; mcp: string; network
  *  or, once only, for a binding made before connections were kept, the participant name it was listed as then
  *  (`previous`), which the account matches to that connection. Every binding is sent, held or not: a participant left
  *  out of the list is removed there. `bindingId` is the binding it's listed for (none for the seat being connected). */
-interface Listed { nodeId: string; local: string | null; held: string | null; connection: string | null; previous: string | null; bindingId: string | null }
+interface Listed { nodeId: string; local: string | null; held: string | null; connection: string | null; previous: string | null; bindingId: string | null;
+  /** Ask the account for a fresh key for this connection: its binding waits for one (a key lost before it was stored, or one
+   *  the network refused). An account that doesn't take it ignores it; one that does gives a key only for its own, connected
+   *  connection, never one its owner disconnected. */
+  rekey?: boolean }
 
 export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; redirect: "error"; signal: AbortSignal })
   => Promise<{ status: number; json(): Promise<unknown>; headers?: { get(name: string): string | null } }>;
 
 /** How long one enroll, connect or disconnect may spend with the account in all, waiting for its turn included. */
 export const ACCOUNT_DEADLINE_MS = 30_000;
+/** The pause before a list the account answered unavailable is sent once more. */
+const UNAVAILABLE_RETRY_MS = 500;
 
 /** How long a read of an agent's direct messages may wait for the account: a page is waiting on it. */
 export const MESSAGES_DEADLINE_MS = 8_000;
@@ -742,7 +778,13 @@ export class NetworkInstallationStore {
     let deadline: number | undefined;
     for (;;) {
       const installation = this.choose(bindings, input.session, input.network);
-      this.joinable(bindings.freeSeat(input.session).nodeId);
+      const seat = bindings.freeSeat(input.session);
+      // A seat removed here, or in an archived rig (the name it had before a rename), would be a network agent that takes requests
+      // nobody works on: refused, naming the way to its replacement. Only a confirmed removal or archive refuses; a stopped seat, or one
+      // whose state can't be read, connects as before.
+      const gone = seatGone(this.db, seat.nodeId);
+      if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
+      this.joinable(seat.nodeId);
       this.location();
       const until = (deadline ??= this.deadline());
       const made = await inListTurn(installation.id, async () => {
@@ -751,7 +793,10 @@ export class NetworkInstallationStore {
         const current = this.get(installation.id);
         // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
         if (current.endedAt) return null;
-        const { nodeId } = bindings.freeSeat(input.session);
+        const { nodeId, session } = bindings.freeSeat(input.session);
+        // The same seat_not_current rule as before the turn: a seat removed or archived while this waited is sent nowhere.
+        const goneInTurn = seatGone(this.db, nodeId);
+        if (goneInTurn) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneInTurn), 409);
         const local = this.joinable(nodeId);
         const location = this.location();
         const already = this.listParticipants(bindings, current).find((p) => p.local === local);
@@ -785,6 +830,9 @@ export class NetworkInstallationStore {
         try {
           const problem = listedProblem(listed, local, location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
+          // Removed or archived while the account answered: no binding is saved, and the cleanup below asks the account to drop it.
+          const goneBeforeSave = seatGone(this.db, nodeId);
+          if (goneBeforeSave) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneBeforeSave), 409);
           return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
@@ -1100,7 +1148,8 @@ export class NetworkInstallationStore {
     return bindings.listed().filter((b) => b.installationId === installation.id && b.participantName).map((binding) => {
       const named = networkLocalOf(this.db, binding.nodeId, true);
       const key = { connection: binding.connectionId, previous: binding.connectionId ? null : binding.participantName, bindingId: binding.id, nodeId: binding.nodeId };
-      return named.ok ? { ...key, local: named.local, held: null } : { ...key, local: null, held: named.message };
+      return named.ok ? { ...key, local: named.local, held: null, ...(binding.awaitingReconnectAt && binding.connectionId ? { rekey: true } : {}) }
+        : { ...key, local: null, held: named.message };
     });
   }
 
@@ -1235,13 +1284,21 @@ export class NetworkInstallationStore {
       runtimesText = JSON.stringify(runtimes);
       const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
       return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
-        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads,
+        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p), ...(p.rekey ? { rekey: true } : {}) } : { held: "name_rule", ...idOf(p) })), leads,
         ...(runtimesText !== "{}" ? { runtimes } : {}) }, until, {}, stop);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
     // Once the connector's stop began, this second try isn't sent (call): a new list could spend a key the cutoff then loses.
     if (answer.status === 409 && errorCode(answer.body) === "drop_failed") answer = await put();
+    // The account answered unavailable, which it does with every key it issued still owed (a key replaced by a concurrent list,
+    // two rekeys at once): read and sent once more after a pause, when there's time and the connector isn't stopping, and that
+    // answer says where things stand.
+    if (answer.status === 503 && errorCode(answer.body) === "unavailable" && until - Date.now() > UNAVAILABLE_RETRY_MS * 2
+      && !(stop.cutoff ?? stop.signal)?.aborted) {
+      await new Promise((done) => setTimeout(done, UNAVAILABLE_RETRY_MS));
+      answer = await put();
+    }
     // An answer read after the stop's cutoff is never used, so nothing changes here after it. From this check to the last
     // write below nothing waits, so the cutoff can't land among the writes either.
     if ((stop.cutoff ?? stop.signal)?.aborted) throw connectorStopped();
@@ -1405,10 +1462,12 @@ export class NetworkInstallationStore {
           continue;
         }
         if (binding.state !== "active") {
-          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it.
+          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it. The account lists it by
+          // this name now (a carried binding: its new seat's), so that's the name its page shows.
+          if (binding.awaitingReconnectAt) bindings.listedAs(binding.id, local);
           this.note(bindings, binding, entry.state === "disconnected"
             ? awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`)
-            : `The account lists ${local}, but its answer gave no new key for it, and the network refused the last one, so it still takes no network work here. OpenRig keeps it listed, with its connection, work and history, and takes a new key when the account gives one.`);
+            : noKeyWords(local));
           continue;
         }
         bindings.updateFromHub(binding.id, { hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });

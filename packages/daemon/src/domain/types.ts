@@ -203,7 +203,8 @@ export type RigEvent =
   // S5 (OPR.0.5.4.7) — seat-lifecycle audit trail: the three supported seat verbs each persist
   // their mutation with actor + reason in the same transaction as the mutation itself.
   | { type: "node.terminal_policy_changed"; rigId: string; nodeId: string; scope: "seat" | "rig_default"; config: unknown; actor: string; reason: string }
-  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
+  /** `to: null`: the saved model was cleared (`rig seat set-model --clear`). */
+  | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.cwd_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
   | { type: "node.launch_wrapper_changed"; rigId: string; nodeId: string; logicalId: string; from: string[] | null; to: string[] | null; reason: string; operator: string | null }
   | { type: "seat.runtime_home_recorded"; rigId: string; nodeId: string; logicalId: string; runtime: string; from: string | null; to: string;
@@ -478,6 +479,9 @@ export type RigEvent =
   | { type: "watchdog.job_registered"; jobId: string; policy: string; targetSession: string; registeredBy: string }
   | { type: "watchdog.job_stopped"; jobId: string; reason: string }
   | { type: "watchdog.job_updated"; jobId: string; changed: string[] }
+  // #5132: an operator paused a job, or a pause ended (by hand, or at its --until).
+  | { type: "watchdog.job_paused"; jobId: string; pausedUntil: string | null; reason: string | null }
+  | { type: "watchdog.job_resumed"; jobId: string; trigger: "operator" | "until"; nextDueAt: string | null }
   // PL-004 Phase D: daemon-native Workflow Runtime events. Step closure
   // and next-qitem projection are emitted within the SAME daemon
   // transaction (transactional-scribe contract). Subscribers see the

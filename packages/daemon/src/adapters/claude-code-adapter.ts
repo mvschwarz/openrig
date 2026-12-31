@@ -1,7 +1,7 @@
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
@@ -763,19 +763,26 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const continuation = opts.resumeToken ? binding.claudeLaunch : undefined;
     const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = binding.claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
+    // The model captured arguments carry, and which evidence decided it: this launch's own kept model, the running
+    // --model, else the seat's saved one (binding.model), else none.
+    const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules, ...decisionsReaderRules(binding)] : [],
-      replacedRosterRules, deniedMcpServers.names ?? null);
+      replacedRosterRules, modelChoice, deniedMcpServers.names ?? null);
     if (continuation?.args) {
       const warning = legacyClaudeMcpOptOutWarning(continuation.args, binding.claudeMcp, continuation.openrigMcpOptOut);
       if (warning) tokenWarnings.push(warning);
       nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, binding.claudeMcp, continuation.openrigMcpOptOut);
     }
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
-    if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
-    tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,
-      sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
+    // The captured arguments were what this launch sent; otherwise it sent its ordinary ones, which carry the seat's own
+    // choices, so the continuation's notes don't apply.
+    const sentContinuation = sentNative && !!continuation?.args;
+    if (seatPolicy && sentContinuation && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
+    if (sentContinuation) {
+      tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
+    }
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
     const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
       { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
@@ -861,7 +868,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** #3766: the in-place restart's command, built and not sent. It runs `executable` with `args` exactly (composed from
    *  the running launch, claude-restart-compose.ts) and `--resume`, through the seat's own launch shape: the managed
    *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
-   *  launch of this seat. MCP arguments and provenance come from the validated observation, with no declaration re-read. */
+   *  launch of this seat. The arguments already carry the restart's model choice (resolveContinuationModel, applied where
+   *  the restart composes them), so no saved choice is laid over them here. MCP arguments and provenance come from the
+   *  validated observation, with no declaration re-read. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
@@ -895,6 +904,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
         const restoreContext = { openrigHome: this.stateDir, session, cwd: binding.cwd, nativeSessionId: opts.resumeToken, ...restorePolicy, userHome };
         const policy = composedSeatPermissionPolicy(withManagedRestoreReads(operationalLaunchArgs(this.runtime, binding), restoreContext));
+        // No model input: the composed arguments already carry the restart's model choice.
         const args = resumedClaudeArguments({ args: [...opts.args], warnings: [] }, [], opts.resumeToken, undefined,
           claudePostureFlag(process.env, binding.launchPosture), undefined, settingsSeat, policy,
           [...managedRestoreReadRules(restoreContext), ...teamRosterEditRules(binding, restorePolicy.workspaceRoot), ...decisionsReaderRules(binding)]);

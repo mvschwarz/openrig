@@ -36,7 +36,7 @@ describe("a kept pane's relaunch when the occupant generation is unknown", () =>
       appliedLaunchStore: new AppliedLaunchObservationStore(db), readExecutablePaths: async () => new Map(),
       readProcessLaunch: async () => null });
     const continuation = await restore.claudeContinuationExecutable("%1", true, undefined, node.id);
-    const sent = resumedClaudeArguments(continuation.launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], null);
+    const sent = resumedClaudeArguments(continuation.launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, null);
     expect(sent.includes(running[1]!)).toBe(unknown);
     db.close();
   });
