@@ -232,13 +232,14 @@ describe("authLogin", () => {
   });
 
   it("a sign-out also removes the copy a login left behind, so the next login doesn't bring the profile back", async () => {
-    // Saved, but its folder couldn't be removed, and its run is over: the state a login that died there leaves.
-    const first = await run("pin");
+    const first = await run("save");
     expect(first.result.outcome).toBe("saved");
-    fs.chmodSync(loginDir(), 0o700);
-    const left = first.result.attemptDir!;
-    const record = JSON.parse(fs.readFileSync(path.join(left, "attempt.json"), "utf8")) as object;
-    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ ...record, pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346 }));
+    // Recreate the state just after saving. A failed recursive removal can leave an empty folder.
+    const left = path.join(loginDir(), "interrupted");
+    fs.mkdirSync(left, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z",
+      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346, profileStart: { absent: true } }), { mode: 0o600 });
+    fs.copyFileSync(profile(), path.join(left, "auth.json"));
     expect(fs.existsSync(path.join(left, "auth.json"))).toBe(true);
     const signedOut = authSignOut(paths, "work");
     expect(signedOut).toMatchObject({ removedProfiles: ["work"], removedStagedLogins: 1, notRemoved: [] });

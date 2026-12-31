@@ -16,6 +16,7 @@ import type { AgentActivityStore } from "../domain/agent-activity-store.js";
 import { HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS, HOOK_BRIDGE_TIMEOUT_SECONDS, HookBridgeError, UNATTRIBUTED_ACTOR, type HookBridge } from "../domain/hook-bridge.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { activityPrincipal, bindToGrant } from "./activity.js";
+import { seatCommandRef } from "../domain/seat-status-service.js";
 import { hookPidOf, launchFenceVerdict, observeHookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchedProcess, NativeProcessLister } from "../domain/native-process-lineage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -34,7 +35,7 @@ hookBridgeRoutes.get("/seat/:seatRef", (c) => {
   const guard = guardOf(c);
   if (!bridge || !guard) return unavailable(c);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     return c.json({ ok: true, session: target.session, ...bridge.status(target.nodeId, target.occupant) });
   } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
@@ -51,7 +52,7 @@ hookBridgeRoutes.post("/seat/:seatRef", async (c) => {
   if (typeof body.enabled !== "boolean") return c.json({ ok: false, code: "invalid_hook_bridge", error: "enabled must be true or false." }, 400);
   if (typeof body.reason !== "string" || !body.reason.trim()) return c.json({ ok: false, code: "hook_bridge_reason_required", error: "A reason is required." }, 400);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const preference = bridge.setPreference(target.nodeId, body.enabled, actor, body.reason);
     return c.json({ ok: true, session: target.session, preference,
       note: body.enabled ? "Takes effect when this seat is next launched or restored; until its waiter arms, delivery is typed as before."

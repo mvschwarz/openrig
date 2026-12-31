@@ -7,6 +7,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
+import { stripVTControlCharacters } from "node:util";
+import { displayLine } from "../text-cut.js";
 
 export interface HubItem {
   qitemId: string;
@@ -25,6 +27,12 @@ export interface HubItem {
   closureReason?: string | null;
   /** Only exposed by the hub when this participant can read the referenced item. */
   blockedOn?: string | null;
+  /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
+   *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
+  through?: { session: string; name: string | null; forName?: string | null } | null;
+  /** A request from another network (its source an outside:lnk… address): our own label for that contact, as the hub keeps it (null
+   *  when we've given none). Never the other side's own name: that never goes inside a sentence this side's agent reads. */
+  outsideLabel?: string | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
@@ -91,13 +99,21 @@ export class HubError extends Error {
    *  qitem_id_reuse), or `grant_authority_unavailable` (a 503), which means the hub was reached; a network answers it on
    *  purpose while it's still setting up a new connection's participant. */
   /** `detail`: the hub's own answer to a refused call, as it came, for diagnosis. `message` is the explanation to show. */
-  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string) {
+  /** `answered`: the hub's URL answered, with this HTTP status or with an MCP error, before the failure was sorted. A first
+   *  contact reads it to tell an endpoint that answered but isn't a hub from one that couldn't be reached (hubFirstContact). */
+  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string,
+    readonly answered?: { status?: number; mcpError?: boolean }) {
     super(message);
   }
 }
 
 /** The hub's 503 body for a grant authority that can't answer (`packages/cli/src/mcp-http.ts`), as the SDK quotes it. */
 const GRANT_UNAVAILABLE_BODY = /"error"\s*:\s*"grant_authority_unavailable"/;
+
+/** The two holds a hub knows besides a question: a wait on the holder's own person, and one held on the connected OpenRig. */
+export type HubHoldKind = "person" | "held";
+/** blockedOn for a hub item held on the connected OpenRig (a local dependency, a timer: anything but its own question or person). */
+export const HUB_HELD: HubHoldKind = "held";
 
 export interface HubSession {
   listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
@@ -107,6 +123,9 @@ export interface HubSession {
    *  item, an erased or damaged one) throws as a refusal. */
   file(qitemId: string, fileId: string): Promise<HubFile>;
   note(qitemId: string, note: string): Promise<void>;
+  /** Give a claimed item back: the hub reads it waiting again (pending), with `note` as the reason. The holder's own update
+   *  (rig_queue_update state pending), so the requester never reads a take that didn't happen as work in progress. */
+  release(qitemId: string, note: string): Promise<void>;
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
    *  `note` is the close's own transition note, when it has one. `attachments` goes only to a hub whose rig_queue_update
    *  declares it; the answer says what became of each file. */
@@ -125,12 +144,21 @@ export interface HubSession {
       | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
+  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads, so the asker reads
+   *  "Claimed · waiting on <person>", never a bare "Claimed"; or on the connected OpenRig for a reason that stays here ("held", no
+   *  note). A hub that doesn't know "held" refuses it (out_of_scope, reading it as an item id, or bad_request). resume takes it back up. */
+  hold?(qitemId: string, note: string, blockedOn?: HubHoldKind): Promise<void>;
+  resume?(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
   /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
+  /** Who has filed a report on this network: the senders of items tagged "report", open or closed, across the team (rig_queue_list,
+   *  which any member may read), up to `limit` items, newest first. Each by address and, when the hub gives it, connection. The hub's
+   *  rig_report tool writes these (a joined chat's report, from its own address and connection); the hub keeps a closed item's tags 30 days. */
+  reports?(limit: number): Promise<Array<{ address: string; connection: string | null }>>;
   end(): Promise<void>;
 }
 
@@ -148,28 +176,180 @@ export function readHubPolicy(value: unknown): HubPolicy {
   return { text: answer.text, writtenBy: text(answer.writtenBy), updatedAt: text(answer.updatedAt), note: text(answer.note) };
 }
 
+/**
+ * One bounded first contact with a hub URL as a seat is bound to it (`rig network connect --hub`, so a binding that can't work
+ * never reads as connected and then waits silently). "hub": it answered MCP and offers rig_team; "unexpected": it answered, but not as
+ * a hub's first contact does (a redirect, a 4xx other than 408 or 429, a 200 that isn't MCP, an MCP error at initialize or tools/list,
+ * or no rig_team), which says what came back, not that it isn't a hub; "refused": it refused this token; "unreachable": no answer in
+ * time, a server error, or a 408 or 429 (wait and try again). The caller binds in every case and says which. The caller checks the URL first
+ * (validHubUrl), so a token is never sent where the binding would refuse it. connectMcpHub sorts every failure into a HubError
+ * (hubFailure), which keeps the status or MCP error it answered with; both shapes are read here.
+ */
+export async function hubFirstContact(connect: HubConnect, hubUrl: string, token: string, timeoutMs = 8_000): Promise<{ result: "hub" | "unexpected" | "refused" | "unreachable"; why: string }> {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  let hub: HubSession;
+  try { hub = await connect(hubUrl, token, deadline); }
+  catch (error) { return contactFailure(error, token, hubUrl); }
+  try { return (await hub.offers("rig_team")) ? { result: "hub", why: "" } : { result: "unexpected", why: "it doesn't offer rig_team" }; }
+  catch (error) { return contactFailure(error, token, hubUrl); }
+  finally { await hub.end().catch(() => {}); }
+}
+
+/** A JSON string's short escapes, for the characters that have one. */
+const JSON_SHORT_ESCAPE: Record<string, string> = { '"': '\\"', "\\": "\\\\", "/": "\\/", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+/** Characters an HTML-safe JSON encoder writes as \uXXXX though they're printable (Go's encoding/json, for one): a hub, or a proxy in front
+ *  of one, may answer that way, so the token's JSON spelling includes them. */
+const JSON_HTML_ESCAPED = new Set(["<", ">", "&"]);
+/** Patterns for the token as sent, as a URL may spell it and as JSON may. Each character: itself, its UTF-8 bytes as percent escapes in
+ *  either case of hex ("%2B" or "%2b"; mixed spellings and partly escaped text too), or, in a JSON body, its escape (a quote or a
+ *  backslash always, a slash optionally, a control character or one past ASCII as \uXXXX or its short escape, and < > & as \uXXXX). A
+ *  token may hold any of them, as a binding admits any token with no whitespace. The token's own letters keep their case.
+ *  Two patterns, the URL's spellings and JSON's, so no character has two spellings where one starts the other and the rest of the token
+ *  can follow either: a backslash spelled as one backslash or two let repeated backslashes backtrack without bound. Within each pattern every character's spellings differ by their first characters, except a "%" (itself, or "%25"),
+ *  which is told apart by the next one; matching does bounded work for any token and text (tested at the most a binding admits).
+ *  Total for any string a binding admits: TextEncoder never throws (a lone surrogate encodes as U+FFFD), so the warning never fails. */
+function tokenPatterns(token: string): RegExp[] {
+  if (!token) return [];
+  const bytes = new TextEncoder();
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
+  const hex = (n: number, width: number) => n.toString(16).toUpperCase().padStart(width, "0").replace(/[A-F]/g, (d) => `[${d}${d.toLowerCase()}]`);
+  const url: string[] = [], json: string[] = [];
+  for (const ch of token) {
+    const code = ch.codePointAt(0)!;
+    url.push(`(?:${literal(ch)}|${[...bytes.encode(ch)].map((b) => `%${hex(b, 2)}`).join("")})`);
+    // JSON writes a quote, a backslash and a control character only escaped; the rest may stay themselves.
+    const spellings = ch === '"' || ch === "\\" || code < 0x20 ? [] : [literal(ch)];
+    const short = JSON_SHORT_ESCAPE[ch];
+    if (short) spellings.push(literal(short));
+    if (code < 0x20 || code > 0x7e || JSON_HTML_ESCAPED.has(ch)) spellings.push([...Array(ch.length).keys()].map((i) => `\\\\u${hex(ch.charCodeAt(i), 4)}`).join(""));
+    json.push(`(?:${spellings.join("|")})`);
+  }
+  const out: RegExp[] = [];
+  for (const parts of [json, url]) out.push(new RegExp(parts.join(""), "g"));
+  return out;
+}
+/** text with every copy of the token taken out, as sent, as a URL spells it or as JSON does. Run before any shortening, so a cut can't leave part of it.
+ *  Text shorter than the token's characters can't hold it. A long token's pattern can fail as it runs (V8 compiles it then, and a
+ *  long one overflows its stack): the words are then withheld whole, so the warning still comes back and never carries the token. */
+export function withoutToken(text: string, token: string): string {
+  if (!token || text.length < [...token].length) return text;
+  try {
+    let out = text;
+    for (const pattern of tokenPatterns(token)) out = out.replace(pattern, "[token removed]");
+    return out;
+  } catch {
+    return "[its words are withheld: they couldn't be checked for the token]";
+  }
+}
+/** The most matching work a hub's words may cost before they're checked for the token: their length times the token's. A hub's answer is
+ *  bounded only by the hub, and the check runs synchronously, so a first contact's deadline can't interrupt it: past this, the words are
+ *  withheld whole, never cut first (a cut could leave part of the token). Normal answers (a few hundred characters, a token of 64) are far
+ *  under it; it's about 30 ms at worst. */
+export const HUB_TEXT_MATCH_BUDGET = 1_000_000;
+const HUB_TEXT_WITHHELD = "[its words are withheld: too long to check for the token]";
+/** A hub's words as a person or the daemon's caller may read them: too long to check is withheld whole; the URL's hidden parts and the
+ *  token come out; terminal sequences and control characters go (displayLine), so an answer can't clear or restyle the CLI's warning; and
+ *  then the URL's parts and the token come out again, as removing a sequence can join a token the hub split with one ("tok\x1b[0men").
+ *  line: false keeps the text's own lines and spacing (a refused call's raw detail), with only terminal sequences removed. */
+export function cleanHubText(text: string, token: string, hubUrl: string, { line = true }: { line?: boolean } = {}): string {
+  if (token && text.length * [...token].length > HUB_TEXT_MATCH_BUDGET) return HUB_TEXT_WITHHELD;
+  const scrub = (s: string) => withoutToken(withoutHiddenUrlParts(s, hubUrl), token);
+  const once = scrub(text);
+  return scrub(line ? displayLine(once) : stripVTControlCharacters(once));
+}
+/** A hub URL as queue text, whoami and a first contact's reason show it. A query string or a fragment can carry a credential the person
+ *  pasted, so both are hidden there, as rig network status hides them; the full URL stays only in the binding, the connection and
+ *  the receipt. A URL with only a query reads as it always has, so request items recorded before still match. */
+export function shownHubUrl(hubUrl: string): string {
+  try {
+    const url = new URL(hubUrl);
+    const hidden = [url.search && "query", url.hash && "fragment"].filter(Boolean).join(" and ");
+    if (!hidden) return hubUrl;
+    url.search = "";
+    url.hash = "";
+    return `${url.toString()} (${hidden} hidden)`;
+  } catch {
+    return hubUrl;
+  }
+}
+/** text with the hub URL's query and fragment taken out wherever the hub's words echo them: the URL itself (as given, as URL spells it,
+ *  or as sent, without its fragment) reads as shownHubUrl shows it, and a query or fragment left on its own comes out. Run before any
+ *  shortening, as withoutToken is. A URL with neither, or one that isn't a URL, leaves the text as it is. */
+export function withoutHiddenUrlParts(text: string, hubUrl: string): string {
+  let url: URL;
+  try { url = new URL(hubUrl); } catch { return text; }
+  if (!url.search && !url.hash) return text;
+  const sent = new URL(url); sent.hash = "";
+  let out = text;
+  for (const whole of [...new Set([hubUrl, url.href, sent.href])].sort((a, b) => b.length - a.length)) out = out.split(whole).join(shownHubUrl(hubUrl));
+  for (const part of [url.search, url.hash]) if (part.length > 1) out = out.split(part).join("");
+  return out;
+}
+/** An answer marked as JSON that isn't (the body's own parse throws a SyntaxError, whose words quote the body's start) or isn't an MCP
+ *  message (the SDK's shape check throws a ZodError, whose words can quote its values). The hub's URL answered, so it isn't one that
+ *  couldn't be reached; and neither error's words are shown, as they can carry part of what the hub echoed. */
+function unreadableAnswer(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError");
+}
+const UNREADABLE_ANSWER = "its answer, sent as JSON, isn't an MCP message";
+/** A first contact's failure, sorted, from what connectMcpHub throws (a HubError keeping what the hub answered) or the SDK's own error. */
+function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "unexpected" | "refused" | "unreachable"; why: string } {
+  const status = error instanceof StreamableHTTPError && typeof error.code === "number" ? error.code : error instanceof HubError ? error.answered?.status : undefined;
+  const mcpError = error instanceof McpError ? error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout
+    : error instanceof HubError && error.answered?.mcpError === true;
+  // The hub's own words can echo what it was sent: the token, and the URL's query and fragment, come out before the text is cut short or
+  // returned, so neither reaches the answer's firstContact or the CLI's warning.
+  // The URL's parts first: taking the token out first could change a URL that carries it, so the URL would no longer match
+  // (a query holding both the token and another secret).
+  // One cleaning (cleanHubText), before any cut: bounded, the URL's parts and the token out, no terminal sequences.
+  const message = cleanHubText(error instanceof Error ? error.message : String(error), token, hubUrl);
+  if (status === 401 || (error instanceof HubError && error.kind === "revoked")) return { result: "refused", why: "it refused this token" };
+  if (unreadableAnswer(error)) return { result: "unexpected", why: `it answered, but not with MCP (${UNREADABLE_ANSWER})` };
+  // The SDK's -1: an answer that isn't MCP (a web page's 200, say).
+  if (status === -1) return { result: "unexpected", why: `it answered, but not with MCP (${message.replace(/^The hub couldn't be reached: /, "").replace(/^Streamable HTTP error: /, "").slice(0, 160)})` };
+  if (status !== undefined && status >= 300 && status < 400) return { result: "unexpected", why: `it redirected to another address (${status})` };
+  // 408 and 429 ask the client to wait: a working hub can answer either, so they say nothing about what it is.
+  if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return { result: "unexpected", why: `it answered ${status}` };
+  // The hub's own words are the explanation (hubFailure says so), kept after the sorting.
+  if (mcpError) return { result: "unexpected", why: `it answered with an MCP error: ${message.replace(/^The hub answered with an error: /, "").replace(/^MCP error -?\d+: /, "").slice(0, 160)}` };
+  return { result: "unreachable", why: message.replace(/^The hub couldn't be reached: /, "").slice(0, 200) };
+}
+
 /** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
 export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) => Promise<HubSession>;
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
  *  authority can't answer (`packages/cli/src/mcp-http.ts`). */
-export function hubFailure(error: unknown): HubError {
-  if (error instanceof HubError) return error;
+export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
+  // The hub's words can echo what it was sent: the token, and the URL's query and fragment (those first, as above), come out here, before
+  // any message below is cut short, so a 500- or 300-character cut can never leave the start of either behind.
+  const scrubbed = (text: string) => cleanHubText(text, token, hubUrl);
+  // A refused tool call is already sorted (parseHubToolResult), but its message and detail are the hub's own words, which reach the
+  // daemon's caller (hubRefusal): they're cleaned the same way (the detail keeps its own lines, a raw body's shape).
+  if (error instanceof HubError) {
+    const message = scrubbed(error.message), detail = error.detail === undefined ? undefined : cleanHubText(error.detail, token, hubUrl, { line: false });
+    return message === error.message && detail === error.detail ? error : new HubError(error.kind, message, error.code, detail, error.answered);
+  }
+  const said = scrubbed(error instanceof Error ? error.message : String(error));
   if (error instanceof StreamableHTTPError && error.code === 401) {
     return new HubError("revoked", "The hub refused this participant's credential: it's unknown there or was revoked.");
   }
   if (error instanceof StreamableHTTPError && typeof error.code === "number" && error.code >= 300 && error.code < 400) {
-    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`);
+    return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${said.slice(0, 300)}). Connect the binding to the hub's own URL.`,
+      undefined, undefined, { status: error.code });
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = said;
   // The hub was reached and answered with an MCP error (a hub that refuses this connector's version at initialize, say):
   // its words are the explanation, so they aren't put as a hub that couldn't be reached. It's still tried again later,
   // as before. A closed connection or a timed-out request, which the SDK reports the same way, wasn't answered.
   if (error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout) {
-    return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`);
+    return new HubError("unavailable", `The hub answered with an error: ${message.slice(0, 500)}`, undefined, undefined, { mcpError: true });
   }
+  // Sorted as the SDK's -1 is (an answer that isn't MCP), in fixed words.
+  if (unreadableAnswer(error)) return new HubError("unavailable", `The hub couldn't be reached: ${UNREADABLE_ANSWER}`, undefined, undefined, { status: -1 });
   const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
-  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined);
+  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined, undefined,
+    error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined);
 }
 
 /** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight): try
@@ -209,6 +389,22 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** The agent that carried a person's request, as the hub names it: an address with no spaces, and a short plain name (or null). */
+const throughOf = (value: unknown): { session: string; name: string | null; forName?: string | null } | null => {
+  const t = (value ?? null) as { session?: unknown; name?: unknown; forName?: unknown } | null;
+  if (!t || typeof t.session !== "string" || !t.session || t.session.length > 300 || /\s/.test(t.session)) return null;
+  const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "");
+  const name = clean(t.name), forName = clean(t.forName);
+  // forName: the person it was carried for, by name, as the hub has it; without it the person's address stands.
+  return { session: t.session, name: name || null, ...(forName ? { forName } : {}) };
+};
+/** Our label for an outside contact (the hub's outside.label), cleaned and short; nothing else of its outside record (its name, its
+ *  agent's own name) is read. */
+const outsideLabelOf = (value: unknown): string | null => {
+  const l = (value as { label?: unknown } | null)?.label;
+  const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
+  return clean || null;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -225,6 +421,8 @@ const item = (value: unknown): HubItem => {
     resolution: typeof row.resolution === "string" ? row.resolution : null,
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
+    ...(throughOf(row.through) ? { through: throughOf(row.through) } : {}),
+    ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
   };
@@ -260,13 +458,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
   } catch (error) {
     signal?.removeEventListener("abort", close);
     await client.close().catch(() => {});
-    throw hubFailure(error);
+    throw hubFailure(error, token, hubUrl);
   }
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
       return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
-      throw hubFailure(error);
+      throw hubFailure(error, token, hubUrl);
     }
   };
   return {
@@ -274,6 +472,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       const rows = await call("rig_queue_list", { owned: true, state, limit });
       if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
       return rows.map(item);
+    },
+    reports: async (limit) => {
+      const rows = await call("rig_queue_list", { team: true, all: true, tags: ["report"], limit });
+      if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
+      return rows.map(item).map((row) => ({ address: row.sourceSession, connection: row.sourceConnection ?? null }));
     },
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {
@@ -290,7 +493,10 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       return { id: f.id, name: String(f.name ?? ""), mimeType: String(f.mimeType ?? ""), size: Number(f.size) || 0, sha256: f.sha256, data: f.data };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
+    release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
+    resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
         ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
@@ -336,7 +542,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         }
       } catch (error) {
         if (catalog === pages) catalog = null;
-        throw hubFailure(error);
+        throw hubFailure(error, token, hubUrl);
       }
     },
     end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
