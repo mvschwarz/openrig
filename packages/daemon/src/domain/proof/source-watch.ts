@@ -35,6 +35,25 @@ function canonical(p: string): string | null {
   } catch { return null; }
 }
 
+/** `canonical` for the many paths of one pass, with the same answers: each folder is resolved once, and a path in full
+ *  only when it is itself a link (or can't be inspected). Never kept past the pass, since folders can be re-pointed. */
+export function createCanonicalRead(): (p: string) => string | null {
+  const folders = new Map<string, string | null>();
+  return (p) => {
+    const target = path.resolve(p), dir = path.dirname(target);
+    let real = folders.get(dir);
+    if (real === undefined) { real = canonical(dir); folders.set(dir, real); }
+    if (real !== null) try {
+      // A missing leaf keeps its name under the real folder, as in `canonical`.
+      if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) return path.join(real, path.basename(target));
+    } catch { /* The full resolution answers. */ }
+    return canonical(target);
+  };
+}
+
+/** How long resolving the paths of one pass may hold the event loop before queue/send requests get a turn. */
+const RESOLVE_TURN_MS = 10;
+
 /** Where each path the evaluation read outside the missions root is observed: its parent, shallow, filtered to its
  *  name (for a missing parent, the nearest existing ancestor, filtered to the next segment toward it). A directory
  *  whose real location leaves the project is never watched: the nearest ancestor that stays inside is, filtered to
@@ -98,9 +117,16 @@ export async function watchProofSources(missionsRoot: string, invalidate: () => 
     const result = await readProjectReadinessAsync(missionsRoot, createProofPolicyRead(), undefined, io, note);
     const hash = createHash("sha256").update(JSON.stringify(result.missions.map(m => [m.name, m.revision]))).digest("hex");
     // A file read through a link inside the project depends on its real location too: observe both.
+    // A source that changes between turns raises its own watch event, which discards this read and starts another;
+    // one this read is the first to need is read again once it is watched (see `resubscribe`).
+    const resolveRead = createCanonicalRead();
+    let turn = performance.now();
     for (const file of [...read]) {
-      const real = canonical(file);
+      const real = resolveRead(file);
       if (real !== null && real !== path.resolve(file) && within(real, project)) read.add(real);
+      if (performance.now() - turn < RESOLVE_TURN_MS) continue;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      turn = performance.now();
     }
     return { hash, watches: shallowWatches(missionsRoot, canonical(missionsRoot) ?? missionsRoot, top, project, read) };
   };
@@ -147,14 +173,18 @@ export async function watchProofSources(missionsRoot: string, invalidate: () => 
     } catch (e) { throw new WatchFailure(`${dir}: ${(e as Error).message}`); }
   };
   /** Attach watches for directories newly needed (the recursive root too, if it was dropped), then release ones no
-   *  longer needed (new coverage first). Returns whether anything was attached. */
+   *  longer needed (new coverage first). Returns whether this read needed anything not covered before it: a watch, or
+   *  a name in a watched directory, whose events were ignored while the read ran. */
   const resubscribe = (next: Shallow): boolean => {
     let added = false;
     const real = canonical(missionsRoot);
     if (recursive && real !== recursiveReal) { recursive.close(); recursive = undefined; }
     if (!recursive) { recursive = watchDir(missionsRoot, true); recursiveReal = real; added = true; }
-    for (const dir of next.keys()) {
-      if (shallow.has(dir)) continue;
+    for (const [dir, names] of next) {
+      if (shallow.has(dir)) {
+        for (const name of names) if (!wanted.get(dir)?.has(name)) added = true;
+        continue;
+      }
       shallow.set(dir, watchDir(dir, false));
       added = true;
     }
