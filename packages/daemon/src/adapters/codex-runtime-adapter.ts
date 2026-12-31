@@ -4655,8 +4655,8 @@ function corePluginWait(input: { home: string; version: string; installed: strin
   // #5254: such a seat holds every home on the machine, so stopping only the seats of this home doesn't clear the wait.
   if (input.homeUnreadable?.length) {
     const one = input.homeUnreadable.length === 1;
-    parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home, for another team, and still ${one ? "holds" : "hold"} this install:`
-      + ` rig seat restart <seat> --keep-conversation --reason "<why>" on ${one ? "it" : "each"} starts a new Codex process, whose home OpenRig may be able to read.`);
+    parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home and still ${one ? "holds" : "hold"} this install until OpenRig can read ${one ? "its" : "each one's"} home or that Codex exits.`
+      + ` rig seat restart <seat> --keep-conversation reads the home the same way, so it refuses and stops nothing until that home can be read.`);
   }
   if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
   parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`

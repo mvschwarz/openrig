@@ -55,7 +55,9 @@ Codex seat runs there, whether or not it selected the plugin (Codex loads the in
 A seat with its own `CODEX_HOME` holds only that home, and a seat whose session or processes can't be read counts as running.
 The running process's home is used: changing its next-launch home does not move the running session. If that home can't
 be read, the warning names the seat and its unreadable home; it holds the upgrade until the process exits or its home can be read.
-Such a seat holds every Codex home being upgraded, even if it runs in another one, so the warning also names restarting it.
+Such a seat holds every Codex home being upgraded, even if it runs in another one. `rig seat restart <seat> --keep-conversation`
+reads that home the same way, so it helps only once OpenRig can read it again; until then the restart refuses and stops
+nothing, and the upgrade waits until that Codex exits.
 Seats started there meanwhile start with the installed version. The daemon log names the seats holding it
 (`codex core plugin deferred: …`) at each daemon start and each Codex start that waits, and a launch or a
 `rig seat restart` that waits lists them in its own warnings too. The upgrade installs at the next Codex start in that home with no other Codex seat running: a fresh launch, a
