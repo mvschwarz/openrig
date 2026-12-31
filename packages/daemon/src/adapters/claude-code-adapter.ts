@@ -50,6 +50,7 @@ import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-l
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
 
 export interface ClaudeAdapterFsOps {
@@ -174,6 +175,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private stateDir: string | null;
   private seatStartPath: ((nodeId: string) => ClaudeLaunchRecord | null) | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
+  private prepareSeatFolder?: PrepareCodexSeatFolder;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
@@ -207,6 +209,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     seatStartPath?: (nodeId: string) => ClaudeLaunchRecord | null;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
+    /** The same canonical own-folder preparation used by Codex; never the topology parent or a sibling. */
+    prepareSeatFolder?: PrepareCodexSeatFolder;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
@@ -245,6 +249,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.stateDir = deps.stateDir ?? null;
     this.seatStartPath = deps.seatStartPath ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
+    this.prepareSeatFolder = deps.prepareSeatFolder;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
     this.launchTelemetry = deps.launchTelemetry;
@@ -673,8 +678,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A runtime switch's successor also gets its own switch steps (binding.runtimeSwitchAllow), whatever its permission mode.
     // On the team default, the team's roster file too (teamRosterEditRules), the one write its first move makes outside the project.
     const rosterRules = teamRosterEditRules(binding, restorePolicy.workspaceRoot);
-    const permissionArgs = (nativeSessionId: string) => withAllowRules(withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge, remoteControl }),
-      restoreContext(nativeSessionId)), [...(binding.runtimeSwitchAllow ?? []), ...rosterRules]);
+    const seatFolder = this.prepareSeatFolder?.(opts.name);
+    const permissionArgs = (nativeSessionId: string) => [...withAllowRules(withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge, remoteControl }),
+      restoreContext(nativeSessionId)), [...(binding.runtimeSwitchAllow ?? []), ...rosterRules]), ...(seatFolder ? ["--add-dir", seatFolder] : [])];
     const permissionArg = (args: string[]) => posture + args.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.5.3.1: classic-renderer env prefix (default on) → native scrollback for every
     // managed launch path (fresh/resume/fork). "" when overridden off → byte-identical command.
@@ -765,7 +771,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules, ...decisionsReaderRules(binding)] : [],
-      replacedRosterRules, modelChoice);
+      replacedRosterRules, modelChoice, seatFolder);
     if (continuation?.args) {
       const warning = legacyClaudeMcpOptOutWarning(continuation.args, binding.claudeMcp, continuation.openrigMcpOptOut);
       if (warning) tokenWarnings.push(warning);

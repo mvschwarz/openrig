@@ -20,6 +20,7 @@ import { observeClaudePermission, type AppliedLaunchObservation } from "../domai
 import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
 
 export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: true } & (
   // `launchedProcess` (Claude): the process this resume's own identity check observed (#1077).
@@ -48,6 +49,7 @@ interface ClaudeResumeOptions {
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
+  prepareSeatFolder?: PrepareCodexSeatFolder;
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
   /** #3871: the seat's Remote Control choice, read at each restore as on a fresh launch; null when unset. */
@@ -173,7 +175,9 @@ export class ClaudeResumeAdapter {
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
-    let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
+    const seatFolder = this.options.prepareSeatFolder?.(tmuxSessionName);
+    let launchArgs = [...withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules),
+      ...(seatFolder ? ["--add-dir", seatFolder] : [])];
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
       if (!this.options.seatLaunchEnvironment) return { ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." };
@@ -188,7 +192,7 @@ export class ClaudeResumeAdapter {
     const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
-      replacedRosterRules, modelChoice);
+      replacedRosterRules, modelChoice, seatFolder);
     if (continuation?.args) {
       const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
       if (warning) tokenWarnings.push(warning);

@@ -9,6 +9,7 @@ import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { shellWords } from "../src/adapters/shell-quote.js";
 
 const CLAUDE_FLOOR_EFFECT = {
   runtime: "claude-code",
@@ -50,6 +51,33 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  it.each([false, true].flatMap(managed => [false, true].map(captured => ({ managed, captured }))))(
+    "restores its own folder through the legacy adapter (managed: $managed, captured: $captured)", async ({ managed, captured }) => {
+      const folder = "/topology/own notes";
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      let sent: string[] = [];
+      const prepareSeatFolder = vi.fn(() => folder);
+      const adapter = new ClaudeResumeAdapter(tmux, { prepareSeatFolder, pollMs: 0, maxWaitMs: 0, sleep: async () => {},
+        ...(managed ? { claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => {
+          sent = [...args]; return "managed-claude";
+        }, configDir: "/fixture" }) } as unknown as ClaudeManagedLaunch } : {}) });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["dev-builder@lab", "claude_id", "same", "/project", "floor"];
+      args[7] = "node";
+      if (managed) args[6] = "plan";
+      if (captured) {
+        args[16] = "/native/claude";
+        args[19] = { args: ["--add-dir", "/authored"], warnings: [] };
+      }
+      expect((await adapter.resume(...args)).ok).toBe(true);
+      if (!managed) sent = shellWords(vi.mocked(tmux.sendText).mock.calls[0]![1])!;
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith("dev-builder@lab");
+      expect(sent.filter(arg => arg === folder)).toHaveLength(1);
+      expect(sent[sent.indexOf(folder) - 1]).toBe("--add-dir");
+      if (captured) expect(sent).toContain("/authored");
+      if (managed) expect(sent[sent.indexOf("--permission-mode") + 1]).toBe("plan");
+    });
+
   it("resumes an automatic Auto seat with prior defaults when managed support is unavailable", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
