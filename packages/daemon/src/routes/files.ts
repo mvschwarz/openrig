@@ -88,6 +88,20 @@ const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 export { FILE_READ_TRUNCATION_BYTES } from "../domain/files/file-read.js";
 import { readAllowedFile } from "../domain/files/file-read.js";
 
+const DIRECTORY_ENTRY_TYPE_RANK = { dir: 0, file: 1, other: 2 } as const;
+
+export type DirectoryEntryType = keyof typeof DIRECTORY_ENTRY_TYPE_RANK;
+
+/** Strict weak order for directory listings: dirs, then files, then other entries, each ordered by name. */
+export function compareDirectoryEntries(
+  a: { name: string; type: DirectoryEntryType },
+  b: { name: string; type: DirectoryEntryType },
+): number {
+  const rankDiff = DIRECTORY_ENTRY_TYPE_RANK[a.type] - DIRECTORY_ENTRY_TYPE_RANK[b.type];
+  if (rankDiff !== 0) return rankDiff;
+  return a.name.localeCompare(b.name);
+}
+
 export function filesRoutes(): Hono {
   const app = new Hono();
 
@@ -200,10 +214,7 @@ export function filesRoutes(): Hono {
               mtime: stat ? stat.mtime.toISOString() : null,
             };
           })
-          .sort((a, b) => {
-            if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          }),
+          .sort(compareDirectoryEntries),
       });
     } catch (err) {
       if (err instanceof FilePathSafetyError) return pathSafetyErrorResponse(c, err);

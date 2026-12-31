@@ -351,6 +351,7 @@ import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type Resolu
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
@@ -3808,7 +3809,7 @@ export class PodRigInstantiator {
 
     return {
       type: "send_text",
-      value: lines.join("\n"),
+      value: withSeatNotesPointer(lines.join("\n"), input),
       phase: "after_ready",
       appliesOn: ["fresh_start", "restore"],
       idempotent: true,
