@@ -94,7 +94,8 @@ function standbyStop(opts: { exitsOnTerm?: boolean; on?: (command: string) => Pr
   let at = 0;
   const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
   const run = async () => { for (let i = 0; i <= 60; i++) { at += 60_000; await service.tick(); } };
-  return { f, tmux, guard, lifecycle, service, commands, run, remain: () => remain, killed: () => killed, changeIdentity: () => { pid = 9999; },
+  return { f, tmux, guard, lifecycle, service, commands, run, remain: () => remain, setRemain: (value: string | null) => { remain = value; },
+    killed: () => killed, changeIdentity: () => { pid = 9999; },
     signals: () => commands.filter(command => command.startsWith("kill -")),
     terminal: () => (f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton = 1").get() as { terminal_reason: string | null } | undefined)?.terminal_reason ?? null };
 }
@@ -191,4 +192,48 @@ it("C4: a pane whose remain-on-exit can't be read is neither changed nor signall
   await s.run();
   expect(s.commands.some(command => command.includes("set-option") && command.includes("remain-on-exit"))).toBe(false);
   expect(s.signals()).toEqual([]);
+});
+
+it("D1: an option someone else changed before this stop set it isn't this stop's to put back", async () => {
+  // While the stop observes the pane's runner, the operator sets remain-on-exit off and the daemon begins shutting down;
+  // the stop's first check then refuses, before it sets the option.
+  let changed = false;
+  const s = standbyStop();
+  const census = s.tmux.standbyProcessCensus.bind(s.tmux);
+  s.tmux.standbyProcessCensus = async (...args: Parameters<typeof census>) => {
+    if (!changed) { changed = true; s.setRemain("off"); s.service.stop(); }
+    return census(...args);
+  };
+  await s.run(); await s.service.drain();
+  expect(changed).toBe(true);
+  expect(s.commands.some(command => command.includes("set-option") && command.includes("remain-on-exit on"))).toBe(false);
+  expect(s.signals()).toEqual([]);
+  expect(s.remain()).toBe("off");
+});
+
+it("D2: a hold call that failed but applied is still put back", async () => {
+  let failed = false;
+  const s = standbyStop({ on: command => {
+    if (!failed && command.includes("set-option") && command.includes("remain-on-exit on")) {
+      failed = true; s.setRemain("on"); throw Object.assign(new Error("server exited unexpectedly"), { stderr: "server exited unexpectedly" });
+    }
+    return undefined;
+  } });
+  await s.run();
+  expect(failed).toBe(true);
+  expect(s.signals()).toEqual([]);
+  expect(s.remain()).toBe(null);
+});
+
+it("D3: when the pane changes after the hold, the outcome says no signal was sent, not that the seat is running", async () => {
+  let held = false;
+  const s = standbyStop({ on: command => {
+    if (!held && command.includes("set-option") && command.includes("remain-on-exit on")) { held = true; s.service.stop(); s.changeIdentity(); }
+    return undefined;
+  } });
+  await s.run(); await s.service.drain();
+  expect(s.signals()).toEqual([]);
+  const decision = s.f.events().find(e => e.decision === "pane-option-unrestored") as { message?: string } | undefined;
+  expect(decision?.message).toContain("sent no signal");
+  expect(decision?.message).not.toContain("still running");
 });
