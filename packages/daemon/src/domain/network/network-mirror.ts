@@ -11,6 +11,7 @@
 import type Database from "better-sqlite3";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 import type { QueueItem, QueueRepository } from "../queue-repository.js";
+import { renderRelayedAnswers, type RelayExpectation } from "../relayed-answers.js";
 import { resolveRegisteredHumanAddress, type HumanFragment, type LoadResult } from "../gateway/human-registry.js";
 import { NetworkBindingError } from "./network-bindings.js";
 
@@ -82,7 +83,9 @@ export const mirrorTaken = (mirrorOf: string, by: string): NetworkBindingError =
 /** A network answer, as the hub's show gives it: each question's option, the words, the hub item, and who answered (the person id
  *  this machine registered them under, and the name they chose). */
 export interface NetworkAnswer { humanAnswers?: Record<string, unknown> | null; resolution?: string | null; answeredByPersonId?: string | null;
-  answeredBy?: string | null; answeredAt?: string | null; hubQitemId: string }
+  answeredBy?: string | null; answeredAt?: string | null; hubQitemId: string;
+  /** The question recorded in the local mirror request, never a fresh snapshot of the card or words supplied by the hub. */
+  expect: RelayExpectation | null }
 
 /** The registered person the hub's id names: the hub sends the id this machine registered them under (a bare entity id), or,
  *  from an older hub, an address. null when it names nobody registered here. */
@@ -123,6 +126,8 @@ export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueReposi
     noteCard(queueRepo, card, recordedBy, `Answered on the network${name ? ` by ${name}` : ""} (hub item ${answer.hubQitemId}), but not recorded here: ${reason}`);
     return reason;
   };
+  const expect = answer.expect;
+  if (!expect) return unrecorded("The recorded question isn't available here, so the network's answer can't be checked against this card.");
   if (answered(card)) return unrecorded(`${card.qitemId} already has part of its answer here, so the network's answer isn't recorded over it; answer what's left here.`);
   if (card.state === HANDED_ON) return unrecorded(`${card.qitemId} was handed on${card.handedOffTo ? ` to ${card.handedOffTo}` : ""}; answer it there.`);
   const person = registeredPerson(queueRepo, registry, answer.answeredByPersonId) ?? recordedBy;
@@ -147,7 +152,7 @@ export function mirrorAnswerOnCard(db: Database.Database, queueRepo: QueueReposi
     // on #5601: a refused second answer rolled the first back after a subscriber had already read it).
     queueRepo.withAnswerEnvelope((envelope) => {
       for (const relay of relays) {
-        queueRepo.writeRelayedAnswer({ qitemId: card.qitemId, actorSession: recordedBy,
+        queueRepo.writeRelayedAnswer({ qitemId: card.qitemId, actorSession: recordedBy, expect,
           relay: { attributedTo: person, channel: "network", network, ...relay, ...(answeredAt ? { answeredAt } : {}) } }, envelope);
       }
     });
@@ -192,6 +197,22 @@ export function mirrorOutcomeHere(queueRepo: QueueRepository, card: QueueItem, r
     .sort((x, y) => String(x.at ?? "").localeCompare(String(y.at ?? "")));
   const latest = new Map<string, (typeof entries)[number]>();
   for (const entry of entries) latest.set(entry.questionId ?? "", entry);
+  const closing = queueRepo.closingTransition(card.qitemId, card.state);
+  // A whole-ask close is journaled without a question id. Match the reply that produced the current close: resolution can
+  // retain earlier closes after a reopen, so merely finding an old whole-reply header is insufficient. Reuse the writer's
+  // journal rendering and require this close's complete suffix, before applying the per-question filter.
+  const whole = latest.get("");
+  const resolution = card.resolution ?? "";
+  if (whole && journal && whole.kind !== "relayed-answer" && closing?.actorSession === whole.by && closing.closureReason === "relayed-answer") {
+    const head = `Whole reply from ${whole.by}, closing the ask`;
+    const tail = `${whole.text}\n\n${renderRelayedAnswers(journal, questions, card.humanAnswers ?? {})}`;
+    for (let at = resolution.indexOf(head); at !== -1; at = resolution.indexOf(head, at + head.length)) {
+      const newline = resolution.indexOf("\n", at);
+      if (newline !== -1 && resolution.slice(newline + 1) === tail) {
+        return { kind: "answered", resolution: whole.text, answeredBy: nameOf(personOf(whole.by)) };
+      }
+    }
+  }
   const kept = questions.length ? questions.map((q) => latest.get(q.id)).filter((a): a is (typeof entries)[number] => !!a) : [...latest.values()];
   if (kept.length) {
     const people = [...new Set(kept.map((a) => personOf(a.by)).filter((p): p is string => !!p))];
@@ -199,7 +220,7 @@ export function mirrorOutcomeHere(queueRepo: QueueRepository, card: QueueItem, r
       answeredBy: people.length === 1 ? nameOf(people[0]!) : null };
   }
   // A person's own close: the person whose transition closed the card.
-  const closer = queueRepo.listTransitions(card.qitemId).slice().reverse().find((t) => FINAL.has(t.state))?.actorSession ?? null;
+  const closer = closing?.actorSession ?? null;
   const closerPerson = personOf(closer);
   const chosen = (card.humanAnswers ?? {}) as Record<string, unknown>;
   const labels = questions.flatMap((q) => {

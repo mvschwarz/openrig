@@ -73,6 +73,7 @@ class FakeHub {
   readonly stallShow = new Set<string>();
   /** Runs while a show is waiting on the hub, before it answers; the show waits for what it returns. */
   duringShow: ((id: string) => void | Promise<void>) | null = null;
+  duringCreate: ((input: Parameters<HubSession["create"]>[0]) => void | Promise<void>) | null = null;
   /** Runs while a claim is waiting on the hub, before it takes effect; the claim waits for what it returns. */
   duringClaim: ((id: string) => void | Promise<void>) | null = null;
   /** Runs on each capability question, before it's answered: a test changes the world between a check and the create. */
@@ -275,6 +276,7 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
+        if (this.duringCreate) await this.duringCreate(input);
         // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
         if (input.askPerson) {
           this.creates++;
@@ -4257,6 +4259,185 @@ describe("network connector", () => {
         expect(note).not.toContain("answered here first");
         expect(note).toContain("already has part of its answer here");
         expect(repo.listTransitions(CARD).some((t) => (t.transitionNote ?? "").includes("already has part of its answer here"))).toBe(true);
+      });
+
+      it("CodeRabbit on #5601: a whole-ask close overrides the partial choice and keeps all closing words", async () => {
+        const { post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        const words = ("Cancel this release entirely.\n" + "Keep every line of this closing reply.\n".repeat(160)).trim();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: words, closeAsk: true } });
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toBe(`Answered on studio-box by Maya: ${words}`);
+      });
+
+      it("CodeRabbit on #5601: an older whole reply retained after reopen cannot replace the current per-question answers", async () => {
+        const { post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "Cancel the earlier plan.", closeAsk: true } });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "pending", reopen: true, transitionNote: "Revisit the two questions." });
+        expect(repo.getById(CARD)?.state).toBe("pending");
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "yes" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "when", optionId: "today" } });
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(repo.getById(CARD)?.resolution?.startsWith("Whole reply from")).toBe(true); // prior closing words remain in history
+        await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: Ship them; Today");
+      });
+
+      it.each(["reviewer@lab", "robin@external"])("CodeRabbit on #5601: a later note by %s does not change who closed a free-text card", async (writer) => {
+        const { post, card } = await setup();
+        humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+        await card(CARD);
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Do it next week." });
+        repo.update({ qitemId: CARD, actorSession: writer, transitionNote: "Acknowledged." });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on studio-box by Maya: Do it next week." });
+      });
+
+      it.each(["answered", "withdrawn"])("CodeRabbit on #5601: a locally closed mirror request sends its card's %s outcome before settling", async (outcome) => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        if (outcome === "answered") repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Keep the closing answer." });
+        else repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "canceled", resolution: "No longer needed." });
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("done");
+        if (outcome === "answered") expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on this machine by Maya: Keep the closing answer." });
+        else expect(hub.items.get(sent.hubQitemId)?.closureReason).toBe("canceled");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+      });
+
+      it("CodeRabbit on #5601: cleanup also reads a person's close made during its hub read", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        hub.duringShow = (id) => {
+          if (id !== sent.hubQitemId) return;
+          hub.duringShow = null;
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Keep this answer from the round trip." });
+        };
+        await pass(binding.id);
+        expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on this machine by Maya: Keep this answer from the round trip." });
+        expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ outcome: "answered_here" });
+      });
+
+      it("CodeRabbit on #5601: a failed close keeps the receipt and a handed-on card keeps its live copy", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The person's answer." });
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        hub.duringShow = (id) => { if (id === sent.hubQitemId) throw new HubError("unavailable", "controlled lost read"); };
+        await pass(binding.id);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        hub.duringShow = null;
+        db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = ? WHERE qitem_id = ?").run("qitem-successor", CARD);
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", resolution: "The network's own answer wins." });
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.resolution).toBe("The network's own answer wins.");
+        expect(repo.getById(CARD)?.state).toBe("handed-off");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+      });
+
+      it.each(["delayed success", "lost reply"])("CodeRabbit on #5601: %s cannot release the slot on a missing read before the original create lands", async (mode) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        let entered!: () => void, release!: () => void;
+        const started = new Promise<void>((resolve) => { entered = resolve; }), resume = new Promise<void>((resolve) => { release = resolve; });
+        let createInput: Parameters<HubSession["create"]>[0] | undefined;
+        hub.duringCreate = async (input) => {
+          createInput = input; entered();
+          if (mode === "lost reply") { hub.duringCreate = null; throw new HubError("unavailable", "the reply was lost; the remote write may still apply"); }
+          await resume; hub.duringCreate = null;
+        };
+        const pending = post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        try {
+          await started;
+          if (mode === "lost reply") expect(await (await pending).json()).toMatchObject({ state: "unknown" });
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          await pass(binding.id);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const retry = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          expect(retry).toMatchObject({ state: "unknown", message: expect.stringContaining("an earlier send may still arrive") });
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await (await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+          release(); await pending;
+          if (mode === "lost reply") {
+            const session = await hub.connect(binding.hubUrl, "fixture");
+            await session.create(createInput!); await session.end();
+          }
+          await pass(binding.id);
+          expect(hub.items.get(createInput!.qitemId)?.state).toBe("done");
+          expect((await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).status).toBe(201);
+          expect([...hub.items.values()].filter((item) => item.state === "pending" && hub.personAsks.some((ask) => ask.qitemId === item.qitemId))).toHaveLength(1);
+        } finally { release(); await pending; hub.duringCreate = null; }
+      });
+
+      it("CodeRabbit on #5601: explicit answered-elsewhere keeps an unknown create unresolved until the late copy is visible", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        let input: Parameters<HubSession["create"]>[0] | undefined;
+        hub.duringCreate = (value) => { input = value; hub.duringCreate = null; throw new HubError("unavailable", "create reply unknown"); };
+        expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The local closing answer." });
+        expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(503);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        const session = await hub.connect(binding.hubUrl, "fixture"); await session.create(input!); await session.end();
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: The local closing answer.");
+      });
+
+      it.each(["summary", "question"])("CodeRabbit on #5601: a changed %s cannot receive the old question's network answer", async (changed) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        if (changed === "summary") repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", summary: "Approve a different release?" });
+        else db.prepare("UPDATE queue_items SET human_questions = ? WHERE qitem_id = ?").run(JSON.stringify([{ ...questions[0], question: "Approve a different release?" }]), CARD);
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "The original release is approved.", humanAnswers: { ship: "yes" }, answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)?.state).toBe("pending");
+        expect(repo.getById(CARD)?.relayedAnswers?.relays ?? []).toHaveLength(0);
+        expect(repo.listTransitions(CARD).at(-1)?.transitionNote).toContain("reworded");
+        expect(repo.getById(R1)?.resolution).toContain("The original release is approved.");
+      });
+
+      it.each(["corrected", "reopened", "handed on"])("CodeRabbit on #5601: a card %s during the hub read is classified again before any outgoing close", async (change) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", text: "The older answer." } });
+        hub.duringShow = (id) => {
+          if (id !== sent.hubQitemId) return;
+          hub.duringShow = null;
+          if (change === "corrected") repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "The corrected answer." } });
+          else if (change === "reopened") db.prepare("UPDATE queue_items SET state = 'pending', closure_reason = NULL WHERE qitem_id = ?").run(CARD);
+          else db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = ? WHERE qitem_id = ?").run("qitem-successor", CARD);
+        };
+        const result = await post(`/requests/${R1}/answered-elsewhere`, {});
+        if (change === "corrected") {
+          expect(result.status).toBe(200);
+          expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: The corrected answer.");
+        } else {
+          expect(result.status).toBe(409);
+          expect(await result.json()).toMatchObject({ error: "mirror_still_open" });
+          expect(hub.elsewhere).toHaveLength(0);
+          expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        }
       });
 
       it("CodeRabbit on #5601: a same-id retry after its person stops being a registered address returns what was sent", async () => {
