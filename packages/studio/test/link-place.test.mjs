@@ -119,7 +119,8 @@ test("host.mjs lets only these /api/hosts writes through, in exactly their shape
   const fns = new Function(`${src.slice(src.indexOf("const linkStart"), src.indexOf("const daemonPost"))}; return { linkStart, linkDecide, linkForget, linkAttempt, linkFeed };`)();
   // A linked machine's questions in Needs you: only turning one host's feed on, exactly { value: "true" }.
   assert.equal(fns.linkFeed("/api/config/feed.subscriptions.mac-mini.enabled", { value: "true" }), true);
-  for (const [p, b] of [["/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: true }],
+  assert.equal(fns.linkFeed("/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }), true, "Forget turns it off");
+  for (const [p, b] of [["/api/config/feed.subscriptions.mac-mini.enabled", { value: false }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: true }],
     ["/api/config/feed.subscriptions.mac-mini.enabled", { value: "true", x: 1 }], ["/api/config/feed.subscriptions.mac..x.enabled", { value: "true" }],
     ["/api/config/feed.subscriptions..enabled", { value: "true" }], ["/api/config/daemon.port", { value: "true" }], ["/api/config/feed.subscriptions.a/b.enabled", { value: "true" }],
     ["/api/config/feed.subscriptions.mac.enabled/x", { value: "true" }]]) assert.equal(fns.linkFeed(p, b), false, `${p} ${JSON.stringify(b)}`);
@@ -263,20 +264,25 @@ test("the confirm links the lock-down guide as 'How to limit who reaches this ma
 const HOSTS = (entries) => async (p) => (p === "/api/hosts" ? { status: 200, body: { hosts: entries } } : { status: 404, body: null });
 test("Forget: Core's remove with exactly { id }, then the pairing's own key file; a key file placed elsewhere stays", async () => {
   const w = world({ get: HOSTS([{ id: "mac-mini", transport: "http", url: "http://mac-mini:7433", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
-  assert.deepEqual(await w.call("/forget", { method: "POST", body: { id: "mac-mini" } }), { status: 200, body: { ok: true, id: "mac-mini", keyRemoved: true } });
-  assert.deepEqual(w.posts, [["/api/hosts/remove", { id: "mac-mini" }]]);
+  assert.deepEqual(await w.call("/forget", { method: "POST", body: { id: "mac-mini" } }), { status: 200, body: { ok: true, id: "mac-mini", keyRemoved: true, questionsOff: true } });
+  // Then its questions stop being read: Core's remove leaves the feed subscription on.
+  assert.deepEqual(w.posts, [["/api/hosts/remove", { id: "mac-mini" }], ["/api/config/feed.subscriptions.mac-mini.enabled", { value: "false" }]]);
   assert.deepEqual(w.removed, ["/orh/secrets/host-mac-mini.token"]);
   const hand = world({ get: HOSTS([{ id: "lab", transport: "http", url: "http://lab:7433", bearer_file: "/home/maya/keys/lab.token" }]), post: async () => ({ status: 200, body: { ok: true } }) });
-  assert.deepEqual(await hand.call("/forget", { method: "POST", body: { id: "lab" } }), { status: 200, body: { ok: true, id: "lab", keyRemoved: null } });
+  assert.deepEqual(await hand.call("/forget", { method: "POST", body: { id: "lab" } }), { status: 200, body: { ok: true, id: "lab", keyRemoved: null, questionsOff: true } });
   assert.deepEqual(hand.removed, [], "a key the person placed by hand isn't touched");
   const gone = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), removeFile: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
   assert.equal((await gone.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body.keyRemoved, true, "already gone counts as removed");
   const stuck = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), removeFile: async () => { throw Object.assign(new Error("x"), { code: "EACCES" }); } });
-  assert.deepEqual((await stuck.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: false, why: WORDS.keyLeft("/orh/secrets/host-mac-mini.token") });
+  assert.deepEqual((await stuck.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: false, why: WORDS.keyLeft("/orh/secrets/host-mac-mini.token"), questionsOff: true });
   // Someone other than the owner forgets a dead machine: it goes, and who did it is recorded.
   const theo = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async () => ({ status: 200, body: { ok: true } }), viewer: { admittedEmail: "theo@example.com" } });
-  assert.deepEqual((await theo.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: true });
-  assert.deepEqual(theo.posts, [["/api/hosts/remove", { id: "mac-mini" }]]); assert.deepEqual(theo.logged, ["studio-ui link: forgot mac-mini, by theo@example.com"]);
+  assert.deepEqual((await theo.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body, { ok: true, id: "mac-mini", keyRemoved: true, questionsOff: true });
+  assert.deepEqual(theo.posts[0], ["/api/hosts/remove", { id: "mac-mini" }]); assert.deepEqual(theo.logged, ["studio-ui link: forgot mac-mini, by theo@example.com"]);
+  // A subscription Core won't turn off doesn't undo the Forget: it's done, and the log says the subscription is left.
+  const half = world({ get: HOSTS([{ id: "mac-mini", bearer_file: "/orh/secrets/host-mac-mini.token" }]), post: async (/** @type {string} */ p) => (p === "/api/hosts/remove" ? { status: 200, body: { ok: true } } : { status: 503, body: null }) });
+  assert.equal((await half.call("/forget", { method: "POST", body: { id: "mac-mini" } })).body.ok, true);
+  assert.ok(half.logged.includes("studio-ui link: mac-mini's questions are still subscribed after Forget (Core answered 503)"), half.logged.join("|"));
 });
 
 test("Forget refuses before Core: writes off, a bad id, a machine that isn't linked; Core's own refusals in plain words", async () => {
@@ -325,16 +331,16 @@ test("Forget on the page: offered to everyone admitted; the confirm says its lin
 
 test("Forget and an approved link drop the machines place's kept list, so Locations shows the change at once", async () => {
   const drops = [];
-  const machines = { drop: (id) => drops.push(id ?? null) };
+  const machines = { drop: (id) => drops.push(["forgot", id ?? null]), linked: (id) => drops.push(["linked", id ?? null]) };
   const hosts = { hosts: [{ id: "mac", transport: "http", url: "http://mac:7433", bearer_file: "/orh/secrets/host-mac.token" }] };
   const handle = createLink({ machines, removeFile: async () => {} });
   const daemon = { get: async (p) => (p === "/api/hosts" ? { status: 200, body: hosts } : p.startsWith("/api/hosts/pair/") ? { status: 200, body: { status: "approved", entry: { id: "mac" } } } : { status: 404 }),
     post: async () => ({ status: 200, body: { ok: true } }) };
   const cfg = { writes: true, openrigHome: "/orh", workspace: "Maya" }, viewer = { actorEntityId: "maya" };
   const f = await handle.forget(daemon, { id: "mac" }, viewer, cfg);
-  assert.equal(f.status, 200); assert.deepEqual(drops, ["mac"], "Forget drops the list and that machine's kept agents");
+  assert.equal(f.status, 200); assert.deepEqual(drops, [["forgot", "mac"]], "Forget drops the list and that machine's kept agents");
   await handle.status(daemon, "3f2b1c4d-1a2b-4c3d-8e9f-0a1b2c3d4e5f");
-  assert.deepEqual(drops, ["mac", "mac"], "an approved link drops the list and that id's kept name");
+  assert.deepEqual(drops, [["forgot", "mac"], ["linked", "mac"]], "an approved link reads the list again, as a join, never as a Forget");
   const { createMachines } = await import("../server/places/machines.mjs");
   let reads = 0; const m = createMachines(); const d = async () => { reads++; return { status: 200, body: { hosts: [] } }; };
   await m.machines(d); await m.machines(d); assert.equal(reads, 1, "the list is kept"); m.drop("mac"); await m.machines(d); assert.equal(reads, 2, "drop() makes the next read ask Core");
@@ -424,7 +430,7 @@ test("following the attempt: the code once the machine asks, approved drops the 
 test("Forget with a Core that deletes the key itself: its answer is the one reported, and this place deletes nothing", async () => {
   const w = world({ get: async () => ({ status: 200, body: { hosts: [{ id: "office-mini", transport: "reverse", bearer_file: "/orh/secrets/host-office-mini.token" }] } }),
     post: async () => ({ status: 200, body: { ok: true, tokenFileRemoved: true } }) });
-  assert.deepEqual((await w.call("forget", { method: "POST", body: { id: "office-mini" } })).body, { ok: true, id: "office-mini", keyRemoved: true });
+  assert.deepEqual((await w.call("forget", { method: "POST", body: { id: "office-mini" } })).body, { ok: true, id: "office-mini", keyRemoved: true, questionsOff: true });
   assert.deepEqual(w.removed, []);
 });
 
@@ -490,9 +496,11 @@ test("a machine's name becomes its link id: 'My VPS' -> my-vps; nothing usable l
 test("a failed attempt says why, in Core's own words from the home; an approved one carries no reason", async () => {
   const why = "No person is registered on the target host, so nobody there can be asked to approve pairing.";
   const mk = (body) => ({ get: async () => ({ status: 200, body }), post: async () => ({ status: 200, body: {} }) });
-  const h = createLink({ machines: { drop: () => {} }, log: () => {} });
+  const calls = [];
+  const h = createLink({ machines: { drop: (id) => calls.push(["forgot", id]), linked: (id) => calls.push(["linked", id]) }, log: () => {} });
   assert.deepEqual((await h.attemptStatus(mk({ status: "failed", why }), "a".repeat(22))).body, { ok: true, status: "failed", why });
   assert.deepEqual((await h.attemptStatus(mk({ status: "approved", hostId: "x", why: "ignored" }), "a".repeat(22))).body, { ok: true, status: "approved" });
+  assert.deepEqual(calls, [["linked", "x"]], "an approved dial-home is a join, never a Forget");
   assert.equal((await h.attemptStatus(mk({ status: "failed", why: "w".repeat(900) }), "a".repeat(22))).body.why.length, 400, "bounded");
 });
 
@@ -553,7 +561,7 @@ test("a machine that takes the link from its network at once: linked now, its qu
   const dropped = [];
   const answer = (extra = {}) => ({ status: 200, body: { pairId: PAIR, code: "123456", target: "mac-mini", status: "approved", entry: { id: "mac-mini" }, network: { accepted: true, net: "n1", target: "mac-mini" }, ...extra } });
   const posts = [];
-  const h = createLink({ machines: { drop: (id) => dropped.push(id) }, log: () => {}, fetchImpl: async () => { throw new Error("no network"); } });
+  const h = createLink({ machines: { drop: (id) => dropped.push(`forgot ${id}`), linked: (id) => dropped.push(id) }, log: () => {}, fetchImpl: async () => { throw new Error("no network"); } });
   const call = async (post) => { let out; await h({ method: "POST", headers: { host: "maya.openrig.ai" } }, null, { path: "/start", cfg: { writes: true, dataDir: "/data", workspace: "Maya" }, viewer: { actorEntityId: "maya" },
     daemon: { get: async () => ({ status: 404 }), post: async (p, b) => { posts.push([p, b]); return p === "/api/hosts/pair" ? post : { status: 200, body: {} }; } },
     readBody: async () => JSON.stringify({ url: "mac-mini:7433" }), json: (s, b) => { out = { status: s, body: b }; } }); return out; };
@@ -675,6 +683,40 @@ test("a failed switch click says why; a Studio that makes no changes offers no s
   const src = fs.readFileSync(new URL("../web/places/agents/link.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(a && a\.ok !== false\) redraw\(\); else if \(out\) render\(html` <span class="warn" role="status">\$\{why\(a, KWORDS\.lost\)\}<\/span>`, out\);/, "the switch says why");
   assert.equal((src.match(/else markSaid\(e, a\);/g) ?? []).length, 2, "both mark clicks say why");
+});
+
+test("Forget: Core takes the machine's questions with its entry and says so; this place turns them off only for a Core that doesn't say", async () => {
+  const entry = [{ id: "mac-mini", transport: "http", url: "http://mac-mini:7433" }];
+  for (const [said, configStatus, want, posts] of [[true, 200, true, 1], [false, 200, false, 1], [undefined, 200, true, 2], [undefined, 500, false, 2]]) {
+    const sent = [];
+    const w = world({ get: HOSTS(entry), post: async (p, b) => { sent.push(p);
+      return p === "/api/hosts/remove" ? { status: 200, body: { ok: true, tokenFileRemoved: true, ...(said === undefined ? {} : { feedSubscriptionRemoved: said }) } } : { status: configStatus, body: {} }; } });
+    const r = await w.call("/forget", { method: "POST", body: { id: "mac-mini" } });
+    assert.equal(r.body.questionsOff, want, `Core said ${said}, its config answered ${configStatus}`);
+    assert.equal(sent.length, posts, said === undefined ? "a Core that doesn't say: turned off here, for the id just removed" : "Core said: nothing more is sent");
+  }
+});
+
+test("a machine linked through the approval path is uncertain until the registry is read again, never forgotten", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const m = createMachines({ now: () => t });
+  const hosts = [{ id: "old", transport: "http", url: "http://old:7433", status: "reachable" }];
+  const reg = async () => ({ status: 200, body: { hosts: [...hosts] } });
+  await m.machinesOf(reg);                                  // the registry before the link
+  m.noteAnswered(["fresh"]);                                // an old machine once answered under this id
+  const handle = createLink({ machines: m, removeFile: async () => {} });
+  const daemon = { get: async (/** @type {string} */ p) => (p.startsWith("/api/hosts/pair/") ? { status: 200, body: { status: "approved", entry: { id: "fresh" } } } : { status: 404 }),
+    post: async () => ({ status: 200, body: { ok: true } }) };
+  t += 1000;
+  await handle.status(daemon, "3f2b1c4d-1a2b-4c3d-8e9f-0a1b2c3d4e5f");   // approved: the new machine's id comes back
+  hosts.push({ id: "fresh", transport: "reverse", status: "unreachable", link: { state: "never-connected" } });
+  // The aggregate names it before the list is read again: its failed read must count (uncertain), not vanish as a Forget would.
+  assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh") ?? true, true);
+  await m.machinesOf(reg); t += 60_000;
+  assert.equal(m.registered(reg, ["old", "fresh"])?.has("fresh"), true, "listed once read");
+  // The id's last answer went with the approval: the new machine has never connected, never "the old one, last heard then".
+  assert.deepEqual(m.notConnected(reg).get("fresh"), { since: null });
 });
 
 test("behind a door, a link decision from someone with no person here is refused: Core would record it as this computer's person", async () => {

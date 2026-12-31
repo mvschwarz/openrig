@@ -349,6 +349,14 @@ const SEARCH_ORDER = ["current", "later", "withdrawn", "fyi", "decided"];
  *  (incompleteRead), so a miss isn't "not waiting";
  *  null when the page moved on meanwhile. @param {any} ctx @param {any} r @param {any} d the view on screen, already read
  *  @param {(items: any[]) => any} match @param {AbortSignal} signal */
+/** A machine that isn't connected wasn't read, so a card that may be there isn't missing: one whose key names that machine, or a
+ *  bare id or reference (any machine's) while any machine is off. @param {any} x a view as read @param {string | null | undefined} open */
+export const offMayHold = (x, open) => {
+  const off = Array.isArray(x?.machinesOff) ? x.machinesOff : [];
+  if (!off.length) return false;
+  const at = typeof open === "string" && open.includes("/") ? open.slice(0, open.indexOf("/")) : null;
+  return at === null || off.some((/** @type {any} */ m) => m?.id === at);
+};
 export async function searchViews(ctx, r, d, match, signal) {
   let failed = false;
   for (const layer of [r.layer, ...SEARCH_ORDER.filter((l) => l !== r.layer)]) {
@@ -357,7 +365,7 @@ export async function searchViews(ctx, r, d, match, signal) {
     if (!x?.known) { failed = true; continue; }
     const item = match(x.items ?? []);
     if (item) return { layer, item };
-    if (incompleteRead(x)) failed = true;   // read, but it may be missing the card
+    if (incompleteRead(x) || offMayHold(x, r.open)) failed = true;   // read, but it may be missing the card
   }
   return { failed };
 }
@@ -1298,18 +1306,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // (cards can live on another machine of home's, keyed <machine>/<id>, so the bare id said "isn't waiting on you any more").
     // Not in this view: every view (searchViews), and in none of them, find's fallback as a ref's link has (older than History holds). Filters
     // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
-    let viewsUnread = false, bareRef = "";
+    let viewsUnread = false, bareRef = "", bareViewsFailed = false;
     if (r.open && !String(r.open).includes("/") && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
       const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
-      if (s.failed) viewsUnread = true; else bareRef = r.open;
+      // Not in a view: this machine's own lookup (find) still runs, even when a view couldn't be read or a machine that isn't connected may
+      // hold it; with views not read whole, only find's card or its closed or ambiguous answer is definite, never its "not here".
+      bareRef = r.open; bareViewsFailed = s.failed;
     }
-    let refMiss = "", pinned = /** @type {any} */ (null);   // a card find supplied: kept through every reread while it's open
+    // pinned: a card find supplied, kept through every reread while it's open. refUnknown: a ref's lookup ended unknown ("couldn't be looked up").
+    let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false, refUnknown = false;
     if ((r.ref && !r.open) || bareRef) {
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
         const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
         if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+        refUnread = s.failed;   // a view couldn't be read, or a machine that isn't connected may hold it: not "No card has the ref"
       }
       // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
       // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
@@ -1332,10 +1344,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // waiting on you any more · See it in Work", or the unread note), never a dead-end "No card" (find only knows this person's rows on home).
         const definite = f?.found && f.closed ? NWORDS.closedOn(dayWords(f.closed.at)) : f?.ambiguous ? NWORDS.refAmbiguous(shown)
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
-        if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
-        else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+        const sure = definite && !(bareViewsFailed && f?.found === false);
+        if (bareRef) { if (sure) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false || bareViewsFailed) viewsUnread = true; }
+        else { refUnknown = !definite && (!f || f.ok === false || refUnread); refMiss = definite || (refUnknown ? NWORDS.refUnread(shown) : NWORDS.noRef(shown)); }
       }
     }
+    // A lookup that couldn't be told while this view wasn't read whole (a machine off or down, part of the list unread) is asked again once
+    // a read of it is (reread): the page enters itself again, so a card found then opens in its view, and one still unknown stays said.
+    let recheck = (viewsUnread || refUnknown) && (incompleteRead(d) || offMayHold(d, r.open));
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
     // A list served from an earlier read asks again a few times while Core's read runs behind it. Each newer answer
     // is drawn in place (keyed cards), so it lands even while the person is typing, and their draft, choice and focus stay.
@@ -1569,7 +1585,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
         r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
-        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
+        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "current" && Array.isArray(d.machinesOff) && d.machinesOff.length > 0 && NWORDS.notConnected(d.machinesOff), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
       const { justDecided, line: doneLine, doneId } = lineOf(items);
       const q = String(r.q ?? "").trim();
@@ -1586,9 +1602,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         .map(([id, v]) => /** @type {[string, any[], any]} */ ([id.slice(4), v, notes.get(`offOf:${id.slice(4)}`)]))
         .filter(([k, , m]) => m && m.layer === r.layer && inStream(m) && !items.some((i) => keyOf(i) === k) && !receiptIds.has(k));
       // Never under a find notice (refMiss, e.g. a Press link's card not in the list yet): one line says where it stands.
-      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d)
+      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d) || offMayHold(d, r.open)
         // Any read that may be missing it (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list
-        // whose refresh failed): the card may be there; never "not waiting" on a read that didn't reach it.
+        // whose refresh failed), or a machine link (lab/qitem-…) to a machine that isn't connected (offMayHold): the card may be there;
+        // never "not waiting" on a read that didn't reach it.
         ? html`<p class="sub" role="note" data-open-unread>${NEXT_WORDS.openUnread}</p>`
         : html`<p class="sub" role="note">That item isn't waiting on you any more.${String(r.open).includes("/") ? nothing : html` <a class="lnk" href=${ctx.href({ work: { item: r.open } })}>See it in Work →</a>`}</p>`) : nothing;   // Work is home's: another machine's item has no page there
       const empty = d.everyone ? (d.partial ? "Nothing is waiting in the part of the list that could be read." : NWORDS.everyoneNone) : r.layer === "decided" && d.recordedUnread ? "What you decided couldn’t be read." : { fyi: "Nothing for your information.", current: d.partial ? "Nothing is waiting in the part of the list that could be read." : d.conditionsRefreshing === true ? NWORDS.nothingSoFar : d.servedFrom ? `Nothing waiting on you, as of ${hhmm(d.servedFrom)}.${d.refresh === "failed" ? " The latest check failed, so there may be more now." : ""}` : r.stream === "all" ? "Nothing is waiting on you." : "Nothing waiting on you in this workstream.", later: "Nothing set aside here.", withdrawn: "Nothing withdrawn.", decided: "Nothing decided yet." }[r.layer];
@@ -1694,6 +1711,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       d = pinned && r.open === keyOf(pinned) && newer.known && !(newer.items ?? []).some((i) => keyOf(i) === keyOf(pinned)) ? { ...newer, items: [pinned, ...(newer.items ?? [])] } : newer; summary = null;
       holdNew();
       memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(newer) });
+      if (recheck && newer.known && !incompleteRead(d) && !offMayHold(d, r.open)) { recheck = false; ctx.go(location.pathname + location.search, { replace: true }); return; }
       await redraw(); if (signal.aborted) return;
       if (d.ok !== false && d.known) badge(d);
       ctx.refreshSidebar?.()?.catch?.(() => {});
