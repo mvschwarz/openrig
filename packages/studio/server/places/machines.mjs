@@ -590,11 +590,11 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   /** A machine left (Forget): it's gone at once, before the next list read. With no id, the list is only read again. */
   handle.drop = (/** @type {string | undefined} */ id) => {
     const known = list?.value?.[ENTRIES] ?? afterForget?.entries, knownFrom = list ? list.from : afterForget?.from;
-    // The registry as last read, less the entry forgotten: a host id only it declared goes with it (nothing resolves it now), and one
-    // another entry still declares stays, now that entry's.
+    // The registry as last read, less the entry forgotten: an id only it reached (its own, or a host id only it declared) goes with it
+    // (nothing resolves it now), and one another entry still declares stays, now that entry's: its own id too, which Core resolves to
+    // the declaring entry once no entry has it as its own id.
     const after = id && known && knownFrom !== undefined ? /** @type {Map<string, string[]>} */ (new Map()) : null, alone = [];
     for (const [x, by] of after ? known : []) {
-      if (x === id) continue;
       const left = by.filter((/** @type {string} */ e) => e !== id);
       if (left.length) after?.set(x, left); else alone.push(x);
     }

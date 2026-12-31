@@ -409,6 +409,20 @@ test("Forget of an entry that declares a host id: that id goes with it at once; 
   assert.equal(m.registered(daemon, ["twin-box"])?.has("twin-box"), true, "second-twin still declares twin-box, so Core still resolves it");
 });
 
+test("Forget of an entry whose own id another entry declares: Core resolves that id to the other entry now, so it stays", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  let t = Date.parse("2026-12-01T00:00:00Z");
+  const entry = (/** @type {string} */ id, /** @type {string | undefined} */ hostId) => ({ id, ...(hostId ? { hostId } : {}), name: id, transport: "http", url: `http://${id}.example.test`, status: "unreachable" });
+  let hosts = [entry("old-box"), entry("other-entry", "old-box")];
+  const daemon = async () => ({ status: 200, body: { hosts } });
+  const m = createMachines({ now: () => t });
+  await m.machinesOf(daemon);
+  t += 1000;
+  hosts = hosts.filter((h) => h.id !== "old-box"); m.drop("old-box");   // Forget the entry; other-entry still declares old-box
+  assert.equal(m.registered(daemon, ["old-box"])?.has("old-box"), true, "other-entry declares old-box: still resolvable, never gone before the list is read again");
+  assert.equal(m.registered(daemon, ["other-entry"])?.has("other-entry"), true);
+});
+
 test("a host id that comes to resolve to another entry: the answers its earlier entry gave under it aren't the new one's", async () => {
   const { createMachines } = await import("../server/places/machines.mjs");
   const entry = (/** @type {string} */ id) => ({ id, hostId: "moved-box", name: id, transport: "reverse", status: "unreachable", link: { state: "down" } });
