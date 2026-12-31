@@ -57,7 +57,8 @@ test("since takes the shared date shape: '4:20 AM today', 'yesterday', '12 Nov';
   assert.equal(when(null, NOW), ""); assert.equal(when("nope", NOW), "");
 });
 
-test("a card per service on the kit's parts: the mark, the name with what it is, the state word with its dot at the right, the actions at the right", async () => {
+test("a card per service on the kit's parts: the mark, the name with what it is, the state word with its dot at the right, the actions at the right", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const p = await draw(world());
   assert.deepEqual(p.cards.map((x) => x.id), [...SERVICES], "all signed in: the page's own order");
   assert.match(p.html, /<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">Sign-ins<\/h1><p class="v2-sub">The services your agents sign in to\. Each one takes a minute to connect\.<\/p>/);

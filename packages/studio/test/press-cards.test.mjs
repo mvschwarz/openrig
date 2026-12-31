@@ -37,7 +37,8 @@ function withFront(html) {
 const J = new Map([["booking", { name: "Booking journal", at: "2026-12-03T06:10:00-08:00", link: "/home/2026-12-03/journals/booking" }]]);
 
 // ---- the cards document ----
-test("the sample's cards: the header line, the band, At risk, the lead first and full width, the other stories, In brief, the quiet line", async () => {
+test("the sample's cards: the header line, the band, At risk, the lead first and full width, the other stories, In brief, the quiet line", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 3, 12) }); // Keep the rendering clock in the fixture year.
   const r = await get(cfgOf(), "press/frame/2026-12-03/front-page?view=cards&tz=America%2FLos_Angeles");
   assert.equal(r.code, 200);
   assert.deepEqual(r.headers, FRAME_HEADERS, "served exactly as a page is: the same sandbox headers");
