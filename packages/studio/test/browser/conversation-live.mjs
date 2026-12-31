@@ -512,7 +512,10 @@ window.harness.run = async () => {
   try { Date.now = () => realNow() + 7 * 3600000; await h.reload();
     check("failed conversion keeps its words and same-id Retry overnight", /failed conversion overnight/.test(pending()?.textContent ?? "") && !!pending()?.querySelector("[data-resend]"), pending()?.outerHTML);
   } finally { Date.now = realNow; }
-  H.requestRefused = false; pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  H.requestRefused = false; H.requestAnswer = { ok: false, status: 0 };
+  pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  check("a lost Retry response replaces the old refusal with uncertainty and keeps reconciliation controls", !!pending()?.matches("[data-held]") && /couldn't confirm it went in the queue/.test(pending()?.textContent ?? "") && !/wasn't put in the queue/.test(pending()?.textContent ?? ""), pending()?.textContent);
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
   h.leave();
   const firstCtrl = new AbortController(), host = document.getElementById("host");
   firstSend(host, agent, ctx, firstCtrl.signal);
