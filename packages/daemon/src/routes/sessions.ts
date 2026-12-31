@@ -50,7 +50,8 @@ import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 import { nativeIdFromLine } from "../domain/native-record-identity.js";
-import { readStandbyStop } from "../domain/seat-standby.js";
+import { readStandbyStop, standbyServerEnded } from "../domain/seat-standby.js";
+import { readProcessTableCensus, type ProcessTableCensus } from "../domain/process-table.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -452,11 +453,15 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     const guard = tmux?.deliveryGuard;
     const launchOpts = { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) };
     // Under the seat's lifecycle lease, its kept session is read: a session tmux says is gone (the server answered) can't
-    // be resumed in place, so the seat takes the ordinary launch, as before standby, from its snapshot. A session that's
-    // there, or one tmux couldn't be asked about, keeps the resume in its own pane (an unknown isn't taken for gone).
+    // be resumed in place, so the seat takes the ordinary launch, as before standby, from its snapshot. So does one on a
+    // server that has ended: tmux can't be reached, and the process table shows the server the stop recorded is gone.
+    // A session that's there, or one tmux couldn't be asked about with no such evidence, keeps the resume in its own pane
+    // (an unknown isn't taken for gone).
+    const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensus;
     const resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
       const kept = await tmux.probeSession(standby.session).catch(() => null);
       if (kept?.state === "absent") return null;
+      if (kept?.state === "transport_unavailable" && await standbyServerEnded(standby, census)) return null;
       return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
     }) : null;
     const result = resumed ?? await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
