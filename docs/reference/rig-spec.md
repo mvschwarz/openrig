@@ -1589,7 +1589,8 @@ on-demand seat doesn't sleep, and why.
 
 It sleeps through the idle reaper's own checked stop: its conversation is captured first, and the stop is recorded as
 operator `daemon:seat-reaper` with reason `work_done`, a standby stop like the reaper's `idle_reap`. So the same wakes
-resume it: queued work (a queue row) and a watchdog reminder. A plain `rig send` to a sleeping seat doesn't wake it yet.
+resume it: queued work (a queue row) and a watchdog reminder. A plain single-seat `rig send` also starts its wake; the
+message is kept for delivery once the seat is awake. If the wake cannot start or fails, the send says why.
 `rig ps --nodes` shows `onDemand: true`, and a seat the daemon put to sleep reads `asleep`.
 
 What still applies, as for idle reaping:

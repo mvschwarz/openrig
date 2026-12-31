@@ -119,7 +119,7 @@ export class SeatReaperService {
       this.activated = true; this.lastTick = at;
       // The daily cap counts idle reaps only, and pauses idle reaping only: on-demand seats still sleep after their work.
       if (this.store.recentEffects(at) >= settings.maxReapsPer24h) this.pauseAtCap();
-      else if (this.capPaused) { this.store.resetClocks(); this.capPaused = false; }
+      else if (this.capPaused) { this.resetIdleClocks(); this.capPaused = false; }
       const cwdProbes = new Map<string, WorkspaceProbe>();
       const rigs = z.array(z.object({ id: z.string(), name: z.string(), workspace_json: z.string().nullable() }))
         .parse(this.deps.db.prepare("SELECT id,name,workspace_json FROM rigs WHERE archived_at IS NULL ORDER BY id").all());
@@ -408,10 +408,18 @@ export class SeatReaperService {
     if (this.timer) clearInterval(this.timer); this.timer = null;
     this.emit({ phase: "terminal", decision: reason });
   }
+  /** The daily cap's clocks: entering or leaving it restarts ordinary idle seats' clocks (their reaping paused or resumes),
+   *  never an on-demand seat's, whose sleep after work doesn't depend on the cap. A seat whose class can't be read is
+   *  treated as ordinary (its clock restarts, so it stays up longer). */
+  private resetIdleClocks(): void {
+    for (const { node_id: nodeId } of this.deps.db.prepare("SELECT node_id FROM seat_reap_state").all() as Array<{ node_id: string }>) {
+      if (!this.isOnDemand(nodeId)) this.store.reset(nodeId);
+    }
+  }
   private pauseAtCap(): void {
     if (this.capPaused) return;
     this.capPaused = true;
-    this.store.resetClocks();
+    this.resetIdleClocks();
     this.emit({ phase: "decision", decision: "reap-cap" });
   }
   private emit(event: Omit<SeatReapedEvent, "type" | "passId" | "timestampMs" | "operator" | "reason">, reason: SeatReapedEvent["reason"] = "idle_reap"): void {

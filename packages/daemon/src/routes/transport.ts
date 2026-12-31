@@ -315,7 +315,12 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       && !body.typeWithoutChecking;
     const asleep = keepable ? standbySends.standbyFor(target) : null;
     const behindKept = keepable && !asleep ? standbySends.keptFor(target) : null;
+    // A request its caller already cancelled keeps nothing and wakes nothing: it's answered as cancelled.
+    const cancelled = () => c.req.raw.signal?.aborted ? c.json({ ok: false, sessionName: target, sent: false, inputPhase: "not_reached",
+      reason: "caller_cancelled", error: "The request was cancelled before any input started. Nothing was kept or typed, and nothing will be." }, 409) : null;
     if ((asleep || behindKept) && standbySends && target) {
+      const withdrawn = cancelled();
+      if (withdrawn) return withdrawn;
       const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,
         // Anyone may mark a send urgent; who marked it is the transport-derived sender, as for any send.
         ...(body.urgent === true ? { urgent: true } : {}),
@@ -368,6 +373,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // The send waited for the seat while the daemon put it to sleep, and nothing was typed (seat_asleep): it's kept for the
     // seat and wakes it, as a send to a sleeping seat is, so it's delivered once after the wake rather than lost.
     if (result.reason === "seat_asleep" && result.sent === false && keepable && standbySends && target) {
+      const withdrawn = cancelled();
+      if (withdrawn) return withdrawn;
       const seat = standbySends.standbyFor(target);
       if (seat) {
         const kept = standbySends.keep({ sessionName: target, text, sender: derivedActor, deliveryId: body.deliveryId,

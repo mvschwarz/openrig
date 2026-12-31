@@ -6,6 +6,8 @@ import type { SeatActivityService } from "./seat-activity-service.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isPoolAgent } from "./seat-standby.js";
 import { SessionRegistry } from "./session-registry.js";
+import { HOOK_BRIDGE_CHANNEL } from "./hook-bridge.js";
+import { WAKE_INTENT_PREFIX, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 
 export type ReaperActivity = Pick<NonNullable<ReturnType<SeatActivityService["getSeatStateBySession"]>>,
   "activity" | "needsInput" | "backgroundWork" | "seq">;
@@ -23,19 +25,28 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
   const inbox = addresses.length === 0 ? 0 : inboxRows.parse(db.prepare(`SELECT qitem_id, source_session FROM queue_items
     WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ${openStates}`).all(...addresses))
     .filter(row => !isRosterReadyNotice(row)).length;
+  // A plain message its hook bridge still owes the seat (accepted, queued for its next turn boundary or a typed fallback)
+  // is work too: stopping the seat now would leave it to a fallback that finds the seat asleep, and it would be lost. A
+  // queue wake or a watchdog retry isn't counted here: their own rows and rules carry them.
+  const bridged = (db.prepare(`SELECT COUNT(*) AS n FROM outbox_entries WHERE delivery_state = 'sending'
+      AND json_extract(guard_binding, '$.nodeId') = ? AND json_extract(guard_delivery, '$.channel') = ?
+      AND json_extract(guard_delivery, '$.state') = 'queued'
+      AND COALESCE(json_extract(guard_delivery, '$.queueWake'), 0) = 0 AND COALESCE(json_extract(guard_delivery, '$.automatic'), 0) = 0
+      AND outbox_id NOT LIKE ? AND outbox_id NOT LIKE ?`)
+    .get(seat.nodeId, HOOK_BRIDGE_CHANNEL, `${WAKE_INTENT_PREFIX}%`, `${WATCHDOG_OCCURRENCE_PREFIX}%`) as { n: number } | undefined)?.n ?? 0;
   const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable(), restore_policy: z.enum(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]).nullable() }).nullable()
     .parse(db.prepare("SELECT id,origin,status,resume_token,restore_policy FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);
   const generation = z.object({ generation_uuid: z.string() }).nullable().parse(db.prepare(
     "SELECT generation_uuid FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(seat.nodeId) ?? null);
   const snapshot = {
     activity: activity?.activity ?? "unknown", needsInput: activity?.needsInput.count ?? null,
-    backgroundWork: activity?.backgroundWork ?? null, inbox,
+    backgroundWork: activity?.backgroundWork ?? null, inbox, bridged,
     restoreOutcome: seat.restoreOutcome, startupStatus: seat.startupStatus, runtime: seat.runtime,
     restorePolicy: seat.restorePolicy, lifecycleState: seat.lifecycleState, sessionStatus: session?.status ?? null,
     origin: session?.origin ?? null, generation: generation?.generation_uuid ?? null,
   };
   const eligible = activity?.activity === "idle-at-prompt" && activity.needsInput.count === 0 && !activity.backgroundWork
-    && inbox === 0 && seat.runtime !== "terminal" && seat.nodeKind === "agent"
+    && inbox === 0 && bridged === 0 && seat.runtime !== "terminal" && seat.nodeKind === "agent"
     && seat.restoreOutcome !== "awaiting-decision" && seat.startupStatus === "ready" && seat.lifecycleState === "running"
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
     && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"

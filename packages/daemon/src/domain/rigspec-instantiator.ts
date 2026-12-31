@@ -2160,6 +2160,9 @@ export class PodRigInstantiator {
           // #2940: a terminal has no agent spec, so the member's own value is the resolved one.
           keepAlive: member.keepAlive === true,
           pool: memberPoolBlock(member),
+          // The same recipe an agent member stores: it keeps the pod's declared defaults (on_demand, cold_start) for a
+          // later member of the pod, here and after the spec file changes. The terminal itself stays checkpoint-only.
+          launchRecipe: { version: 1, rigRoot, rigSpec },
         });
         recordCreated?.(rigId, node.id);
         return node.id;
