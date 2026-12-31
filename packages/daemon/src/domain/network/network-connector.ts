@@ -1274,15 +1274,17 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         }
         // A note on a closed item wakes nobody, and the seat that answered may already have told its person the answer was
         // sent. One row to that seat, made once per receipt, puts the truth in its next turn.
+        // "The close of", not "your answer": the item may have been ended by someone other than the seat it goes to.
+        const notice = `qitem-net-undelivered-${createHash("sha256").update(receipt.local_qitem_id).digest("hex").slice(0, 24)}`;
         try {
           await deps.queueRepo.create({
-            qitemId: `qitem-net-undelivered-${createHash("sha256").update(receipt.local_qitem_id).digest("hex").slice(0, 24)}`,
+            qitemId: notice,
             sourceSession: LOCAL_SOURCE, destinationSession: end.destinationSession,
-            summary: `Not delivered: your answer on ${end.qitemId} didn't reach the requester`,
+            summary: `Not delivered: the close of ${end.qitemId} didn't reach the requester`,
             body: [
-              `Your answer on ${end.qitemId} didn't reach the requester. The requester's hub item was already closed (${how}) before it got there, so it wasn't delivered and won't be.`,
+              `The close of ${end.qitemId} (${end.state}) didn't reach the requester. The requester's hub item was already closed (${how}) before it got there, so it wasn't delivered and won't be.`,
               "Don't tell anyone it was sent. If you told your person or another agent that it was, tell them it wasn't, and why. There's nothing to resend: a closed request takes no answer, and an ended connection doesn't come back.",
-              `Close this item once you've done that (rig queue update <this item> --state done --closure-reason no-follow-on). ${end.qitemId} itself stays done.`,
+              `Close this item once you've done that: rig queue update ${notice} --state done --closure-reason no-follow-on. ${end.qitemId} itself stays ${end.state}.`,
             ].join("\n\n"),
             // Not tagged with the hub item: it isn't that item's local work.
             tags: [`network-binding:${binding.id}`, `network-undelivered:${end.qitemId}`],

@@ -720,6 +720,8 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
+    // A delivered answer files no "not delivered" row.
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.some((t) => t.startsWith("network-undelivered:")))).toEqual([]);
   });
 
   describe("a file with an answer", () => {
@@ -3091,7 +3093,9 @@ describe("network connector", () => {
     const told = repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
     expect(told).toHaveLength(1);
     expect(told[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
-    expect(told[0]!.summary).toBe(`Not delivered: your answer on ${local!.qitemId} didn't reach the requester`);
+    expect(told[0]!.summary).toBe(`Not delivered: the close of ${local!.qitemId} didn't reach the requester`);
+    expect(told[0]!.body).toContain(`The close of ${local!.qitemId} (done) didn't reach the requester.`);
+    expect(told[0]!.body).toContain(`rig queue update ${told[0]!.qitemId} --state done --closure-reason no-follow-on. ${local!.qitemId} itself stays done.`);
     expect(told[0]!.body).toContain("canceled: The connection ended before team-lead answered.");
     expect(told[0]!.body).toContain("Don't tell anyone it was sent.");
     // Said once: a later pass adds nothing.
