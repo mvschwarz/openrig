@@ -456,6 +456,8 @@ describe("discussion #5420: the seat routes and the audit carry the comparison",
   async function pluginSeat() {
     const db = createFullTestDb();
     dbs.push(db);
+    // The seat read reads the occupant's deliveries (outbox_entries), which the shared core fixture leaves out.
+    migrate(db, ALL_MIGRATIONS);
     const home = scratch("seat-states-plugin-");
     const rigRoot = join(home, "rig"), plugin = join(home, "plugins", "review-kit");
     put(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-kit", version: "1.0.0" }));
