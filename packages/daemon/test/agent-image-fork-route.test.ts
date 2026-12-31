@@ -10,16 +10,17 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
+import { AgentImageError } from "../src/domain/agent-images/agent-image-types.js";
 import { evaluateProtection } from "../src/domain/agent-images/evidence-guard.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
-import type { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
+import { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
 import type { PodRigInstantiator, AddMemberOutcome } from "../src/domain/rigspec-instantiator.js";
 import { prepareSeatLaunchAdditions, seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
@@ -351,6 +352,101 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect((member as Record<string, unknown>).session_source).toEqual({
       mode: "agent_image", ref: { kind: "image_name", value: "kept", version: "1" },
     });
+  });
+
+  it.each<[AgentImageError["code"], number]>([
+    ["manifest_invalid", 400],
+    ["manifest_parse_error", 400],
+    ["runtime_mismatch", 400],
+    ["image_not_found", 404],
+    ["manifest_missing", 404],
+    ["image_referenced", 409],
+    ["image_pinned", 409],
+    ["stats_write_failed", 500],
+  ])("--keep-image maps AgentImageError(%s) to HTTP %d without launching", async (code, expectedStatus) => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = {
+      capture: vi.fn(() => {
+        throw new AgentImageError(code, `simulated ${code}`, { reason: code });
+      }),
+    } as unknown as SnapshotCapturer;
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "kept",
+    });
+    expect(res.status).toBe(expectedStatus);
+    const raw = await res.text();
+    expect(raw).not.toContain(NATIVE_SECRET);
+    expect(JSON.parse(raw)).toEqual({
+      error: code,
+      message: `simulated ${code}`,
+      details: { reason: code },
+    });
+    expect(addMember).not.toHaveBeenCalled();
+  });
+
+  it("--keep-image returns 400 manifest_invalid through real SnapshotCapturer for an invalid imageName without launching", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = new SnapshotCapturer({
+      db,
+      rigRepo,
+      sessionRegistry: new SessionRegistry(db),
+      agentImageLibrary: lib,
+      targetRoot: libRoot,
+    });
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "../escaped",
+    });
+    expect(res.status).toBe(400);
+    const raw = await res.text();
+    expect(raw).not.toContain(NATIVE_SECRET);
+    expect(JSON.parse(raw)).toMatchObject({
+      error: "manifest_invalid",
+      details: { name: "../escaped", root: libRoot },
+    });
+    expect(addMember).not.toHaveBeenCalled();
+    expect(existsSync(join(tmp, "escaped"))).toBe(false);
+  });
+
+  it("--keep-image returns 500 fork_snapshot_failed for unexpected non-AgentImageError errors", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = {
+      capture: vi.fn(() => {
+        throw new Error("disk full");
+      }),
+    } as unknown as SnapshotCapturer;
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "kept",
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "fork_snapshot_failed", message: "disk full" });
+    expect(addMember).not.toHaveBeenCalled();
   });
 
   // 0.8.7: a seat whose rig uses a local agent ref (local:agents/impl) is resolved from the rig's own recorded spec folder,

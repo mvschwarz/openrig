@@ -728,7 +728,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
-      const packetEnv = { ...compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId }),
+      const packetEnv = { ...compactionPacketLaunchEnv(),
         ...claudeMcpLaunchEnv(binding.claudeMcp) };
       const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
@@ -788,9 +788,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (sentContinuation) {
       tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
     }
-    // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
-    const packetEnv = { ...compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
-      { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! }),
+    const packetEnv = { ...compactionPacketLaunchEnv(),
       ...claudeMcpLaunchEnv(binding.claudeMcp, continuation?.openrigMcpOptOut) };
     // Only captured arguments hold a list that can stand in for a saved one that doesn't fit.
     if (sentNative && continuation?.args) capturedDenied = capturedClaudeDeniedMcpServers(continuation, settingsSeat);
@@ -819,8 +817,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       sentDenied === undefined ? { unknown: "settings_file" } : sentDenied);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
-    const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput)
-      : await sendClassic(classicCommand);
+    const inPlace = opts.inPlace === true && !opts.resumeToken;
+    let shellInvocation = managed ? cmd : classicCommand;
+    const onInvocation = inPlace ? (invocation: string) => { shellInvocation = invocation; } : undefined;
+    const textResult = managed
+      ? (onInvocation
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput))
+      : await sendClassic(classicCommand, onInvocation);
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -832,7 +836,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      inPlace, ...(inPlace ? { shellInvocation } : {}), executable: recordedExecutable,
       scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
@@ -920,8 +924,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
-    let composed = [...opts.args, "--resume", opts.resumeToken];
-    const packetEnv = { ...compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken }),
+    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
+    const packetEnv = { ...compactionPacketLaunchEnv(),
       ...opts.mcpEnv };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
     const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
@@ -1150,7 +1154,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       status: "inconclusive" as const, code: "awaiting_runtime",
       detail: "The in-place launch's current Claude prompt could not be observed.",
     };
-    // A retained frame can precede the shell's echo while the fork already owns the foreground.
+    // A retained frame can precede the shell's echo while the new Claude already owns the foreground.
     // Use the command sent to this pane so the boundary works with any shell prompt.
     if (shellInvocation) {
       const rows = screen.split(/\r?\n/);
@@ -1561,6 +1565,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: `Claude resume did not finish within ${Math.round(attempts * pollMs / 1000)}s; Claude may still be starting, so the launch was kept`,
         probe: probeEvidence,
         recovery: "attention_required",
+        // No gate and no other occupant was seen, only no proof yet: the conversation is unverified, not lost.
+        resumeUnproven: true,
         evidence: finalContent.split("\n").slice(-12).join("\n"),
       };
     }
@@ -2351,22 +2357,76 @@ export interface ClaudeSelfReportRead {
   readFile(path: string): string;
   /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
+  /** When the file was last written (ms). Default: its stat. Binds a PID's file to the process that holds the PID now. */
+  mtimeMs?(path: string): number;
+  /** The file's bytes and its write time read through one open descriptor (as readClaudePidSessionId reads), so a report
+   *  that replaces the file between two path reads can't pair its new time with the old bytes. Preferred when present. */
+  readWithStat?(path: string): { text: string; mtimeMs: number };
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
   listFiles: (dir) => fs.readdirSync(dir),
   readFile: (p) => fs.readFileSync(p, "utf8"),
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
+  mtimeMs: (p) => fs.statSync(p).mtimeMs,
+  readWithStat: (p) => {
+    const fd = fs.openSync(p, "r");
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("not a session file");
+      return { text: fs.readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs };
+    } finally { fs.closeSync(fd); }
+  },
 };
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
- *  one pass at a time, so a slow pass leaves the stored verdict older than that. Until then the reader checks only that
- *  some process holds the PID (signal 0) and that its `<pid>.json` records the same `pid`; nothing binds the file to the
- *  process's start. So if the process ended and its number was reused, a surviving old file for that PID still reads as
- *  the seat's. */
+ *  one pass at a time, so a slow pass leaves the stored verdict older than that. With the same verdict's start time
+ *  (`pidStartedAt`), the reader binds the file to the process: written at or after that start. A dialog's `waiting` holds
+ *  a send only after the send gate also finds that PID with that start in fresh process reads before and after it. */
 export function verifiedSelfReportPid(verdict: SeatIdentityVerdict | null | undefined, sessionName: string): number | undefined {
   return verdict?.verdict === "verified" && verdict.sessionName === sessionName ? verdict.evidence.observedPid ?? undefined : undefined;
+}
+
+/** Whether a Claude dialog holds a send, bracketed by fresh process reads: the verified PID holds the verdict's own start
+ *  time in a census before `owns` is asked and in another after, so a reused PID's leftover `waiting` file can't hold a
+ *  send. Anything unread or different is false: unknown still delivers. */
+export async function claudeDialogHeldByCurrentProcess(input: {
+  pid: number | undefined;
+  startedAt: string | undefined;
+  /** A census that begins now (readProcessTableCensusNow), not a shared read already in flight. */
+  census: () => Promise<Array<{ pid: number; startedAt?: string }>>;
+  owns: () => boolean;
+  /** The seat's verified identity as it stands now (the PID and start `owns` reads by). Read after each census: when it no
+   *  longer names this PID with this start, the report `owns` reads isn't the process the censuses checked, so nothing holds. */
+  identity?: () => { pid: number | undefined; startedAt: string | undefined };
+  /** Each census's deadline: one that hasn't answered by then (or fails) counts as unread, so the send goes ahead. */
+  censusTimeoutMs?: number;
+}): Promise<boolean> {
+  const { pid, startedAt } = input;
+  if (pid === undefined || !startedAt || Number.isNaN(Date.parse(startedAt))) return false;
+  // The in-memory check first: an ordinary send to a seat with no dialog reported runs no process read.
+  if (!input.owns()) return false;
+  const deadline = input.censusTimeoutMs ?? 1_000;
+  const current = async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadline); timer.unref?.(); });
+    try {
+      const rows = await Promise.race([input.census(), late]);
+      if (!rows) return false; // late: unread, and a later answer is ignored
+      const row = rows.find((r) => r.pid === pid);
+      return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
+    } finally { clearTimeout(timer); }
+  };
+  const same = () => {
+    if (!input.identity) return true;
+    const now = input.identity();
+    return now.pid === pid && !!now.startedAt && Date.parse(now.startedAt) === Date.parse(startedAt);
+  };
+  // Bracketed: the verified process holds the PID before and after a fresh read of its report, and the identity `owns` reads
+  // by is still that process after each wait. The report is read again last: a clear that arrived during the second census
+  // ends the hold.
+  try { return await current() && same() && input.owns() && await current() && same() && input.owns(); } catch { return false; }
 }
 
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.
@@ -2382,17 +2442,32 @@ export function readClaudeSelfReportEvidence(input: {
   /** The seat's verified native Claude PID. Its own `<pid>.json` is the seat's, whatever its `name` (the conversation
    *  title, which `/rename` changes) says, while a process holds that PID; verifiedSelfReportPid names the limit. */
   pid?: number;
+  /** That process's start time, from the same verified verdict. With it, the PID's file counts as this process's only when
+   *  it was written at or after that start (as readClaudePidSessionId binds it), so a surviving file from an earlier process
+   *  that held the PID isn't read as this one's. */
+  pidStartedAt?: string;
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
   try {
-    let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
+    // `bound`: read from the current process's own file, written at or after that process started. Only a bound report's
+    // `waiting` says a dialog owns input now; a name match (or a PID file older than its process) can be a leftover.
+    let best: { status: string; statusUpdatedAt: number; file: string; bound: boolean } | null = null;
     if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
-        const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
+        const file = nodePath.join(input.sessionsDir, `${input.pid}.json`);
+        // The bytes and their write time from one descriptor when the reader offers it (the default does).
+        const together = read.readWithStat ? read.readWithStat(file) : null;
+        const record = JSON.parse(together ? together.text : read.readFile(file)) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
-          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json` };
+          const started = input.pidStartedAt ? Date.parse(input.pidStartedAt) : Number.NaN;
+          let written = together ? together.mtimeMs : Number.NaN;
+          if (!together) { try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ } }
+          // As readClaudePidSessionId binds it: written at or after the process's start, with no allowance. The send gate
+          // also re-reads the process table around its read (startup.ts), so a reused PID's leftover file can't hold a send.
+          const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started;
+          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json`, bound };
         }
       } catch { /* no file for this process: the name match below, as before */ }
     }
@@ -2407,7 +2482,7 @@ export function readClaudeSelfReportEvidence(input: {
       if (record.name !== input.sessionName) continue;
       if (typeof record.status !== "string" || typeof record.statusUpdatedAt !== "number") continue;
       if (!best || record.statusUpdatedAt > best.statusUpdatedAt) {
-        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file };
+        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file, bound: false };
       }
     }
     if (!best) return null;
@@ -2428,7 +2503,8 @@ export function readClaudeSelfReportEvidence(input: {
       case "shell":
         return { ...base, activity: "idle-at-prompt", backgroundWork: true };
       case "waiting":
-        return { ...base, needsInput: { count: 1, reason: "dialog owns input" } };
+        // Only the current process's own report says a dialog owns input now; any other `waiting` reads as unknown.
+        return best.bound ? { ...base, needsInput: { count: 1, reason: "dialog owns input" } } : null;
       default:
         return null; // unknown vocabulary — undocumented internal, never guess
     }

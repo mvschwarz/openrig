@@ -24,6 +24,12 @@ export interface PlaceCtx {
   readonly me?: unknown;
   /** Who signed in, as the account menu shows them, or null. */
   readonly viewer?: { email?: string; name?: string } | null;
+  /** A door in front of this Studio (its info carries a Sign out): People invites in place and lists who can open it. */
+  readonly behindDoor?: boolean;
+  /** A door of the host's own (info.door): it admits, but serves none of the sign-in door's routes. */
+  readonly ownDoor?: boolean;
+  /** The viewer's role at the door ("owner", "collaborator", ...), "" with none. */
+  readonly access?: string;
   /** The chosen person's id (the You menu), or null. */
   readonly person?: string | null;
   readonly lead: string | null;
