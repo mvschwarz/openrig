@@ -97,12 +97,13 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, standingWithheldPaste, WITHHELD_INPUT_NOTICE_START, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry, type StandingWithheldPaste } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, STANDBY_WAKE_HELD_TAG, WAKE_INTENT_PREFIX, standingWithheldPaste, WITHHELD_INPUT_NOTICE_START, type DraftHeldPassEnd, type HeldPassEnd, type OutboxHandler, type OutboxEntry, type StandingWithheldPaste } from "./outbox-handler.js";
 import type { LeftoverReading } from "./seat-delivery-guard.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSessionNodeId } from "./queue-owner.js";
+import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
@@ -1191,6 +1192,8 @@ export interface QueueListOptions {
   state?: QueueState | QueueState[];
   /** PL-007 — filter qitems by target_repo. Exact match. */
   targetRepo?: string;
+  /** Only items of this tier (for example human-gate), applied before the result bound. Exact match. */
+  tier?: string;
   limit?: number;
   asSession?: string;
   compact?: boolean;
@@ -1754,6 +1757,10 @@ export interface QueueDestinationAdvisory {
   message: string;
 }
 
+/** Who asks for a destination advisory. `fromAnotherHost`: a send that came from another machine (`rig send --host`, or a
+ *  relay), whose caller already chose this machine, so the advisory doesn't tell it to pass --host. */
+export interface QueueDestinationAdvisoryContext { fromAnotherHost?: boolean }
+
 export { buildQueueTransfer } from "./queue-transfer-export.js";
 
 /** Live: a created request's project, mission and slice, from its place tags, so the board places it without a read per event. A
@@ -1798,7 +1805,7 @@ export class QueueRepository {
   readonly remoteBlockerHostBackoff = new Map<string, { failures: number; dueAt: number }>();
   readonly transitionLog: QueueTransitionLog;
   private readonly eventBus: EventBus;
-  readonly destinationAdvisory: (sessionRef: string) => QueueDestinationAdvisory | null;
+  readonly destinationAdvisory: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
@@ -1894,7 +1901,7 @@ export class QueueRepository {
       validateRig?: (sessionRef: string) => boolean;
       /** Write admission may keep a destination that receiver selection cannot yet use. Defaults to validateRig. */
       canRecordDestination?: (sessionRef: string) => boolean;
-      destinationAdvisory?: (sessionRef: string) => QueueDestinationAdvisory | null;
+      destinationAdvisory?: (sessionRef: string, context?: QueueDestinationAdvisoryContext) => QueueDestinationAdvisory | null;
       /**
        * R1 fix (PL-004 Phase A revision): durable+waking-by-default transport
        * for create / handoff / handoff-and-complete. When provided, the
@@ -3202,12 +3209,22 @@ export class QueueRepository {
   /** Positive evidence only that a wake can't land now: no transport can hold the address, the address is a bound
    * terminal seat (a shell or a TUI: performWakeSend types nothing there, so a retry can only fail the same way and
    * move the row's last nudge time, which the stuck sweep reads as new evidence; #2939), or the newest session under
-   * the name the transport sends to has stopped (exited, or detached because its tmux session is gone). A canonical
+   * the name the transport sends to has stopped (exited, or detached because its tmux session is gone, or still recorded
+   * running while the transport's current verdict says its session or pane is gone: a crash the daemon never recorded). A canonical
    * address resolves to its current physical session first. Anything unknown may have a receiver. */
   private wakeHasNoReceiver(destinationSession: string, drainPass?: object): boolean {
     const missing = this.wakeReceiverMissing(destinationSession);
     if (missing === null) return false;
     return missing === "terminal-seat" ? true : this.noteWakeWithoutReceiver(destinationSession, drainPass);
+  }
+
+  /** The queue wake's own receiver check for another sender of wakes (a watchdog reminder): why nothing can hear `destination`
+   *  now (unroutable, a terminal seat, or stopped, crashed included), asking the cold starter as a queue wake does, where the
+   *  seat allows one; null when something may hear it. One receiver rule for both. */
+  wakeReceiverFor(destinationSession: string): "unroutable" | "terminal-seat" | "stopped" | null {
+    const missing = this.wakeReceiverMissing(destinationSession);
+    if (missing !== null && missing !== "terminal-seat") this.noteWakeWithoutReceiver(destinationSession);
+    return missing;
   }
 
   /** The same positive evidence as `wakeHasNoReceiver`, without its cold-start notice: for reporting whether anything can
@@ -3225,7 +3242,12 @@ export class QueueRepository {
       if (isBoundTerminalSeat(this.db, destinationSession) || isBoundTerminalSeat(this.db, physical)) return "terminal-seat";
       const newest = this.db.prepare("SELECT status FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(physical) as { status: string } | undefined;
-      return newest?.status === "exited" || newest?.status === "detached" ? "stopped" : null;
+      if (newest?.status === "exited" || newest?.status === "detached") return "stopped";
+      // A crash the daemon never recorded leaves the row running, bound to a pane that's gone. The transport's own verdict
+      // that the session or its pane is gone (gated to this session, binding and occupant) is the same evidence, so the
+      // seat reaches the cold starter without a `rig seat clean` first.
+      const nodeId = resolveSessionNodeId(this.db, physical);
+      return nodeId && nodeExecutorStoppedReason(this.db, nodeId) !== null ? "stopped" : null;
     } catch {
       return null;
     }
@@ -3551,15 +3573,37 @@ export class QueueRepository {
    *  under its delivery lease (`retryAdmission`), so a change that took effect while it waited keeps it held. The result
    *  says how the pass ended, for the periodic offer (DraftHeldReoffer). */
   async deliverDraftHeldMessagesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> {
+    return await this.deliverHeldPass(sessionName, "draft", state) as DraftHeldPassEnd;
+  }
+
+  /** Wake on a send: the messages kept for a seat while it slept (`STANDBY_WAKE_HELD_TAG`), typed once it's awake, by the
+   *  same held-message pass as draft-held ones. Each goes oldest first, after any queue notification owed to the seat from
+   *  before it, and follows the seat to its woken pane. A seat still asleep keeps them. */
+  async deliverStandbyKeptMessages(sessionName: string): Promise<HeldPassEnd> {
+    return this.deliverHeldPass(sessionName, "standby", undefined);
+  }
+
+  /** The one held-message pass. `draft`: messages held only for a draft, typed when the seat is idle and draft-aware.
+   *  `standby`: messages kept while the seat slept, typed once it runs. Both: oldest first, reopened then claimed (compare-
+   *  and-set), sent through the guarded transport with their urgency, settled by the same outcome rules, and a message
+   *  that stays held keeps the ones after it (its sender's, for draft) in order. */
+  private async deliverHeldPass(sessionName: string, mode: "draft" | "standby", state: AgentActivity["state"] | undefined): Promise<HeldPassEnd> {
+    const standby = mode === "standby";
     // Wherever a held message is typed draft-aware: the mode, or a middle level that admits it as draft-aware (an urgent
     // one only, at the urgent levels), which promised it's typed once the input is clear.
     const admission = (urgent: boolean) => ({ source: "agent" as const, urgent });
     const draftAware = () => !!this.transport?.draftAwareTarget?.(sessionName, admission(false)) || !!this.transport?.draftAwareTarget?.(sessionName, admission(true));
-    if (state !== "idle" || !this.outbox || !this.transport || !draftAware()) return "skipped";
+    if (!this.outbox || !this.transport) return "skipped";
+    if (!standby && (state !== "idle" || !draftAware())) return "skipped";
     const addresses = this.resolveSessionAddresses(sessionName);
     if (!addresses.length) return "skipped";
-    const paused = () => this.draftHeldPaused(sessionName, addresses);
+    const nodeId = standby ? this.nodeForAddresses(addresses) : null;
+    if (standby && !nodeId) return "skipped";
+    if (nodeId && readStandbyStop(this.db, nodeId)) return "asleep";
+    const paused = () => !standby && this.draftHeldPaused(sessionName, addresses);
     if (paused()) return "paused";
+    // One pass per seat, whatever its mode: a message can be both draft-held and kept for a wake, and kept messages go
+    // in order across passes as well as within one.
     const key = addresses[0]!;
     if (this.draftHeldPasses.has(key)) return "skipped";
     this.draftHeldPasses.add(key);
@@ -3569,7 +3613,13 @@ export class QueueRepository {
     const levelHeld = new Set<string>();
     try {
       for (;;) {
-        const next = (this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state = 'retained'
+        // Draft-held: by the seat's addresses. Kept for a wake: by the seat itself, as the quota counts them.
+        const next = (standby
+          ? this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state = 'retained'
+            AND json_extract(guard_binding, '$.nodeId') = ?
+            AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
+            ORDER BY ts_dispatched, rowid`).all(nodeId, STANDBY_WAKE_HELD_TAG) as Array<{ outbox_id: string }>
+          : this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state = 'retained'
           AND destination_session IN (${addresses.map(() => "?").join(",")})
           AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
           ORDER BY ts_dispatched, rowid`).all(...addresses, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>)
@@ -3583,26 +3633,39 @@ export class QueueRepository {
         const entry = this.outbox.getById(outbox_id);
         if (!entry?.guardBinding) continue;
         if (levelHeld.has(entry.senderSession)) continue;
-        // Retried as it was admitted: an urgent message as urgent, under the mark its body already carries.
-        const urgentBy = entry.urgency === "urgent" ? urgentLineBy(entry.body) : null;
+        // Retried as it was admitted: an urgent message as urgent, under the mark its body already carries. A kept message
+        // was never typed, so its body carries no mark: its sender marked it (only the transport-derived sender can).
+        const urgentBy = entry.urgency !== "urgent" ? null : standby ? entry.senderSession : urgentLineBy(entry.body);
+        if (standby) {
+          // A queue notification owed to the seat from before this message goes first: the pass ends here, and the
+          // seat's next activity reading (that notification's own turn) offers it again.
+          if (this.queueWakeOwedBefore(addresses, entry.tsDispatched)) return "behind_queue";
+          // An earlier kept message still being sent (claimed, its outcome not settled) goes first, too.
+          if (this.keptInFlightBefore(nodeId!, entry)) return "held";
+          // The woken seat is the same seat in a new pane: the message follows it, never another seat.
+          const live = this.transport.deliveryTarget?.(entry.destinationSession) ?? null;
+          if (live && live.nodeId === nodeId && JSON.stringify(live) !== JSON.stringify(entry.guardBinding)) this.outbox.rebindHeld(outbox_id, live);
+        }
         const input = admission(urgentBy !== null);
-        const target = this.transport.draftAwareTarget?.(sessionName, input);
-        // Match the same complete binding as the transport guard, first: earlier-occupant custody remains held and listed,
-        // without being claimed or holding back a message for the current occupant.
-        const current = target ?? this.transport.deliveryTarget?.(sessionName) ?? null;
-        if (current && JSON.stringify(entry.guardBinding) !== JSON.stringify(current)) continue;
-        // Its admission no longer types it draft-aware (the level changed): it stays held, and so do its sender's later
-        // ones. Other senders' messages the level admits still go.
-        if (!target) { levelHeld.add(entry.senderSession); continue; }
-        if (!this.outbox.reopenHeld(outbox_id)) return "done";
-        if (!this.outbox.claimForDelivery(outbox_id)) return "done";
+        if (!standby) {
+          const target = this.transport.draftAwareTarget?.(sessionName, input);
+          // Match the same complete binding as the transport guard, first: earlier-occupant custody remains held and listed,
+          // without being claimed or holding back a message for the current occupant.
+          const current = target ?? this.transport.deliveryTarget?.(sessionName) ?? null;
+          if (current && JSON.stringify(entry.guardBinding) !== JSON.stringify(current)) continue;
+          // Its admission no longer types it draft-aware (the level changed): it stays held, and so do its sender's later
+          // ones. Other senders' messages the level admits still go.
+          if (!target) { levelHeld.add(entry.senderSession); continue; }
+        }
+        if (!this.outbox.reopenHeld(outbox_id)) { if (standby) continue; return "done"; }
+        if (!this.outbox.claimForDelivery(outbox_id)) { if (standby) continue; return "done"; }
         let heldFor: string | undefined;
         try {
           const result = await this.transport.send(entry.destinationSession, entry.body, {
             committedOutboxIds: [outbox_id], actorSession: entry.senderSession,
             ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
             ...(urgentBy !== null ? { urgent: { by: urgentBy } } : {}),
-            retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input),
+            ...(standby ? {} : { retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input) }),
           });
           heldFor = result.reason;
           if ((result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true
@@ -3614,6 +3677,15 @@ export class QueueRepository {
             this.outbox.retainUnwritten(outbox_id);
             if (result.reason === HELD_RETRY_NOT_ADMITTED) return "paused";
             continue;
+          }
+          // A kept message the transport positively didn't write (refused before input: the seat not running yet, say)
+          // goes back to kept, so a later pass types it; one attempted or uncertain is never typed again.
+          // (retainUnwritten moves only a claimed or failed entry, never a delivered or uncertain one.)
+          // One whose paste the guard refuses for good (its tag withdrawn) stays held and readable, and the rest go on.
+          if (standby && result.sent === false && (result.inputPhase === "not_reached" || result.inputPhase === undefined)
+            && this.outbox.retainUnwritten(outbox_id)) {
+            if (!this.outbox.getById(outbox_id)?.tags?.includes(STANDBY_WAKE_HELD_TAG)) continue;
+            return "held";
           }
           if (this.outbox.getById(outbox_id)?.deliveryState === "sending") {
             // An early guard refusal can precede the transport's receipt handling. Settle this claim by the existing
@@ -3631,7 +3703,9 @@ export class QueueRepository {
         const after = settled?.deliveryState;
         // Its own paste was refused before anything was written, which withdrew it from automatic retry (it stays held,
         // with its result). It no longer holds later messages back, so the pass goes on to them rather than ending as a draft.
-        if (after === "retained" && !settled?.tags?.includes(DRAFT_HELD_ELIGIBLE_TAG)) continue;
+        if (after === "retained" && !settled?.tags?.includes(standby ? STANDBY_WAKE_HELD_TAG : DRAFT_HELD_ELIGIBLE_TAG)) continue;
+        // A kept message the guard held again (or refused before input) stays kept, and so do the ones after it.
+        if (standby && after !== "delivered") return after === "retained" ? "held" : "done";
         // Held again because the guard couldn't read the input or its clients' activity, or the seat's tmux server didn't
         // answer: uncertainty, not a draft seen, so the periodic offer keeps trying (DraftHeldReoffer) while the guard still
         // decides each delivery.
@@ -3641,6 +3715,37 @@ export class QueueRepository {
     } finally {
       this.draftHeldPasses.delete(key);
     }
+  }
+
+  /** Seats with messages kept from their sleep, for the periodic offer: a pass that ended behind a queue notice is offered
+   *  again even when the seat's activity reading doesn't change. */
+  standbyKeptSeats(): string[] {
+    return (this.db.prepare(`SELECT DISTINCT destination_session AS session FROM outbox_entries WHERE delivery_state = 'retained'
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)`).all(STANDBY_WAKE_HELD_TAG) as Array<{ session: string }>)
+      .map(row => row.session);
+  }
+
+  /** The seat these addresses reach, by its newest session row. */
+  private nodeForAddresses(addresses: readonly string[]): string | null {
+    const row = this.db.prepare(`SELECT node_id FROM sessions WHERE session_name IN (${addresses.map(() => "?").join(",")})
+      ORDER BY created_at DESC, id DESC LIMIT 1`).get(...addresses) as { node_id: string | null } | undefined;
+    return row?.node_id ?? null;
+  }
+
+  /** A kept message for this seat, earlier than `entry`, that a send has claimed and not settled yet. */
+  private keptInFlightBefore(nodeId: string, entry: OutboxEntry): boolean {
+    return this.db.prepare(`SELECT 1 FROM outbox_entries WHERE delivery_state = 'sending' AND outbox_id != ?
+      AND json_extract(guard_binding, '$.nodeId') = ?
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
+      AND (ts_dispatched, rowid) < (SELECT ts_dispatched, rowid FROM outbox_entries WHERE outbox_id = ?) LIMIT 1`)
+      .get(entry.outboxId, nodeId, STANDBY_WAKE_HELD_TAG, entry.outboxId) !== undefined;
+  }
+
+  /** A queue notification still owed to these addresses (pending or being sent) from before `before`. */
+  private queueWakeOwedBefore(addresses: readonly string[], before: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM outbox_entries WHERE outbox_id LIKE ? AND delivery_state IN ('pending','sending')
+      AND ts_dispatched <= ? AND destination_session IN (${addresses.map(() => "?").join(",")}) LIMIT 1`)
+      .get(`${WAKE_INTENT_PREFIX}%`, before, ...addresses) !== undefined;
   }
 
   /** The seats where the draft-aware guard holds OpenRig's own paste left unsubmitted, with when it went in, for the
@@ -7220,6 +7325,62 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     }
   }
 
+  /** Mission control's drop of a request: the asker (the row's source) hears it was canceled, and why, as a conversation's close
+   *  goes back to the seat that asked (returnConversationClose): a row to the asker made in the drop's own transaction, its wake
+   *  from OpenRig staged there and delivered after the commit. None when the asker is the one dropping or is OpenRig itself. A
+   *  notice that can't be written is said on the dropped row, and the drop stands. Call inside the drop's transaction, with its
+   *  notify envelope active. */
+  returnDropToAsker(input: { dropped: QueueItem; actorSession: string; reason: string; identityProvenance?: string | null }):
+    { noticeId: string; wake: "staged" | "held" } | { noticeId: string; wake: "not-staged"; why: string } | { skipped: string } | { failed: string } {
+    const { dropped, actorSession, reason } = input;
+    const asker = dropped.sourceSession;
+    if (asker === actorSession) return { skipped: "the asker dropped it" };
+    if (isOpenRigSender(asker)) return { skipped: "OpenRig asked for it" };
+    const noticeId = `qitem-dropped-${createHash("sha256").update(dropped.qitemId).digest("hex").slice(0, 20)}`;
+    if (this.getById(noticeId)) return { skipped: "already told" };
+    const what = dropped.summary ?? dropped.qitemId;
+    try {
+      if (!this.canRecordDestination(asker)) throw new QueueRepositoryError("unknown_destination", `${asker} isn't an address this queue can record`);
+      // A savepoint: a create that fails part-way leaves nothing behind, so a miss is only ever the note below.
+      // A note names its work (a person's notice must, convention C3); to a person it's an update, not a new decision.
+      const created = this.db.transaction(() => this.createInTransactionalContext({
+        qitemId: noticeId, sourceSession: actorSession, destinationSession: asker, inboundReplyTo: dropped.qitemId,
+        evidenceRef: `rig queue show ${dropped.qitemId}`, ...(this.isPersonAddress(asker) ? { humanIntent: "update" as const } : {}),
+        body: `${what} was canceled by ${actorSession}: ${reason}\n\n---\nIn reply to: ${dropped.qitemId}\nDropped in mission control; nothing more comes of it.`,
+        summary: `Canceled: ${what}`,
+        tags: (dropped.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag)),
+      }))();
+      this.eventBus.registerPersistedWithinActiveEnvelope(created.persistedEvent);
+      // OpenRig wrote this row, so its wake comes from OpenRig, as for a conversation's returned close. What's known here is only
+      // the wake's staging: staged for delivery after the commit, held by the asker's guard (as any wake to them is), or not staged
+      // (said on both rows). Staging isn't delivery, so none of these says the asker was told.
+      let why: string | null = null;
+      let held = false;
+      if (!this.outbox) why = "no wake path is attached";
+      else {
+        try {
+          this.db.transaction(() => this.stageWakeIntent(noticeId, OPENRIG_SENDER, asker, sideEffectProvenance(input.identityProvenance ?? null), undefined, "openrig"))();
+          held = this.outbox.getById(`${WAKE_INTENT_PREFIX}${noticeId}`)?.deliveryState === "retained";
+          // A held wake goes the same way: delivery types nothing for it and records its held receipt on the notice row
+          // (`retained:typing_guard`), which tells it apart from a stuck row.
+          this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${noticeId}`);
+        } catch (err) {
+          why = err instanceof Error ? err.message : String(err);
+          this.recordNudgeAttempt(noticeId, `${WAKE_NOT_RETAINED}${why}`);
+        }
+      }
+      if (why === null) return { noticeId, wake: held ? "held" : "staged" };
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig wrote ${asker} a notice that this was canceled (${noticeId}) but couldn't wake them for it (${why}); the drop stands.` });
+      return { noticeId, wake: "not-staged", why };
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      this.transitionLog.append({ qitemId: dropped.qitemId, state: "done", actorSession: "daemon@system",
+        transitionNote: `OpenRig couldn't tell ${asker} it was canceled (${why}); the drop stands.` });
+      return { failed: why };
+    }
+  }
+
   /** The person's answer to a team's question in their own conversation, given outside it (Studio's Needs you). It's the
    *  conversation's own close (done, no follow-on, their exact words as the resolution) made as the person, so the question
    *  settles once, whichever place answers first: the seat that asked gets their words back under the question's fixed
@@ -7718,6 +7879,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
 
   /** The parked rows of `owner` whose current park this job wakes (QueueWakeRepository.findCurrentParkRowsByWatchdog):
    *  at a queue-only seat the reminder is noted on them, never another row (#3076). */
+  /** Whether the watchdog job is a timer a park generated (`findQitemsByGeneratedTimer`), owed only while its rows are parked.
+   *  An operator's own periodic reminder isn't one, even when rows were attached to it (`--wake-watchdog`): while an
+   *  attachment is current its rows are found as parked, and once it ends the reminder is its own recurring duty again
+   *  (`isScheduledDuty`). */
+  isParkWakeJob(jobId: string): boolean {
+    return this.wakeRepo.findQitemsByGeneratedTimer(jobId).length > 0;
+  }
+
   parkedRowsOwnedBy(jobId: string, owner: string): string[] {
     return this.wakeRepo.findCurrentParkRowsByWatchdog(jobId, owner).filter(id => !this.transferFence(id));
   }
@@ -8800,6 +8969,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (opts?.targetRepo && this.hasTargetRepoColumn) {
       conditions.push("target_repo = ?");
       params.push(opts.targetRepo);
+    }
+    if (opts?.tier) {
+      conditions.push("tier = ?");
+      params.push(opts.tier);
     }
     if (opts?.parties) {
       const addresses = this.partyAddresses(opts.parties);

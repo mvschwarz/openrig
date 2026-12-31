@@ -284,8 +284,16 @@ export interface SeatDescriptor {
 }
 
 export type SetModelResult =
-  | { ok: true; seat: SeatDescriptor; from: string | null; to: string; changed: boolean }
+  /** `to: null`: the saved model was cleared, and `effect` says what the seat uses instead. `recorded`: a clear on a seat
+   *  with no saved model already, recorded so a restore doesn't bring back an older snapshot's model. */
+  | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean; effect?: string; recorded?: true }
   | SeatRefusal;
+
+/** What a cleared model means for the seat's next launches. */
+const MODEL_CLEARED_EFFECT = "Cleared: the seat has no saved model now. A fresh start that a restore makes takes its spec's model, if it "
+  + "names one, else the runtime's default; rig seat launch --fresh passes no model, so the runtime's default applies there. "
+  + "A managed resume, restore or restart passes no saved model: a running launch's own --model "
+  + "that it carries is kept, otherwise the runtime's own resume choice applies. The running process is unchanged; nothing was restarted.";
 
 export type SetPermissionsToResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string | null; changed: boolean }
@@ -593,28 +601,48 @@ export class SeatLifecycleService {
     return { ok: true as const, seat, runtime, saved, catalog: { status: "available" as const, models } };
   }
 
-  async setModel(input: SeatSettingTarget & { model: string; reason: string; operator?: string | null }): Promise<SetModelResult> {
+  /** Save one seat's model id, or, with `model: null`, clear it (`rig seat set-model --clear`), as set-effort clears its
+   *  choice: nodes.model and one audited node.model_changed event in one transaction (a clear records its event even
+   *  when no model is saved). It never restarts the seat or
+   *  touches any other field. A string such as `default` or `inherit` is saved as a model name like any other. */
+  async setModel(input: SeatSettingTarget & { model: string | null; reason: string; operator?: string | null }): Promise<SetModelResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
-    if (!input.model?.trim()) {
-      return { ok: false, code: "missing_model", message: "A target model id is required (--model)." };
+    if (input.model !== null && !input.model?.trim()) {
+      return { ok: false, code: "missing_model", message: "A target model id is required (--model), or pass --clear." };
     }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
+    // An in-place restart reads the saved model under the seat's lifecycle lease and holds that lease until its command
+    // has been sent (restartClaudeInPlace). The change waits on the seat's serial, which that lease holds: the delivery
+    // guard's own, without its input checks, since nothing is typed. So it's saved before the restart reads it, or after
+    // the restart's command went out, never in between.
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsCustody(resolved.nodeId)) return guard.exclusive(resolved.nodeId, () => this.saveModel(input));
+    return this.saveModel(input);
+  }
 
-    const model = input.model.trim();
+  /** setModel's write, in the seat's serial: the seat and its saved model are read again there. */
+  private saveModel(input: SeatSettingTarget & { model: string | null; reason: string; operator?: string | null }): SetModelResult {
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+
+    const model = input.model === null ? null : input.model.trim();
     const seat = this.describe(resolved);
     const from = resolved.entry.model ?? null;
-    if (from === model) {
+    if (from === model && model !== null) {
       // Honest no-op: the persisted value already IS the target; no event is minted.
       return { ok: true, seat, from, to: model, changed: false };
     }
+    // A clear is always recorded, even on a row with no model: restore tells a clear from a model never saved by this
+    // event, not by the row, so without it an older snapshot's model would come back.
+    const changed = from !== model;
 
     let persisted: PersistedEvent | null = null;
     const tx = this.db.transaction(() => {
       const decision = this.terminalPolicyCheck(seat.nodeId, "model", input.operator);
       if (!decision.ok) return decision;
-      this.rigRepo.setNodeModel(resolved.nodeId, model);
+      if (changed) this.rigRepo.setNodeModel(resolved.nodeId, model);
       persisted = this.eventBus.persistWithinTransaction({
         type: "node.model_changed",
         actorClass: decision.actorClass,
@@ -631,7 +659,7 @@ export class SeatLifecycleService {
     if (refused) return refused;
     if (persisted) this.eventBus.notifySubscribers(persisted);
 
-    return { ok: true, seat, from, to: model, changed: true };
+    return { ok: true, seat, from, to: model, changed, ...(model === null ? { effect: MODEL_CLEARED_EFFECT, ...(changed ? {} : { recorded: true as const }) } : {}) };
   }
 
   /**
@@ -2799,7 +2827,7 @@ export class SeatLifecycleService {
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     try {
       const harness = communityHarnessOf(seatRecordedCommunityHarness(this.db, node.id), node.runtime);
-      if (harness) this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
+      if (harness) await this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
     } catch { /* the periodic refresh reads it later */ }
     // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
     // resume the conversation this launch replaced.
@@ -2965,7 +2993,7 @@ export class SeatLifecycleService {
 
   private claudeRestarter(): ClaudeInPlaceRestart | SeatRefusal {
     const adapter = this.runtimeAdapters["claude-code"] as (RuntimeAdapter & Partial<InPlaceClaudeLauncher>) | undefined;
-    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections) {
+    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections || !adapter.restartRoleMcp) {
       return { ok: false, code: "runtime_adapter_missing", message: "The Claude runtime adapter with in-place restart is unavailable in this daemon." };
     }
     const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
@@ -2993,7 +3021,8 @@ export class SeatLifecycleService {
   }
 
   /** #3766: a Claude seat's target: the shared refusals, then its binding with the seat's own permission selection (which
-   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown only. */
+   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown, and the
+   *  saved model to be carried when the running launch has no --model. */
   private async claudeInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<ClaudeRestartTarget | SeatRefusal> {
     const shared = await this.inPlaceSeat(resolved, seatRef, "claude-code");
     if ("code" in shared) return shared;
@@ -3001,6 +3030,7 @@ export class SeatLifecycleService {
     let applied: NodeBinding;
     try {
       applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        claudeMcp: node.claudeMcp ?? undefined,
         ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
