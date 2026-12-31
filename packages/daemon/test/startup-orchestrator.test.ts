@@ -38,9 +38,24 @@ import * as nodeFs from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 import { Hono } from "hono";
+import type { ProcessTableRow } from "../src/domain/process-table.js";
+
+// The shared process table and a census begun now, as the orchestrator reads them when it's given no lister of its own (as
+// the daemon's startup builds it). A test can stand in for either; otherwise each is the real read.
+const processTable = vi.hoisted(() => ({ shared: null as null | (() => ProcessTableRow[]), now: null as null | (() => ProcessTableRow[]) }));
+vi.mock("../src/domain/process-table.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/process-table.js")>();
+  return {
+    ...actual,
+    readProcessTable: () => (processTable.shared ? Promise.resolve(processTable.shared()) : actual.readProcessTable()),
+    readProcessTableCensusNow: () => (processTable.now ? Promise.resolve({ rows: processTable.now(), permissionHiddenPids: [] }) : actual.readProcessTableCensusNow()),
+  };
+});
+afterEach(() => { processTable.shared = null; processTable.now = null; });
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { roleMcpReader } from "../src/domain/role-mcp.js";
 import { stepWallClock } from "./helpers/wall-step.js";
 import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
@@ -176,6 +191,33 @@ describe("StartupOrchestrator", () => {
       ...overrides,
     };
   }
+
+  it.each(["claude-code", "codex"] as const)("makes the selected role MCP resource available before the %s launch", async runtime => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "startup-role-mcp-"));
+    try {
+      const source = nodePath.join(root, "role.json");
+      nodeFs.writeFileSync(source, JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs" } } }));
+      const seed = seedSession();
+      const read = roleMcpReader(db);
+      const launches: string[][] = [];
+      const adapter = mockAdapter({ runtime, launchHarness: async binding => {
+        launches.push(read(binding.nodeId, runtime).args);
+        return { ok: true };
+      } });
+      const plan: ProjectionPlan = { ...emptyPlan(), runtime, entries: [{
+        category: "runtime_resource", effectiveId: "role:tools", sourceSpec: "role", sourcePath: root,
+        resourcePath: "role.json", absolutePath: source, resourceType: "mcp_servers", classification: "safe_projection",
+      }] };
+      const input = makeInput(seed, { adapter, plan, binding: { ...makeBinding(), nodeId: seed.nodeId } });
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: true });
+      expect(launches).toHaveLength(1);
+      expect(launches[0]?.join(" ")).toContain("fixture-docs");
+      // The next managed launch reads source bytes without persisting the map into an account file.
+      nodeFs.writeFileSync(source, JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "updated-fixture" } } }));
+      expect(read(seed.nodeId, runtime).args.join(" ")).toContain("updated-fixture");
+      expect(read("unselected-seat", runtime).args).toEqual([]);
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
+  });
 
   it.each(["ready", "marker-scrolled-out", "marker-unavailable", "process-only", "different-id", "rejected", "earlier-rejection", "generation-changed"] as const)(
     "records what a later Claude start proves about a zero-turn fork (%s)", async outcome => {
@@ -339,6 +381,123 @@ describe("StartupOrchestrator", () => {
       binding: { ...makeBinding(), nodeId: seed.nodeId, tmuxPane: "%1" } }));
     expect(result.startupStatus).toBe("attention_required");
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
+  });
+
+  // "refused file" turns red when a refused optional file lets the next startup file be pasted.
+  it.each(["optional file", "refused file", "action", "challenge", "Enter", "thrown Enter", "thrown paste"])(
+    "holds Windows Codex startup after a failed %s", async source => {
+      const seed = seedSession();
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+      tmux = mockTmux({ isNativeWindows: true });
+      const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+        fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+      const file = (path: string): ResolvedStartupFile => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: false, appliesOn: ["fresh_start"],
+      });
+      const target = source.endsWith("Enter") ? tmux.sendKeys : tmux.sendText;
+      const files = source.endsWith("file");
+      const second = source === "refused file" ? "refused" : "uncertain";
+      if (files) vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true });
+      if (source === "refused file") vi.mocked(tmux.sendText)
+        .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write", inputIssued: false });
+      else if (source.startsWith("thrown")) vi.mocked(target).mockRejectedValueOnce(new Error("delivery lost"));
+      else vi.mocked(target).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.startNode(makeInput(seed, {
+        adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+        resolvedStartupFiles: files ? [file("accepted"), file(second), file("next")] : [],
+        startupActions: [source === "challenge" ? makeAction({ type: "startup_proof", value: "authenticated" })
+          : makeAction({ type: "send_text", value: "first" }), makeAction({ value: "/later" })],
+      }));
+      expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(files
+        ? ["accepted", second] : [source === "challenge" ? expect.stringContaining("startup-proof submit") : "first"]);
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(files || source.endsWith("Enter") ? 1 : 0);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      if (!result.ok) expect(result.errors.join(" ")).toMatch(source === "refused file" ? /no write This text was not sent\./ : /delivery lost.*inspect/i);
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+    });
+
+  // Red when the adapter's note on a startup text it delivered (psmux: a Windows Codex pane whose reader it couldn't
+  // confirm) doesn't reach the startup's warnings.
+  it("reports the adapter's warning on a delivered Windows Codex startup text", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true, warnings: ["reader not confirmed"] });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: [{ path: "role.md", absolutePath: "role.md", ownerRoot: ".", deliveryHint: "send_text", required: true,
+        appliesOn: ["fresh_start"] }],
+    }));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(["role.md"]);
+    expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining(["reader not confirmed"]) });
+  });
+
+  // Red when the person isn't told which required files Codex didn't get, or reads that nothing at all was sent.
+  it("names the required startup files a Windows Codex did not get", async () => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    const native = new CodexRuntimeAdapter({ tmux, sleep: async () => {},
+      fsOps: { readFile: path => path, exists: () => false, writeFile: () => {}, mkdirp: () => {} } });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, code: "unknown", message: "no write.", inputIssued: false });
+    const result = await createOrchestrator().startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex", deliverStartup: native.deliverStartup.bind(native) }),
+      resolvedStartupFiles: ["accepted.md", "refused.md", "held.md"].map(path => ({
+        path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] })),
+    }));
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", errors: [
+      "Post-launch file delivery failed: refused.md: no write. This text was not sent.",
+      "Post-launch file delivery failed: held.md: Later startup input was held: no write. This text was not sent.",
+    ] });
+  });
+
+  // Red when a failed prompt that carried startup files doesn't name them, so the person can't tell what to give by hand.
+  // macOS and Linux keep main's message.
+  it.each([["initial_identity", true], ["restore_preload", true], ["initial_identity", false]] as const)(
+    "names the startup files a failed Codex %s prompt carried, native Windows %s", async (source, windows) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: windows });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("extra.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(!windows ? /^Initial session identity prompt failed: delivery lost(?![^]*carried)/
+      : source === "initial_identity"
+        ? /^Initial session identity prompt failed: delivery lost.* It carried these startup files: role\.md, extra\.md\.$/
+        : /^Restore preload prompt failed: delivery lost.* It carried these startup files: role\.md\. These required startup files were not sent: extra\.md\.$/);
+  });
+
+  // Red when a failed prompt doesn't name the required files left for after it (the identity prompt folds files up to
+  // its budget; the restore preload carries one), which then never go. An optional one isn't named.
+  it.each(["initial_identity", "restore_preload"] as const)("names the required startup files left behind a failed Windows Codex %s prompt", async (source) => {
+    const seed = seedSession();
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
+    tmux = mockTmux({ isNativeWindows: true });
+    vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "unknown", message: "delivery lost", inputIssued: true });
+    const file = (path: string, required = true): ResolvedStartupFile => ({
+      path, absolutePath: path, ownerRoot: ".", deliveryHint: "send_text", required, appliesOn: ["fresh_start", "restore"] });
+    const result = await createOrchestrator({ readFile: path => path === "big.md" ? "x".repeat(60_000) : `Contents of ${path}` }).startNode(makeInput(seed, {
+      adapter: mockAdapter({ runtime: "codex" }),
+      ...(source === "restore_preload" ? { isRestore: true, resumeToken: "thread-1", resumeType: "codex_id" } : {}),
+      resolvedStartupFiles: [file("role.md"), file("big.md"), file("optional.md", false), file("tail.md")],
+      startupActions: [source === "initial_identity" ? makeIdentityAction() : makeAction({ type: "send_text", value: "load skills" })],
+    }));
+    expect(tmux.sendText).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.errors.join(" ")).toMatch(
+      / It carried these startup files: role\.md\. These required startup files were not sent: big\.md, tail\.md\.$/);
   });
 
   describe("OMP native input acknowledgement", () => {
@@ -1602,6 +1761,15 @@ describe("StartupOrchestrator", () => {
     expect(tmux.killSession).not.toHaveBeenCalled();
     expect(tmux.sendText).not.toHaveBeenCalled();
     if (!compatible) expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+  });
+
+  it("an exact resume that types nothing says so on its ready event (inputSent: false), for the hook bridge", async () => {
+    const seed = seedSession();
+    const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter(), isRestore: true, resumeToken: "requested-native", resumeType: "claude_id" }));
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    const ready = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_ready' AND node_id = ? ORDER BY seq DESC LIMIT 1").get(seed.nodeId) as { payload: string };
+    expect(JSON.parse(ready.payload).inputSent).toBe(false);
   });
 
   it.each(["missing", "late-hook"])("managed Claude resume checks final row agreement: %s", async (mode) => {
@@ -3243,6 +3411,9 @@ describe("StartupOrchestrator", () => {
     const prompt = vi.mocked(tmux.sendText).mock.calls[0]?.[1];
     expect(prompt).toContain("OpenRig-generated identity context (not a project task):");
     expect(prompt).toContain("run rig whoami --json and reply with your identity and readiness for an assignment");
+    // It typed its input: the ready event says so, and the hook bridge keeps waiting for that turn's Stop.
+    const ready = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_ready' AND node_id = ? ORDER BY seq DESC LIMIT 1").get(seed.nodeId) as { payload: string };
+    expect(JSON.parse(ready.payload).inputSent).toBe(true);
     expect(deriveOriented(db, seed.nodeId)).toBe("n-a");
     const row = db.prepare("SELECT payload FROM events WHERE type='node.startup_pending'").get() as { payload: string };
     expect(JSON.parse(row.payload).startupProof).toEqual({ mode: "none", source: "default" });
@@ -3371,6 +3542,120 @@ describe("StartupOrchestrator", () => {
       const { result, launch } = await start(missing, false);
       expect(launch).toHaveBeenCalledOnce();
       expect(result).toMatchObject({ ok: false, missingConversation: true });
+    });
+  });
+
+  // An agent that has exited to its shell would get startup input as shell commands. With tmux naming a shell in front and
+  // the pane's own shell proven idle there, nothing is typed and the input is held with the reason. Anything short of that
+  // proof types as before.
+  describe("startup input to an agent that has exited to its shell", () => {
+    const init = { pid: 1, ppid: 0, pgid: 1, tpgid: -1, executableName: "systemd", command: "/sbin/init", startedAt: "Sat Jan  1 11:00:00 2000" };
+    const shell = (foreground = 4242) => ({ pid: 4242, ppid: 1, pgid: 4242, tpgid: foreground, executableName: "bash", command: "-bash",
+      startedAt: "Sat Jan  1 12:00:00 2000" });
+    const job = { pid: 4300, ppid: 4242, pgid: 4300, tpgid: 4300, executableName: "vim", command: "vim notes.md", startedAt: "Sat Jan  1 12:01:00 2000" };
+    const roleFile: ResolvedStartupFile = { path: "role.md", absolutePath: "/fixture/role.md", ownerRoot: "/fixture", deliveryHint: "send_text",
+      required: true, appliesOn: ["fresh_start", "restore"] };
+    function start(runtime: string, paneCommand: string | (() => string), listProcesses: () => Promise<unknown[]>, overrides: Partial<StartupInput> = {},
+      adapterFor: (tmux: TmuxAdapter) => Partial<RuntimeAdapter> = () => ({})) {
+      const seed = seedSession();
+      const target = mockTmux({ getPaneCommand: vi.fn(async () => typeof paneCommand === "function" ? paneCommand() : paneCommand) });
+      const adapter = mockAdapter({ runtime, launchHarness: vi.fn(async () => ({ ok: true as const,
+        ...(runtime === "codex" ? { resumeToken: "fresh-token", resumeType: "codex_id" } : {}) })), ...adapterFor(target) });
+      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target,
+        readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+        sleep: async () => {}, listProcesses: listProcesses as never });
+      return { seed, target, adapter, result: orchestrator.startNode(makeInput(seed, { adapter, startupActions: [makeIdentityAction()], ...overrides })) };
+    }
+    const errorsOf = (result: StartupResult) => (result.ok ? [] : result.errors).join(" ");
+
+    it.each(["codex", "claude-code"])("%s: the startup input isn't typed into the shell; it's held with the reason", async (runtime) => {
+      const { target, result } = start(runtime, "bash", async () => [init, shell()]);
+      const started = await result;
+      expect(target.sendText).not.toHaveBeenCalled();
+      expect(target.sendKeys).not.toHaveBeenCalled();
+      expect(started.ok).toBe(false);
+      expect(errorsOf(started)).toContain(`The ${runtime} agent in r01-impl has exited to its shell, so this startup input wasn't typed`);
+    });
+
+    // The held start's harness is gone and its pane is a shell, as when readiness sees the agent return there. With nothing
+    // else under that shell, the failure records it so, and a fresh launch replaces the shell without --stop. Its reason
+    // for not continuing is the exit, not input that may be in an input box: nothing was typed.
+    const background = { pid: 4301, ppid: 4242, pgid: 4301, tpgid: 4242, executableName: "sleep", command: "sleep 600",
+      startedAt: "Sat Jan  1 12:01:00 2000" };
+    it.each([
+      ["nothing else runs under the shell", [init, shell()], "returned_to_shell"],
+      ["a job runs in the background under the shell", [init, shell(), background], undefined],
+    ])("a start held because its agent exited, when %s, says so and marks the shell for a fresh launch only when empty", async (_case, rows, code) => {
+      const { seed, target, result } = start("codex", "bash", async () => rows);
+      expect(await result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(target.sendText).not.toHaveBeenCalled();
+      const failure = getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId);
+      expect(failure?.readinessCode).toBe(code);
+      expect(failure?.notContinuable).toBe("the seat's agent exited to its shell, so its startup can't be continued; launch the seat to start it again");
+    });
+
+    // Codex types its own startup files. The real adapter runs here, with the pane's reading changed by what it types.
+    const codexFiles = (names: string[]) => names.map((name) => ({ ...roleFile, path: name, absolutePath: `/fixture/${name}` }));
+    function realCodex(onEnter: () => void = () => {}) {
+      const contents: Record<string, string> = { "/fixture/first.md": "first file", "/fixture/second.md": "second file", "/fixture/role.md": "role file" };
+      return (tmux: TmuxAdapter) => {
+        const typing = { ...tmux, sendKeys: async (target: string, keys: string[]) => { const sent = await tmux.sendKeys(target, keys); onEnter(); return sent; } } as TmuxAdapter;
+        const real = new CodexRuntimeAdapter({ tmux: typing, sleep: async () => {}, listProcesses: () => [], fsOps: {
+          readFile: (p) => { if (p in contents) return contents[p]!; throw new Error(`fixture: no ${p}`); },
+          writeFile: () => {}, exists: (p) => p in contents, mkdirp: () => {}, listFiles: () => [], homedir: "/fixture-home" } });
+        return { deliverStartup: vi.fn(real.deliverStartup.bind(real)) };
+      };
+    }
+
+    it("a startup file the Codex adapter types itself isn't typed when the agent has exited, and the start needs attention", async () => {
+      const { target, result } = start("codex", "bash", async () => [init, shell()], { resolvedStartupFiles: codexFiles(["role.md"]), startupActions: [] },
+        realCodex());
+      const started = await result;
+      expect(target.sendText).not.toHaveBeenCalled();
+      expect(started).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(errorsOf(started)).toContain("The codex agent in r01-impl has exited to its shell");
+    });
+
+    it("an agent that exits between two startup files Codex types itself gets the first and not the second", async () => {
+      const codex = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex", command: "codex", argv: ["codex"],
+        startedAt: "Sat Jan  1 12:00:00 2000" };
+      let exited = false;
+      const { target, result } = start("codex", () => exited ? "bash" : "codex", async () => exited ? [init, shell()] : [init, codex],
+        { resolvedStartupFiles: codexFiles(["first.md", "second.md"]), startupActions: [] }, realCodex(() => { exited = true; }));
+      const started = await result;
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", "first file");
+      expect(target.sendText).not.toHaveBeenCalledWith("r01-impl", "second file");
+      expect(target.sendKeys).toHaveBeenCalledTimes(1);
+      expect(started).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(errorsOf(started)).toContain("The codex agent in r01-impl has exited to its shell, so this startup input wasn't typed");
+    });
+
+    it("an agent in front still gets its startup input", async () => {
+      const codex = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex", command: "codex", argv: ["codex"],
+        startedAt: "Sat Jan  1 12:00:00 2000" };
+      const { target, result } = start("codex", "codex", async () => [init, codex]);
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a shell running a job in front still gets its startup input (no proof the agent is gone)", async () => {
+      // No Codex runs here, so the start's own runtime check at its end still fails; only the typing is in question.
+      const { target, result } = start("codex", "bash", async () => [init, shell(4300), job]);
+      expect(errorsOf(await result)).not.toContain("has exited to its shell");
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a process table that can't be read still types as before", async () => {
+      const { target, result } = start("codex", "bash", async () => { throw new Error("fixture: ps unavailable"); });
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", expect.stringContaining("dev-impl@test-rig"));
+    });
+
+    it("a terminal seat's shell is its runtime: its startup text is typed there as before", async () => {
+      const { target, result } = start("terminal", "bash", async () => [init, shell()],
+        { startupActions: [makeAction({ type: "send_text", value: "npm run dev" })] });
+      expect(await result).toMatchObject({ ok: true });
+      expect(target.sendText).toHaveBeenCalledWith("r01-impl", "npm run dev");
     });
   });
 
@@ -4256,6 +4541,12 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
     /** Runs while `--version` reads its file: an update landing then. */
     duringRead?: (file: string) => void;
+    /** The first process read after the launch's environment read shows its pid with another start time: a pid reused. */
+    pidReusedAtEnvRead?: boolean;
+    /** No lister of its own, as the daemon's startup builds the orchestrator: process reads go to the shared table, which
+     *  lists `rows` throughout (a read under way since before the environment read), and to a census begun now, which shows
+     *  the reused pid once the environment was read (with pidReusedAtEnvRead). */
+    defaultLister?: boolean;
     /** The pane's foreground label (`claude` unless given), and whether the start is expected to succeed. */
     paneCommand?: string; expectOk?: boolean }) {
     db = createFullTestDb();
@@ -4265,11 +4556,22 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const session = sessions.registerSession(node.id, "r01-impl");
     sessions.updateStatus(session.id, "running");
     const versionsRead: string[] = [];
+    let reusedOnce = false;
+    const reusedRows = () => opts.rows.map((row) => ({ ...row, startedAt: "Sat Jan  1 00:00:00 2101" }));
+    if (opts.defaultLister) {
+      processTable.shared = () => opts.rows as never;
+      processTable.now = () => (reusedOnce ? reusedRows() : opts.rows) as never;
+    }
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db),
       tmuxAdapter: mockTmux(opts.paneCommand ? { getPaneCommand: vi.fn(async () => opts.paneCommand!) } : {}),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
-      sleep: async () => {}, listProcesses: async () => opts.rows as never,
-      claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
+      sleep: async () => {},
+      ...(opts.defaultLister ? {} : { listProcesses: async () => {
+        if (!reusedOnce) return opts.rows as never;
+        reusedOnce = false;
+        return reusedRows() as never;
+      } }),
+      claudeLaunchIo: { readLaunch: async () => { if (opts.pidReusedAtEnvRead) reusedOnce = true; return opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null; },
         readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
     const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
       ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
@@ -4323,6 +4625,66 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
       launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
     expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // A managed launch's PATH is the daemon's own, with no seat link: the record names the first rig on it, followed through
+  // its bin link to the OpenRig CLI file, so rig ps can compare it with the daemon's.
+  it.skipIf(process.platform === "win32")("managed: the record names the first rig on the launched process's own PATH, its bin link and the file it leads to", async () => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
+  });
+
+  // The environment is read by pid. When the process read after it shows that pid with another start time, the environment
+  // may be another process's: the record is kept without a rig, so rig ps reads the seat unknown and rig doctor reads it live.
+  it.skipIf(process.platform === "win32")("adds no rig to the record when the launched pid is another process's after its environment was read", async () => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` },
+      pidReusedAtEnvRead: true });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
+    expect(record).not.toHaveProperty("rigCli");
+  });
+
+  // The daemon's startup gives the orchestrator no lister of its own. A shared read of the process table already under way may
+  // have listed the processes before the launched pid was reused, so the rig is confirmed by a census begun after the
+  // environment read: here the shared read still lists the launched process, while the census shows the pid reused.
+  it.skipIf(process.platform === "win32").each([
+    ["adds no rig when the census begun after its environment read shows the launched pid with another start time", true],
+    ["adds the rig when that census shows the launched process", false],
+  ] as const)("with no lister of its own, %s, whatever a shared read under way lists", async (_name, reused) => {
+    const n = native("2.1.300");
+    const pkg = nodePath.join(root, "openrig", "cli");
+    const cli = nodePath.join(pkg, "dist", "index.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(nodePath.join(pkg, "package.json"), JSON.stringify({ name: "@openrig/cli", version: "0.8.4", bin: { rig: "dist/index.js" } }));
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    const bin = nodePath.join(root, "tools", "bin");
+    nodeFs.mkdirSync(bin, { recursive: true });
+    nodeFs.symlinkSync(cli, nodePath.join(bin, "rig"));
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, argv: [n.V300], env: { PATH: `${bin}:${n.PATH}` },
+      pidReusedAtEnvRead: reused, defaultLister: true });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, executable: n.V300 });
+    if (reused) expect(record).not.toHaveProperty("rigCli");
+    else expect(record).toMatchObject({ rigCli: cli, rigVia: "path", rigPath: nodePath.join(bin, "rig") });
   });
 
   // A Windows npm Claude runs as Node with the package's cli.js, and its pane reads `node`. The launch is observed as Node

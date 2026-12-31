@@ -16,9 +16,10 @@
 // FOUR CHANNELS, per the desk's target ruling (2026-08-21): orchestrator = the seat's own rig's
 // orch.* seats; operator = the seat resolved from the workspace operator config (derived, never
 // hardcoded — may be cross-host); oversight = the fleet oversight judgment seat (cross-host via the
-// registered route); human-via-Slack = NAMED DEFERRAL ("deferred: M1 not landed") until the M1
-// gateway contract lands — no shadow path. Every channel's delivery OUTCOME is recorded on the
-// proclamation event; an unreachable channel is a named failure/deferral, never a silence.
+// registered route); person = one alert row to the default person, as a health finding the person
+// must hear about is (health-diagnosis.ts), whatever connector the person reads rows through. Every
+// channel's delivery OUTCOME is recorded on the proclamation event; an unreachable channel is a named
+// failure/deferral, never a silence.
 
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -36,7 +37,7 @@ export interface PinnedSeat {
 }
 
 export interface ChannelOutcome {
-  channel: "orchestrator" | "operator" | "oversight" | "slack";
+  channel: "orchestrator" | "operator" | "oversight" | "person";
   target: string | null;
   status: "delivered" | "failed" | "deferred" | "retained";
   detail?: string;
@@ -87,6 +88,9 @@ export interface ModelDivergenceMonitorDeps {
   resolveOperatorSeat: () => string | null;
   /** The fleet oversight judgment seat (cross-host target), or null when unroutable. */
   resolveOversightSeat: () => string | null;
+  /** Tell the person: one alert row to the default person per occurrence (the same occurrence never makes a second
+   *  row). Absent = not wired, a named failure. */
+  notifyPerson?: (message: string, occurrenceId: string) => Promise<{ ok: true; target: string; qitemId: string } | { ok: false; target: string | null; error: string }>;
   /** Durable record of the proclamation + its per-channel outcomes. */
   recordProclamation: (p: ModelDivergenceProclamation) => void;
   /** Whether this occurrence was already proclaimed to someone (a channel delivered or retained it), by an earlier daemon
@@ -98,7 +102,6 @@ export interface ModelDivergenceMonitorDeps {
   warn?: (message: string) => void;
 }
 
-export const SLACK_DEFERRAL_LINE = "human-via-Slack: deferred: M1 not landed";
 
 /** Polls a pinned generation may stay signal-less before it is loudly named as unchecked. */
 export const PENDING_VISIBILITY_POLLS = 10;
@@ -274,9 +277,7 @@ export class ModelDivergenceMonitor {
       ? await this.deliver("oversight", oversight, message, occurrenceId)
       : { channel: "oversight", target: null, status: "deferred", detail: "deferred: no oversight route registered from this host" });
 
-    // DS2 (founder-locked transport): Slack rides ONLY the M1 gateway contract. Until M1 lands this
-    // channel refuses loudly with its named deferral — never an improvised shadow path.
-    channels.push({ channel: "slack", target: null, status: "deferred", detail: SLACK_DEFERRAL_LINE });
+    channels.push(await this.tellPerson(message, occurrenceId));
 
     const proclamation: ModelDivergenceProclamation = { ...base, occurrenceId, channels };
     try {
@@ -285,6 +286,18 @@ export class ModelDivergenceMonitor {
       this.warn(`[model-divergence] proclamation record failed for ${seat.sessionName}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return proclamation;
+  }
+
+  private async tellPerson(message: string, occurrenceId: string): Promise<ChannelOutcome> {
+    if (!this.deps.notifyPerson) return { channel: "person", target: null, status: "failed", detail: "no way to reach the person is wired" };
+    try {
+      const res = await this.deps.notifyPerson(message, occurrenceId);
+      return res.ok
+        ? { channel: "person", target: res.target, status: "delivered", detail: `queue row ${res.qitemId}` }
+        : { channel: "person", target: res.target, status: "failed", detail: res.error };
+    } catch (err) {
+      return { channel: "person", target: null, status: "failed", detail: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   private async deliver(channel: ChannelOutcome["channel"], target: string, message: string, occurrenceId: string): Promise<ChannelOutcome> {

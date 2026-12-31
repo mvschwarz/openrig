@@ -1,6 +1,6 @@
 {
   "name": "openrig",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Work with your OpenRig team from your coding agent: hand it work, follow that work, answer its questions and read what it returns.",
   "author": {
     "name": "Mike Schwarz",
@@ -17,7 +17,8 @@
       "command": "node",
       "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/run-rig.cjs", "mcp", "serve", "--front-door"],
       "env": {
-        "OPENRIG_SESSION_NAME": "${user_config.seat}"
+        "OPENRIG_SESSION_NAME": "${user_config.seat}",
+        "OPENRIG_MCP_TOOL_PROFILE": "lean"
       }
     }
   },

@@ -366,15 +366,28 @@ lifecycle/queue records. Add `--json` for structured output. `--fresh` is still 
 `--reason` is optional for the preview and required when executing. Pass `--stop` to preview the
 intended replacement of a live managed occupant. Adopted and unmanaged occupants remain blocked.
 
-The plan identifies the target, current occupant, stop requirements, blockers, startup counts,
+The plan identifies the target, current occupant, stop requirements, blockers, startup file checks and counts,
 and each sibling seat's unchanged effect. Siblings stay attached and untouched. Launch composes
 a new command through the runtime adapter using current settings; it does not replay a stored
 wrapper command. The seat's launch environment and managed executable selection still apply.
 The plan does not construct or display the launch command.
 
-A preview is a snapshot, not a reservation or a native-readiness check. Unreadable tmux produces
-`complete: false` and `launchable: null` (unknown), unless a known blocker already proves
-`launchable: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
+A required startup file that would be delivered on a fresh start is checked for readability,
+including saved inherited rig, pod, member and culture files. A missing required file is a named
+blocker, as is a directory; an unreadable or non-regular source is named as unknown. Execution warns
+and proceeds for unknown sources; only a missing file or directory blocks it. Restore the file, or
+start the team from its current spec. Optional and inapplicable files retain delivery's
+existing rules. Execution repeats this check before stopping the current occupant, including
+at the guarded stop's effects; a later delivery failure is still possible if a file changes afterward.
+This does not recreate or migrate the stored startup recipe.
+The warning does not fix the existing delivery hang on a FIFO with no writer.
+The check inspects a source's type first and leaves known special sources unopened, so a preview does not
+release a pipe's waiting writer before delivery. An opened regular-file target is checked again for races.
+
+A preview is a snapshot, not a reservation or a native-readiness check. Unverifiable files produce
+`complete: false` and a warning but do not change launch eligibility: execution also warns and proceeds.
+Unknown tmux state produces `launchable: null` and `wouldStop: null`, unless a known blocker already proves
+`launchable: false` and `wouldStop: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
 must inspect `launchable === true` before deciding to execute. Request failures still exit nonzero.
 Execution always resolves and checks the current state again. An older daemon without the preview
 endpoint refuses the request; the CLI never falls back to executing a launch.
@@ -525,7 +538,7 @@ running seat only through the action in the last column.
 
 | What | Saved for the next launch | What the running seat has | How the running seat gets it |
 |---|---|---|---|
-| Model | `rig seat set-model` | `rig ps --nodes` shows the configured model beside the last observed one, or `UNKNOWN (<reason>)` | The next managed resume or successor launch |
+| Model | `rig seat set-model` (`--clear` removes it: a fresh start that a restore makes then takes the spec's model, else the runtime's default; `rig seat launch --fresh` passes no model, so the runtime's default applies) | `rig ps --nodes` shows the configured model beside the last observed one, or `UNKNOWN (<reason>)` | The next managed resume or successor launch. A Claude resume, restore or restart that reuses the running launch's arguments keeps its own `--model`; with none, it carries the saved model, and with no saved model either, Claude's own resume choice applies. Its notes say which |
 | Reasoning effort | `rig seat set-effort` | `rig seat effort <seat>`: requested, saved, sent at launch, and what the session recorded, which is not verified until it takes a turn | Its next managed continuation; nothing restarts |
 | Permissions | `rig seat set-permissions` (`--mode`, `--rules`, or for Codex `--codex-permissions` or `--codex-profile`), shown by `rig seat status` | What it launched with; a status read doesn't prove the running process enforces the selection | Its next managed launch or resume ([per-seat permission mode](getting-started.md#per-seat-permission-mode)) |
 | Launch environment (`env:`) | `rig seat set-env <seat> KEY=VALUE` (`--unset KEY` removes the seat's declaration). The result includes rig defaults and any selected account home. A runtime can override individual values. | The environment it started with | Its next managed launch, restore or handover ([details](rig-spec.md#launch-environment)) |
@@ -633,8 +646,8 @@ name breaks those reads until the next resume puts the session name back.
 | Guidance file projection (`guidance_merge`) | **Supported** | Reliable. Primary delivery mechanism. |
 | Skill projection (`skill_install`) | **Supported** | Reliable. Skills are copied to workspace. |
 | `send_text` delivery after ready | **Supported** | Reliable. Requires harness to be ready. |
-| Hooks | **Through plugins, limited** | `resources.hooks` is refused. OpenRig loads the shipped `openrig-core` plugin's hooks into a Claude seat that selects it (Claude Code v2.1.280 or later); a plugin you declare under `resources.plugins[]` is projected, but its hooks are not loaded. |
-| Runtime resource projection | **Supported for recognized fragments** | `claude_settings_fragment`, `claude_mcp_fragment`, and `codex_config_fragment` are applied to provider config. Unknown types are copied to runtime extension directories. |
+| Hooks | **Through plugins, limited** | `resources.hooks` is refused. OpenRig loads the shipped `openrig-core` plugin's hooks into a Claude seat that selects it (Claude Code v2.1.280 or later); a plugin you declare under `resources.plugins[]` is projected, but its hooks are not loaded. A Codex seat can declare `PreToolUse` and `PostToolUse` hooks as a [`codex_tool_hooks`](agent-spec.md#codex-tool-hooks) resource. |
+| Runtime resource projection | **Supported for recognized fragments** | `claude_settings_fragment`, `claude_mcp_fragment`, `codex_config_fragment`, and `codex_tool_hooks` are applied to provider config. Unknown types are copied to runtime extension directories. |
 | Permission configuration | **Native settings plus managed launch flags** | OpenRig records native Auto for new Claude teams without a declared policy, native rules or saved choice; existing teams retain their settings. Codex keeps `workspace-write` unless explicitly changed. See [team defaults and choosing Manual](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
 | MCP installation | **Supported for Claude fragments** | A selected `claude_mcp_fragment` is merged into the project's `.mcp.json`. Claude asks to approve new servers found there; that prompt stops startup as `mcp_gate` until someone answers it and runs `rig seat continue`. Otherwise use `/mcp` or `claude mcp add`, or describe the servers in startup files for the agent to configure. |
 | System dependency installation | **Not deterministic** | Describe in startup files; agent handles via shell commands. |
@@ -669,7 +682,7 @@ OpenRig performs best-effort deterministic runtime configuration for managed ses
 - Claude project-local MCP config: `.mcp.json`
   Purpose: apply selected `claude_mcp_fragment` resources for Claude in that project.
 - Codex global config: `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when unset
-  Purpose: pre-trust managed workspaces and apply selected `codex_config_fragment` resources. Codex currently has no equivalent project-local MCP config path for global profile settings.
+  Purpose: pre-trust managed workspaces and apply selected `codex_config_fragment` and `codex_tool_hooks` resources. Codex currently has no equivalent project-local MCP config path for global profile settings.
 - Global skill folders: `~/.claude/skills` and `~/.agents/skills`
   Purpose: daemon startup seeds the `openrig-skills` and `refocusing` skills and the person-facing `rigs` skill. Each
   upgrade refreshes the `rigs` skill; a copy installed another way is left as it is.
