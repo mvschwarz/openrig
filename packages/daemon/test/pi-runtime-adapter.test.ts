@@ -491,6 +491,28 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     }
   });
 
+  // The exit evidence is masked as every launch error's pane text is: a key whose BEGIN line scrolled above the capture,
+  // written with escaped line breaks (a JSON log line), doesn't reach the result. Built at run time: no key literal in source.
+  it("masks a truncated private key, with escaped line breaks, in the runner's exit evidence", async () => {
+    const fs = memFs();
+    const chunk = (i: number) => `MIIEv${String.fromCharCode(65 + i)}${"Q".repeat(58)}`;
+    const end = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+    const sendShellCommand = vi.fn(async (_t: string, text: string) => {
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = JSON.stringify({
+        ready: false, launchId: launchIdFrom(text), updatedAt: "t", exited: { code: 1, at: "t" },
+      });
+      return { ok: true as const };
+    });
+    const capturePaneContent = vi.fn(async () => `[pi-runner] ERROR {"out":"${chunk(0)}\\n${chunk(1)}\\n${end}\\n"}`);
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand, capturePaneContent }));
+    const result = await adapter.launchHarness(binding, { name: SESSION });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.evidence).toContain("[REDACTED]");
+      for (const i of [0, 1]) expect(result.evidence).not.toContain(chunk(i).slice(0, 20));
+    }
+  });
+
   it("#5222: a runner that never reports ready says what the pane printed, not only that it timed out", async () => {
     // The launch is typed, but the pane's shell can't find `node`: the runner never starts, so it writes nothing for this
     // launch and only the adapter's own pending record is there.

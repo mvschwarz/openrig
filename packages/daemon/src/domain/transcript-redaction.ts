@@ -59,37 +59,105 @@ export function redactTranscriptContent(text: string): string {
   return redactTruncatedPrivateKeys(out);
 }
 
-const PRIVATE_KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/;
-// One line of a key's body: base64, or an encrypted key's Proc-Type or DEK-Info header.
-const PRIVATE_KEY_BODY_LINE = /^\s*(?:[A-Za-z0-9+/=]+|Proc-Type:[ \t]*\S+|DEK-Info:[ \t]*\S+)\s*$/;
+const PRIVATE_KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
+// One whole line of a key's body: base64 (a JSON-escaped "/" included), or an encrypted key's Proc-Type or DEK-Info header.
+// Each is tested on one line's text, anchored at both ends, so a test is linear in that line.
+const PRIVATE_KEY_BODY_LINE = /^[ \t]*(?:[A-Za-z0-9+/=]|\\\/)+[ \t]*$/;
+const PRIVATE_KEY_HEADER_LINE = /^[ \t]*(?:Proc-Type|DEK-Info):[ \t]*[^\s\\]+[ \t]*$/;
+
+/** The length of the line break that ends just before `i`: an actual one (\n, \r\n, \r), or an escaped one (the two
+ *  characters "\\n" or "\\r", or "\\r\\n"), as a key inside a JSON string carries them. 0 when there's none. */
+function lineBreakBefore(t: string, i: number): number {
+  const c = t[i - 1];
+  if (c === "\n") return t[i - 2] === "\r" ? 2 : 1;
+  if (c === "\r") return 1;
+  if ((c === "n" || c === "r") && t[i - 2] === "\\") return c === "n" && t[i - 3] === "r" && t[i - 4] === "\\" ? 4 : 2;
+  return 0;
+}
+
+/** Where the line holding `i` starts, at or after `floor`: just after the nearest line break before it. */
+function lineStart(t: string, i: number, floor: number): number {
+  let k = i;
+  while (k > floor && lineBreakBefore(t, k) === 0) k--;
+  return k;
+}
+
+const isBodyChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9+/=]/.test(c);
+const isBlank = (c: string | undefined) => c === " " || c === "\t";
+// A base64 run that shares its line with other text counts as key body only at this length: a key's lines are 64
+// characters, and a word or a short label isn't one.
+const PARTIAL_BODY_MIN = 16;
+
+/** Where the run of base64 (a JSON-escaped "/" included) that ends at `i` starts, at or after `floor`. It stops at a line
+ *  break, so the "n" of an escaped one is never read as base64. */
+function bodyRunStart(t: string, i: number, floor: number): number {
+  let k = i;
+  while (k > floor && lineBreakBefore(t, k) === 0) {
+    const escapedSlash = t[k - 1] === "/" && t[k - 2] === "\\";
+    if (!escapedSlash && !isBodyChar(t[k - 1])) break;
+    k -= escapedSlash ? 2 : 1;
+  }
+  return k;
+}
+
+/** Back over blanks from `i`, staying on its line. */
+function blanksStart(t: string, i: number, floor: number): number {
+  let k = i;
+  while (k > floor && isBlank(t[k - 1]) && lineBreakBefore(t, k) === 0) k--;
+  return k;
+}
 
 /**
- * A private key whose BEGIN line isn't in the text (a pane tail that starts below it, say): its END line and the contiguous
- * key-body lines just above it are masked as one. The rule above needs the BEGIN line; this pass recognizes the key from its
- * closing marker. One pass over the lines, so the scan stays linear. A body fragment with neither marker isn't recognized
- * (a hash, a commit or an id on its own stays as written).
+ * Where a key's body starts when its END marker is at `end` and its BEGIN line isn't in the text, at or after `floor` (the
+ * previous marker's end); `end` itself when no body is directly above it. The body is:
+ *  - a base64 run right before the marker on its own line;
+ *  - then, when nothing else is before the marker on that line, the whole key-body lines just above it, across actual or
+ *    escaped line breaks (the last one, just above the marker, of any length; the ones above it PARTIAL_BODY_MIN or more);
+ *  - and the base64 run that ends the first line above them that isn't all body (the key's first visible chunk after a
+ *    JSON field's opening quote, say).
+ * A run sharing its line with other text counts only at PARTIAL_BODY_MIN characters. One backward walk: each character is
+ * read a bounded number of times, so the scan is linear in the text.
+ */
+function truncatedKeyStart(t: string, end: number, floor: number): number {
+  const k = blanksStart(t, end, floor);
+  const run = bodyRunStart(t, k, floor);
+  const lineHead = blanksStart(t, run, floor);
+  const alone = lineHead === floor || lineBreakBefore(t, lineHead) > 0;
+  if (!alone) return k - run >= PARTIAL_BODY_MIN ? run : end;
+  let start = run < k ? run : end;
+  // A key's last body line, the one just above its marker, can be short; the lines above it are full ones.
+  let lastLine = run === k;
+  for (let at = lineHead; ;) {
+    const brk = lineBreakBefore(t, at);
+    if (brk === 0 || at - brk < floor) return start;
+    const lineEnd = at - brk;
+    const from = lineStart(t, lineEnd, floor);
+    const line = t.slice(from, lineEnd);
+    const wholeBody = PRIVATE_KEY_BODY_LINE.test(line) && (lastLine || line.trim().length >= PARTIAL_BODY_MIN);
+    if (wholeBody || PRIVATE_KEY_HEADER_LINE.test(line)) { start = from; at = from; lastLine = false; continue; }
+    const tail = blanksStart(t, lineEnd, from);
+    const chunk = bodyRunStart(t, tail, from);
+    return tail - chunk >= PARTIAL_BODY_MIN ? chunk : start;
+  }
+}
+
+/**
+ * A private key whose BEGIN line isn't in the text (a pane tail that starts below it, say): its END line and the key body just
+ * above it are masked as one, whether its lines break with actual or escaped line breaks. The rule above needs the BEGIN line;
+ * this pass recognizes the key from its closing marker. A body fragment with neither marker isn't recognized (a hash, a
+ * commit or an id on its own stays as written), and a marker with no body directly above it stays as written.
  */
 function redactTruncatedPrivateKeys(text: string): string {
-  if (!PRIVATE_KEY_END.test(text)) return text;
-  const lines = text.split("\n");
-  const out: string[] = [];
-  for (const line of lines) {
-    const end = PRIVATE_KEY_END.exec(line);
-    if (!end) { out.push(line); continue; }
-    // The contiguous body lines just above the END line belong to the key: take them back off the output.
-    let start = out.length;
-    while (start > 0 && PRIVATE_KEY_BODY_LINE.test(out[start - 1]!)) start--;
-    const before = line.slice(0, end.index);
-    // On its own line the body ends at the marker; a body run on the END line itself (before the marker) goes with it.
-    const lead = /[A-Za-z0-9+/=]+\s*$/.test(before) ? before.replace(/[A-Za-z0-9+/=]+\s*$/, "") : before;
-    if (start < out.length || lead !== before) {
-      out.splice(start);
-      out.push(`${lead}[REDACTED]${line.slice(end.index + end[0].length)}`);
-    } else {
-      out.push(line);
-    }
+  if (!text.includes("PRIVATE KEY-----")) return text;
+  let out = "";
+  let last = 0;
+  for (const m of text.matchAll(PRIVATE_KEY_END)) {
+    const end = m.index!;
+    const start = truncatedKeyStart(text, end, last);
+    out += start < end ? `${text.slice(last, start)}[REDACTED]` : text.slice(last, end + m[0].length);
+    last = end + m[0].length;
   }
-  return out.join("\n");
+  return out + text.slice(last);
 }
 
 /** Whether any credential shape occurs in the text. Builds fresh non-global probes, since the global patterns

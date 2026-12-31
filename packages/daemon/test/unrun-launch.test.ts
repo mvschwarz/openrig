@@ -34,6 +34,27 @@ describe("a private key whose BEGIN line is outside the captured lines", () => {
     const failed = await describeFailedLaunchScreen({ capturePaneContent: vi.fn(async () => capture) }, "seat@rig", "%3");
     for (const line of body) expect(failed).not.toContain(line.slice(0, 20));
   });
+  // The same key in a JSON-serialized line, its lines broken with escaped "\\n": every chunk goes, in both quote paths.
+  it("masks it when its lines break with escaped line breaks, on one line", async () => {
+    const capture = `{"out":"${body.slice(0, 3).join("\\n")}\\n${end}\\n"}\n$ `;
+    const said = await describePaneTail({ capturePaneContent: vi.fn(async () => capture) }, "%3");
+    const failed = await describeFailedLaunchScreen({ capturePaneContent: vi.fn(async () => capture) }, "seat@rig", "%3");
+    for (const text of [said, failed]) {
+      expect(text).toContain("[REDACTED]");
+      for (const line of body.slice(0, 3)) expect(text).not.toContain(line.slice(0, 20));
+    }
+  });
+  // A long base64-alphabet run followed by other text before the marker: one bounded scan, not a rescan from each start.
+  it("reads a long run with punctuation before the marker in bounded time", () => {
+    const text = `${"A".repeat(40_000)}!${end}`;
+    const started = Date.now();
+    redactTranscriptContent(text);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+  it("leaves a word before a bare marker, and plain text above it, as written", () => {
+    expect(redactTranscriptContent(`docs say ${end} here`)).toBe(`docs say ${end} here`);
+    expect(redactTranscriptContent(`ok\n${body[0]}\n${end}`)).toBe("ok\n[REDACTED]");
+  });
   it("leaves a hash, a commit, a path and an id with no key marker as written", () => {
     const plain = ["sha256 " + "ab".repeat(32), "commit 0f0e0d0c0b0a09080706050403020100ffeeddcc", "/home/ann/work/notes/a.md", "id 01KDW4TWF09TDHYYK6MJN5K21B"].join("\n");
     expect(redactTranscriptContent(plain)).toBe(plain);
