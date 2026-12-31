@@ -450,7 +450,11 @@ configurations, as below; do not take the pin from a cached page summary.
      those actions, record an ask list for each with
      `rig seat set-permissions <seat> --rules <file> --reason "<their words>"`
      (the file replaces the seat's recorded rules; before the first launch,
-     use the materialize-only path, as for Manual below).
+     use the materialize-only path, as for Manual below). Before launch, say
+     what that changes: on a new team, a Claude seat's saved rules take the
+     place of the Auto mode OpenRig would otherwise choose, so it starts in
+     Claude Code's own default mode from its settings, which can be Manual
+     and ask before most steps. Don't force Auto or ask them to choose again.
    - **"turn prompts on" (for the workshop)** goes back from prompts off:
      for each Claude seat `rig seat set-permissions <seat> --mode auto
      --reason "<their words>"` ("use Manual mode" below instead, if that's
