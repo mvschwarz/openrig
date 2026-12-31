@@ -951,6 +951,26 @@ describe("network connector", () => {
       expect(hub.items.get("hub-f2")).toMatchObject({ state: "in-progress", blockedOn: null });
     });
 
+    it("a question to another registered person is a generic hold, just like their address, with no private details", async () => {
+      humanEntities.push({ entityId: "ana", class: "human", displayName: "Ana", address: "ana@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+      const b = bind();
+      hub.add("hub-other-person-question"); hub.add("hub-other-person-address");
+      await pass(b.id);
+      const work = runs("hub-other-person-question")[0]!;
+      const direct = runs("hub-other-person-address")[0]!;
+      const question = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "ana@external", summary: "Ana's private go-ahead", body: "Private launch details", evidenceRef: png(root, "other-person.png"), nudge: false });
+      expect(repo.isPersonAddress(question.destinationSession)).toBe(true);
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      repo.update({ qitemId: direct.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: question.qitemId });
+      repo.update({ qitemId: direct.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "ana@external", summary: "Private launch details", evidenceRef: png(root, "direct-person.png") });
+      await pass(b.id);
+      for (const id of ["hub-other-person-question", "hub-other-person-address"]) {
+        expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: "held" });
+        expect(hub.items.get(id)!.notes.join(" ")).not.toMatch(/Ana|ana@external|Private launch|go-ahead/);
+      }
+    });
+
     it("only this machine's own person is 'person'; a wait on any other person is held, with no name", async () => {
       const b = bind();
       hub.add("hub-f3");
@@ -3657,6 +3677,41 @@ describe("network connector", () => {
       if (kind === "unavailable") expect(repo.getById("other-answer")).toMatchObject({ state: "done", resolution: "Other answer" });
       else expect(repo.getById("other-answer")!.state).toBe("blocked");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "optional-question" });
+    });
+
+    it.each([true, false])("question block failure keeps a later generic hold truthful (block applied=%s)", async (applied) => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:first-wait" });
+      await runNetworkBindingPass(deps, binding);
+      expect(hub.items.get("hub-work")!.blockedOn).toBe("held");
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "transient-question", body: "Which audience?" });
+      let lost = false, holds = 0, resumes = 0;
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, block: async (...input) => {
+          if (!lost) {
+            lost = true;
+            if (applied) await session.block(...input);
+            throw new HubError("unavailable", "fixture: block response unavailable");
+          }
+          return session.block(...input);
+        }, hold: async (...input) => { holds++; return session.hold!(...input); },
+        resume: async (...input) => { resumes++; return session.resume!(...input); } };
+      };
+      await runNetworkBindingPass({ ...deps, connect }, binding);
+      expect(lost).toBe(true);
+      expect(resumes).toBe(0, "an active requester question is never released");
+      // Both ends learn the answer before any following reporting pass.
+      const session = await hub.connect(binding.hubUrl, "fixture");
+      await session.close(sent.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Everyone" });
+      repo.update({ qitemId: "transient-question", actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Everyone" });
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:next-wait" });
+      await runNetworkBindingPass({ ...deps, connect }, binding);
+      expect(hub.items.get("hub-work")).toMatchObject({ state: "blocked", blockedOn: "held" });
+      if (applied) expect(holds).toBeGreaterThan(0, "the obsolete cached hold cannot suppress a new hold");
+      expect(resumes).toBe(0);
     });
 
     it("a block whose reply is lost after it landed never releases the question's wait from an old hold", async () => {
@@ -8290,6 +8345,78 @@ describe("network connector", () => {
         expect((await store.resync(bindings)).problems).toEqual([]);
         return { reader: bindings.get(reader.id)!, oldNode: old.nodeId, lab };
       };
+
+      it.each(["held", "person", "failed-show", "other-blocker", "active-question", "two-carries", "ambiguous"] as const)("real carry keeps earlier hold history (%s)", async (mode) => {
+        const { reader, oldNode, lab } = await validSeat();
+        hub.requesterQuestions = true;
+        const id = "hub-carried-history";
+        hub.add(id, "A private fixture request", `${VALID}@${HOST}`, READER);
+        Object.assign(hub.items.get(id)!, { sourceSession: PEER, sourceConnection: PEER_CONNECTION });
+        await pass(reader.id);
+        const work = runs(id)[0]!;
+        repo.update({ qitemId: work.qitemId, actorSession: VALID, state: "in-progress" });
+        const evidence = join(home, "carry-question.md"); writeFileSync(evidence, "A fixture decision");
+        repo.update({ qitemId: work.qitemId, actorSession: VALID, state: "blocked", blockedOn: mode === "person" ? "human@host" : "external:ci",
+          ...(mode === "person" ? { summary: "Go ahead?", evidenceRef: evidence } : {}) });
+        await pass(reader.id);
+        expect(hub.items.get(id)!.blockedOn).toBe(mode === "person" ? "person" : "held");
+        repo.update({ qitemId: work.qitemId, actorSession: VALID, state: "in-progress" });
+        const renamed = relaunchRenamed(lab, oldNode);
+        const moved = await carry(NEW, reader.id);
+        expect(moved.status).toBe(200);
+        let successor = moved.body.carried.moved.find(m => m.from === work.qitemId)!.to;
+        expect(db.prepare("SELECT local_qitem_id FROM network_receipts WHERE hub_qitem_id = ?").get(id)).toEqual({ local_qitem_id: successor });
+        expect(repo.listTransitions(successor).some(t => t.state === "blocked")).toBe(false);
+        if (mode === "two-carries") {
+          repo.claim({ qitemId: successor, destinationSession: NEW });
+          repo.update({ qitemId: successor, actorSession: NEW, state: "blocked", blockedOn: "external:middle-wait" });
+          await pass(reader.id);
+          repo.update({ qitemId: successor, actorSession: NEW, state: "in-progress" });
+          const rigs = new RigRepository(db), secondRig = rigs.listRigs().find(r => r.name === "lab" && r.id !== lab.id)!;
+          rigs.archiveRig(secondRig.id);
+          db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(renamed.nodeId);
+          const target = seatIn(rigs.createRig("lab").id, "editor"); occupants.set(target.session, "gen-3");
+          const again = await carry(target.session, reader.id);
+          expect(again.status).toBe(200);
+          successor = again.body.carried.moved.find(m => m.from === successor)!.to;
+          expect(repo.listTransitions(successor).some(t => t.state === "blocked")).toBe(false);
+        }
+        if (mode === "active-question") {
+          repo.claim({ qitemId: successor, destinationSession: NEW });
+          const sent = await originateNetworkRequest(deps, bindings.get(reader.id)!, { requesterOf: successor, requestId: "carried-active-question", body: "Which audience?" });
+          Object.assign(hub.items.get(id)!, { state: "blocked", blockedOn: sent.hubQitemId });
+        } else if (mode === "other-blocker") {
+          Object.assign(hub.items.get(id)!, { state: "blocked", blockedOn: "hub-unrelated-dependency" });
+        }
+        if (mode === "ambiguous") {
+          await repo.create({ sourceSession: NEW, destinationSession: NEW, body: "An ambiguous recorded successor", handedOffFrom: work.qitemId, nudge: false });
+        }
+        const previousBlocker = hub.items.get(id)!.blockedOn;
+        forgetHubHolds(); hub.unlisted.add(id);
+        let reads = 0, resumes = 0, fail = mode === "failed-show";
+        const counted: HubConnect = async (...args) => {
+          const session = await connect(...args);
+          return { ...session, show: async item => {
+            if (item === id) { reads++; if (fail) throw new HubError("unavailable", "fixture: show unavailable"); }
+            return session.show(item);
+          }, resume: async (...input) => { resumes++; return session.resume!(...input); } };
+        };
+        await runNetworkBindingPass({ ...deps, connect: counted }, bindings.get(reader.id)!);
+        if (mode === "failed-show") {
+          expect(resumes).toBe(0); const attempted = reads; expect(attempted).toBeGreaterThan(0);
+          fail = false; await runNetworkBindingPass({ ...deps, connect: counted }, bindings.get(reader.id)!);
+          expect(reads).toBeGreaterThan(attempted);
+        }
+        if (mode === "active-question" || mode === "other-blocker" || mode === "ambiguous") {
+          expect(resumes).toBe(0);
+          expect(hub.items.get(id)).toMatchObject({ state: "blocked", blockedOn: previousBlocker });
+        } else {
+          expect(reads).toBeGreaterThan(0);
+          expect(resumes).toBe(1);
+          expect(hub.items.get(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+        }
+        expect(repo.getById(successor)!.state).not.toMatch(/done|failed|canceled/);
+      });
 
       // Passes on the earlier version too: a carry of work that wasn't waiting does what it did.
       it("an ordinary carry from an archived seat is unchanged: the work the network sent is handed to the new seat pending and woken there, its receipt follows it, and the binding keeps its key and is listed by its new name", async () => {

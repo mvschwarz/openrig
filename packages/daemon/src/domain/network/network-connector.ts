@@ -926,6 +926,26 @@ export function networkClosedElsewhere(db: Database.Database, bindingId: string)
     .map((row) => ({ hubItem: row.hub_qitem_id, localItem: row.local_qitem_id, note: row.last_error }));
 }
 
+/** A receipt can move past an earlier wait when work is carried. Include its verified predecessors as well as the
+ *  forward result chain, without changing how that result is selected. Missing or ambiguous edges stop the history read. */
+function waitedInLocalChain(repo: QueueRepository, start: QueueItem): boolean {
+  const waited = (item: QueueItem) => repo.listTransitions(item.qitemId).some((t) => t.state === "blocked");
+  const forward = handoffChain(repo, start);
+  if (forward.some(waited)) return true;
+  const seen = new Set(forward.map((item) => item.qitemId));
+  let current = start;
+  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.handedOffFrom; hop++) {
+    const parent = repo.getById(current.handedOffFrom);
+    if (!parent || parent.state !== "handed-off" || seen.has(parent.qitemId)) break;
+    const next = repo.list({ handedOffFrom: parent.qitemId, limit: 2 });
+    if (next.length !== 1 || next[0]!.qitemId !== current.qitemId) break;
+    if (waited(parent)) return true;
+    seen.add(parent.qitemId);
+    current = parent;
+  }
+  return false;
+}
+
 /** `pastShare`: whether the pass is past reporting's share of its deadline, after which no new receipt is started. */
 async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, now: () => Date, result: NetworkPassResult,
   live: () => boolean, pastShare: () => boolean): Promise<void> {
@@ -1067,8 +1087,8 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               && (!shown.blockedOn || shown.blockedOn === question.hub_qitem_id || shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)
               && (shown.state !== "blocked" || shown.blockedOn !== question.hub_qitem_id)) {
               // A hold it had (on its person, or held here) gives way to the question's own wait.
-              await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
               heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
+              await hub.block(receipt.hub_qitem_id, question.hub_qitem_id);
             } else if (shown.state === "blocked" && shown.blockedOn === question.hub_qitem_id) {
               // Already waiting on its question (a block that landed and lost its reply): any hold remembered from before is gone.
               heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
@@ -1102,7 +1122,8 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           || (!!on && !FINAL.has(on.state) && OWN_PERSON.test(on.destinationSession)) || (!!asked && askingPerson(asked)));
         // Its own delegated work: a wait on an open row this seat made for someone else (a lead waiting on its build, then its review).
         // That's the request being worked on, so the hub keeps it in progress and gets nothing early; it isn't a hold.
-        const onOwnWork = !onPerson && !!on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession && on.destinationSession !== end.destinationSession;
+        const onOwnWork = !onPerson && !!on && !FINAL.has(on.state) && on.sourceSession === end.destinationSession
+          && on.destinationSession !== end.destinationSession && !deps.queueRepo.isPersonAddress(on.destinationSession);
         const waitingHere = end.state === "blocked" && !onOwnWork;
         const want: HubHoldKind | null = onPerson ? "person" : waitingHere && !asksRequester ? HUB_HELD : null;
         const key = `${binding.id}\0${receipt.hub_qitem_id}`, had = heldOnHub.get(key);
@@ -1142,10 +1163,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           // Not known here (a restart, a hold past the listing's first page, a hub that lists none, a reply lost after the hold was
           // applied): no entry never proves no hold. A request that waited here and doesn't now is read on the hub once, and released if
           // the hub still holds it; a failed read is tried again next pass.
-          // Its waits are read along the handoff chain (the receipt's own item down to this one): a wait that ended before a handoff
-          // still made a hold.
+          // Its waits include verified predecessors when a carry moved the receipt: an earlier wait still made a hold.
           else if (!want && !had && !waitingHere && !asksRequester && !freeOnHub.has(key)
-            && handoffChain(deps.queueRepo, local).some((item) => deps.queueRepo.listTransitions(item.qitemId).some((t) => t.state === "blocked"))) {
+            && waitedInLocalChain(deps.queueRepo, local)) {
             const shown = await hub.show(receipt.hub_qitem_id);
             if (shown.state === "blocked" && (shown.blockedOn === "person" || shown.blockedOn === HUB_HELD)) await hub.resume(receipt.hub_qitem_id, HELD_WORDS.resume);
             freeOnHub.add(key);
