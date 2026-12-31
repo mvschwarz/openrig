@@ -51,6 +51,12 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
         if (s.held && p === "/api/ps") { s.heldReads++; s.answers = true; await s.held; }
         return new Response("{}", { status: 503 });
       }
+      // "prompt": box2 reads whole, with one rig whose agent is at a prompt (a Current prompt card); s.held holds that agents read.
+      if (s.paired === "prompt" && u.searchParams.get("host") === "box2") {
+        if (p === "/api/ps") { if (s.held) { s.heldReads++; await s.held; } return new Response(JSON.stringify([{ rigId: "r2", rigName: "r2" }]), { status: 200 }); }
+        if (p === "/api/rigs/r2/nodes") return new Response(JSON.stringify([{ logicalId: "x.worker", canonicalSessionName: "worker@r2", runtime: "codex", startupStatus: "ready",
+          activityState: { display: "needs-input", needsInput: { reason: "selection_prompt" } } }]), { status: 200 });
+      }
       if (u.searchParams.get("host") === "box2") {
         if (p === "/api/ps") return s.paired === "fail" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify(s.paired === "rigs" ? [{ rigId: "r1", rigName: "r1" }] : []), { status: 200 });
         if (p === "/api/rigs/r1/nodes") return new Response("{}", { status: 503 });
@@ -470,6 +476,34 @@ test("a machine forgotten while its agents read is on its way: that read failing
   release(); s.held = null; await settle();
   s.clock = T0 + 41_000;
   assert.deepEqual(await s.badge(), { count: 0 }, "box2 is gone from the registry: its failed read leaves nothing uncertain");
+});
+
+test("a listed machine whose agents read answers with one at a prompt: its Current prompt card counts", async (t) => {
+  const s = await studio(t); s.paired = "prompt";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 1 }, "box2's agent at a prompt, read whole while box2 is listed");
+});
+
+test("a machine forgotten while its agents read is on its way: that read answering adds no Current prompt card or count", async (t) => {
+  const s = await studio(t); s.paired = "prompt";
+  await s.warm(); await settle();
+  await s.badge(); await settle();
+  s.clock = T0 + 20_000;
+  assert.deepEqual(await s.badge(), { count: 1 }, "listed: its prompt counts");
+  await settle();
+  // Its agents are kept for AGENTS_MS of real time (the test's clock doesn't move them): the next conditions read must read them again.
+  machinesPlace.linked("box2");
+  let release = () => {}; s.held = new Promise((r) => { release = () => r(); });
+  s.clock = T0 + 40_000;
+  await s.badge();
+  for (let n = 0; n < 50 && !s.heldReads; n++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(s.heldReads > 0, "box2's agents read began before the Forget");
+  s.forgotten = true; machinesPlace.drop("box2");   // Forget, while that read is out
+  release(); s.held = null; await settle();
+  s.clock = T0 + 41_000;
+  assert.deepEqual(await s.badge(), { count: 0 }, "box2 is gone from the registry: the read that answered after the Forget adds nothing");
 });
 
 test("a machine last heard from days ago that answers its agents read now isn't taken for off: a rig of it unread makes the badge partial", async (t) => {

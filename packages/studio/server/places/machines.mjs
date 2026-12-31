@@ -314,6 +314,10 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
       const seen = new Set(), seenAt = new Set(), out = [], own = new Set(r.body.hosts.map((h) => h?.id));
+      // Core resolves a declared host id to the FIRST registry entry declaring it, after every entry id (hosts-registry-reader.ts
+      // resolveHost), so only that entry answers to it here: an older duplicate never marks the id off or heard for another.
+      const declaredBy = new Map();
+      for (const h of r.body.hosts) if (typeof h?.hostId === "string" && typeof h?.id === "string" && !declaredBy.has(h.hostId)) declaredBy.set(h.hostId, h.id);
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
         if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
@@ -343,7 +347,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
           ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}),
-          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) ? { [DECLARED]: h.hostId } : {}) });
+          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) && declaredBy.get(h.hostId) === h.id ? { [DECLARED]: h.hostId } : {}) });
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.

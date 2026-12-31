@@ -329,6 +329,23 @@ test("a machine Core reads by the host id its entry declares, not heard from for
   assert.deepEqual(r.body.machinesOff.map((/** @type {any} */ m) => ({ id: m.id, since: m.since })), [{ id: "self-box", since: twoDays }, { id: "self-two", since: twoDays }]);
 });
 
+test("two entries declaring one host id: only the first declarer answers to it (Core's resolver order), so an older duplicate never marks it off", async () => {
+  const { createMachines } = await import("../server/places/machines.mjs");
+  const t = Date.parse("2026-12-01T00:00:00Z");
+  const fresh = { id: "fresh-entry", hostId: "shared-box", name: "Box", transport: "http", url: "http://127.0.0.1:9992", status: "reachable" };
+  const stale = { id: "stale-entry", hostId: "shared-box", name: "Old box", transport: "reverse", status: "unreachable", link: { state: "never-connected" } };
+  for (const [order, sharedOff] of [[[fresh, stale], false], [[stale, fresh], true]]) {
+    const daemon = async () => ({ status: 200, body: { hosts: order } });
+    const m = createMachines({ now: () => t });
+    await m.machinesOf(daemon);
+    m.noteAnswered(["fresh-entry"]);   // the fresh entry answered just now; the stale one never connected
+    const off = m.notConnected(daemon);
+    assert.deepEqual(off.get("stale-entry"), { since: null }, "the stale entry is off under its own id");
+    assert.equal(off.has("fresh-entry"), false, "the fresh entry answered");
+    assert.equal(off.has("shared-box"), sharedOff, `${order[0].id} first: Core resolves shared-box to it`);
+  }
+});
+
 test("an aggregate read on its way when a different machine is linked under the same id: the old machine's answer isn't the new one's", async () => {
   const box = { id: "relink-box", name: "Box", status: "ok", link: { state: "connected" } };
   const d0 = fake([box]);

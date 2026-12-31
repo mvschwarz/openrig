@@ -2935,10 +2935,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
       // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
       const off = offNow(), excused = [], excusable = leftOut(off);
+      // A machine forgotten while its read was on its way (proven gone from the registry now, with no off map) adds no cards, as Needs you
+      // leaves it out. An unreadable registry proves nothing, so a still-listed or unknown machine's read counts as before.
+      const gone = leftOut(new Map());
       ms.forEach((m, at) => {
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
-        if (got.machine) machines.push(got.machine);
+        if (got.machine && !gone(m.id)) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
         if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
