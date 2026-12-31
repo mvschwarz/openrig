@@ -105,6 +105,7 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
     assert.deepEqual([t.words, t.keepText, t.holdButton], ["We couldn't confirm it was sent. Check lead's work before asking again.", true, true], JSON.stringify(r));
   }
   assert.equal(talkWords({ ok: false, outcome: "unknown", sentLine: "Sent: x" }, w).poll, true, "a maybe still reads the reply, which may show it arrived");
+  assert.deepEqual(talkWords({ ok: false, outcome: "queued" }, w), { words: "lead is waiting for an answer on Build box, so nothing was typed. Your message is kept in its queue instead, so sending it again would add it twice.", keepText: false, poll: false });
   assert.equal(talkWords({ ok: false, outcome: "auth" }, w).words, "Talk can't reach lead from this Studio. Open Build box's own Studio to talk to it.");
   assert.equal(talkWords({ ok: false, outcome: "ssh" }, w).words, TWORDS.noReach("lead", "Build box"));
   assert.equal(talkWords({ ok: false, outcome: "older" }, w).words, "Talk needs a newer OpenRig on this machine. Open Build box's own Studio to talk to lead.", "never ask the seat Talk can't reach");
@@ -430,6 +431,25 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {
+  const ctx = { api: async (/** @type {string} */ p) => (/\/current$/.test(p) ? { ok: false, why: "The link to that machine is too slow to read this conversation just now. Trying again…", error: "conversation_too_slow" } : { ok: true, typing: "off" }) };
+  const api = pairedConversationApi(ctx, { machine: "studio-mac", seat: "lead@team", agent: "lead", machineName: "Studio Mac" });
+  const r = await api.read({});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "conversation_too_slow");
+  assert.equal(api.machineName, "Studio Mac");
+});
+
+test("pairedConversationApi older and later keep a page's unconfirmed mark, so it's shown and never counts as read", async () => {
+  const page = { ok: true, unconfirmed: true, messages: [{ from: "agent", text: "Somewhere back" }] };
+  const api = pairedConversationApi(pairedCtx([[/\/current\?/, page]]), pairedWho);
+  const back = await api.older({ before: 5000 }, {}), fwd = await api.later({ forward: 2000, forwardUntil: 9000 }, {});
+  assert.equal(back.unconfirmed, true); assert.equal(fwd.unconfirmed, true);
+  assert.deepEqual(back.messages, page.messages); assert.deepEqual(fwd.messages, page.messages);
+  const plain = pairedConversationApi(pairedCtx([[/\/current\?/, { ok: true, messages: [] }]]), pairedWho);
+  assert.equal((await plain.older({ before: 5000 }, {})).unconfirmed, undefined, "a confirmed page carries no mark");
 });
 
 test("another machine's typing check: only on or off decides; no answer (or unknown) leaves it unknown, so Send stays open", async () => {

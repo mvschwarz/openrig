@@ -171,6 +171,12 @@
       ],
       "category": null
     },
+    "needs-notes": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "office-hours": {
       "edges": [
         "canonical",
