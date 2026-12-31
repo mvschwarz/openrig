@@ -168,6 +168,18 @@ export interface DaemonTerminalsEvidence {
   servers: DaemonTerminalServerEvidence[];
 }
 
+/** The build a daemon's /healthz names: a stamped daemon (every packaged one since 0.4.4) reports its semver, commit and
+ *  whether it was built from a dirty tree. */
+export interface DaemonBuild {
+  semver: string;
+  commit?: string;
+  dirty?: boolean;
+}
+
+/** A semantic version as semver.org's grammar defines it: `x.y.z`, an optional pre-release and build metadata. Groups 1 to
+ *  3 are the numbers and 4 the pre-release. */
+export const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 export interface DaemonStatus {
   backgroundWork?: Array<{ nodeId: string; rigId: string; sessionName: string; state: "unknown"; reason: string; observedAt: string; processes: Array<{ pid: number; startedAt: string; command: string }> }>;
   /** The selected OPENRIG_URL names a non-loopback endpoint. */
@@ -186,6 +198,10 @@ export interface DaemonStatus {
    *  lockstep): "stopped" requires POSITIVE evidence (connection refused); a probe TIMEOUT or
    *  other non-refusal failure is "unverified" — never a down assertion. */
   state: "running" | "stopped" | "stale" | "unverified";
+  /** A running daemon that `rig daemon restart` may refuse to stop, sending no signal: this home has no record of it (only
+   *  its address answered), or this shell can't see its recorded process. A service manager that runs it, or a responder
+   *  shown to be this home's, still lets the restart go through. */
+  restartMayRefuse?: "no-record" | "pid-unseen";
   /** Home-resolution honesty: set when the resolved home lacks daemon state but a live sibling
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
@@ -207,6 +223,9 @@ export interface DaemonStatus {
   terminals?: DaemonTerminalsEvidence;
   /** The daemon HTTP sockets and bind plan reported by /healthz, never a client routing target. */
   listeners?: DaemonListenerEvidence;
+  /** The running daemon's build, as its /healthz reported it. Absent when it reported none (an unstamped or pre-0.4.4
+   *  daemon) or didn't answer: unknown, never the installed CLI's. */
+  version?: DaemonBuild;
   /** #275 — the OS code behind a failed health probe (e.g. EPERM when a sandbox blocked it). */
   probeErrorCode?: string;
   /** The recorded pid looks missing and the connection was refused, but this shell is not in the
@@ -326,7 +345,7 @@ export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError 
 /** B8-1b — THE precheck chokepoint: returns true when the command should make its real request
  *  ({@link daemonMayAnswer}); otherwise prints the epistemic-matched 3-part (+ the wrong-home sibling
  *  hint when present), sets exit 1, returns false. Replaces the ~55 hand-rolled verbatim guards. */
-export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): boolean {
+export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): boolean {
   if (daemonMayAnswer(status)) return true;
   printStatusGuard(status, opts);
   process.exitCode = 1;
@@ -344,8 +363,12 @@ export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "d
 
 /** The guard's words for a daemon that can't answer, without failing the command: for one that goes on anyway, as
  *  `rig mcp serve` over stdio does when an app starts it before the daemon. */
-export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): void {
-  const err = statusGuardMessage(status);
+export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean; retry?: string }): void {
+  const base = statusGuardMessage(status);
+  // retry: the command a person runs again once the daemon is up ("rig ui open"): the plain next step for a stopped daemon, rather
+  // than the general one (a person who just set up by hand has nothing for rig up to start yet).
+  const err = opts?.retry && (status.state === "stopped" || status.state === "stale")
+    ? { ...base, action: `Start it with 'rig daemon start', then run '${opts.retry}' again.` } : base;
   if (opts?.json) {
     // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
     console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));
@@ -2016,6 +2039,13 @@ function addressedElsewhere(state: DaemonState | null): { explicitUrl: string; s
   return stateUrl && explicitUrl && new URL(explicitUrl).origin !== new URL(stateUrl).origin ? { explicitUrl, stateUrl } : undefined;
 }
 
+/** Whether `rig daemon restart` (and stop) would refuse here because OPENRIG_URL names another daemon than this home's
+ *  record, as their own check above decides it. An address that can't be compared counts as another. */
+export function addressesAnotherDaemon(deps: LifecycleDeps): boolean {
+  if (readOpenRigUrl() === undefined) return false;
+  try { return addressedElsewhere(readState(deps)) !== undefined; } catch { return true; }
+}
+
 export async function stopDaemon(deps: LifecycleDeps, report: StopReport = {}): Promise<"stopped" | "no-target"> {
   let state = readState(deps);
   const configured = resolveConfiguredDaemonTarget();
@@ -2344,11 +2374,14 @@ export async function getDaemonStatus(
       // Match the port actually probed, not status's fallback when the URL omits a port.
       const probedPort = url.port ? Number(url.port) : url.protocol === "http:" ? 80 : url.protocol === "https:" ? 443 : undefined;
       const recorded = !("explicitRemote" in endpoint) && probedPort !== undefined && ev.pid !== undefined ? readState(deps) : null;
+      const noRecord = !("explicitRemote" in endpoint) && !readState(deps);
       return {
         state: "running", port: Number(url.port) || DEFAULT_PORT, host: url.hostname || DEFAULT_HOST, ...(url.protocol === "https:" ? { origin: url.origin } : {}),
+        ...(noRecord ? { restartMayRefuse: "no-record" as const } : {}),
         healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}),
         ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(ev.version ? { version: ev.version } : {}),
         ...(recorded && recorded.port === probedPort && ev.pid === recorded.pid ? { pid: recorded.pid } : {}),
         ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
       };
@@ -2382,12 +2415,14 @@ export async function getDaemonStatus(
       const ev = await readHealthEvidence(res);
       return {
         state: "running",
+        restartMayRefuse: "no-record",
         port: configured.port,
         host: configured.host,
         healthy: ev.healthy,
         reason: ev.reason,
         eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(ev.version ? { version: ev.version } : {}),
       };
     } catch (err) {
       // 1ae863d2: the resolved home has NO daemon state — before asserting anything,
@@ -2428,9 +2463,9 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
+      return { state: "running", restartMayRefuse: "pid-unseen", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
         ...(ev.listeners && (ev.pid === undefined || ev.pid === state.pid) ? { listeners: ev.listeners } : {}),
-        ...describedBearerChecks(state, ev.pid) };
+        ...(ev.version ? { version: ev.version } : {}), ...describedBearerChecks(state, ev.pid) };
     } catch (err) {
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       // T2: unless a live start reservation says a launch is in progress.
@@ -2452,6 +2487,7 @@ export async function getDaemonStatus(
   let terminals: DaemonTerminalsEvidence | undefined;
   let backgroundWork: DaemonStatus["backgroundWork"];
   let listeners: DaemonStatus["listeners"];
+  let version: DaemonBuild | undefined;
   let probeFailure: Pick<DaemonStatus, "probeErrorCode"> = {};
   let bearerChecks: Pick<DaemonStatus, "bearerChecks"> = {};
   try {
@@ -2464,6 +2500,7 @@ export async function getDaemonStatus(
     terminals = ev.terminals;
     backgroundWork = ev.backgroundWork;
     if (ev.pid === undefined || ev.pid === state.pid) listeners = ev.listeners;
+    version = ev.version;
     bearerChecks = describedBearerChecks(state, ev.pid);
   } catch (err) {
     if (err instanceof SandboxProxyError) {
@@ -2478,7 +2515,8 @@ export async function getDaemonStatus(
 
   // pid alive = running (state file preserved either way)
   return { state: "running", port: state.port, host, pid: state.pid, healthy, reason, eventLoop, ...(databaseWarnings ? { databaseWarnings } : {}),
-    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...(listeners ? { listeners } : {}), ...probeFailure, ...bearerChecks };
+    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...(listeners ? { listeners } : {}),
+    ...(version ? { version } : {}), ...probeFailure, ...bearerChecks };
 }
 
 /** #275 — keep the OS code of a failed health probe (absent for a timeout). */
@@ -2519,11 +2557,12 @@ function readDatabaseWarnings(value: unknown): string[] {
 async function readHealthEvidence(
   res: { ok: boolean; json?: () => Promise<unknown> },
 ): Promise<{ healthy: boolean; reason?: DaemonStatus["reason"]; eventLoop?: DaemonEventLoopEvidence; databaseWarnings?: string[];
-  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; listeners?: DaemonListenerEvidence; pid?: number }> {
+  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; listeners?: DaemonListenerEvidence; pid?: number; version?: DaemonBuild }> {
   if (!res.ok) return { healthy: false };
   if (!res.json) return { healthy: true };
   try {
     const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown; pid?: unknown } | null;
+    const version = readDaemonBuild(body);
     const warnings = readDatabaseWarnings(body?.databaseWarnings);
     const terminals = readTerminalsEvidence(body?.terminals);
     // #3315: the terminals ride along and never change `healthy`: the daemon up and its terminals reachable are two facts.
@@ -2532,7 +2571,7 @@ async function readHealthEvidence(
     const pid = typeof body?.pid === "number" ? body.pid : undefined;
     const listeners = readDaemonListenerEvidence(body);
     const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}),
-      ...(pid !== undefined ? { pid } : {}), ...(listeners ? { listeners } : {}) };
+      ...(pid !== undefined ? { pid } : {}), ...(listeners ? { listeners } : {}), ...(version ? { version } : {}) };
     const el = body?.eventLoop;
     if (el && typeof el.healthy === "boolean" && typeof el.lagMeanMs === "number") {
       const eventLoop: DaemonEventLoopEvidence = {
@@ -2551,6 +2590,14 @@ async function readHealthEvidence(
     // Body absent / not JSON — treat as plain healthy (res.ok already true).
   }
   return { healthy: true };
+}
+
+/** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */
+function readDaemonBuild(body: unknown): DaemonBuild | undefined {
+  const { semver, commit, dirty } = (body ?? {}) as { semver?: unknown; commit?: unknown; dirty?: unknown };
+  if (typeof semver !== "string" || semver.length > 64 || !SEMVER.test(semver)) return undefined;
+  return { semver, ...(typeof commit === "string" && /^[0-9a-f]{4,64}$/i.test(commit) ? { commit } : {}),
+    ...(typeof dirty === "boolean" ? { dirty } : {}) };
 }
 
 /** Read only the documented fields from the unauthenticated health response. */

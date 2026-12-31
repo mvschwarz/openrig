@@ -1301,7 +1301,7 @@ export class ClaudeCompactionEnforcer {
   // retired-generation stage → refuse. Injected resolver (atom-B's currentOccupantTenure by session).
   private readonly pendingStageGeneration = new Map<string, string | null>();
   /** Each seat's current attempt record; dirty means the latest journal write must be retried. */
-  private readonly records = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean }>();
+  private readonly records = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean; completionNotified?: true }>();
   /** The order of admissions and operator cancels this process records (admittedOrder, cancelledOrder): each is a clock reading
    *  in microseconds, bumped past the last one, so two in the same millisecond keep the order they happened in. A restart's
    *  scan raises it past every order the journal holds. */
@@ -1860,7 +1860,9 @@ export class ClaudeCompactionEnforcer {
     } finally {
       // The awaited lifecycle has settled: notice work must not inherit its active lease.
       const lastDelivery = record?.record.lastDelivery;
-      if (record?.record.phase === "done") {
+      if (stage === "compliance_prompt" && outcome?.triggered === true && record?.record.phase === "done" && !record.completionNotified) {
+        // Other drains may hold this same holder, or resume after a later stage completed. Claim notice work before awaiting it.
+        record.completionNotified = true;
         // Bookkeeping is best-effort: a storage failure cannot turn delivered input into a failed drain.
         try {
           await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: record.record.attemptId,
@@ -2219,24 +2221,25 @@ export class ClaudeCompactionEnforcer {
   /** Delivery completion is not uptake: both modes keep the same attempt-bound note watch. */
   private async finishPostCompactRestore(input: EnforcerInput, policy: ClaudeCompactionPolicy, lastDelivery: RestoreDeliveryAttempt | undefined,
     isCurrent: () => boolean, receiptUsage: number | null = input.usedPercentage): Promise<EnforcerOutcome> {
-    const combined = this.records.get(input.sessionName)?.record.postRestoreAuditMode === "with_restore";
     // The width receipt records post-restore usage. Without a current sample there is none to
     // record, and a stale pre-compact figure would misreport the restore.
     if (receiptUsage != null) {
-      const recordReceipt = () => this.onPostRestoreComplete?.({
-        sessionName: input.sessionName,
-        occupantGeneration:
-          this.pendingStageGeneration.get(input.sessionName) ??
-          this.resolveOccupantGeneration?.(input.sessionName) ??
-          null,
-        postRestoreUsedPercentage: receiptUsage,
-        saturationBoundPercentage: policy.thresholdPercent,
-      });
-      if (combined) {
-        try { await recordReceipt(); }
-        catch (error) { console.warn("[compaction] post-restore usage receipt failed", { sessionName: input.sessionName,
-          errorClass: error instanceof Error ? error.name : typeof error }); }
-      } else await recordReceipt();
+      const attemptId = this.records.get(input.sessionName)?.record.attemptId;
+      try {
+        await this.onPostRestoreComplete?.({
+          sessionName: input.sessionName,
+          occupantGeneration:
+            this.pendingStageGeneration.get(input.sessionName) ??
+            this.resolveOccupantGeneration?.(input.sessionName) ??
+            null,
+          postRestoreUsedPercentage: receiptUsage,
+          saturationBoundPercentage: policy.thresholdPercent,
+        });
+      } catch (error) {
+        // Delivery succeeded in either mode; a failed receipt must not leave it pending for another send.
+        console.warn("[compaction] post-restore width receipt failed", { sessionName: input.sessionName,
+          attemptId, errorClass: error instanceof Error ? error.name : typeof error });
+      }
     }
     if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
     this.pendingPostCompactRestore.delete(input.sessionName);

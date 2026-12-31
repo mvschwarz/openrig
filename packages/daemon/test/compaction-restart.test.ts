@@ -72,11 +72,76 @@ async function stateOf(e:ClaudeCompactionEnforcer){
  app.route('/api/compaction',compactionRoutes());
  return(await app.request(`/api/compaction/state?session=${encodeURIComponent(seat)}`)).json();
 }
-async function compactedBy(f:F){
- const e=f.daemon();await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
+async function compactedBy(f:F,options:NonNullable<ConstructorParameters<typeof ClaudeCompactionEnforcer>[2]>={}){
+ const e=f.daemon(undefined,options);await e.maybeAutoCompact(high);completeMap(e);await e.maybeAutoCompact(high);
  expect(compacts(f)).toHaveLength(1);
  return e;
 }
+
+it('overlapping audit drains report completion once after releasing the lifecycle lease',async()=>{
+ const f=fixture(),held:boolean[]=[];
+ let releaseWidth=()=>{},widthStarted=()=>{};
+ const widthGate=new Promise<void>(resolve=>{releaseWidth=resolve;});
+ const started=new Promise<void>(resolve=>{widthStarted=resolve;});
+ const completion=vi.fn(async()=>{held.push(f.transport.deliveryGuard?.ownsLifecycle('node-one')===true);});
+ const e=await compactedBy(f,{onRestoreDeliveryComplete:completion,onPostRestoreComplete:async()=>{widthStarted();await widthGate;}});
+ await staleTick(e);await staleTick(e);
+ const first=e.maybeAutoCompact({...high,usedPercentage:20});
+ await started;
+ const second=e.drainPendingPostCompactStage({sessionName:seat,runtime:'claude-code'});
+ releaseWidth();
+ await Promise.all([first,second]);
+ expect(audits(f)).toHaveLength(1);
+ expect(completion).toHaveBeenCalledTimes(1);
+ expect(held).toEqual([false]);
+ expect(e.getOwedRestore(seat)).toBeNull();
+});
+
+it('a restore drain returning after the audit does not report the audit completion again',async()=>{
+ const f=fixture(),completion=vi.fn(async()=>{}),e=await compactedBy(f,{onRestoreDeliveryComplete:completion});
+ await staleTick(e);
+ const guard=f.transport.deliveryGuard;
+ if(!guard)throw new Error('fixture must use the real delivery guard');
+ const lifecycle=guard.lifecycle.bind(guard);
+ let releaseRestore=()=>{},restoreAdvanced=()=>{},hold=true;
+ const restoreGate=new Promise<void>(resolve=>{releaseRestore=resolve;});
+ const advanced=new Promise<void>(resolve=>{restoreAdvanced=resolve;});
+ // The real lease is released, but the earlier caller has not resumed its finally block yet.
+ vi.spyOn(guard,'lifecycle').mockImplementation(async <T>(ids:string[],run:()=>Promise<T>,custody:readonly string[]=[],options:Parameters<SeatDeliveryGuard['lifecycle']>[3]={})=>{
+  const result=await lifecycle(ids,run,custody,options);
+  if(hold&&e.getOwedRestore(seat)?.stage==='compliance_prompt'){
+   hold=false;restoreAdvanced();await restoreGate;
+  }
+  return result;
+ });
+ const restore=e.drainPendingPostCompactStage({sessionName:seat,runtime:'claude-code'});
+ await advanced;
+ await staleTick(e);
+ expect(completion).toHaveBeenCalledTimes(1);
+ releaseRestore();await restore;
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(1);
+ expect(completion).toHaveBeenCalledTimes(1);
+});
+
+it('a throwing post-restore width receipt in separate mode cannot resend an already delivered audit',async()=>{
+ const f=fixture();f.policy.postRestoreAuditMode='separate';
+ const width=vi.fn(async()=>{throw new RangeError('PRIVATE RECEIPT ERROR');});
+ const completion=vi.fn(async()=>{}),warning=vi.spyOn(console,'warn').mockImplementation(()=>{});
+ const e=await compactedBy(f,{onPostRestoreComplete:width,onRestoreDeliveryComplete:completion});
+ await staleTick(e);await staleTick(e);
+ const outcome=await e.maybeAutoCompact({...high,usedPercentage:20}).catch(error=>error);
+ await e.maybeAutoCompact({...high,usedPercentage:20}).catch(error=>error);
+ expect(audits(f)).toHaveLength(1);
+ expect(outcome).toEqual({triggered:true});
+ expect(width).toHaveBeenCalledTimes(1);expect(completion).toHaveBeenCalledTimes(1);
+ expect(e.getOwedRestore(seat)).toBeNull();
+ expect(warning).toHaveBeenCalledWith('[compaction] post-restore width receipt failed',expect.objectContaining({sessionName:seat,errorClass:'RangeError'}));
+ expect(JSON.stringify(warning.mock.calls)).not.toContain('PRIVATE RECEIPT ERROR');
+ await staleTick(e);
+ const restarted=f.daemon();await staleTick(restarted);
+ expect(audits(f)).toHaveLength(1);expect(compacts(f)).toHaveLength(1);
+ expect(width).toHaveBeenCalledTimes(1);expect(completion).toHaveBeenCalledTimes(1);
+});
 
 it('a restart after /compact still delivers the turn boundary, the restore request and the audit, with no second /compact',async()=>{
  const f=fixture();await compactedBy(f);
@@ -230,7 +295,7 @@ it('a throwing combined receipt never resends a known-delivered restore or keeps
   try{await e.maybeAutoCompact({...high,usedPercentage:25,sampledAt:new Date(f.now()).toISOString()});}catch{}
  }
  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(receipt).toHaveBeenCalledTimes(1);
- expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(warn).toHaveBeenCalledWith('[compaction] post-restore usage receipt failed',expect.objectContaining({sessionName:seat}));
+ expect(e.hasPendingPostCompactStage(seat)).toBe(false);expect(warn).toHaveBeenCalledWith('[compaction] post-restore width receipt failed',expect.objectContaining({sessionName:seat}));
 });
 
 it('a native busy completion wait does not invent a 30-minute owner alert',async()=>{

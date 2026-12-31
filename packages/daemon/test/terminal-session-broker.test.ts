@@ -169,6 +169,60 @@ describe("TerminalSessionBroker", () => {
     expect(order.join("")).toBe("echo");
   });
 
+  // On native Windows a failed text can leave keys in the console, and an Enter queued behind it could run them in the
+  // pane's shell. Elsewhere the queue keeps going, as before.
+  it.each([true, false])("keys queued behind a failed text, native Windows %s", async (isNativeWindows) => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows,
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      sendKeys: async (_name, keys) => { sent.push(...keys); return { ok: true }; },
+    })));
+    const writes = await Promise.allSettled([
+      broker.input({ type: "text", text: "unfinished" }),
+      broker.input({ type: "keys", keys: ["Enter"] }),
+      broker.input({ type: "keys", keys: ["C-m"] }),
+    ]);
+    await broker.input({ type: "keys", keys: ["C-u"] });
+    expect(sent).toEqual(isNativeWindows ? ["C-u"] : ["Enter", "C-m", "C-u"]);
+    expect(writes.map((write) => write.status)).toEqual(isNativeWindows
+      ? ["rejected", "rejected", "rejected"] : ["rejected", "fulfilled", "fulfilled"]);
+  });
+
+  // Only a text can be left part-typed: a key that fails cancels nothing behind it.
+  it("on native Windows, input queued behind a failed key still goes", async () => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows: true,
+      sendKeys: async (_name, keys) => {
+        if (keys[0] === "Enter") return { ok: false, code: "unknown", message: "key lost" };
+        sent.push(...keys);
+        return { ok: true };
+      },
+    })));
+    const writes = await Promise.allSettled([
+      broker.input({ type: "keys", keys: ["Enter"] }),
+      broker.input({ type: "keys", keys: ["C-u"] }),
+    ]);
+    expect(writes.map((write) => write.status)).toEqual(["rejected", "fulfilled"]);
+    expect(sent).toEqual(["C-u"]);
+  });
+
+  // The terminal route hands each frame buffered before attach the count from when it arrived.
+  it("cancels input whose count was taken before a failed Windows text", async () => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows: true,
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      sendKeys: async (_name, keys) => { sent.push(...keys); return { ok: true }; },
+    })));
+    const before = broker.inputGeneration;
+    await expect(broker.input({ type: "text", text: "unfinished" }, before)).rejects.toMatchObject({ cancelQueued: true, inputIssued: true });
+    await expect(broker.input({ type: "keys", keys: ["Enter"] }, before)).rejects.toMatchObject({ code: "terminal_input_cancelled" });
+    await broker.input({ type: "keys", keys: ["C-u"] });
+    expect(sent).toEqual(["C-u"]);
+  });
+
   it("drops input queued behind an in-flight write after final teardown", async () => {
     let releaseFirst!: () => void;
     let firstStarted!: () => void;
