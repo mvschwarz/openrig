@@ -197,8 +197,11 @@ describe("openrig-core plugin — skills (HG-2.1 skill content per agentskills.i
     }
 
     expect(legacy).toContain("agent-operated-software");
-    expect(legacy).toMatch(/retire|remove/i);
-    expect(legacy).toContain("0.6.0");
+    // A kept compatibility alias for the former name, with no removal version it has already outlived.
+    expect(legacy).toMatch(/stage: deprecated/);
+    expect(legacy).toMatch(/successor: agent-operated-software/);
+    expect(legacy).not.toMatch(/remove_in|remove (?:this redirect )?in \d|one-release/i);
+    expect(legacy).not.toContain("0.6.0");
     expect(Buffer.byteLength(legacy, "utf8")).toBeLessThan(1_200);
     expect(legacy).not.toContain("# Software for agents — the markdown control plane");
   });
