@@ -249,3 +249,15 @@ test("posting the first of two same-day drafts without its daily block skips not
   await w.write("starter", { ...first, title: "starter news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "Work finished.", links: [] }] }, WRITTEN);
   assert.equal((await w.draft("starter", NEXT)).since, GATHERED);
 });
+
+for (const drop of [[], ["id", "date"]]) {
+  test(`a next-day draft never drops the window of the unposted one before it (lost: daily ${drop.join(" ")})`, { skip }, async (t) => {
+    const w = world(t);
+    const old = await w.draft("starter", GATHERED);
+    await w.draft("starter", `${D1}T05:00:00.000Z`);
+    for (const k of ["daily", "since", ...drop]) delete old[k];
+    await w.write("starter", { ...old, title: "starter news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "Work finished.", links: [] }] }, WRITTEN);
+    assert.ok([D0, D1].some((d) => w.posts(d).includes("starter--dev.md")), "filed under the team's id");
+    assert.equal((await w.draft("starter", `2030-01-16T05:00:00.000Z`)).since, GATHERED);
+  });
+}

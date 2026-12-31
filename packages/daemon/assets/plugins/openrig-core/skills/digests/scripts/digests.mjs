@@ -1230,8 +1230,8 @@ async function main(argv) {
         return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
-      // A draft's id that's already a valid name stays as it is: slugOf would fold a rig-named team's "--".
-      const id = (draft.daily && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id)) ?? slugOf(draft.team) ?? "team";
+      // An id that's already a valid name stays as it is: slugOf would fold a rig-named team's "--", with or without the draft's `daily`.
+      const id = (press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id)) ?? slugOf(draft.team) ?? "team";
       const got = fileNext(pf.dir, { kind: "post", date: draft.date, slug: id }, renderPost(draft, { press, streams: registryOf(folders.data, rule).streams }), press);
       // A daily post's window is recorded in Studio's data folder, so the next window starts where this one ends. Never a stop.
       if (got.file && draft.daily) { try { recordDaily(records, got.rel, { team: id, ...draft.daily }); } catch { /* the next window starts at the edge recorded before */ } }

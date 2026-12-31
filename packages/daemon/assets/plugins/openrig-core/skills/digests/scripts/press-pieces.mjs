@@ -429,7 +429,7 @@ export function recordDaily(records, rel, { team, since, until }) {
   return file;
 }
 
-// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/), so a daily post still records its window when the writer
+// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/, one per team, writer and day), so a daily post still records its window when the writer
 // rewrote the draft file and lost its `daily` block.
 const draftsOf = (records) => `${records}-drafts`;
 function draftsKept(records) {
@@ -438,28 +438,36 @@ function draftsKept(records) {
     .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")));
 }
 
-/** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped. */
+/** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped.
+ *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
 export function keepDraft(records, { team, pod, date, author, since, until }) {
   const who = String(author ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-  if (!records || !who || typeof team !== "string" || !TEAM.test(team)) return;
-  const file = path.join(draftsOf(records), `${team}.${who}.json`);
+  if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
+  const dir = draftsOf(records), name = `${team}.${who}.${date}.json`, file = path.join(dir, name);
   const had = draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
-  fs.mkdirSync(draftsOf(records), { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ team, pod, date, author, since: had?.since ?? since, until: had?.until ?? until }) + "\n");
   fs.renameSync(tmp, file);
+  for (const n of fs.readdirSync(dir)) {
+    const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, -".json".length)) : NaN;
+    if (day < Date.parse(date) - KEEP_MS) fs.rmSync(path.join(dir, n), { force: true });
+  }
 }
 
-/** The kept draft a post with no `daily` block is: this writer's, under the team's id (or its bare pod name, when only one team fits), of
- *  the post's day when it says one, gathered in the last 7 days. null: it's some other post. */
+/** The window of a post with no `daily` block that is a kept draft's: this writer's, under the team's id (or its bare pod name, when only
+ *  one team fits), gathered in the last 7 days. A post that says its day gets that day's. One that doesn't could be any draft not yet
+ *  posted, so it takes the newest one's day and the earliest one's window: work is told twice rather than never. null: some other post. */
 export function keptDraft(records, { id, date, author, now }) {
   if (!records || !id) return null;
   const mine = draftsKept(records).filter((d) => d.author === author && (!date || d.date === date) && Date.parse(d.until) > now - 7 * DAY_MS)
-    .sort((a, b) => Date.parse(b.until) - Date.parse(a.until));
-  const exact = mine.find((d) => d.team === id);
-  if (exact) return exact;
-  const bare = mine.filter((d) => d.pod === id);
-  return new Set(bare.map((d) => d.team)).size === 1 ? bare[0] : null;
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  let fits = mine.filter((d) => d.team === id);
+  if (!fits.length) { fits = mine.filter((d) => d.pod === id); if (new Set(fits.map((d) => d.team)).size > 1) return null; }
+  if (!fits.length) return null;
+  const posted = Math.max(0, ...teamRecords(path.join(records, `${fits[0].team}.json`)).map((r) => Date.parse(r.until ?? "") || 0));
+  const open = fits.filter((d) => Date.parse(d.until) > posted);
+  return { ...(open[0] ?? fits.at(-1)), date: fits.at(-1).date };
 }
 
 /** The daily posts' records in a window (since, until] of their own `until`, each whose post is still in the Press: [{ team, post, since,
