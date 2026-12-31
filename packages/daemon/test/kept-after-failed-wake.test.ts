@@ -249,7 +249,7 @@ describe("rig launch of a seat whose wake failed", () => {
 });
 
 describe("what a launch says about messages waiting for the seat", () => {
-  it("7: kept messages are counted whether still kept or already being typed, and said to be typed now, in order; other held ones keep their line", async () => {
+  it("7: kept messages are counted whether still kept or already being typed, and said to be typed in the order sent; other held ones keep their line", async () => {
     const db = cloneAllMigrationsTestDb(); const outbox = new OutboxHandler(db);
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
     db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker','rig','worker','claude-code','/tmp')").run();
@@ -260,9 +260,9 @@ describe("what a launch says about messages waiting for the seat", () => {
     expect(outbox.reopenHeld("w1")).toBe(true);
     expect(outbox.claimForDelivery("w1")).toBe(true);
     const notice = (outboxHandler as { launchHeldMessagesNotice?: (...args: unknown[]) => string | null }).launchHeldMessagesNotice;
-    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are typed now, in the order sent.");
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept will be typed in the order sent.");
     outbox.retain({ outboxId: "draft-held", senderSession: "lead@team", destinationSession: SEAT, body: "held" }, OLD, false, { coalesce: false });
-    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are typed now, in the order sent. "
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept will be typed in the order sent. "
       + `1 held message was kept for this seat and not delivered: read it with rig seat held-messages ${SEAT}.`);
     // A handover or runtime switch replays nothing, so its line is unchanged.
     expect(outboxHandler.heldMessagesNotice(db, "worker", SEAT)).toBe(`3 held messages were kept for this seat and not delivered: read them with rig seat held-messages ${SEAT}.`);
