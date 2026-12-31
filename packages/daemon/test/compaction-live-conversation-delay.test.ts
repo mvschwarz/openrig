@@ -71,7 +71,8 @@ function policy(liveConversationMaxDelayMinutes?: number): ClaudeCompactionPolic
 
 /** A seat that completes its map when asked, reads idle, and a clock the test moves. `restart()` replaces the enforcer with
  *  a new daemon's, on the same instance home, clock and seat. */
-function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number | null; guardOccupant?: string }) {
+function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number | null; guardOccupant?: string;
+  sameOccupantByAdoption?: (session: string, a: string, b: string) => boolean | null }) {
   let t = 1_700_000_000_000;
   let occupant: string | null = "fixture-generation";
   let restarts = 0;
@@ -112,6 +113,7 @@ function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number 
     openrigHome: home, manualPrepWaitMs: 50, now: () => t, sleep: async () => {},
     resolveOccupantGeneration: () => occupant, daemonInstance: `fixture-daemon-${restarts}`,
     lastConversationMessageAt: lastMessageAt,
+    ...(opts.sameOccupantByAdoption ? { sameOccupantByAdoption: opts.sameOccupantByAdoption } : {}),
   });
   let enforcer = create();
   return {
@@ -179,6 +181,22 @@ describe("live-conversation delay for a new automatic preparation (#4839)", () =
     h.advance(20);
     expect(await h.poll(90)).toEqual({ triggered: true });
     expect(h.preparations()).toBe(1);
+  });
+
+  // An occupant re-registered by an adoption whose relation can't be read for a moment is not a new occupant: its episode,
+  // and the deadline counted from when it first became due, are kept.
+  it("an adoption relation unread near the deadline keeps the episode's original deadline", async () => {
+    let readable = true;
+    const h = harness({ maxDelayMinutes: 1, lastMessageAt: () => h.now() - 1_000, sameOccupantByAdoption: () => (readable ? true : null) });
+    expect((await h.poll(90)).triggered).toBe(false);
+    h.advance(59_000);
+    h.replaceOccupant("fixture-generation-adopted");
+    readable = false;
+    expect((await h.poll(90)).triggered).toBe(false);
+    readable = true;
+    h.advance(1_000);
+    // A minute after it first became due, as before the unread moment: not a minute from the unread read.
+    expect(await h.poll(90)).toEqual({ triggered: true });
   });
 
   it("at expiry the preparation's own input checks still apply", async () => {

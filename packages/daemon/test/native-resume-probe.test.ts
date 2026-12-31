@@ -632,6 +632,41 @@ describe("native resume probe", () => {
     expect(probe.foregroundOnly).toBeUndefined();
   });
 
+  it("reads a bypass-permissions composer whose header scrolled out as Claude's drawn screen, not the process alone", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude",
+      paneContent: `● Done.\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)` });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
+  it("reads the bypass footer with its trailing hint as Claude's drawn screen", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude",
+      paneContent: "● Done.\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents" });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
+  it("does not let the bypass footer override a failed resume-identity check", () => {
+    expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", claudeResumeIdentityVerified: false,
+      paneContent: "● Done.\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)" }).status).not.toBe("resumed");
+  });
+
+  it.each([
+    "● Done.\n  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+    "❯ \nThe manual says bypass permissions on (shift+tab to cycle)",
+    "❯ \n  ⏵⏵ bypass permissions on",
+    "❯ \n  ⏸ plan mode on (shift+tab to cycle)",
+  ])("keeps a screen without the composer row and exact bypass footer foregroundOnly: %s", (paneContent) => {
+    expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent }))
+      .toMatchObject({ status: "resumed", foregroundOnly: true });
+  });
+
+  it("still reads an accept-edits composer as Claude's drawn screen, as before", () => {
+    const probe = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent: "❯ \n  ⏵⏵ accept edits on (shift+tab to cycle)" });
+    expect(probe).toMatchObject({ status: "resumed", code: "active_runtime" });
+    expect(probe.foregroundOnly).toBeUndefined();
+  });
+
   it("reads the trust dialog's heading, drawn before its options, as the trust gate, not the foreground process", () => {
     const heading = "user@host:~$ ( . '/home/user/tmp/openrig-tmux-send-launch.txt' )\n\n" + "─".repeat(80)
       + "\n Accessing workspace:\n\n /home/user";

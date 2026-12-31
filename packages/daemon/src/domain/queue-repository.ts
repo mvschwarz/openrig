@@ -2135,6 +2135,15 @@ export class QueueRepository {
     this.watchdogJobsRepo = repo;
   }
 
+  /** #4903: told of each row that left its claim with no queue event of its own (see `claimReleased`). It must not throw. */
+  onClaimReleased?: (qitemId: string) => void;
+
+  /** Says a row's claim was released, for a writer that publishes no queue event. The word goes out once the caller's
+   *  transaction is over, since a transaction here never spans a microtask; it may have rolled back, so read the row. */
+  claimReleased(qitemId: string): void {
+    queueMicrotask(() => this.onClaimReleased?.(qitemId));
+  }
+
   /** Startup wires this after queue/watchdog composition. Tests may also call
    * it after reconstruction; it only reconciles queue-owned repeating timers. */
   reconcileWaitReminders(changedQitem?: string, proofChanged = false): void {
@@ -11560,6 +11569,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
           actorSession: "system",
           transitionNote: "released: claimant generation retired (seat handover)",
         });
+        this.claimReleased(qitem_id);
       }
     });
     txn();
@@ -11663,7 +11673,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       const wait: unknown = JSON.parse(row.remote_wait);
       if (!wait || typeof wait !== "object") return null;
       const value = wait as NetworkWait;
-      return ["requester-question", "another-request"].includes(value.kind) && typeof value.observedAt === "string" ? value : null;
+      if (typeof value.observedAt !== "string") return null;
+      if (value.kind === "outside-unavailable") return typeof value.message === "string" ? value : null;
+      return ["requester-question", "another-request"].includes(value.kind) ? value : null;
     } catch { return null; }
   }
 

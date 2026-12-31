@@ -30,6 +30,8 @@ export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: tr
   // launch. Attention is not proof of native identity or successful continuity.
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
     appliedLaunch?: AppliedLaunchObservation;
+    /** The launch was kept without proof and without a gate (Claude may still be starting): unverified, not lost. */
+    resumeUnproven?: true;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
   | { ok: false; code: string; message: string;
@@ -478,6 +480,7 @@ export class ClaudeResumeAdapter {
           ? "Claude resume could not be verified; launch retained: the pane's shell hasn't read the launch yet (it may still be running its startup files), so Claude may still be starting."
           : "Claude resume could not be verified; launch retained: the pane shows a shell that isn't a proven idle shell, so a launch script may still be starting Claude.",
         evidence: finalContent.split("\n").slice(-12).join("\n"),
+        resumeUnproven: true,
       };
     }
 
@@ -509,6 +512,8 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume could not be verified; launch retained: ${finalProbe.detail}`,
       evidence: finalContent.split("\n").slice(-12).join("\n"),
+      // A known gate (workspace trust, a project MCP server's approval) waits on the person: attention, not an unproven resume.
+      ...(finalProbe.code !== "trust_gate" && finalProbe.code !== "mcp_gate" ? { resumeUnproven: true as const } : {}),
     };
   }
 }

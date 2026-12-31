@@ -262,15 +262,16 @@ it("adds app credentials and submissions to an existing database without changin
   try {
     migrate(db, ALL_MIGRATIONS.filter(m => m.name !== coreAppAccessSchema.name));
     const tables = () => (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'core_app_%'").all() as Array<{ name: string }>).map(row => row.name).sort();
-    expect(tables()).toEqual([]);
+    // #4903's grant table doesn't depend on 175: it's there before the credentials table is.
+    expect(tables()).toEqual(["core_app_credential_grants"]);
     const repo = new RigRepository(db), rig = repo.createRig("pre-app-access");
     const node = repo.addNode(rig.id, "dev", { runtime: "pi" });
     migrate(db, ALL_MIGRATIONS);
-    expect(tables()).toEqual(["core_app_credentials", "core_app_submissions"]);
+    expect(tables()).toEqual(["core_app_credential_grants", "core_app_credentials", "core_app_submissions"]);
     expect(repo.getRig(rig.id)?.nodes.find(item => item.id === node.id)).toMatchObject({ id: node.id, inputRoute: "typed" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM core_app_credentials").get()).toEqual({ n: 0 });
     expect(db.prepare("SELECT COUNT(*) AS n FROM core_app_submissions").get()).toEqual({ n: 0 });
     migrate(db, ALL_MIGRATIONS);
-    expect(tables()).toEqual(["core_app_credentials", "core_app_submissions"]);
+    expect(tables()).toEqual(["core_app_credential_grants", "core_app_credentials", "core_app_submissions"]);
   } finally { db.close(); }
 });
