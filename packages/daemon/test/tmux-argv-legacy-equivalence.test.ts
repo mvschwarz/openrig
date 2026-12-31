@@ -63,9 +63,10 @@ function respond(cmd: string, failing: string[], composer = false): string {
 
 /** A shell-path adapter whose every run() call records its caller line, its argv and the string exec received. */
 function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: boolean; composer?: boolean; nodeId?: string;
-  freshServer?: boolean; startedEmpty?: boolean } = {}): TmuxAdapter {
+  freshServer?: boolean } = {}): TmuxAdapter {
   const execs: string[] = [];
   // #3253: no server until `tmux -D` starts one, whose global environment holds the unusable bus address it was given.
+  // The start prints the started tmux's process id, so the start's mark is asked for too.
   let serverUp = !opts.freshServer;
   const fileOps: TmuxFileOps = {
     writeFile: async () => {},
@@ -76,13 +77,10 @@ function recordingAdapter(calls: RunCall[], opts: { failing?: string[]; guard?: 
   const adapter = new TmuxAdapter(async (cmd) => {
     execs.push(cmd);
     if (!serverUp) {
-      if (/ -D /.test(cmd)) { serverUp = true; return ""; }
+      if (/ -D /.test(cmd)) { serverUp = true; return "4242\n"; }
       throw new Error(`Command failed: ${cmd}\nno server running on /tmp/tmux-1000/default`);
     }
     if (opts.freshServer && cmd === "tmux show-environment -g") return `DBUS_SESSION_BUS_ADDRESS=${TMUX_SERVER_SESSION_BUS}\nHOME=/h\n`;
-    // A server OpenRig started, with no session left: the daemon's stop reads its mark and its sessions, then sets exit-empty.
-    if (opts.startedEmpty && cmd.includes("@openrig-started-server")) return "on\n";
-    if (opts.startedEmpty && cmd.split(" ")[1] === "list-sessions") return "";
     return respond(cmd, opts.failing ?? [], opts.composer);
   }, fileOps);
   if (opts.guard) {
@@ -130,7 +128,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
     if (saved.bus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = saved.bus;
     if (saved.manager === undefined) delete process.env.MANAGERPID; else process.env.MANAGERPID = saved.manager;
   }
-  await recordingAdapter(calls, { startedEmpty: true }).endEmptyStartedServer();
+  await a.endEmptyStartedServer();
   await a.listSessions();
   await a.listWindows(SESSION);
   await a.listSessionWindows(SESSION);

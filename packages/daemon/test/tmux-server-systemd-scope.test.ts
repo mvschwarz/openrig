@@ -66,7 +66,7 @@ const REAL = {
 // create) a system scope on the host, so this one answer is systemd's documented text, used only to refuse it.
 const SYSTEM_MANAGER_REFUSED: Answer = { stdout: "", stderr: "Failed to start transient scope unit: Interactive authentication required.\n", exit: 1 };
 // The command origin/main runs to start the empty server, byte for byte; the fallback keeps it.
-const TODAY_START = "tmux -D </dev/null >/dev/null 2>&1 &";
+const TODAY_START = "tmux -D </dev/null >/dev/null 2>&1 & echo $!";
 
 // ---- a small POSIX shell reader ---------------------------------------------------------------------------
 interface Segment { text: string; end: "" | ";" | "&&" | "||" | "|" | "&" | "\n" }

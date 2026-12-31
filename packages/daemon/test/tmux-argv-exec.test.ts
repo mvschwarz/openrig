@@ -66,7 +66,7 @@ describe("tmux argv exec path", () => {
       // A daemon that has already checked its server's bus once: the server has gone since.
       (adapter as unknown as { sessionBusRestorePending: boolean }).sessionBusRestorePending = false;
       expect(await adapter.createSession("r01-dev1-impl", "/w", {})).toMatchObject({ ok: true });
-      expect(exec.mock.calls.map(([cmd]) => cmd)).toEqual(["tmux -D </dev/null >/dev/null 2>&1 &"]);
+      expect(exec.mock.calls.map(([cmd]) => cmd)).toEqual(["tmux -D </dev/null >/dev/null 2>&1 & echo $!"]);
       const creates = seen.filter(args => args.includes("source-file"));
       expect(creates).toEqual([["tmux", "source-file", "/tmp/text.txt"], ["tmux", "start-server", ";", "source-file", "/tmp/text.txt"]]);
       // The first private config was never read (no server), so it was removed; the second carries the create.
