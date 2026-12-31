@@ -77,7 +77,7 @@ describe("rig context profile with --mission and no --project", () => {
     process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
     const r = await profile(scoped);
     expect(r.project).toBe("openrig-ai");
-    expect(r.errs.join("\n")).toMatch(/mission 'studio-apps' isn't under .*missions; composed it from project 'openrig-ai' \(selected by rig/);
+    expect(r.errs.join("\n")).toMatch(/mission 'studio-apps' isn't under .*missions; using project 'openrig-ai' \(selected by rig/);
   });
 
   it("keeps the workspace when its own missions folder has the mission, as #5775 does", async () => {
@@ -86,7 +86,7 @@ describe("rig context profile with --mission and no --project", () => {
     mkdirSync(join(root, "missions", "studio-apps", "slices", "03-observatory"), { recursive: true });
     const r = await profile(scoped);
     expect(r.project).toBeNull();
-    expect(r.errs.join("\n")).not.toMatch(/composed it from project|pass --project/);
+    expect(r.errs.join("\n")).not.toMatch(/using project|pass --project/);
   });
 
   it("names the fix when the selected project doesn't have the mission either", async () => {
@@ -94,7 +94,7 @@ describe("rig context profile with --mission and no --project", () => {
     process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
     const r = await profile(["--mission", "elsewhere", "--slice", "01-x"]);
     expect(r.project).toBeNull();
-    expect(r.errs.join("\n")).toMatch(/mission 'elsewhere' isn't under .*; this seat's project is 'openrig-ai', which doesn't have it either: pass --project/);
+    expect(r.errs.join("\n")).toMatch(/mission 'elsewhere' isn't under .*; the selected project is 'openrig-ai', which doesn't have it either: pass --project/);
   });
 
   it("names the project whose root holds the working directory", async () => {

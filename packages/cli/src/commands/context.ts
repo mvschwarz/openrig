@@ -817,9 +817,9 @@ Examples:
             const chosen = "error" in selection || selection.selectedBy === "workspace" || !selection.projectId ? null : selection;
             if (chosen && existsSync(join(chosen.missionsRoot, opts.mission))) {
               params.set("project", chosen.projectId!);
-              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; composed it from project '${chosen.projectId}' (selected by ${chosen.selectedBy}, as work-install selects it).`);
+              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; using project '${chosen.projectId}' (selected by ${chosen.selectedBy}, as work-install selects it).`);
             } else {
-              const pass = chosen ? `this seat's project is '${chosen.projectId}', which doesn't have it either: pass --project <the project that has it>`
+              const pass = chosen ? `the selected project is '${chosen.projectId}', which doesn't have it either: pass --project <the project that has it>`
                 : "error" in selection && selection.error.candidates?.length ? `pass --project, one of: ${selection.error.candidates.join(", ")}`
                 : "pass --project <the project that has it>";
               console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; ${pass}.`);
