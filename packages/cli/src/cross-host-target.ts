@@ -221,6 +221,10 @@ export async function resolveCrossHostTarget(
       }
       const active = known.bindings.filter((b) => b.state === "active");
       if (active.some((b) => b.networkId === networkId)) return undefined;
+      // Before 0.8.2 a network was named n-<its id or handle>: the old form, not another network, and still not read.
+      if (networkId.startsWith("n-")) {
+        return { ok: false, error: `'${rawTarget}' names its network the old way (@n-…), which OpenRig no longer reads: an address names a network by its id alone, @<network id>. For a seat on your own network, use ${stripped}.` };
+      }
       const named = `'${rawTarget}' names the network '${networkId}'`;
       const ids = [...new Set(active.map((b) => b.networkId).filter((id): id is string => id !== null))];
       const unlearned = active.some((b) => b.networkId === null);

@@ -224,3 +224,18 @@ test("served: the host ignores ?for= (writes act on the card itself) and hands t
   assert.deepEqual(v.hiddenPeople, ["router"]); assert.equal(v.viaFor, undefined); assert.notEqual(v.entityId, "maya");
   assert.equal(v.admitted, true); assert.equal("machineOwner" in v, false);
 });
+
+test("someone with no person of their own decides on Maya's card: the Decisions record never takes Maya's id or name", async (t) => {
+  for (const [viewer, named] of [[{ ...VISITOR, admittedEmail: undefined }, "Someone signed in to this Studio"], [VISITOR, "visitor@example.com"]]) {
+    const { call, posts } = world(t);
+    const card = (await call("items", viewer)).body.items.find((/** @type {any} */ i) => i.for?.id === "maya");
+    assert.ok(card, "Maya's card, labelled hers");
+    const r = await call("answer", viewer, { method: "POST", body: { id: card.id, revision: card.revision, operationId: `op-team-dec-${named.length}`, viewKey: null, text: "Use SQLite.", decision: { kind: "one-time", title: "Importer database" } } });
+    assert.equal(r.code, 200, JSON.stringify(r.body));
+    const emit = posts.filter(([p]) => /\/api\/stream\//.test(p)).at(-1)?.[1];
+    assert.ok(emit, "a decision record was written");
+    const rec = JSON.parse(emit.body);
+    assert.notEqual(rec.decidedBy?.entityId, "maya", JSON.stringify(rec.decidedBy));
+    assert.equal(rec.decidedBy?.name, named, "named as who acted, never Maya");
+  }
+});

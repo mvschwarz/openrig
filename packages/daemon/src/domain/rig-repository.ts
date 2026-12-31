@@ -497,7 +497,9 @@ export class RigRepository {
       if (mode !== null) throw new Error("Cannot persist seat_slice: database migration is required");
       return;
     }
-    this.db.prepare("UPDATE rigs SET seat_slice = ?, updated_at = ? WHERE id = ?").run(mode, new Date().toISOString(), rigId);
+    // A person's choice, including clearing it, replaces the built-in default.
+    const clearDefault = this.hasRigColumn("builtin_kernel_seat_slice") ? ", builtin_kernel_seat_slice = 0" : "";
+    this.db.prepare(`UPDATE rigs SET seat_slice = ?, updated_at = ?${clearDefault} WHERE id = ?`).run(mode, new Date().toISOString(), rigId);
   }
 
   getRigSeatSlice(rigId: string): SeatSliceMode | null {
@@ -513,6 +515,19 @@ export class RigRepository {
     const row = this.db.prepare("SELECT r.name AS name, r.seat_slice AS seat_slice FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
       .get(nodeId) as { name: string; seat_slice: string | null } | undefined;
     return row?.seat_slice === "rig" ? row.name : undefined;
+  }
+
+  /** Private provenance for a newly created built-in kernel, kept apart from an explicit seat_slice. */
+  setBuiltinKernelSeatSlice(rigId: string): void {
+    if (!this.hasRigColumn("builtin_kernel_seat_slice")) throw new Error("Cannot persist built-in kernel grouping: database migration is required");
+    this.db.prepare("UPDATE rigs SET builtin_kernel_seat_slice = 1 WHERE id = ?").run(rigId);
+  }
+
+  getNodeBuiltinKernelSeatSliceRig(nodeId: string): string | undefined {
+    if (!this.hasRigColumn("builtin_kernel_seat_slice")) return undefined;
+    const row = this.db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ? AND r.builtin_kernel_seat_slice = 1 AND r.seat_slice IS NULL")
+      .get(nodeId) as { name: string } | undefined;
+    return row?.name;
   }
 
   /** Persist the rig-level `env:` block from the spec, or null to clear. */
@@ -998,8 +1013,9 @@ export class RigRepository {
 
   /** S5 (OPR.0.5.4.7) — the first supported nodes.model write (the inventory was insert-only;
    *  KI-5.3-9). Every managed resume/successor launch reads node.model at call time, so this
-   *  UPDATE is the complete persistence half of set-model. Returns whether a row changed. */
-  setNodeModel(nodeId: string, model: string): boolean {
+   *  UPDATE is the complete persistence half of set-model. Null clears it (set-model --clear). Returns whether a row
+   *  changed. */
+  setNodeModel(nodeId: string, model: string | null): boolean {
     const result = this.db
       .prepare("UPDATE nodes SET model = ? WHERE id = ?")
       .run(model, nodeId);

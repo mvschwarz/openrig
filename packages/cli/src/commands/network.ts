@@ -1,6 +1,9 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
-import { DaemonClient, operatorAuthHeaders } from "../client.js";
+import path from "node:path";
+import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
+import { renderCaughtTransportError } from "../cli-error.js";
+import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -40,13 +43,15 @@ interface Binding {
   instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
   /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
   held?: string | null;
+  /** An active binding whose seat was removed or archived here: what to do, carry it or end it. */
+  retired?: string | null;
 }
 
 /** Where an active binding's standing instructions stand, on their own line: given isn't read. */
 function instructionsNote(b: Binding): string {
   const i = b.instructions;
   // A held seat takes no network work until it's renamed, and its last error says why.
-  if (!i || b.state !== "active" || b.held) return "";
+  if (!i || b.state !== "active" || b.held || b.retired) return "";
   const at = i.at ? ` ${i.at}` : "";
   if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
   // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
@@ -174,7 +179,9 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
+  // A seat removed or archived here (a rename's rig down and up) works none of its requests until the binding is carried.
+  const retired = b.retired ? `\n  ${b.retired}` : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${retired}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
@@ -232,9 +239,12 @@ function withoutOwnSeat(data: Record<string, unknown>): Record<string, unknown> 
     ...(Array.isArray(team.hostedMembers) ? { hostedMembers: others(team.hostedMembers) } : {}) } };
 }
 
+/** Connection refusals whose message is written for the person: shown without their code in ordinary output. */
+const READABLE_REFUSALS = new Set(["seat_already_connected", "participant_already_connected"]);
+
 export function networkCommand(depsOverride?: NetworkDeps): Command {
   const cmd = new Command("network")
-    .description("Connect selected local seats to a remote hub, see their status, and disconnect them. Experimental and unsupported: use it only if you choose to, at your own risk");
+    .description("Connect selected local seats to a network, see where each stands, and disconnect them");
   const getDeps = (): NetworkDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   const client = async () => {
@@ -246,7 +256,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
   const finish = (status: number, data: unknown, json: boolean | undefined, ok: (data: Record<string, unknown>) => string) => {
     if (status >= 400) {
       const error = data as { error?: string; message?: string };
-      console.error(json ? JSON.stringify(data) : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
+      // A connection refusal's own words say what happened, so a person reads them without the code after them; --json keeps it.
+      const plain = !!error.message && !!error.error && READABLE_REFUSALS.has(error.error);
+      console.error(json ? JSON.stringify(data) : plain ? error.message! : `${error.message ?? "The daemon refused this"} (${error.error ?? status})`);
       process.exitCode = status >= 500 ? 2 : 1;
       return;
     }
@@ -346,15 +358,18 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         if (!daemon) return;
         const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
           { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
+        // A carry the account didn't take isn't done: it moved here, but the network doesn't list it under this seat's name
+        // yet, so it says so and exits 1, in text and JSON alike.
+        const unlisted = res.status < 400 && (res.data as { carried?: Carry } | undefined)?.carried?.listed !== true;
         finish(res.status, res.data, opts.json, (raw) => {
-          type Carry = { from: string | null; moved?: Array<{ from: string; to: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
           const carried: Carry = b.carried ?? { from: null };
           const moved = carried.moved ?? [];
-          const lines = [`Carried ${line(b)}`];
+          const lines = [carried.listed ? `Carried ${line(b)}` : `Moved here, but not on the network under ${seat} yet: ${line(b)}`];
           if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
           else lines.push(moved.length
-            ? `Its open work moved from ${carried.from}: ${moved.map((m) => (m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`)).join(", ")}.`
+            ? `Its open work moved from ${carried.from}: ${moved.map((m) => `${m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`}${m.wake ? ` (${m.wake})` : ""}`).join(", ")}.`
             : `It had no open work at ${carried.from} to move.`);
           // A binding still active kept a key that works; one carried from a held seat waits, with no key, for its new one,
           // and only a list brings that: this command again, or the daemon's start.
@@ -362,9 +377,11 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
             ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
             : b.state === "active"
               ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
-              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its earlier key isn't used.${
+                carried.problem?.includes("rig network connect") ? "" : ` Run this command again once the account can answer, or restart the daemon: either lists it again.`}`);
           return lines.join("\n");
         });
+        if (unlisted) process.exitCode = 1;
         return;
       }
       if (!opts.hub !== !opts.tokenFile) {
@@ -401,7 +418,13 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", body, { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (b) => {
-        const bound = b as unknown as Binding;
+        const bound = b as unknown as Binding & { firstContact?: { result: "unexpected" | "refused" | "unreachable"; why: string } };
+        // Saved whatever the first contact found (one answer doesn't prove a real hub is the wrong endpoint), but never called
+        // connected when it wasn't: the exact problem, and what to do about it.
+        const fc = bound.firstContact;
+        if (fc?.result === "unreachable") return `Saved ${line(bound)}\nNot connected yet: the hub couldn't be reached just now (${fc.why}). The connector keeps trying; rig network status shows whether it connects.`;
+        if (fc?.result === "unexpected") return `Saved ${line(bound)}\nNot connected: on first contact, ${shownHubUrl(opts.hub!)} didn't answer the way an OpenRig network hub does (${fc.why}). Check the hub's MCP URL with whoever runs the network; if it's wrong, run rig network disconnect ${seat} and connect again with the right one. rig network status shows whether it connects.`;
+        if (fc?.result === "refused") return `Saved ${line(bound)}\nNot connected: on first contact, the hub refused this token. Ask whoever runs the network for a new one, then run rig network disconnect ${seat} and connect again with it. rig network status shows whether it connects.`;
         const waiting = !bound.connectionId || !bound.networkId
           ? `\nIt takes no work until the hub gives its ids (its connection and network), which the connector asks for on its first pass; rig network status shows where it stands.`
           : `\nWork for ${bound.hubSeat} reaches ${seat} once the connector runs; rig network status shows its last contact.`;
@@ -546,6 +569,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -570,7 +594,12 @@ and a closed one is never reopened.
 A wake can mean an answer, failure or local cancellation. Local cancellation does
 not cancel the hub task. A disconnected or unreadable hub stays unknown and open.
 The continuation keeps the seat address recorded when you asked; a later rename
-does not move it. Existing delivery holds and seat activation rules still apply.
+does not move it. Carrying the binding to the seat a rename made (rig network
+connect <seat> --binding <id>) takes the task there. One still blocked while
+its request is unsettled keeps its id (continuationQitemId); any other is handed
+on, and a retry names the new task as continuationSuccessorQitemId. localState
+in JSON is the request's own state now. Existing delivery holds and seat
+activation rules still apply.
 
 Older requests have no automatic continuation. To wait deliberately on one:
   rig queue create --id <request-id>-wait --destination <your seat> --summary "Resume <request-id>" --body "Read its actual disposition, then resume the original purpose."
@@ -586,7 +615,15 @@ as gates or people instead: block does not check them as items or give that warn
 and the request closing does not wake the wait. Use another id for a manual wait.
 Add --wake-after 4h (your choice) to the block as a backstop for a request that never
 closes.
-rig whoami names your connection.`)
+rig whoami names your connection.
+
+To send a file with the request:
+  rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
+One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+OpenRig's shared roots (rig config get files.allowlist). A file that can't go
+stops the request, and nothing is sent. Files that come back with the answer are
+saved on this machine, and the request's resolution names each by its path.`)
     .addHelpText("after", `
 For a question about imported work:
   rig network request --requester-of <work-id> --id <question-id> --body-file <question-file>
@@ -594,7 +631,7 @@ The hub must advertise requesterOf. Otherwise no question or wait is written and
 no name-based fallback is sent. On support, the same work waits on the question
 receipt and resumes on its actual result. A person decision is never inferred.
 With --requester-of, the optional positional argument names the binding only.`)
-    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; requesterOf?: string; json?: boolean }, command: Command) => {
+    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; file?: string; requesterOf?: string; json?: boolean }, command: Command) => {
       const requesterRoute = opts.requesterOf !== undefined;
       if (requesterRoute && !opts.requesterOf?.trim()) return command.error("error: --requester-of needs a non-empty work id", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && second !== undefined) return command.error("error: --requester-of excludes a peer argument", { code: "commander.excessArguments", exitCode: 1 });
@@ -610,12 +647,82 @@ With --requester-of, the optional positional argument names the binding only.`)
       const daemon = await client();
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/requests`,
-        { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary },
+        { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary,
+          // The daemon reads the file inside its shared roots, so the path goes as given, made absolute from here.
+          ...(opts.file !== undefined ? { file: path.resolve(opts.file) } : {}) },
         { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (d) => String(d.message ?? ""));
       // Refused by the hub: the request is recorded and closed failed, which isn't success.
       if (res.status < 400 && (res.data as { state?: unknown } | null)?.state === "refused") process.exitCode = 1;
     });
 
+  cmd.command("invite")
+    .description("Invite a person to this computer's network: a link to give them, which joins them as a member, then connects their agent")
+    .argument("<name>", "Their name, as the network will show it")
+    .option("--agent <kind>", `The agent they'll bring: ${INVITE_AGENT_KINDS.join(", ")}. After joining, they go straight to connecting it`)
+    .option("--network <network>", "The network: its handle, id or label, or the enrollment id rig network status shows. Left out with one enrollment")
+    .option("--id <invitation-id>", "Your own id for this invitation (letters, digits, . _ : -). The same id gives the same link again. Left out, a new one")
+    .option("--json", "Print JSON")
+    .addHelpText("after", `
+The invitation is for the person who enrolled this computer, and comes from them.
+OpenRig never mails it: give them the link yourself. Opening it accepts nothing.
+They sign in, see what joining means, and choose Join; with --agent, they then
+land on connecting that agent. The link works once and lasts 7 days; cancel or
+resend it on the network's People page.`)
+    .action(async (name: string, opts: { agent?: string; network?: string; id?: string; json?: boolean }) => {
+      if (opts.agent !== undefined && !INVITE_AGENT_KINDS.includes(opts.agent)) {
+        console.error(`'${opts.agent}' isn't an agent an invitation can name: use one of ${INVITE_AGENT_KINDS.join(", ")}.`);
+        process.exitCode = 1;
+        return;
+      }
+      const opId = opts.id ?? `invite-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const daemon = await client();
+      if (!daemon) return;
+      // The account may have made the invitation before its answer was lost: the same id asks for that one again, never a second.
+      const again = `The invitation's id is ${opId}. To ask for the same one again: ${sameInviteCommand(name, opId, opts.agent, opts.network)}`;
+      let res: DaemonResponse<Record<string, unknown>>;
+      try {
+        res = await daemon.post<Record<string, unknown>>("/api/network/invite",
+          { name, opId, ...(opts.agent ? { agent: opts.agent } : {}), ...(opts.network ? { network: opts.network } : {}) },
+          { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      } catch (error) {
+        const shown = renderCaughtTransportError(error, opts.json);
+        console.error(again);
+        if (!shown) throw error;
+        process.exitCode = 1;
+        return;
+      }
+      finish(res.status, res.data ? { ...res.data, id: opId } : res.data, opts.json, (d) => inviteWords(d as unknown as InviteAnswer, name, opId));
+      // --json carries the id in its answer; a plain failure the account may not have finished says it here.
+      if (res.status >= 500 && !opts.json) console.error(again);
+      if (res.status < 400 && (res.data as { state?: unknown } | null)?.state !== "invited") process.exitCode = 1;
+    });
+
   return cmd;
+}
+
+/** The agent kinds an invitation may name (the account's list), and how a person reads each. */
+export const INVITE_AGENT_KINDS: readonly string[] = ["claude", "chatgpt", "gemini", "grok", "mistral", "claude-code", "codex"];
+const AGENT_WORD: Record<string, string> = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini", grok: "Grok", mistral: "Mistral", "claude-code": "Claude Code", codex: "Codex" };
+interface InviteAnswer { enrollment?: string; network: Network | null; state: string; link: string | null; expiresAt: string | null; agent: string; already: boolean; message: string | null }
+
+/** What `rig network invite` prints: the link on its own line, then what the person does with it. */
+export function inviteWords(d: InviteAnswer, name: string, opId: string): string {
+  if (d.state !== "invited" || !d.link) return `${d.message ?? "That invitation id was used before."} (${opId})`;
+  const where = d.network ? networkName(d.network) : "the network";
+  const agent = d.agent ? AGENT_WORD[d.agent] ?? d.agent : "";
+  return [`${d.already ? "The same invitation" : "An invitation"} for ${name} to ${where}:`, d.link, "",
+    `Give ${name} this link yourself. They open it, sign in and choose Join${agent ? `, then connect their ${agent}` : ""}.`,
+    `It works once${d.expiresAt ? `, until ${d.expiresAt}` : ""}. The same link again: ${sameInviteCommand(name, opId, d.agent, d.enrollment)}`].join("\n");
+}
+
+/** The command that asks for the same invitation again: its id, its agent, and its network (the enrollment it used, once known),
+ *  so it reaches the same network however many this computer is enrolled in. Each argument is quoted for a POSIX shell, so a
+ *  copied command passes exactly these words, with nothing in them expanded. A word that starts with "=" is quoted too: zsh, a Mac's
+ *  default shell, replaces an unquoted one with a command's path. A name that starts with "-" goes last, after "--": quoting doesn't
+ *  stop the CLI reading it as an option, so `rig network invite -Dana --id dana-1` would be refused as an unknown option. */
+export function sameInviteCommand(name: string, opId: string, agent?: string, network?: string): string {
+  const word = (s: string) => (s.startsWith("=") ? shellQuote(s) : shellWord(s));
+  const options = `--id ${word(opId)}${agent ? ` --agent ${word(agent)}` : ""}${network ? ` --network ${word(network)}` : ""}`;
+  return name.startsWith("-") ? `rig network invite ${options} -- ${word(name)}` : `rig network invite ${word(name)} ${options}`;
 }

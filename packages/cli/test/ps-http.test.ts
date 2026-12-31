@@ -24,8 +24,8 @@ function makeCmd(deps: PsDeps): Command {
   return prog;
 }
 
-function mockRegistry(hosts: Array<Record<string, unknown>>) {
-  return () => ({ ok: true as const, registry: { hosts } });
+function mockRegistry(hosts: Array<Record<string, unknown>>, reverseHosts?: Array<Record<string, unknown>>) {
+  return () => ({ ok: true as const, registry: reverseHosts ? { hosts, reverseHosts } : { hosts } });
 }
 
 async function captureLogs(fn: () => Promise<void>): Promise<{ stdout: string[]; stderr: string[] }> {
@@ -102,6 +102,32 @@ describe("rig ps --host HTTP", () => {
     expect(text.stdout.join("\n")).toContain(`Startup details (${seat}): provider_auth_error (authentication_failed).`);
     expect(text.stdout.join("\n")).toContain(onHost);
     expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
+  });
+
+  it("--nodes gives an adopted seat whose agent exited on another machine rig unclaim, to run on that machine", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const seat = "ops-codex@demo";
+    const nodes = [{ rigId: "d1", rigName: "demo", logicalId: "ops.codex", canonicalSessionName: seat,
+      runtime: "codex", storedSessionStatus: "running", sessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-12-26T20:00:00.000Z", adopted: true } }];
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "d1", name: "demo", rigName: "demo" }] },
+      "/api/rigs/d1/nodes": { status: 200, data: nodes },
+      "/api/rigs/d1/nodes?full=true": { status: 200, data: nodes },
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    for (const view of [[], ["--full"]]) {
+      const text = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "demo", ...view]);
+      });
+      const out = text.stdout.join("\n");
+      expect(out).toContain("This seat is on host-b: run these steps there (rig unclaim acts on the daemon it runs on, and the process and tmux session are that machine's). "
+        + `It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ${seat}`);
+      expect(out).not.toContain(`rig seat stop ${seat}`);
+      expect(out).not.toContain("rig snapshot demo");
+      expect(out).not.toContain("--host host-b");
+    }
   });
 
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
@@ -271,7 +297,7 @@ describe("rig ps --host HTTP", () => {
     vi.stubEnv("HOST_B_TOKEN", "tok");
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "r1", name: "alpha" }] },
-      "/api/rigs/r1/nodes": { status: 200, data: [
+      "/api/rigs/r1/nodes?model=false": { status: 200, data: [
         { logicalId: "dev.a", rigName: "alpha", runtime: "claude-code" },
         { logicalId: "dev.b", rigName: "alpha", runtime: "codex" },
         { logicalId: "dev.c", rigName: "alpha", runtime: "claude-code" },
@@ -725,5 +751,135 @@ describe("rig ps --all-hosts fan-out", () => {
     });
     expect(stderr.join("\n")).toContain("bogus");
     expect(client._calls).toHaveLength(0);
+  });
+
+  it("fan-out --all-hosts and --hosts include dial-home (transport: reverse) hosts via the local daemon relay", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
+    vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "home-operator");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+    const seenBaseUrls: string[] = [];
+    const seenAuthByUrl = new Map<string, string | undefined>();
+    const clientFactory = (baseUrl?: string) => {
+      const url = baseUrl ?? "";
+      seenBaseUrls.push(url);
+      const rigName = url.includes("/api/hosts/mini/via") ? "mini-rig" : "vps-rig";
+      const c = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: `${rigName}-id`, name: rigName, rigName, nodeCount: 1, runningCount: 1, status: "running" }] },
+        [`/api/rigs/${rigName}-id/nodes`]: {
+          status: 200,
+          data: [{ rigId: `${rigName}-id`, rigName, logicalId: "dev.impl", sessionStatus: "running" }],
+        },
+      });
+      const origGet = c.get;
+      c.get = async <T>(p: string, opts?: { headers?: Record<string, string> }) => {
+        seenAuthByUrl.set(url, opts?.headers?.Authorization);
+        return origGet<T>(p, opts);
+      };
+      return c;
+    };
+    const deps: PsDeps = {
+      lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+      clientFactory,
+      hostRegistryLoader: mockRegistry(
+        [
+          { id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" },
+          { id: "ssh-d", transport: "ssh", target: "d.local" },
+        ],
+        [
+          { id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" },
+        ],
+      ),
+    };
+
+    process.exitCode = undefined;
+    const allRes = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+    });
+    expect(process.exitCode).toBe(3);
+    const allParsed = JSON.parse(allRes.stdout.join(""));
+    expect(allParsed.items.map((i: { hostId: string; name: string }) => `${i.hostId}:${i.name}`).sort()).toEqual([
+      "host-b:vps-rig",
+      "mini:mini-rig",
+    ]);
+    const allById = Object.fromEntries(allParsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+    expect(allById).toEqual({ "host-b": "ok", mini: "ok", "ssh-d": "unsupported-transport" });
+    expect(seenBaseUrls).toContain("http://127.0.0.1:7433/api/hosts/mini/via");
+    expect(seenAuthByUrl.get("http://127.0.0.1:7433/api/hosts/mini/via")).toBe("Bearer home-operator");
+
+    seenBaseUrls.length = 0;
+    process.exitCode = undefined;
+    const onlyReverse = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ps", "--hosts", "mini", "--nodes", "-A", "--json"]);
+    });
+    expect(process.exitCode).toBeUndefined();
+    expect(onlyReverse.stderr).toEqual([]);
+    const reverseParsed = JSON.parse(onlyReverse.stdout.join(""));
+    expect(reverseParsed.items).toEqual([expect.objectContaining({ hostId: "mini", rigName: "mini-rig", logicalId: "dev.impl" })]);
+    expect(reverseParsed.hosts).toEqual([expect.objectContaining({ hostId: "mini", status: "ok" })]);
+    expect(seenBaseUrls).toEqual(["http://127.0.0.1:7433/api/hosts/mini/via"]);
+
+    // When a reverse host's channel is offline (relay returns 503), fan-out keeps live hosts and marks the reverse leg failed.
+    const offlineDeps: PsDeps = {
+      lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+      clientFactory: (baseUrl?: string) => (baseUrl ?? "").includes("/api/hosts/mini/via")
+        ? mockClient({ "/api/ps": { status: 503, data: { error: "host_offline" } } })
+        : mockClient({ "/api/ps": { status: 200, data: [{ rigId: "vps-rig-id", name: "vps-rig", status: "running" }] } }),
+      hostRegistryLoader: mockRegistry(
+        [{ id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" }],
+        [{ id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" }],
+      ),
+    };
+    process.exitCode = undefined;
+    const partialRes = await captureLogs(async () => {
+      await makeCmd(offlineDeps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+    });
+    const partialParsed = JSON.parse(partialRes.stdout.join(""));
+    expect(partialParsed.items).toEqual([expect.objectContaining({ hostId: "host-b", name: "vps-rig" })]);
+    const partialById = Object.fromEntries(partialParsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+    expect(partialById).toEqual({ "host-b": "ok", mini: "unreachable" });
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("fan-out isolates reverse relay setup failures to the reverse host leg (direct --hosts still succeeds)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const badHome = fs.mkdtempSync(path.join(os.tmpdir(), "ps-bad-cfg-"));
+    try {
+      fs.writeFileSync(path.join(badHome, "config.json"), "{ not-valid-json");
+      vi.stubEnv("OPENRIG_HOME", badHome);
+      vi.stubEnv("OPENRIG_URL", "");
+      vi.stubEnv("OPENRIG_HEADERS_FILE", "");
+      vi.stubEnv("TOK_B", "secret-b");
+      const deps: PsDeps = {
+        lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+        clientFactory: () => mockClient({
+          "/api/ps": { status: 200, data: [{ rigId: "vps-rig-id", name: "vps-rig", status: "running" }] },
+        }),
+        hostRegistryLoader: mockRegistry(
+          [{ id: "host-b", transport: "http", url: "http://b:7433", bearer_env: "TOK_B" }],
+          [{ id: "mini", transport: "reverse", bearer_file: "/h/secrets/host-mini.token" }],
+        ),
+      };
+
+      process.exitCode = undefined;
+      const directOnly = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--hosts", "host-b", "--json"]);
+      });
+      expect(process.exitCode).toBeUndefined();
+      expect(JSON.parse(directOnly.stdout.join("")).hosts).toEqual([expect.objectContaining({ hostId: "host-b", status: "ok" })]);
+
+      process.exitCode = undefined;
+      const allHosts = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--json"]);
+      });
+      expect(process.exitCode).toBe(3);
+      const parsed = JSON.parse(allHosts.stdout.join(""));
+      const byId = Object.fromEntries(parsed.hosts.map((h: { hostId: string; status: string }) => [h.hostId, h.status]));
+      expect(byId).toEqual({ "host-b": "ok", mini: "unreachable" });
+    } finally {
+      fs.rmSync(badHome, { recursive: true, force: true });
+    }
   });
 });

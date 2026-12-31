@@ -164,10 +164,12 @@ function pendingTransportFailureReceipt(
 /** Default local-attachment reader: an absolute path with an attachment extension, a regular file
  *  of at most `maxBytes` (LOCAL_ATTACHMENT_MAX_BYTES unless a caller with a smaller cap names one), readable — else null
  *  (not an attachment), or { skipped } when it is an attachment that can't be sent (too large, missing, unreadable), so
- *  the miss is logged rather than silent. A network answer's file reads through this too (network-connector.ts). */
-export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES): LocalAttachment | null {
+ *  the miss is logged rather than silent. A network request's or answer's file reads through this too, with the kinds the
+ *  network keeps as its extensions (network-files.ts). */
+export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES,
+  extensions: ReadonlySet<string> = LOCAL_ATTACHMENT_EXT): LocalAttachment | null {
   if (!path.isAbsolute(refPath)) return null;
-  if (!LOCAL_ATTACHMENT_EXT.has(path.extname(refPath).toLowerCase())) return null;
+  if (!extensions.has(path.extname(refPath).toLowerCase())) return null;
   // A scoped writer's evidence is read only inside the roots its grant names, judged now, at the read: the reference
   // as written must sit under one of them and its real target must stay there (the file reader's own containment).
   // That real file is then opened without following a final link and checked to still be the file at that real path,

@@ -199,7 +199,11 @@ options (labels up to 75 characters, at most one recommended). Under each option
 write one line on what happens next if the person picks it, in their terms (who
 does what, and when). Don't repeat the label. That line is the option's `then`
 (up to 160 characters): Slack lists it beside the option, and leaves it out when
-the message would be too long with it; an option without one shows only its label. The TUI lists
+the message would be too long with it; an option without one shows only its label.
+Add `"irreversible": true` to a question, or to the one option, whose
+answer can't be undone once acted on: signing a lease or contract, granting bank or account access, paying, a notice to a landlord or
+a customer. Leave it off for choices that can be changed later, like a photo, a draft's wording or one of two dates. Surfaces may ask the
+person to confirm a marked answer; leaving it off never blocks anything. The TUI lists
 each question with its options, and Slack (when alerted) shows each as a row of buttons. Each click records that answer on the item, and
 the decision resolves once every question has one. You then receive one reply
 row listing the answers. In `humanAnswers`, clicked answers are option-id strings.
@@ -214,6 +218,24 @@ with the other questions unanswered; `done` is not approval. If every button
 answer was already recorded, that final answer set stays intact and the typed
 reply remains in its correlated reply row. Keep the brief complete: the questions
 add buttons, they do not replace the explanation.
+
+Work the person does in **steps** (connect the drive, copy the files, check the
+backup) goes in one decision with one question per step, each with options
+`[{"id": "done", "label": "Done"}, {"id": "not-yet", "label": "Not yet"}]`.
+In Studio's Needs you each step has its own Done: held a moment with Undo, then
+that step's answer goes by itself, and the card stays open for the rest instead
+of all or nothing. Each step marked done while others
+are open sends you a reply tagged `human-answer-progress`
+("<person> marked "<step>" done: 2 of 3 done, 1 to go."), which wakes you and
+leaves the decision open; the last step's answer is the ordinary full reply.
+Offer an option with id `done` only on a step: any question offering one counts
+as a step. A step changed back to Not yet before the last one isn't announced.
+A person may also answer the whole card. On a card with a words box, they can
+answer it in their own words, such as that it's already done. Where a card
+offers Already done, it sends the fixed words "Already done." (on a card with
+only steps, that's the one whole-card answer). Either way, check that the work really is
+done, then carry on, and tell them if it isn't. Check a ticked step the same way
+before you build on it.
 
 If an existing agent-owned row must wait for a **decision**, block it on the **new live qitem ID**
 (`rig queue block <work-id> --on <human-qitem-id> ...`), not on the human address.

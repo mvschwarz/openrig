@@ -372,12 +372,13 @@ function renderPlainTextBody(p: OutboundPostPayload): string {
     for (const q of p.humanQuestions) {
       const header = redactSecrets(String((q as { header?: string }).header ?? "")).trim();
       if (header) qLines.push(`[${header}]`);
-      qLines.push(redactSecrets(String(q.question ?? "")).trim());
+      qLines.push(`${redactSecrets(String(q.question ?? "")).trim()}${(q as { irreversible?: boolean }).irreversible ? " (can't be undone)" : ""}`);
       for (const opt of q.options ?? []) {
         // An option's then (what happens next if it's picked); description is the older name some senders use.
         const desc = redactSecrets(String(opt.then ?? (opt as { description?: string }).description ?? "")).trim();
         const descSuffix = desc ? ` — ${desc}` : "";
-        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${descSuffix}`);
+        const undone = (opt as { irreversible?: boolean }).irreversible ? " (can't be undone)" : "";
+        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${undone}${descSuffix}`);
       }
     }
     if (qLines.length > 0) sections.push(qLines.join("\n"));

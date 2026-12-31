@@ -21,6 +21,12 @@ describe("local Studio composition", () => {
     expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
   });
 
+  it("carries press.enabled false into the UI config as pressDuties, and leaves it out when on", () => {
+    expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: true }).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: false }).uiConfig).toMatchObject({ pressDuties: false });
+  });
+
   it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
     // packages/studio/test/live-sdk-routes.test.mjs builds this config to prove Live's /api/live/* stay with the UI host.
     expect(localStudioComposition(options()).uiConfig).toMatchObject({ port: 9440, frontDoor: "desk", sdkRuntime: "http://127.0.0.1:9450",
@@ -32,6 +38,17 @@ describe("local Studio composition", () => {
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), roots: { project: "/work", writing: "/studio/data/writing" }, versioned: ["writing"] }).uiConfig)
       .toMatchObject({ versioned: ["writing"], roots: { project: "/work", writing: "/studio/data/writing" } });
+  });
+
+  it("keeps the apps' marks in a file in Studio's own data, so they survive a restart", () => {
+    expect(localStudioComposition(options()).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
+  it("keeps an operator's own marks file when Core's environment already names one", () => {
+    const own = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" } };
+    expect(localStudioComposition(own).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" });
+    const blank = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "" } };
+    expect(localStudioComposition(blank).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
   });
 
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {
