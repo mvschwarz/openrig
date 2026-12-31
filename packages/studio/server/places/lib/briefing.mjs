@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { evidenceTarget } from "./planproof.mjs";
 import { readRegular } from "./read-regular.mjs";
+import { homeRoot } from "./press.mjs";
 
 export const SCHEMA = "openrig.studio-briefing.v1";
 export const FILE = /^(\d{4}-\d{2}-\d{2})-r([1-9]\d{0,2})\.json$/;
@@ -171,17 +172,16 @@ export function editionFiles(names) {
 }
 
 /**
- * The editions folder from config: cfg.home.editions {root, path} inside cfg.roots (default the first root's project/briefings/).
+ * The editions folder from config: cfg.home.editions {root, path}; root names a Files root or an independent absolute folder.
  * Returns { dir } or { why } (no folder: Home says so).
  */
 export function editionsDir(cfg) {
   const e = cfg?.home?.editions ?? null;
-  const roots = cfg?.roots ?? {};
-  const root = e?.root || Object.keys(roots)[0];
+  const { root, folder } = homeRoot(cfg);
   const rel = e?.path ?? "project/briefings";
-  if (!root || !roots[root]) return { why: "This machine has no folder for briefings set up." };
+  if (!folder) return { why: "This machine has no folder for briefings set up." };
   if (!String(rel).split("/").filter(Boolean).every((s) => /^[\w. -]+$/.test(s) && s !== "." && s !== "..")) return { why: "The briefings folder setting isn't a plain path." };
-  return { dir: path.join(roots[root], ...String(rel).split("/").filter(Boolean)), root, path: rel };
+  return { dir: path.join(folder, ...String(rel).split("/").filter(Boolean)), root, path: rel };
 }
 
 /**

@@ -235,6 +235,13 @@ describe("local Studio composition", () => {
 describe("the teams' folders in Files, and no automatic home folder", () => {
   const configured = { project: "/home/owner/.openrig/workspace", media: "/studio/data/media" };
 
+  it.each([["~/work", "/fixture/home/work"], ["relative", "/studio/relative"]])("keeps Home at the UI host's resolved content location for %s", (folder, resolved) => {
+    const composed = localStudioComposition({ ...options(), studioDir: "/studio", environment: { HOME: "/fixture/home" },
+      roots: { project: folder }, autoTeamRoots: false });
+    expect(composed.uiConfig.home.editions.root).toBe(resolved);
+    expect(composed.uiConfig.roots).toEqual({ project: folder });
+  });
+
   it("Studio never adds the owner's home folder by itself; a root the owner configured stays as configured", () => {
     expect(localStudioComposition({ ...options(), roots: configured }).uiConfig.roots).toEqual(configured);
     expect(localStudioComposition({ ...options(), roots: { ...configured, home: "/home/owner" } }).uiConfig.roots)

@@ -43,11 +43,14 @@ map. For example, these properties select one folder:
 ```
 
 An empty or missing `roots` map then shares no folders. A configured folder includes its contents, including any team folder inside it.
-The default (`true`, or the property absent) still adds teams' working folders automatically. The value must be a boolean.
+The default (`true`, or the property absent) still adds teams' working folders automatically. A non-boolean value, such as `"false"`
+or `null`, shows a notice asking for `true` or `false`. Studio still starts, with Files using only listed roots. On a later refresh,
+an invalid value keeps the previous Files selection and shows the same notice.
 
 Restart the daemon after saving the change. Core applies the selection at Studio startup and when teams join or leave; it supplies the
 same selected roots to the Files server, so leaving a team out of the page also leaves it out of Files requests. Needs you, Work and
-the Press stay enabled. This selects Files folders; it does not change the other Studio apps' capabilities.
+the Press stay enabled. Home carries its content folder separately in `home.editions.root`, so existing Press content stays readable
+even when Files lists no folders. This selects Files folders; it does not change the other Studio apps' capabilities.
 
 ## What Studio needs
 

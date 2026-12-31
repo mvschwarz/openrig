@@ -3,7 +3,8 @@
 // never writes one. The Press skill imports this module to check a file before it writes it, as the digests skill imports briefing.mjs:
 // it has no host imports and does nothing when imported (node:path only, for the folder rule).
 //
-// WHERE: Home's configured folder, cfg.home.editions {root, path} (default <first Files root>/project/briefings). The Press lives in
+// WHERE: Home's configured folder, cfg.home.editions {root, path}; root names a Files root or an independent absolute folder
+// (default <first Files root>/project/briefings). The Press lives in
 // press/ beside it: <that folder's parent>/press when its path ends in "briefings" (so the default is <first Files root>/project/press),
 // else <that folder>/press. pressDir(cfg) below is the one rule.
 //
@@ -94,22 +95,29 @@ export const realDate = (d) => { if (typeof d !== "string" || !DATE.test(d)) ret
  */
 export function pressDir(cfg) {
   const e = cfg?.home?.editions ?? null;
-  const roots = cfg?.roots ?? {};
-  const root = e?.root || Object.keys(roots)[0];
+  const { root, folder } = homeRoot(cfg);
   const rel = String(e?.path ?? "project/briefings");
   const from = machineRootOf(root);
-  if ((!root || !roots[root]) && !from) return { why: "This machine has no folder for the Press set up." };
+  if (!folder && !from) return { why: "This machine has no folder for the Press set up." };
   const parts = rel.split("/").filter(Boolean);
   if (!parts.every((s) => /^[\w. -]+$/.test(s) && s !== "." && s !== "..")) return { why: "Home's folder setting isn't a plain path." };
   const press = parts.at(-1) === "briefings" ? [...parts.slice(0, -1), "press"] : [...parts, "press"];
   // The Press on a paired machine (Home's root names that machine's shared folder, m:<machine>:<folder>): read through home's Core into
   // this Studio's data folder, which Home then reads as it reads any Press (press-from.mjs keeps it up to date, read only).
-  if (from && !roots[root]) {
+  if (from && !folder) {
     if (!cfg?.dataDir) return { why: "This Studio has no data folder, so it can't show another machine's Press." };
     const copy = path.join(String(cfg.dataDir), "press-from", from.machine, encodeURIComponent(from.root));
     return { dir: path.join(copy, ...press), root, path: press.join("/"), from: { ...from, rel: press.join("/"), copy } };
   }
-  return { dir: path.join(roots[root], ...press), root, path: press.join("/") };
+  return { dir: path.join(folder, ...press), root, path: press.join("/") };
+}
+
+/** Home may name a Files root or its own absolute content folder; neither adds a Files root.
+ * @param {{ roots?: Record<string, string>, home?: { editions?: { root?: string } } }} cfg */
+export function homeRoot(cfg) {
+  const roots = cfg?.roots ?? {};
+  const root = cfg?.home?.editions?.root || Object.keys(roots)[0];
+  return { root, folder: roots[root] ?? (typeof root === "string" && path.isAbsolute(root) ? root : null) };
 }
 
 /** A paired machine's shared folder as Home's root names it (m:<machine id>:<folder>, the Files and Work roots' key), else null.

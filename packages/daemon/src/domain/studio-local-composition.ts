@@ -34,6 +34,8 @@ export interface LocalStudioCompositionOptions {
   teamRoots?: readonly TeamFolder[];
   /** studio.json autoTeamRoots; absent: include team folders as before. */
   autoTeamRoots?: boolean;
+  /** Home's content location is independent of the Files selection. */
+  home?: ReturnType<typeof studioHome>;
   bearerToken: string | null;
   terminalBearerToken: string | null;
   /** The key this daemon carries an agent's drive, focus and annotations to Studio with (rig studio drive|focus|annotate): made once per
@@ -88,10 +90,10 @@ export function localStudioInitialConfig(roots: Record<string, string>) {
 /** A folder one of the person's teams works in, and that team's name. */
 export interface TeamFolder { folder: string; team: string }
 
-/** The owner's boolean beside roots in studio.json; malformed values never silently enable extra folders. */
-export function studioAutoTeamRoots(value: unknown = true): boolean {
-  if (typeof value !== "boolean") throw new Error("studio.json autoTeamRoots must be true or false.");
-  return value;
+/** A bad optional Files setting must neither add folders nor prevent the other Studio apps starting. */
+export function studioAutoTeamRoots(value: unknown = true): { ok: true; value: boolean } | { ok: false; notice: string } {
+  return typeof value === "boolean" ? { ok: true, value } : { ok: false,
+    notice: "studio.json autoTeamRoots couldn't be read; set it to true or false. Files uses only listed roots at startup and keeps its selected folders on refresh." };
 }
 
 /** Studio's Files roots: the configured ones, then the folders the person's teams work in, each named after the folder ("bakery");
@@ -111,6 +113,15 @@ export function studioFilesRoots(configured: Record<string, string>, teamRoots: 
     roots[name] = folder;
   }
   return roots;
+}
+
+/** Keep Home and the Press at the location they used before the Files-only switch was applied. */
+export function studioHome(options: Pick<LocalStudioCompositionOptions, "roots" | "teamRoots" | "studioDir" | "environment">) {
+  const folder = Object.values(studioFilesRoots(options.roots, options.teamRoots))[0];
+  // Match the UI host's rootsOf expansion, in the directory and environment its process runs with.
+  const environment = { ...process.env, ...options.environment };
+  const root = folder ? path.resolve(options.studioDir, folder.startsWith("~") ? path.join(environment.HOME ?? "", folder.slice(1)) : folder) : "";
+  return { editions: { root, path: "project/briefings" } };
 }
 
 /** The UI config keys a UI re-reads from its file while it runs, by the capability that declares it. */
@@ -224,6 +235,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots, options.autoTeamRoots),
+    home: options.home ?? studioHome(options),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set

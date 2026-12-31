@@ -715,12 +715,16 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const file = path.join(studioDir, ".runtime/core/studio-ui.json");
       const previous = JSON.parse(await fs.promises.readFile(file, "utf8"));
       const config = { ...previous };
+      let filesNotice: string | undefined;
       // Team folders join/leave Files only when studio.json allows automatic roots. As at start, off means only its roots map;
       // when the configuration can't be read, keep the roots already composed.
       try {
         const configured = JSON.parse(await fs.promises.readFile(path.join(studioDir, "studio.json"), "utf8")) as { roots?: Record<string, string>; autoTeamRoots?: unknown };
-        const autoTeamRoots = studioAutoTeamRoots(configured.autoTeamRoots);
-        if (configured.roots || !autoTeamRoots) config.roots = studioFilesRoots(configured.roots ?? {}, teamRoots, autoTeamRoots);
+        const setting = studioAutoTeamRoots(configured.autoTeamRoots);
+        if (!setting.ok) {
+          filesNotice = setting.notice;
+          console.warn("[studio]", filesNotice);
+        } else if (configured.roots || !setting.value) config.roots = studioFilesRoots(configured.roots ?? {}, teamRoots, setting.value);
       } catch { /* the roots stay as composed */ }
       delete config.lead; delete config.customer;
       Object.assign(config, { owner: studioOwner(identity.ownerName ?? os.userInfo().username, ownerTimeZone), agentRigs: "all" },
@@ -736,6 +740,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       }
       studioIdentity = next;
       studioOwnerZone = ownerTimeZone;
+      if (filesNotice && deps.studioEntry?.state === "ready") deps.studioEntry = { ...deps.studioEntry, notice: filesNotice };
     }).catch(error => {
       deps.studioEntry = { state: "failed" };
       console.error("[studio] identity refresh", error);

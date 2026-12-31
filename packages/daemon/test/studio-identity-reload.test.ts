@@ -140,7 +140,7 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
     expect(mocks.identity.mock.calls.length).toBeGreaterThan(before);
   }, { timeout: 10_000 });
   return {
-    file, restartUi, states, entries, ready, entry: () => entry,
+    file, studioDir, restartUi, states, entries, ready, entry: () => entry,
     changeTeams: async (next: TeamFolder[]) => { currentTeams = next; await settled(); await settled(); },
     /** The identity changes and Core's refresh is triggered once, without waiting for it. */
     trigger: (next: Identity) => { current = next; onEvent({ type: "rig.changed" }); },
@@ -472,5 +472,18 @@ it("a later team cannot add a seed root when automatic roots are off and no root
   const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = {}; }, { studioConfig: { autoTeamRoots: false } });
   await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
   expect(studio.config().roots).toEqual({});
+  expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+it.each(["false", null])("a malformed Files setting on refresh keeps the earlier selection and reports the setting without stopping Studio: %j", async autoTeamRoots => {
+  const selected = { project: "/fixture/selected", earlierTeam: "/fixture/earlier-team" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; }, { studioConfig: { roots: { project: "/fixture/other" } } });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: { project: "/fixture/other" }, autoTeamRoots }));
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  // The Files map intentionally doesn't change; wait for the observable refresh result, not only its identity read.
+  await vi.waitFor(() => expect(studio.entry()).toMatchObject({ state: "ready", notice: expect.stringMatching(/autoTeamRoots.*true or false/) }));
+  expect(studio.config().roots).toEqual(selected);
+  expect(warning).toHaveBeenCalledWith("[studio]", studio.entry()?.notice);
   expect(studio.restartUi).not.toHaveBeenCalled();
 });

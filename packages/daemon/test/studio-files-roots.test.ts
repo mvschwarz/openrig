@@ -58,10 +58,48 @@ it.each([{}, { roots: {} }])("with automatic roots off, an absent or empty expli
   expect(f.ui().roots).toEqual({});
 });
 
-it("rejects a malformed switch before launching instead of silently adding folders", async () => {
-  const f = fixture({ autoTeamRoots: "false" });
-  await expect(startManagedStudio(f.options)).rejects.toThrow(/autoTeamRoots must be true or false/);
-  expect(startStudioRuntime).not.toHaveBeenCalled();
+it.each(["false", null])("a malformed switch limits Files and reports how to fix it while the rest of Studio starts: %j", async autoTeamRoots => {
+  const f = fixture({ autoTeamRoots });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const runtime = await startManagedStudio(f.options);
+    expect(f.ui().roots).toEqual({ project: f.project });
+    expect(f.ui()).toMatchObject({ daemon: "http://127.0.0.1:1", writes: true });
+    expect(f.ui().sdkRuntime).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(startStudioRuntime).toHaveBeenCalledTimes(1);
+    expect(runtime.notice).toMatch(/autoTeamRoots.*true or false/);
+    expect(warning).toHaveBeenCalledWith("[studio]", runtime.notice);
+  } finally { warning.mockRestore(); }
+});
+
+it("keeps existing Press content readable with no Files roots and automatic team folders off", async () => {
+  const f = fixture({ roots: {}, autoTeamRoots: true });
+  const press = path.join(f.team, "project", "press");
+  fs.cpSync(path.resolve(import.meta.dirname, "../../studio/test/fixtures/press/project/press"), press, { recursive: true });
+  const { readPress } = await import("../../studio/server/places/lib/press-read.mjs");
+  const { loadConfig, filesBridge } = await import("../../studio/server/host.mjs");
+  expect(readPress({ roots: { team: f.team } }, { today: "2026-12-03" }).has.front).toBe(true);
+  expect(readPress({ roots: {} }, { today: "2026-12-03" }).empty).toBe(true);
+  const before = await startManagedStudio(f.options);
+  expect(f.ui().roots).toEqual({ team: f.team });
+  expect(readPress(f.ui(), { today: "2026-12-03" }).has.front).toBe(true);
+  await before.close();
+  const saved = JSON.parse(fs.readFileSync(f.file, "utf8"));
+  fs.writeFileSync(f.file, JSON.stringify({ ...saved, autoTeamRoots: false }));
+  await startManagedStudio(f.options);
+  const ui = loadConfig(path.join(f.options.studioDir, ".runtime/core/studio-ui.json"));
+  expect(ui.roots).toEqual({});
+  const result = readPress(ui, { today: "2026-12-03" });
+  expect(result.empty).toBe(false);
+  expect(result.has.front).toBe(true);
+  expect(result.opening).toBeTruthy();
+  const backend = vi.fn();
+  const bridge = filesBridge(ui, 1, backend);
+  let status = 0;
+  await bridge({ method: "GET", headers: {} }, { writeHead(code: number) { status = code; }, setHeader() {}, end() {} },
+    new URL("http://fixture/api/studio/files/read?root=team&path=project/press/2026-12-03/front-page.html"));
+  expect(status).toBe(404);
+  expect(backend).not.toHaveBeenCalled();
 });
 
 it("the Files server rejects an omitted team root before any backend request, while explicit roots still work", async () => {
