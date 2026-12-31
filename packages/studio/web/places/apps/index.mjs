@@ -26,6 +26,10 @@ export const AWORDS = Object.freeze({
   title: "Apps", lede: "Small apps here, from OpenRig and from your agents",
   count: (/** @type {number} */ n, /** @type {number} */ groups) => `${n} app${n === 1 ? "" : "s"}${groups > 1 ? ` in ${groups} groups` : ""}`,
   find: "Find an app", all: "All apps", noMatch: "No app matches.", archived: "Archived",
+  // An archive whose agent clear wasn't confirmed (refused, or no answer: Core may still have done it): said as only that.
+  archivedAgentUnconfirmed: "Moved to Archived. Studio couldn't confirm the agent was cleared. Choose Change to check it.",
+  // An archive in a Studio that makes no changes: the app is archived here, and its agent (Core's) is as it was.
+  archivedAgentUnchanged: "Moved to Archived in this Studio. Its agent was left unchanged, because this Studio can't change Core.",
   newApp: "New app", ask: (/** @type {string} */ lead) => `ask ${lead}`, askTitle: (/** @type {string} */ lead) => `Ask ${lead} to build one`,
   open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`, talkChoose: "Talk to",
   newTab: "Open in a new tab", archive: "Archive", restore: "Restore", isArchived: "archived",
@@ -612,7 +616,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
         talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>`
           : agentable ? html`<button role="menuitem" type="button" data-app-talk-menu data-app-talk-choose-menu>${AWORDS.talkChoose}</button>` : nothing}${
-        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}${a.url ? html`<a role="menuitem" href=${a.url} target="_blank" rel="noopener" data-app-newtab-menu>${AWORDS.newTab}<span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
+        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.agentUnread === true ? `${PWORDS.agent} ${PWORDS.unknown} · ${PWORDS.change}` : a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}${a.url ? html`<a role="menuitem" href=${a.url} target="_blank" rel="noopener" data-app-newtab-menu>${AWORDS.newTab}<span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
@@ -741,7 +745,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     const archLine = ARCH_LINE.get(a.id) ?? ""; ARCH_LINE.delete(a.id);
     draw(archive?.state === "unknown", archLine);
-    if (archLine) btn.focus();
+    // After the redraw that carries an archive's line, the keyboard goes to the visible … menu that runs Archive (the row's own button is hidden).
+    if (archLine) /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary"))?.focus();
     recheck.onclick = async () => {
       const r = await list(ctx, signal); if (signal.aborted) return;
       const fresh = r.apps?.find((x) => x.id === a.id);
@@ -755,9 +760,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
       a.archived = r.archived;
-      const said = a.archived ? "Moved to Archived. The app is still open." : "Restored to your apps.";
+      const said = a.archived ? (r.agentUnchanged === true ? AWORDS.archivedAgentUnchanged : r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
       ctx.refreshSidebar();
       // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
+      // An unconfirmed clear redraws too: the header and Change then show Core's record as read now (or that it couldn't be read).
       if (a.archived && a.by) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
       draw(false, said);
     };

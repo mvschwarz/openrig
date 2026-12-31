@@ -2237,6 +2237,9 @@ describe("Send CLI", () => {
     expect(text).toContain("Exit 0 alone doesn't prove the agent took the message: it doesn't tell \"Sent to <seat>\" from \"Typed into <seat>, unconfirmed\". Read the printed result, or the JSON outcome.");
     expect(text).toContain("A nonzero exit is not blanket permission to resend: a lost response may have delivered, and a retained draft-only attempt may still have recovery pending. Inspect the recorded outcome before deciding what to do.");
     expect(text).toContain("a typing_off list this machine keeps for that host (rig host edit --typing-off) doesn't apply to it");
+    // A send kept while its seat wakes, or after its wake fails, exits 1 like any retained send, and says it isn't delivered.
+    expect(text).toContain("A message kept while the seat wakes, or after its wake fails, also exits 1. It is saved for later delivery, but this attempt has not delivered it. A failed wake may need recovery.");
+    expect(text).toContain("Do not resend just because of the exit status: read the returned reason and inspect the original held message (rig seat held-messages <seat>). In --json, ok: true means the request was accepted; outcome: retained and sent: false mean it has not been delivered.");
   });
 
   // -------------------------------------------------------------------------

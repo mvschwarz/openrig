@@ -51,6 +51,8 @@ import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 import { nativeIdFromLine } from "../domain/native-record-identity.js";
+import { readStandbyStop, standbyServerEnded } from "../domain/seat-standby.js";
+import { readProcessTableCensusNow, type ProcessTableCensus } from "../domain/process-table.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -431,8 +433,11 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
-  if (node.podId || body.snapshotId !== undefined) {
-    if (body.snapshotId === undefined) {
+  // A seat the idle reaper put to sleep keeps its session with a dead pane (a wake that failed leaves it so). Launching it
+  // is the same resume the wake does, in that pane: a new session would collide with the kept one.
+  const standby = body.snapshotId === undefined && !keepModel ? readStandbyStop(rigRepo.db, node.id) : null;
+  if (node.podId || body.snapshotId !== undefined || standby) {
+    if (body.snapshotId === undefined && !standby) {
       const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
       const firstStart = await instantiator?.launchFirstMaterializedNode(rigId, node.id);
       if (firstStart) {
@@ -445,7 +450,38 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const tmux = getDeps(c).tmuxAdapter;
+    const guard = tmux?.deliveryGuard;
+    const launchOpts = { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) };
+    // Under the seat's lifecycle lease, its kept session is read: a session tmux says is gone (the server answered) can't
+    // be resumed in place, so the seat takes the ordinary launch, as before standby, from its snapshot. So does one on a
+    // server that has ended: tmux can't be reached, and the process table shows the server the stop recorded is gone.
+    // A session that's there, or one tmux couldn't be asked about with no such evidence, keeps the resume in its own pane
+    // (an unknown isn't taken for gone).
+    // A census begun now, inside the lease after the stop's record is read: a shared one already in flight may have begun
+    // before the stop recorded its server, and would show that server missing.
+    const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensusNow;
+    // Entered: the lease admitted this request. A wake that changed the seat's occupant while it waited is refused by the
+    // guard before that (guard_target_changed): the standby this launch read is gone, which is the resume's own
+    // standby_changed refusal. Nothing is retried and no ordinary launch runs; errors after admission are left as they are.
+    let entered = false;
+    let resumed: Awaited<ReturnType<typeof restoreOrchestrator.launchSingleNode>> | null = null;
+    try {
+      resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
+        entered = true;
+        const kept = await tmux.probeSession(standby.session).catch(() => null);
+        if (kept?.state === "absent") return null;
+        if (kept?.state === "transport_unavailable" && await standbyServerEnded(standby, census)) return null;
+        return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
+      }) : null;
+    } catch (error) {
+      if (!entered && (error as { code?: string }).code === "guard_target_changed") {
+        return c.json({ ok: false, code: "standby_changed",
+          message: "The seat's standby stop changed while this launch waited (a wake resumed it, say), so nothing was launched." }, 409);
+      }
+      throw error;
+    }
+    const result = resumed ?? await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }

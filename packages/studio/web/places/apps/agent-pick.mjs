@@ -31,6 +31,11 @@ export const PWORDS = {
   // While Core moves the skill (it can take a while: the agent is told to read its skills again), said under the list.
   giving: (/** @type {string} */ agent, /** @type {string} */ app) => `Giving ${agent} ${poss(app)} skill…`,
   removing: (/** @type {string} */ app) => `Removing ${poss(app)} skill…`,
+  // Only when the seat's skills folder couldn't be changed (the pick itself was recorded).
+  diskNotGiven: (/** @type {string} */ agent, /** @type {string} */ app) => `${agent} works with ${app} now, but its skill couldn't be updated. Check its skills folder, then try again.`,
+  // The header when Core's record of the app's agent couldn't be read just now (the name shown is the last one known, if any).
+  unknown: "not known just now",
+  diskNotTaken: (/** @type {string} */ app, /** @type {string} */ old) => `${poss(app)} skill couldn't be taken from ${old}: its skills folder couldn't be changed.`,
 };
 
 /** The agents a person may pick: Claude Code and Codex agents from Studio's roster, as { id, name, kind }. null when the roster isn't read. */
@@ -41,7 +46,7 @@ export function pickable(/** @type {any} */ roster) {
 }
 
 /** The header part. */
-export const agentPartTpl = (/** @type {{ by: string | null }} */ a, /** @type {string} */ name = a.by ? short(a.by) : "") => html`<span class="ap-part ap-agent" data-app-agent>${PWORDS.agent} <span class="ap-agent-name" title=${a.by ? name : nothing}>${a.by ? name : PWORDS.none}</span> · <button class="ap-agent-btn" type="button" data-app-agent-open>${a.by ? PWORDS.change : PWORDS.choose}</button></span>`;
+export const agentPartTpl = (/** @type {{ by: string | null, agentUnread?: boolean }} */ a, /** @type {string} */ name = a.by ? short(a.by) : "") => html`<span class="ap-part ap-agent" data-app-agent>${PWORDS.agent} <span class="ap-agent-name" title=${a.by ? name : nothing}>${a.agentUnread === true ? PWORDS.unknown : a.by ? name : PWORDS.none}</span> · <button class="ap-agent-btn" type="button" data-app-agent-open>${a.by || a.agentUnread === true ? PWORDS.change : PWORDS.choose}</button></span>`;
 
 /**
  * Draws the pick step into `slot` and handles a pick. `opts.talk`: opened from Talk to with no agent (the pick opens Talk to with it).
@@ -50,6 +55,9 @@ export const agentPartTpl = (/** @type {{ by: string | null }} */ a, /** @type {
  * @param {HTMLElement} slot @param {any} a the app @param {any} ctx @param {AbortSignal} signal
  * @param {{ talk?: boolean, computer?: string, done: (seat: string | null, line: string) => void }} opts
  */
+/** The step that owns a slot now (openPick). */
+const OWNER = Symbol("ap-pick-owner");
+
 export async function openPick(slot, a, ctx, signal, opts) {
   const draw = (/** @type {unknown} */ body) => render(html`<section class="ap-pick" data-app-pick aria-labelledby="ap-pick-t"><h2 class="ap-pick-title" id="ap-pick-t">${PWORDS.title(a.name)}</h2>${
     opts.talk ? html`<p class="ap-pick-sub" data-app-pick-talk>${PWORDS.talkFirst}</p>` : nothing}${
@@ -61,16 +69,26 @@ export async function openPick(slot, a, ctx, signal, opts) {
   // back to that menu's own button instead.
   const back = () => (opener?.isConnected && opener.offsetParent !== null && !opener.closest("details:not([open])") ? opener
     : /** @type {HTMLElement | null} */ (opener?.closest?.("details")?.querySelector("summary") ?? null));
-  const close = () => { render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
+  // A closed step stays closed: a roster read still on its way when the person closed it draws nothing.
+  // The slot's current step is this one until it's closed or another opens in it: a late answer draws only into its own step.
+  let closed = false;
+  const me = Symbol("pick"), slotOf = /** @type {any} */ (slot);
+  slotOf[OWNER] = me;
+  const mine = () => !closed && slotOf[OWNER] === me;
+  const close = () => { closed = true; render(nothing, slot); slot.removeEventListener("keydown", onKey); back()?.focus(); };
   const onKey = (/** @type {KeyboardEvent} */ e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
   slot.addEventListener("keydown", onKey);
   signal.addEventListener("abort", () => slot.removeEventListener("keydown", onKey), { once: true });
   draw(html`<p class="ap-pick-sub" aria-busy="true">…</p>`);
   const title = /** @type {HTMLElement | null} */ (slot.querySelector("#ap-pick-t"));
   if (title) { title.tabIndex = -1; title.focus(); }
+  slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   const roster = await ctx.api("/api/studio/agents", { signal }).catch(() => null);
-  if (signal.aborted) return;
+  if (signal.aborted || !mine()) return;
   const list = pickable(roster);
+  // The agent marked as this app's now: only one Core's record was read for (an unread record names no row as current).
+  const current = a.agentUnread === true ? null : a.by;
+  const clearable = !!current || a.agentUnread === true;
   const pick = async (/** @type {string | null} */ seat) => {
     slot.querySelectorAll("button[data-app-pick-seat], button[data-app-pick-none]").forEach((b) => { /** @type {HTMLButtonElement} */ (b).disabled = true; });
     const busy = slot.querySelector("[data-app-pick-busy]");
@@ -80,31 +98,40 @@ export async function openPick(slot, a, ctx, signal, opts) {
     }
     const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/agent`, { method: "POST", body: { seat } }).catch(() => null);
     if (signal.aborted) return;
+    // A failure changed nothing, so it's said only in a step still open; a success refreshes the app even once the step is closed.
     if (!r?.ok) {
+      if (!mine()) return;
       draw(html`<p class="ap-pick-sub" role="alert" data-app-pick-failed>${typeof r?.why === "string" && r.why ? r.why : PWORDS.failed}</p>`);
       slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
       return;
     }
     const name = seat ? (list?.find((x) => x.id === seat)?.name ?? short(seat)) : "", old = r.removedFrom ? (list?.find((x) => x.id === r.removedFrom)?.name ?? short(r.removedFrom)) : "";
-    const later = !!seat && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
+    const givenOk = r.givenDisk !== false, removedOk = r.removedDisk !== false;
+    const later = !!seat && givenOk && a.skills === true && r.givenLive === false ? (opts.talk ? PWORDS.nextStartTalk(name, a.name) : PWORDS.nextStart(name, a.name)) : "";
     // A skill it didn't get, said: one named like a skill it already has.
     const notGiven = seat && Array.isArray(r.notGiven) ? r.notGiven : [];
     const skipped = notGiven.filter((/** @type {any} */ x) => x.kind === "clash").map((/** @type {any} */ x) => PWORDS.clash(name, a.name, String(x.skill)));
-    const line = [!seat ? (old && a.skills === true ? PWORDS.unpicked(a.name, old) : "")
-      : old && a.skills === true ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), later, ...skipped].filter(Boolean).join(" ");
+    const notTaken = old && a.skills === true && !removedOk ? PWORDS.diskNotTaken(a.name, old) : "";
+    const line = [!seat ? (old && a.skills === true && removedOk ? PWORDS.unpicked(a.name, old) : "")
+      : a.skills === true && !givenOk ? PWORDS.diskNotGiven(name, a.name)
+      : old && a.skills === true && removedOk ? PWORDS.switched(name, a.name, old) : PWORDS.picked(name, a.name), notTaken, later, ...skipped].filter(Boolean).join(" ");
     close();
     opts.done(seat, line);
   };
-  draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>`
-    : !list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>`
-    : html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === a.by ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === a.by ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
-      a.by ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true
-        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === a.by)?.name ?? short(a.by))}</span>` : nothing}</button></li>` : nothing}</ul><p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
-  slot.querySelector("[data-app-pick-none]")?.addEventListener("click", () => pick(null));
+  // A roster that can't be read says so, and No agent is still offered when it would be: clearing needs no roster.
+  draw(list === null ? html`<p class="ap-pick-sub" role="alert">${PWORDS.unread}</p>${clearable ? html`<ul class="ap-pick-list" role="list"><li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span></button></li></ul>` : nothing}<p class="ap-pick-sub" role="status" data-app-pick-busy></p>`
+    : html`${!list.length ? html`<p class="ap-pick-sub" data-app-pick-none>${PWORDS.noAgents} <a class="or-link" href=${ctx.href({ agent: ADD_ROUTE })}>${PWORDS.addMachine}</a></p>` : nothing}${
+      // No agent is offered whenever the app has one, listed or not (an agent that's gone or offline can still be cleared), and when Core's
+      // record couldn't be read, so an agent nobody can name just now can still be cleared; its hint then names no one.
+      list.length || clearable ? html`<ul class="ap-pick-list" role="list">${list.map((x) => html`<li><button class="ap-pick-row" type="button" data-app-pick-seat=${x.id} aria-current=${x.id === current ? "true" : nothing}><span class="ap-pick-name">${x.name}</span><span class="ap-pick-kind">${x.kind}</span>${x.id === current ? html`<span class="ap-pick-now">${PWORDS.current(a.name)}</span>` : nothing}</button></li>`)}${
+      clearable ? html`<li><button class="ap-pick-row" type="button" data-app-pick-none><span class="ap-pick-name">${PWORDS.noAgent}</span>${a.skills === true && current
+        ? html`<span class="ap-pick-kind">${PWORDS.removes(a.name, list.find((x) => x.id === current)?.name ?? short(current))}</span>` : nothing}</button></li>` : nothing}</ul>` : nothing}<p class="ap-pick-sub" role="status" data-app-pick-busy></p>`);
+  // Only the No agent button clears: the empty roster's line (data-app-pick-none too) holds a link that only goes elsewhere.
+  slot.querySelector("button[data-app-pick-none]")?.addEventListener("click", () => pick(null));
   slot.querySelector("[data-app-pick-close]")?.addEventListener("click", close);
   slot.querySelectorAll("button[data-app-pick-seat]").forEach((b) => b.addEventListener("click", () => {
     const seat = /** @type {HTMLElement} */ (b).dataset.appPickSeat ?? "";
-    if (seat === a.by) { close(); if (opts.talk) opts.done(seat, ""); return; }
+    if (seat === current && opts.talk) { close(); opts.done(seat, ""); return; }
     pick(seat);
   }));
 }

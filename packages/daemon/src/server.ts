@@ -1105,7 +1105,7 @@ export function createApp(deps: AppDeps): Hono {
       const appId = c.req.param("app");
       if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(appId)) return c.json({ error: "invalid_app_id", message: "Give the app's id." }, 400);
       const body = await c.req.json().catch(() => null) as { seat?: unknown; by?: unknown } | null;
-      if (!body || !("seat" in body) || (body.seat !== null && (typeof body.seat !== "string" || !body.seat.trim())))
+      if (!body || typeof body !== "object" || Array.isArray(body) || !("seat" in body) || (body.seat !== null && (typeof body.seat !== "string" || !body.seat.trim())))
         return c.json({ error: "invalid_request", message: "Give { seat: <session> } to pick an agent, or { seat: null } to have none." }, 400);
       if (!deps.appSkills) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
       const r = await appAgentModule.setAppAgent(appAgentDeps(), appId, body.seat === null ? null : String(body.seat).trim(), typeof body.by === "string" ? body.by : "");

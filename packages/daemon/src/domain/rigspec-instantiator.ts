@@ -1,5 +1,6 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
+import { appAssignedTo } from "./studio-app-skills.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
@@ -3010,7 +3011,7 @@ export class PodRigInstantiator {
       // current skill, or none.
       if (seatSkills && this.deps.appSkills) {
         keptSkillWarnings.push(...reconcileAppOwnersAtLaunch(loadout, seatSkills.manifestPath, configResult.config.runtime as SkillRuntime, configResult.config.cwd,
-          seatSkillLocation(seatSkills, seatRuntime), this.deps.appSkills));
+          seatSkillLocation(seatSkills, seatRuntime), this.deps.appSkills, appAssignedTo(this.db, input.rigId, input.qualifiedId)));
       }
       let projection = reconcile(loadout);
       // Plugin skills never stop a seat that launched before them: if they cannot be
