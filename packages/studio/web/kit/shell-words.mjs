@@ -10,7 +10,7 @@ export const SHELL_WORDS = Object.freeze({
   member: "Member",
   hosted: "OpenRig hosts",
   rig: "your computer",
-  allNetworks: "All networks →",
+  allNetworks: "My networks →",
   switcher: "Switch network",
   // The header's right side and the account menu, in the contract's order: email, current network · Account, Plan & billing, All
   // networks · Help (a phone's, where the header has none) · Sign out.
@@ -18,7 +18,7 @@ export const SHELL_WORDS = Object.freeze({
   yourAccount: "Your account",
   account: "Account",
   plan: "Plan & billing",
-  allNetworksMenu: "All networks",
+  allNetworksMenu: "My networks",
   signOut: "Sign out",
 });
 

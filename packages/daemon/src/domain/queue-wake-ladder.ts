@@ -861,9 +861,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     // The phases run one after another, and each can be long and synchronous on a busy daemon. After a long stretch,
     // the tick lets other work run before its next phase, so one tick doesn't hold the event loop for the sum of its
     // phases. It yields only where nothing a phase derived is used later: after the prompt refusals and the sender
-    // notices. The usage-limit pools, the candidate rows, their ladders and escalations run together, as before, so a
-    // row is never parked on pools read before a wait. The scheduler starts no tick while one runs, so ticks never
-    // overlap. A quick tick doesn't yield at all.
+    // notices. The candidate loop also yields between rows (#4489, at the loop), reading again what a row's decision
+    // uses, so a row is never parked on pools read before a wait. The scheduler starts no tick while one runs, so ticks
+    // never overlap. A quick tick doesn't yield at all.
     let sinceYield = performance.now();
     const betweenPhases = async () => {
       if (performance.now() - sinceYield < WAKE_LADDER_YIELD_AFTER_MS) return;
@@ -929,9 +929,10 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     await betweenPhases();
     let exhaustedThisTick = 0;
     const usagePoolBySeat = new Map<string, UsageLimitPool>();
-    if (deps.getProviderReadModel) {
+    const readUsagePools = async (getProviderReadModel: NonNullable<WakeLadderDeps["getProviderReadModel"]>): Promise<void> => {
+      usagePoolBySeat.clear();
       try {
-        const model = await deps.getProviderReadModel();
+        const model = await getProviderReadModel();
         const pools = deriveUsageLimitPools({
           ...model,
           now,
@@ -945,7 +946,8 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       } catch (err) {
         log(`[wake-ladder] provider signal read unavailable; preserving shipped ladder: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
+    };
+    if (deps.getProviderReadModel) await readUsagePools(deps.getProviderReadModel);
     mark("usage_pools");
     const blockerByPool = new Map<string, QueueItem>();
 
@@ -988,6 +990,8 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
        *  aggregate REFRESH is detection-gated only (the S02 shape — F3). */
       due: boolean;
       suspended: string | null;
+      /** How many times the loop had yielded when this member's row was read (#4489, below). */
+      readAtYield: number;
     }
     mark("candidate_reads");
     /** Escalation-phase members grouped per destination (F3 aggregation). */
@@ -1011,7 +1015,28 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       return windowBudget.get(dest)!;
     };
 
+    // #4489: the candidate loop is one long synchronous stretch when thousands of rows are owed to one seat (about 1.5 s
+    // for 2,600 rows on a warm test database, after the per-row reads were made cheap), so it yields once a stretch passes
+    // WAKE_LADDER_YIELD_AFTER_MS, before reading its next row. Each row is read as it is after the yield. The attempt
+    // budget per destination carries across, read once and counted on by the tick, as across its wakes before: the ticks
+    // never overlap, and a seat's idle retry of a draft-held wake (QueueRepository) also writes attempt markers, which the
+    // next tick counts. The usage-limit pools are read again after a yield while any seat is in one, so a row is never
+    // parked on pools read before a wait; with none, or when that read fails (as a failed first read does), a seat
+    // limited meanwhile is woken as at a tick's start, and its wake's result says so. A member gathered for escalation
+    // before a yield is checked again before it's used: its row, and its seat's post-swap grace.
+    let ladderYields = 0;
     for (const { qitem_id } of [...batonRows, ...parkedOwnerFailureRows]) {
+      if (performance.now() - sinceYield >= WAKE_LADDER_YIELD_AFTER_MS) {
+        mark("ladders");
+        await yieldToLoop(0);
+        mark();
+        ladderYields += 1;
+        if (usagePoolBySeat.size > 0 && deps.getProviderReadModel) {
+          await readUsagePools(deps.getProviderReadModel);
+          blockerByPool.clear();
+        }
+        sinceYield = performance.now();
+      }
       // The ladder reads the row's own fields, never its waiting view, and that view costs a per-destination attempt
       // read for each row: with thousands of rows owed to one seat, a tick spent most of its time building views it threw away.
       const row = deps.queueRepo.getById(qitem_id, { waiting: false });
@@ -1167,13 +1192,15 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       }
       const dest = row.destinationSession;
       if (!escalating.has(dest)) escalating.set(dest, []);
-      escalating.get(dest)!.push({ row, view, mode, reason, due, suspended });
+      escalating.get(dest)!.push({ row, view, mode, reason, due, suspended, readAtYield: ladderYields });
     }
 
     mark("ladders");
     // F3 — per-destination aggregation: ONE escalation carrying the row list, refreshed
     // not duplicated (the S02 idempotency shape), and rung markers on every member baton.
-    for (const [dest, members] of escalating) {
+    for (const [dest, gathered] of escalating) {
+      const members = unchangedSinceRead(deps.db, gathered, ladderYields);
+      if (members.length === 0) continue;
       if (members.some(m => deliveryHeld(deps.queueRepo, m.row))) continue;
       const orch = openEscalationOwner(deps, escalationDedupTag(dest)) ?? resolveOrch(dest);
       const route = !deps.resolveOrchestrator
@@ -1185,6 +1212,12 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       // live escalation group refreshes its one open row every pass, no wake attached.
       await refreshEscalationRowIfExists(deps, dest, members);
       if (members.some(m => deliveryHeld(deps.queueRepo, m.row))) continue;
+      // #4489: a member read before the loop's latest yield had its seat's suspension (a swap's grace) read then too: a
+      // handover since then must hold its escalation, so read it once more for the destination.
+      if (members.some((m) => m.readAtYield < ladderYields)) {
+        const suspendedNow = suspensionReason(deps.db, dest, graceS, now, current());
+        for (const m of members) if (m.readAtYield < ladderYields) m.suspended = m.due ? suspendedNow : null;
+      }
 
       const actionable = members.filter((m) => m.due && !m.suspended);
       const needsOrchRung = actionable.filter((m) => !m.view.orchRung);
@@ -1307,7 +1340,10 @@ export function classifyPromptAfterRefusal(
   refusedAt: string,
 ): "blocked" | "clear" | "unknown" {
   if (!state || state.activity === "unknown") return "unknown";
-  if (state.needsInput.count > 0) return "blocked";
+  // The seat's own report alone (Claude's `waiting`: a dialog, or a permission prompt) doesn't hold a wake as blocked: it can
+  // outlive a closed settings panel, since closing one fires no hook. It isn't a clear either, so the caller reads the stored
+  // hook next, which still holds a prompt that waits on a person, and says unknown when nothing shows one.
+  if (state.needsInput.count > 0) return state.needsInputEvidence?.rung === "self-report" ? "unknown" : "blocked";
   const evidence = state.needsInputEvidence;
   if (!evidence) return "unknown";
   return Date.parse(evidence.observedAt) > Date.parse(refusedAt) ? "clear" : "unknown";
@@ -1540,6 +1576,26 @@ export const PROMPT_REFUSAL_CANDIDATES_SQL = `WITH scored AS MATERIALIZED (
 
 /** A tick that has run this long since it last yielded lets other work run before its next phase. */
 export const WAKE_LADDER_YIELD_AFTER_MS = 50;
+
+/** #4489: the escalation members whose rows are as the candidate loop read them. A member read before the loop's latest
+ *  yield is kept only while its row's state, claim, wake result, destination and update time are unchanged; any change
+ *  leaves it to the next tick, which reads it afresh. One read for all of a destination's members. */
+function unchangedSinceRead<M extends { row: QueueItem; readAtYield: number }>(db: Database.Database, members: M[], yields: number): M[] {
+  const earlier = members.filter((m) => m.readAtYield < yields);
+  if (earlier.length === 0) return members;
+  const live = new Map((db.prepare(`SELECT qitem_id, state, claimed_at, last_nudge_result, last_nudge_attempt, destination_session, ts_updated
+      FROM queue_items WHERE qitem_id IN (SELECT value FROM json_each(?))`)
+    .all(JSON.stringify(earlier.map((m) => m.row.qitemId))) as Array<{ qitem_id: string; state: string; claimed_at: string | null;
+      last_nudge_result: string | null; last_nudge_attempt: string | null; destination_session: string; ts_updated: string }>)
+    .map((r) => [r.qitem_id, r]));
+  return members.filter((m) => {
+    if (m.readAtYield >= yields) return true;
+    const r = live.get(m.row.qitemId);
+    return !!r && r.state === m.row.state && (r.claimed_at ?? null) === (m.row.claimedAt ?? null)
+      && (r.last_nudge_result ?? null) === (m.row.lastNudgeResult ?? null) && (r.last_nudge_attempt ?? null) === (m.row.lastNudgeAttempt ?? null)
+      && r.destination_session === m.row.destinationSession && r.ts_updated === m.row.tsUpdated;
+  });
+}
 
 /** Names a tick's phases in the slow-operation log. Each mark records the time since the previous one (or since the
  *  clock started) as `queue.wake_ladder.tick.<phase>`, only when it reaches the recorder's slow threshold, as a sync site

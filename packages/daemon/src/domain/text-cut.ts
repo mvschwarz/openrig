@@ -39,8 +39,7 @@ function pictureOnly(grapheme: string): string {
  *  terminal sequences removed, control, format and line-separator characters made spaces, and whitespace folded. An emoji stays
  *  one picture (its joiners, skin tone, variation selector, a subdivision flag's tags) and carries nothing else invisible
  *  (pictureOnly). Bidi and other control characters always break a grapheme, so none can hide inside one.
- *  The CLI prints network names by this rule too (packages/cli/src/commands/network.ts plainLine, without the emoji rule); a change to
- *  one belongs in the other. */
+ *  The CLI prints network names by this same function (through the text-cut surface), so what it prints is what is matched here. */
 export function displayLine(text: string): string {
   let line = "";
   for (const { segment } of GRAPHEMES.segment(stripVTControlCharacters(text))) line += EMOJI.test(segment) ? pictureOnly(segment) : segment.replace(UNSHOWN_ALL, " ");

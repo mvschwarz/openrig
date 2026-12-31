@@ -1,7 +1,8 @@
 // @ts-check
 // Work › Decisions: what's been settled. The kit's list and detail (.or-split): the list newest first; the detail is the
 // decision, who asked and who decided, what was weighed (the ask's own options, when its row can be read), why, and Change / Retire / Ask
-// the asker. No "Cited in" (it isn't built). Reads /api/places/decisions; any admitted person may change or retire one, always attributed.
+// the asker, and where agents cited it (Cited in: each citing agent's own sentence, who and when, and a link to the work). Reads
+// /api/places/decisions; any admitted person may change or retire one, always attributed.
 import { html, nothing, render, mount } from "../../shell/tpl.mjs";
 import { keyed, styles } from "./view.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
@@ -38,6 +39,12 @@ export const WORDS = {
   appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
   reachChoice: { slice: (n) => `Only ${n.slice}`, mission: (n) => `All of ${n.mission}`, project: (n) => `All of ${n.project}` },
   more: "Show more decisions",   // the newest 50 load first
+  // Cited in: where agents acted on it, newest first. Each is the agent's own sentence on the work (or a plain line when none names it),
+  // the agent and the day, and the work it was cited on.
+  citedHead: "Cited in", citedNoSentence: "Cited on this work.", openWork: "Open the work",
+  citedBy: (who, at) => [who, dayClock(at)].filter(Boolean).join(" · "),
+  citedMore: (n) => (n === 1 ? "and 1 earlier citation" : `and ${n} earlier citations`),
+  citedUnknown: "Where agents cited it couldn't be read just now.",
   unreadable: "Decisions can't be read right now.",
   noneShown: "None of the loaded decisions is this kind.",
 };
@@ -141,9 +148,22 @@ export function detail(d, ctx, state, act) {
     ${weighed.length ? html`<section class="dec-sec dec-weighed" aria-label=${WORDS.weighed}><h3 class="dec-kicker">${WORDS.weighed}</h3>${weighed.map((q) => html`${
       weighed.length > 1 ? html`<p class="dec-q">${q.question}</p>` : nothing}${q.options.map((o) => html`<div class="dec-opt" ?data-chosen=${o.chosen}><b>${o.label}</b>${o.chosen ? html`<span class="dec-chosen">${WORDS.chosen}</span>` : nothing}</div>`)}`)}</section>` : nothing}
     ${d.reason ? html`<section class="dec-sec dec-why"><h3 class="dec-kicker">${WORDS.whyHead}</h3><p>${WORDS.said(d)}</p></section>` : nothing}
+    ${citedIn(d, ctx)}
     ${form}
     ${acts.length ? html`<div class="or-acts dec-actions">${acts}</div>` : nothing}
     ${state.note ? html`<p class="dec-origin" role="alert">${state.note}</p>` : nothing}`;
+}
+
+/** Cited in: the decision's citations as the server reads them (the newest 50, each with its sentence), newest first; the rest counted,
+ *  and an unread list said so. Nothing when it has none. */
+function citedIn(d, ctx) {
+  const list = Array.isArray(d.citedIn) ? [...d.citedIn].reverse() : [];
+  if (!list.length) return d.citedUnknown ? html`<section class="dec-sec dec-cited"><h3 class="dec-kicker">${WORDS.citedHead}</h3><p class="dec-origin">${WORDS.citedUnknown}</p></section>` : nothing;
+  const nm = namesOf([...partiesOfDecision(d), ...list.map((c) => c.agent).filter((a) => typeof a === "string")]);
+  return html`<section class="dec-sec dec-cited" aria-label=${WORDS.citedHead}><h3 class="dec-kicker">${WORDS.citedHead}</h3>${list.map((c) => html`<div class="dec-cite">
+      <p class="dec-cite-said">${c.sentence || WORDS.citedNoSentence}</p>
+      <p class="dec-origin">${WORDS.citedBy(typeof c.agent === "string" ? nm(c.agent) : "", c.at)}${c.qitemId ? html` · <a class="or-link" href="${ctx.href({ work: { item: c.qitemId } })}">${WORDS.openWork}</a>` : nothing}</p></div>`)}${
+    d.citedMore ? html`<p class="dec-origin">${WORDS.citedMore(d.citedMore)}</p>` : nothing}${d.citedUnknown ? html`<p class="dec-origin">${WORDS.citedUnknown}</p>` : nothing}</section>`;
 }
 
 /** Where it applies, as a choice by the real names; Done saves it only when it moved. */

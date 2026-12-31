@@ -22,7 +22,7 @@ test("the words, and the Conversation hint is only under the WHOLE banner", () =
   const page = readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   // Only under the newest banner turn, and only the link: the banner's own line already says it.
   assert.match(page, /const signinHint = \(m\) => !claudeNow && m === lastBanner && a\.app === "claude-code" && m\.from === "agent" && isNotSignedInBanner\(m\.text\)\s*\? html`<p class="sub" data-signin-hint style="margin:4px 0 0"><a class="lnk" href="\/accounts">\$\{SIGNIN_HINT\.link\}<\/a><\/p>`/);
-  assert.match(page, /lastBanner = messages\.findLast\(\(m\) => bannerWords\(a\.app, m\)\) \?\? null;\s*const keys = messageKeys\(messages\);/, "the newest banner, found as the thread draws");
+  assert.match(page, /lastBanner = view\.findLast\(\(m\) => bannerWords\(a\.app, m\)\) \?\? null;\s*const keys = messageKeys\(view\);/, "the newest banner, found as the thread draws");
   assert.match(page, /\$\{signinHint\(m\)\}<\/div>`;/, "every message row asks; only that one answers");
   // Team recovery: one line for both providers, "stopped working" when Core says the sign-in it had was refused.
   assert.match(page, /const need = a\.about\?\.signinNeeded === "claude" \|\| a\.about\?\.signinNeeded === "codex" \? a\.about\.signinNeeded : null/);

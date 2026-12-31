@@ -3,7 +3,7 @@
 // agents. A slow machine never holds the others. Every address goes through the place's own parse(), as the shell's router does.
 // The old sidebar groups, Everything and the Wall are gone; their single-machine behaviour is test/browser/agents.mjs's.
 import place from "/web/places/agents/index.mjs";
-import { HERDR_LABEL, HERDR_OPENED, HERDR_OPENED_SOME } from "/web/places/agents/index.mjs";
+import { HERDR_LABEL, HERDR_RIG_LABEL, HERDR_OPENED, HERDR_OPENED_SOME } from "/web/places/agents/index.mjs";
 import { MWORDS, forgetMachines, machineRoute } from "/web/places/agents/machines.mjs";
 import { MTWORDS } from "/web/places/agents/machine-term.mjs";
 import { SWORDS } from "/web/places/agents/machine-seat.mjs";
@@ -37,7 +37,7 @@ const ctx = {
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
     H.reads.push(path);
-    if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };
+    if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr, ...(H.herdr ? { installed: true, running: true, app: true } : {}) };   // the real Herdr installed and running, its app here
     if (path === "/api/studio/place") return { team: H.team };
     if (path === "/api/studio/terminal/open-all") { H.posts.push(clone(opts.body ?? null)); return { ok: true, opened: 2, absent: opts.body?.rig ? 1 : 0 }; }
     if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: clone(H.roster) };
@@ -49,7 +49,9 @@ const ctx = {
     if (path === "/api/places/needs/items") return { items: [] };
     if (path === "/api/signin/tailscale") return clone(H.ts);
     // An older OpenRig over there: its sessions aren't served, so the Conversation tab draws the gap line and the command (machines.mjs).
-    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return { ok: true, supported: false };
+    if (/^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/sessions$/.test(path)) return H.sessionsSlow ? { ok: false, why: "That machine is too slow to answer just now. Trying again…", error: "read_too_slow" }
+      : H.sessionsOut ? { ok: false, status: 0, why: "This machine isn't answering." }
+      : H.sessionsFailed ? { ok: false, supported: true, why: "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
     const m = /^\/api\/places\/machines\/([^/]+)\/agents$/.exec(path);
     if (m) {
       const id = decodeURIComponent(m[1]);
@@ -228,28 +230,34 @@ window.harness.run = async () => {
   H.machines = listed; reset(); side().replaceChildren();
   H.agents["hosted-2"] = live; reset();
 
-  // 6. Herdr's 'Open all terminals' is for this machine's terminals: its Location and its rigs offer it; another machine's never does.
+  // 6. 'Open in Herdr' is for this machine's terminals: its Location and its rigs offer it; another machine's never does.
   H.herdr = "desktop";
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("here") })), fresh(), again());
   const herdrBtn = () => $$("#main .v2-head button").find((x) => x.textContent === `${HERDR_LABEL} ↗`);
   await until(() => !!herdrBtn());
-  check("on this computer's desktop, this machine's Location offers Open all terminals", !!herdrBtn());
+  check("on this computer's desktop, this machine's Location offers Open in Herdr", !!herdrBtn());
   herdrBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED("harness")));
   check("it opens every rig here, and says so", JSON.stringify(H.posts.at(-1)) === "{}" && main().textContent.includes(HERDR_OPENED("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("here", "team") })), fresh(), again());
-  await until(() => !!herdrBtn()); herdrBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED_SOME("harness")));
+  const rigBtn = () => $$("#main .v2-head button").find((x) => x.textContent === `${HERDR_RIG_LABEL} ↗`);
+  await until(() => !!rigBtn()); check("a rig's own button says it's the whole rig", rigBtn()?.getAttribute("aria-label") === "Open team in Herdr");
+  rigBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED_SOME("harness")));
   check("a rig here opens that rig only", JSON.stringify(H.posts.at(-1)) === JSON.stringify({ rig: "team" }) && main().textContent.includes(HERDR_OPENED_SOME("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:laptop") })), fresh(), again());
   await until(() => !!$("#main [data-location]")); await wait(100);
-  check("another machine's Location offers no Open all terminals", !!$('#main [data-location="m:laptop"]') && !herdrBtn() && !main().textContent.includes(HERDR_LABEL));
+  check("another machine's Location offers no Open in Herdr", !!$('#main [data-location="m:laptop"]') && !herdrBtn() && !main().textContent.includes(HERDR_LABEL));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("m:laptop", "team") })), fresh(), again());
   await until(() => tableIds().length > 0 || $$("#main article.or-agent-card").length > 0); await wait(100);
-  check("nor does a rig on another machine", !main().textContent.includes(HERDR_LABEL));
+  check("nor does a rig on another machine", !main().textContent.includes(HERDR_LABEL) && !main().textContent.includes(HERDR_RIG_LABEL));
   H.herdr = "forwarded"; H.team = "/team/";
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("here") })), fresh(), again());
   const teamLink = () => $$("#main .v2-head a").find((a) => a.textContent === `${HERDR_LABEL} ↗`);
   await until(() => !!teamLink());
   check("through this host, this machine's Location links to Herdr's /team/ in a new tab", teamLink()?.getAttribute("href") === "/team/" && teamLink()?.getAttribute("target") === "_blank");
+  // A rig's section offers nothing through /team/: a link can't open that one rig.
+  await place.main(main(), R(agentsLink({ scope: scopeKey.rig("here", "team") })), fresh(), again());
+  await until(() => tableIds().length > 0 || $$("#main article.or-agent-card").length > 0); await wait(150);
+  check("through this host, a rig's section offers no Herdr link (it couldn't open just that rig)", !$$("#main a").some((a) => a.getAttribute("href") === "/team/"));
   H.herdr = null; H.team = null;
 
   // 7. No other machines: nothing extra at all.
@@ -291,6 +299,33 @@ window.harness.run = async () => {
   await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
   await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: says its conversation doesn't show here yet, with the step", !!$("#main [data-conv-gap]")?.textContent.startsWith(MWORDS.convGap("checker", "laptop")) && !!$("#main [data-conv-gap] [data-attach]"), $("#main [data-conv-gap]")?.textContent);
+  // A link too slow to answer the sessions read: its own words and Try again, never "doesn't show in this Studio yet".
+  H.sessionsSlow = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a slow link says so, with Try again, not the 'doesn't show here' line", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…"
+    && $("#main [data-conv-again]")?.textContent === "Try again" && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  // Past the automatic tries the words say it stopped (never "Trying again…" with nothing coming); Try again starts the count over.
+  for (let k = 0; k < 3; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
+  check("Conversation: past its tries, a slow link says it stopped, with Try again", $("#main [data-conv-slow] p")?.textContent === MWORDS.convSlowStopped("laptop"), $("#main [data-conv-slow] p")?.textContent);
+  $("#main [data-conv-again]")?.click();
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: Try again starts the tries over", $("#main [data-conv-slow] p")?.textContent === "That machine is too slow to answer just now. Trying again…", $("#main [data-conv-slow] p")?.textContent);
+  // This page can't reach its own Studio (api's status 0): tried the same way, in api's own words; past the tries it keeps them, never
+  // saying the other machine is slow.
+  H.sessionsSlow = false; H.sessionsOut = true;
+  for (let k = 0; k < 5; k++) { await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]")); }
+  check("Conversation: this Studio out of reach is tried in its own words, and past the tries keeps them (never blames that machine)", $("#main [data-conv-slow] p")?.textContent === "This machine isn't answering." && !$("#main [data-conv-gap]"), $("#main [data-conv-slow] p")?.textContent);
+  $("#main [data-conv-again]")?.click(); H.sessionsOut = false;
+  // A machine that can serve the conversation but whose read failed (supported: true): its own reason with Try again, never the gap line.
+  H.sessionsFailed = true;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again()); await until(() => !!$("#main [data-conv-slow]"));
+  check("Conversation: a read that failed on a machine that can serve it says its reason, with Try again, not 'doesn't show here'",
+    $("#main [data-conv-slow] p")?.textContent === "This agent's earlier sessions couldn't be read." && !!$("#main [data-conv-again]") && !$("#main [data-conv-gap]"), $("#main [data-conv-slot]")?.textContent);
+  $("#main [data-conv-again]")?.click(); H.sessionsFailed = false;
+  H.sessionsSlow = false;
+  await place.main(main(), page("m:laptop:checker@team"), fresh(), again());
+  await until(() => !!$("#main [data-conv-gap]"));
   check("Conversation: no separate Talk form (one Conversation for every agent)", !$("#main form[data-seat-talk]") && tabs.length === 5 && $("#main nav[data-machine-tabs] a[aria-current='page']")?.dataset.tab === "conv");
   // Work: its queue there, what it needs from you, and Ask; the one text box is the Ask card's (the old 'ask your lead' is gone).
   await place.main(main(), page("m:laptop:checker@team", "work"), fresh(), again());

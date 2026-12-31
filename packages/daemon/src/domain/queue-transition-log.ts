@@ -388,9 +388,18 @@ function recentTarget(row: RecentQueueTransitionRow): Pick<RecentQueueTransition
   } catch {
     // An invalid legacy tag field cannot turn prose into a target; retain qitem identity.
   }
-  const slice = tags.find((tag) => tag.startsWith("slice:"))?.slice("slice:".length).trim();
+  // Where the row is now: the newest tag of each level, as queue-repository.ts placeTagOf reads it (tags are add-only, so a
+  // re-file or a handoff that names a new mission leaves the older tag before it). That module imports this one, hence no import.
+  const newest = (prefix: string): string | undefined => {
+    for (let i = tags.length - 1; i >= 0; i--) {
+      const value = tags[i]!.startsWith(prefix) ? tags[i]!.slice(prefix.length).trim() : "";
+      if (value) return value;
+    }
+    return undefined;
+  };
+  const slice = newest("slice:");
   if (slice) return { targetKind: "slice", target: slice };
-  const mission = tags.find((tag) => tag.startsWith("mission:"))?.slice("mission:".length).trim();
+  const mission = newest("mission:");
   if (mission) return { targetKind: "mission", target: mission };
   return { targetKind: "qitem", target: row.qitem_id };
 }
