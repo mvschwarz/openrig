@@ -7,7 +7,8 @@ import { createDb } from "../src/db/connection.js";
 import { startSqliteWorker, type SqliteWorkerSpec } from "../src/db/sqlite-worker.js";
 
 // #3895: the lifecycle the checkpoint and heartbeat workers share. Here, a stop that comes while the worker is still
-// starting: it must not wait for readiness, and a "ready" that comes later must not make the worker active.
+// starting: it waits, within the stop bound, for the start to end (terminating a thread while it loads the native SQLite
+// module aborts the whole process), and a "ready" that comes after the stop began never makes the worker active.
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -47,24 +48,75 @@ function spec(file: string, over: Partial<SqliteWorkerSpec>): SqliteWorkerSpec {
 }
 
 describe("startSqliteWorker: stop() while the worker is still starting", () => {
-  it("terminates the worker instead of waiting for readiness, and a late ready is ignored", async () => {
+  it("waits for the start to end instead of terminating, then stops a worker that came up the normal way; it never becomes active", async () => {
     const { db, file } = fileDb();
     const spawned: Worker[] = [];
     const s = spec(file, { spawn: slowStarter(400, spawned), stopTimeoutMs: 2000 });
     const worker = startSqliteWorker(db, s)!;
-    const exited = new Promise<void>((resolve) => spawned[0]!.once("exit", () => resolve()));
+    const terminated = vi.spyOn(spawned[0]!, "terminate");
+    const posted = vi.spyOn(spawned[0]!, "postMessage");
     await sleep(30);
     const t0 = Date.now();
     await worker.stop();
-    // Well under the 400 ms the worker would take to be ready, and the thread has ended by the time stop() returns.
-    expect(Date.now() - t0).toBeLessThan(300);
-    await expect(Promise.race([exited.then(() => "exited"), sleep(0).then(() => "running")])).resolves.toBe("exited");
+    // It waited for the ~400 ms start, well inside the 2000 ms bound, and asked the worker to stop rather than ending it.
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(300);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(posted).toHaveBeenCalledWith("stop");
+    expect(vi.mocked(terminated).mock.invocationCallOrder[0] ?? Infinity).toBeGreaterThan(vi.mocked(posted).mock.invocationCallOrder[0]!);
     expect(await worker.ready).toBe(false);
-    await sleep(500);
     expect(worker.active).toBe(false);
     expect(s.onReady).not.toHaveBeenCalled();
     expect(s.onStartFailed).not.toHaveBeenCalled();
     expect(s.onLost).not.toHaveBeenCalled();
+    expect(s.onStopped).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not terminate a worker whose start fails while stop() waits: stop() returns when its thread ends", async () => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    // As the real workers do when they can't open the file: post failed, then exit.
+    const failsLate = (_source: URL, options: ConstructorParameters<typeof Worker>[1]) => {
+      const worker = new Worker(
+        `const { parentPort } = require("node:worker_threads");
+         setTimeout(() => { parentPort.postMessage({ type: "failed", message: "disk" }); process.exit(1); }, 200);`,
+        { ...options, eval: true },
+      );
+      spawned.push(worker);
+      return worker;
+    };
+    const s = spec(file, { spawn: failsLate, stopTimeoutMs: 2000 });
+    const worker = startSqliteWorker(db, s)!;
+    const terminated = vi.spyOn(spawned[0]!, "terminate");
+    await sleep(30);
+    const t0 = Date.now();
+    await worker.stop();
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(terminated).not.toHaveBeenCalled();
+    expect(await worker.ready).toBe(false);
+    expect(worker.active).toBe(false);
+    expect(s.onReady).not.toHaveBeenCalled();
+    expect(s.onLost).not.toHaveBeenCalled();
+    expect(s.onStopped).toHaveBeenCalledTimes(1);
+  });
+
+  it("terminates a start that is still running when the stop bound runs out, without waiting past the bound", async () => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    // A start that never ends on its own (a file open on a stalled disk).
+    const s = spec(file, { spawn: slowStarter(60_000, spawned), stopTimeoutMs: 200 });
+    const worker = startSqliteWorker(db, s)!;
+    const terminated = vi.spyOn(spawned[0]!, "terminate");
+    const exited = new Promise<void>((resolve) => spawned[0]!.once("exit", () => resolve()));
+    await sleep(30);
+    const t0 = Date.now();
+    await worker.stop();
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(150);
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(terminated).toHaveBeenCalledTimes(1);
+    await exited;
+    expect(await worker.ready).toBe(false);
+    expect(worker.active).toBe(false);
+    expect(s.onReady).not.toHaveBeenCalled();
     expect(s.onStopped).toHaveBeenCalledTimes(1);
   });
 

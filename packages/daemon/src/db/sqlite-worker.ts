@@ -16,8 +16,11 @@ import type Database from "better-sqlite3";
  *
  * Stopping is the same whatever state the worker is in:
  * - Ready: the worker is asked to stop and given `stopTimeoutMs` to close its connection.
- * - Still starting: the worker is not waited for. It is terminated at once, and stop() waits up to `stopTimeoutMs` for
- *   the thread to end; a "ready" that arrives after that is ignored, so the worker never becomes active.
+ * - Still starting: stop() waits up to `stopTimeoutMs` for the start to end, because terminating a thread while it loads
+ *   the native SQLite module can abort the whole process (better-sqlite3's init has no way back from a failure there). A
+ *   worker that comes up is then asked to stop the normal way, one that fails or ends is left to end, and only a start
+ *   still running when the wait runs out (a file open on a stalled disk) is terminated. A "ready" that arrives after stop()
+ *   began never makes the worker active.
  * - Failed or lost: nothing is left to stop.
  * Every stop() call shares the one bounded wait, so a second call made after the wait ran out does not wait again on a
  * thread that is still inside a synchronous SQLite call.
@@ -69,6 +72,17 @@ export interface SqliteWorker {
 
 type Phase = "starting" | "active" | "ended";
 
+const BOUND = Symbol("bound");
+
+/** `work`'s value, or BOUND when `ms` runs out first. */
+function withinBound<T>(work: Promise<T>, ms: number): Promise<T | typeof BOUND> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<typeof BOUND>((resolve) => { timer = setTimeout(() => resolve(BOUND), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function boundedWait(work: Promise<unknown>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -105,6 +119,9 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
   // Settles when the worker says "stopped", or its thread ends.
   let ended: () => void = () => {};
   const endedPromise = new Promise<void>((resolve) => { ended = resolve; });
+  // Settles when the start is over, whatever stop() has done meanwhile: "ready", or "ended" (it failed, or its thread ended).
+  let startOver: (how: "ready" | "ended") => void = () => {};
+  const startOverPromise = new Promise<"ready" | "ended">((resolve) => { startOver = resolve; });
 
   const startTimer = setTimeout(() => startFailed("did not start in time"), spec.startTimeoutMs ?? SQLITE_WORKER_START_TIMEOUT_MS);
 
@@ -145,6 +162,7 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
 
   function threadEnded(why: string): void {
     ended();
+    startOver("ended");
     if (phase === "starting") { startFailed(why); return; }
     if (phase !== "active" || stopping) return;
     phase = "ended";
@@ -153,8 +171,8 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
   }
 
   worker.on("message", (message: SqliteWorkerMessage) => {
-    if (message.type === "ready") becameReady();
-    else if (message.type === "failed") startFailed(`could not start (${message.message})`);
+    if (message.type === "ready") { startOver("ready"); becameReady(); }
+    else if (message.type === "failed") { startOver("ended"); startFailed(`could not start (${message.message})`); }
     else if (message.type === "stopped") ended();
     else spec.onMessage?.(message);
   });
@@ -170,11 +188,25 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
     const was = phase;
     phase = "ended";
     if (was === "starting" && !startFailing) {
-      // Shutdown came before readiness: don't wait for the worker to finish opening. Terminate it, and wait for its
-      // thread within the same bound a ready worker gets.
+      // Shutdown came before readiness. Terminating now could land while the thread loads the native SQLite module, and a
+      // failure there aborts the whole process. So the start is waited for, within the same bound a ready worker gets: a
+      // worker that comes up is asked to stop the normal way, one that failed or ended is left to end, and only a start
+      // still running when the bound runs out (a file open on a stalled disk) is terminated. Its "ready" never makes it
+      // active: the phase is already "ended".
       clearTimeout(startTimer);
       worker.unref();
-      await boundedWait(worker.terminate(), stopTimeoutMs);
+      const deadline = Date.now() + stopTimeoutMs;
+      const left = () => Math.max(0, deadline - Date.now());
+      const how = await withinBound(startOverPromise, stopTimeoutMs);
+      if (how === "ready") {
+        worker.postMessage("stop");
+        await boundedWait(endedPromise, left());
+        void worker.terminate().catch(() => undefined);
+      } else if (how === "ended") {
+        if (await withinBound(endedPromise, left()) === BOUND) void worker.terminate().catch(() => undefined);
+      } else {
+        void worker.terminate().catch(() => undefined);
+      }
       resolveReady(false);
     } else if (startFailing) {
       // A failed start's cleanup keeps its own bound and still settles `ready`; stop() waits for it only as long as
