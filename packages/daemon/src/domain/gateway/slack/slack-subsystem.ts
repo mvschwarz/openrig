@@ -48,7 +48,7 @@ import { envelopeChannel, forwardChannelProblems, makeEnvelopeForwarder } from "
 import type { HostRegistryLoadResult } from "../../hosts/hosts-registry-reader.js";
 import { startSocketInbound, type SocketInboundHandle, type WsLike } from "./socket-inbound.js";
 import { HUMAN_ALERT_TAG, loadHumanRegistry, resolveSlackHandle } from "../human-registry.js";
-import { readTextRoutesFile, textRouteBindingProblem } from "../text-routes.js";
+import { checkCurrentTextRoute, readTextRoutesFile, textRouteBindingProblem } from "../text-routes.js";
 import { TextRouteStore } from "../text-route-store.js";
 import { sharedChannelAddresses, sharedChannelFor } from "../participants.js";
 import { hasLiveHumanGate, isBlockerLive, type QueueRepository } from "../../queue-repository.js";
@@ -80,7 +80,9 @@ import { quietHoldFor } from "../human-quiet-windows.js";
 import { WatchdogJobsRepository } from "../../watchdog-jobs-repository.js";
 import { loadRelayProfiles } from "../relay-config.js";
 import {
+  buildRelayExpectedReceipts,
   createRelayOutboundTransport,
+  findPendingRelayReplyRef,
   prepareRelayDecision,
   relayStatePaths,
   resolvePrimaryRelayBinding,
@@ -1206,22 +1208,6 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
 
   const engineDeliver: SubsystemDeliverFn = async (decision) => {
     let p = ((decision as { payload?: unknown }).payload ?? {}) as OutboundPostPayload & { deliveryDeferralFire?: boolean };
-    // A text kept for a later attempt (the bridge was down, then a restart) goes only while the person's route still
-    // sends it: a pause or a removal since it was decided means no text. A routes file that can't be read is unknown, so
-    // the text goes as decided, and the log says why.
-    const textCarry = (p as RelayPayloadCarry).textRoute;
-    if (textCarry) {
-      const routes = readTextRoutesFile(opts.home);
-      if (routes.ok) {
-        const current = Object.hasOwn(routes.file.routes, textCarry.entityId) ? routes.file.routes[textCarry.entityId] : undefined;
-        if (!current || current.connectorRef !== textCarry.connectorRef || current.paused) {
-          log(`${decision.decisionId}: not texted: ${textCarry.entityId}'s text route was ${current?.paused ? "paused" : "removed or moved"} after this text was decided`);
-          return { ok: true as const };
-        }
-      } else {
-        log(`${decision.decisionId}: the text routes file couldn't be re-read (${routes.error}); sending the text as decided`);
-      }
-    }
     const relay = isRelayDecision(decision, p);
     // Admit the source before any Slack await. A close, rename and reused spelling while the post is in flight cannot
     // change who owns its returned thread; a replay uses that same durable pin without editing the row's audit text.
@@ -1233,6 +1219,61 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       decision = { ...decision, payload: p };
     }
     const targetDeliver = targetDeliverFor(decision, p);
+    const text = (p as RelayPayloadCarry).textRoute;
+    if (text) {
+      const carry = p as RelayPayloadCarry;
+      const unknown = (detail: string) => log(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`);
+      const skip = (reason: string) => {
+        log(`${decision.decisionId}: not texted: ${reason}`);
+        try {
+          const prefix = `text-route-skipped delivery_id=${decision.decisionId} `;
+          if (!opts.queueRepo.listTransitions(p.qitemId).some(t => (t.transitionNote ?? "").startsWith(prefix))) {
+            opts.queueRepo.update({ qitemId: p.qitemId, actorSession: "daemon@kernel",
+              transitionNote: `${prefix}notification_key=${p.notificationKey ?? p.qitemId} reason=${reason}` });
+          }
+        } catch (error) { log(`${decision.decisionId}: text skip record couldn't be written: ${(error as Error).message}`); }
+        releaseRef(p.notificationKey ?? p.qitemId);
+        return { ok: true as const }; // Existing dispatcher settlement, never a bridge-accepted receipt.
+      };
+      let kept = replayedAtStart.has(decision.decisionId);
+      try {
+        if (!carry.relayConnectorRef || !carry.relayEnvelope) { unknown("the frozen relay envelope is unavailable"); return targetDeliver(decision); }
+        const receipts = buildRelayExpectedReceipts(decision, carry, carry.relayConnectorRef, carry.relayEnvelope);
+        if (relayDelivered.statuses().has(decision.decisionId)
+          || receipts.some(r => opts.queueRepo.hasRelayOwnerNotificationReceipt(r.qitemId, r.notificationKey))) {
+          return targetDeliver(decision); // Repair local guards for an accepted delivery before any new eligibility check.
+        }
+        kept ||= relayTransport.wasAttempted(decision);
+      } catch (error) { unknown((error as Error).message); return targetDeliver(decision); }
+      const route = checkCurrentTextRoute(opts.home, text);
+      if (route.kind === "skip") return skip(route.reason);
+      if (route.kind === "unknown") unknown(route.detail);
+      // A new text is the interrupt its primary decision just minted (including a freshly fired away deferral).
+      // Only kept/replayed texts recheck the original question and the person's current interruption choice.
+      if (kept) {
+        try {
+          if (typeof text.baseNotificationKey !== "string" || !text.baseNotificationKey) {
+            unknown("the original question key couldn't be read"); return targetDeliver(decision);
+          }
+          const frozen = carry.relayEnvelope?.replyRef ? findPendingRelayReplyRef(opts.home, carry.relayEnvelope.replyRef) : null;
+          if (!frozen?.found || frozen.decisionId !== decision.decisionId || frozen.qitemId !== p.qitemId) {
+            unknown("the frozen question identity couldn't be read"); return targetDeliver(decision);
+          }
+          const row = opts.queueRepo.getById(p.qitemId);
+          if (!row) { unknown("the current question couldn't be read"); return targetDeliver(decision); }
+          if (row.state !== "pending" && row.state !== "blocked") return skip("question-not-active");
+          const episode = opts.queueRepo.currentHumanRequiredEpisode(p.qitemId);
+          if (!episode) { unknown("the current question episode couldn't be read"); return targetDeliver(decision); }
+          if (episode.key !== frozen.episodeKey || text.baseNotificationKey !== frozen.episodeKey
+            || opts.queueRepo.decisionRevision(row) !== frozen.decisionRevision
+            || (row.state === "blocked" ? "park" : "ask") !== frozen.mode) return skip("question-changed");
+          const current = decideForPayload(p, { pastUnreadableQuiet: false });
+          if (!current) { unknown("the current delivery rules couldn't be read"); return targetDeliver(decision); }
+          // This text's interrupt was already decided and any wait already elapsed: never arm another deferMinutes.
+          if (current.outcome !== "interrupt") return skip(`current-${current.outcome}`);
+        } catch (error) { unknown((error as Error).message); return targetDeliver(decision); }
+      }
+    }
     if (relay) {
       let alreadyAttempted = false;
       try {

@@ -105,6 +105,26 @@ export function readTextRoutesFile(home: string = getOpenRigHome(), personIds?: 
   return { ok: true, file: validated.file, exists: true, warnings: validated.warnings };
 }
 
+export type CurrentTextRoute = { kind: "send" } | { kind: "skip"; reason: "route-removed" | "route-moved" | "route-paused" }
+  | { kind: "unknown"; detail: string };
+
+/** A kept text still belongs to this route only while the person's current choice positively says so.
+ *  An unreadable choice is unknown, never an instruction to drop a text already decided on. */
+export function checkCurrentTextRoute(home: string, text: { entityId: string; connectorRef: string }): CurrentTextRoute {
+  if (typeof text.entityId !== "string" || !text.entityId.trim() || typeof text.connectorRef !== "string" || !text.connectorRef.trim()) return { kind: "unknown", detail: "the kept text's route identity is unavailable" };
+  try {
+    const routes = readTextRoutesFile(home);
+    if (!routes.ok) return { kind: "unknown", detail: routes.error };
+    const route = Object.hasOwn(routes.file.routes, text.entityId) ? routes.file.routes[text.entityId] : undefined;
+    if (!route) return { kind: "skip", reason: "route-removed" };
+    if (route.connectorRef !== text.connectorRef) return { kind: "skip", reason: "route-moved" };
+    if (route.paused) return { kind: "skip", reason: "route-paused" };
+    return { kind: "send" };
+  } catch (error) {
+    return { kind: "unknown", detail: (error as Error).message };
+  }
+}
+
 const FILE_HEADER =
   "# OpenRig urgent text routes: which relay binding texts each person, which items, and how much each text says.\n" +
   "# Written by `rig gateway human set <id> text-route…`. Only an OpenRig release with urgent texts reads it: an older\n" +

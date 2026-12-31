@@ -28,7 +28,7 @@ import {
 import { DispatchBuffer } from "./dispatch-buffer.js";
 import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, textInboundQitemId, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
 import { stripLeadingReplyCode, TextRouteStore } from "./text-route-store.js";
-import { readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
+import { checkCurrentTextRoute, readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
 import { SeenStore, nodeStateFs, type StateFsOps } from "./slack/state-store.js";
 import type { RelayOwnerNotificationReceipt } from "../queue-transition-log.js";
 import type { QueueRepository } from "../queue-repository.js";
@@ -1174,6 +1174,11 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
             "dispatch_buffer_unavailable",
             `Pending relay envelope for ${decision.decisionId} is invalid: ${valid.error}`,
           );
+        }
+        if (p.textRoute) {
+          const route = checkCurrentTextRoute(deps.home, p.textRoute);
+          if (route.kind === "skip") continue; // Omitted, not accepted or deleted: prior replies and late acks still work.
+          if (route.kind === "unknown") console.warn(`${decision.decisionId}: text-route-unknown: ${route.detail}; sending the text as decided`);
         }
         deliveries.push(valid.envelope);
       }
