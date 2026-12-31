@@ -28,6 +28,18 @@ export function lastAgent(/** @type {string} */ workspace = "") {
     return v && typeof v.id === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(v.id) ? { id: v.id, name: typeof v.name === "string" && v.name ? v.name : v.id.split("@")[0] } : null;
   } catch { return null; }
 }
+/** The first n UTF-16 units of s, one fewer when the cut would split a surrogate pair (never half a character). */
+export const cutUnits = (/** @type {string} */ s, /** @type {number} */ n) =>
+  n > 0 && n < s.length && /[\uD800-\uDBFF]/.test(s[n - 1]) && /[\uDC00-\uDFFF]/.test(s[n]) ? s.slice(0, n - 1) : s.slice(0, n);
+
+/** The drawer's note under a send (the host's agent send answer): said only for a send that went, verified or handed to the terminal; a
+ *  refused or unconfirmed send has the conversation's own words. @param {any} r @param {boolean} hasPath the page's address was sent */
+export const sendNote = (r, hasPath) => {
+  const went = !!r && r.ok !== false && r.unknown !== true && typeof r.delivered === "boolean";
+  if (!went) return "";
+  return r.page === "left out" ? (r.pageWhy === "address" ? TWORDS.noAddress : TWORDS.leftOut) : !hasPath ? TWORDS.noAddress : "";
+};
+
 export function rememberAgent(/** @type {string} */ workspace, /** @type {{ id: string, name?: string }} */ a) {
   try { globalThis.localStorage?.setItem(`${LAST}:${workspace}`, JSON.stringify({ id: a.id, name: a.name ?? "" })); } catch { /* this browser keeps nothing */ }
   globalThis.dispatchEvent?.(new CustomEvent("or-talk-agent"));
@@ -36,7 +48,7 @@ export function rememberAgent(/** @type {string} */ workspace, /** @type {{ id: 
 /** The page this person has open, as the agent is told it: its name (the place, then the page's own heading when it has one) and its
  *  address on this Studio (no drawer in it). @param {Document} doc @param {Location | URL} loc */
 export function pageNow(doc, loc) {
-  const clean = (/** @type {unknown} */ t) => String(t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  const clean = (/** @type {unknown} */ t) => cutUnits(String(t ?? "").replace(/\s+/g, " ").trim(), 80);
   const place = clean(doc.querySelector('openrig-shell > [slot=tools][aria-current="page"] .t')?.textContent);
   const head = clean(doc.querySelector("#apptitle, .vmain h1, main h1")?.textContent);
   // An open app's own line about what's in front of the person (the contract's header crumb), only once the app set one: until then

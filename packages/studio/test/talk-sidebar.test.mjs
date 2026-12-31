@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
 import { createHost } from "../server/host.mjs";
+import * as talk from "../web/shell/talk.mjs";
 import { TWORDS, pageNow, lastAgent, rememberAgent } from "../web/shell/talk.mjs";
 import { talkHtml, accountHtml } from "../web/shell/frame.mjs";
 
@@ -77,7 +78,8 @@ test("the page line never costs the person their allowance: a full message still
   assert.equal((await w.send({ text: "z".repeat(4001) })).status, 400, "past the allowance is refused as before");
   assert.equal(TWORDS.leftOut, "That message was too long to add which page you're on, so it went without it.");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /note\.textContent = r\?\.page === "left out" \? \(r\.pageWhy === "address" \? TWORDS\.noAddress : TWORDS\.leftOut\)/, "the drawer says so");
+  assert.match(src, /note\.textContent = sendNote\(r, !!page\.path\);/, "the drawer says so");
+  assert.equal(talk.sendNote({ delivered: true, page: "left out" }, true), TWORDS.leftOut);
 });
 
 test("an app that hasn't said what's selected is named by itself, not by its description", () => {
@@ -169,7 +171,8 @@ test("a long page address is sent whole up to the bound, and one past it is left
   assert.equal(w.writes.at(-1).text, "hi", "one past it isn't");
   assert.equal(TWORDS.noAddress, "This page's address can't be sent, so the message went without which page you're on.");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /!page\.path && r\?\.delivered !== false \? TWORDS\.noAddress/, "the drawer says it went without the page");
+  assert.match(src, /note\.textContent = sendNote\(r, !!page\.path\);/);
+  assert.equal(talk.sendNote({ delivered: true }, false), TWORDS.noAddress, "the drawer says it went without the page");
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.ok(host.includes("{0,1999}$/u.test(b.page.path)"), "the host's bound is PAGE_PATH_MAX");
 });
@@ -218,5 +221,67 @@ test("a page the host can't use is reported left out, with why; a name cut to fi
   assert.equal(w.writes.at(-1).text, `Sent from Studio while your person had "${"N".repeat(119)}…" open: ${w.origin}/work.\n\nhi`);
   assert.equal((await (await w.send({ text: "hi", page: { name: "N".repeat(120), path: "/work" } })).json()).page, "sent", "120 is whole");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /r\?\.page === "left out" \? \(r\.pageWhy === "address" \? TWORDS\.noAddress : TWORDS\.leftOut\)/, "the drawer says which");
+  assert.equal(talk.sendNote({ delivered: true, page: "left out", pageWhy: "address" }, true), TWORDS.noAddress, "the drawer says which");
+  assert.match(src, /note\.textContent = sendNote\(r, !!page\.path\);/);
+});
+
+// The drawer's note under a send says the page line went without the page only for a send that went: a refused or unconfirmed one says
+// nothing of the kind (its own words are the conversation's), and a send handed to the terminal but not yet verified still says it.
+test("the drawer's note: only a send that went says it went without the page; refused and unconfirmed sends don't, handed-over ones do", () => {
+  assert.equal(typeof talk.sendNote, "function", "one rule for the note (talk.mjs)");
+  const { sendNote } = talk;
+  for (const r of [{ ok: false, status: 409, why: "busy" }, { ok: false, status: 0 }, { ok: false, status: 502 }, { delivered: false, unknown: true }, { ok: true }, null, undefined])
+    assert.equal(sendNote(r, false), "", JSON.stringify(r));
+  assert.equal(sendNote({ delivered: false, outcome: "handed_over" }, false), TWORDS.noAddress, "handed over, not verified: it went");
+  assert.equal(sendNote({ delivered: true, outcome: "verified" }, false), TWORDS.noAddress);
+  assert.equal(sendNote({ delivered: true, page: "sent" }, true), "");
+  assert.equal(sendNote({ delivered: false, page: "left out" }, true), TWORDS.leftOut);
+  assert.equal(sendNote({ delivered: true, page: "left out", pageWhy: "address" }, true), TWORDS.noAddress);
+  assert.equal(sendNote({ ok: false, status: 409, page: "left out" }, true), "", "a refusal says nothing about the page");
+  const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(apps, /note\.textContent = sendNote\(r, !!page\.path\);/, "the drawer uses it");
+});
+
+// A page name cut to fit never ends in half a character: a cut through a surrogate pair backs up one unit, inside the same budget.
+test("a page name cut to fit keeps whole characters: the 120 cut, the room cut and the page's own parts", async (t) => {
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const w = await world(t);
+  const name = "A".repeat(118) + "\u{1F600}X";   // the emoji's halves are units 119 and 120
+  const j = await (await w.send({ text: "hi", page: { name, path: "/work" } })).json();
+  assert.equal(j.page, "trimmed");
+  const sent = w.writes.at(-1).text;
+  assert.ok(!lone.test(sent), "no half character");
+  assert.equal(sent, `Sent from Studio while your person had "${"A".repeat(118)}…" open: ${w.origin}/work.\n\nhi`);
+  const line = (n) => `Sent from Studio while your person had "${n}" open: ${w.origin}/work.\n\n`;
+  const short = "B".repeat(30) + "\u{1F600}" + "C".repeat(20);
+  // A text that leaves room for exactly 31 units of the name: the room cut lands between the emoji's halves.
+  const text = "t".repeat(4000 - line("…").length - 31);
+  const j2 = await (await w.send({ text, page: { name: short, path: "/work" } })).json();
+  assert.equal(j2.page, "trimmed");
+  const sent2 = w.writes.at(-1).text;
+  assert.ok(!lone.test(sent2), "no half character");
+  assert.ok(sent2.startsWith(line("B".repeat(30) + "…")) && sent2.endsWith(text) && sent2.length <= 4000);
+  const doc = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: "Work" } : q.includes("h1") ? { textContent: "D".repeat(79) + "\u{1F600}" } : null) };
+  const p = pageNow(/** @type {any} */ (doc), new URL("https://studio.example/work"));
+  assert.equal(p.name, `Work › ${"D".repeat(79)}`, "the heading's 80-unit cut backs up too");
+});
+
+// The Terminal's own refreshes (typing known again, the agent quit or back) remount it where it's mounted: in the drawer, which the page's
+// redraw keeps as it is, through the drawer's remount; on the agent page, the page's redraw as before. (Source-checked.)
+test("the Terminal's typing recovery and quit change remount it through again(), not the page's redraw", () => {
+  const agents = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const body = agents.slice(agents.indexOf("export async function terminal("), agents.indexOf("export async function terminal(") + 40000);
+  const rech = body.slice(body.indexOf("const recheckTyping = async () => {"), body.indexOf("typeTimer = setTimeout(recheckTyping, typingEvery);"));
+  assert.match(rech, /if \(typingRedraws\(said, unsure\)\) \{ if \(paired\) pairedTypeChosen\(""\); again\(\); return; \}/);
+  assert.match(body, /if \(!paired\) \{ again\(\); return; \}/, "the quit change");
+  assert.equal(body.split("ctx.go(location.pathname + location.search").length - 1, 1, "the page's redraw only inside again()");
+});
+
+// The top bar's Talk to names what it opens on the page now: once a route has drawn, the header is drawn again (not by a route already
+// replaced), so leaving an app for Home names the remembered agent its click opens. (Source-checked.)
+test("leaving an app redraws the top bar's Talk to for the page now, never from a replaced route", () => {
+  const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  const r = app.slice(app.indexOf("export async function render("), app.indexOf("// ---------- events ----------"));
+  assert.match(r, /drawn\.then\(\(\) => \{ if \(!signal\.aborted\) drawHeader\(\); \}\);/);
+  assert.ok(r.indexOf("drawn.then(() => { if (!signal.aborted) drawHeader(); });") > r.indexOf("drawn = guard("), "after the page's draw");
 });

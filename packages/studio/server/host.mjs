@@ -4632,7 +4632,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const slice = kind ? absOfRoot(b.about.folder?.root, b.about.folder?.path) : null;
           // One line of plain text, always: every kind of line break (CR, LF, NEL, U+2028/9) is a space, and the invisible marks that
           // change direction or hide text (zero-width, bidi embeddings and isolates, BOM) are dropped.
-          const oneLine = (t, n) => String(t ?? "").replace(/[\t\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/ {2,}/g, " ").trim().slice(0, n);
+          // A cut never splits a surrogate pair: it backs up one unit (the same budget, never half a character).
+          const cutUnits = (s, n) => (n > 0 && n < s.length && /[\uD800-\uDBFF]/.test(s[n - 1]) && /[\uDC00-\uDFFF]/.test(s[n]) ? s.slice(0, n - 1) : s.slice(0, n));
+          const oneLine = (t, n) => cutUnits(String(t ?? "").replace(/[\t\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/ {2,}/g, " ").trim(), n);
           // The agent sidebar (web/shell/talk.mjs): the page the person had open, as data from Studio: its name and its address on this
           // Studio (a path on this origin, never another site's: no backslash, which a browser reads as a slash). One line, as data, with no
           // control or format character in it, and whole: up to talk.mjs's PAGE_PATH_MAX (2,000), never cut short into another address.
@@ -4652,11 +4654,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (pg) {
             // A name past 120 characters is cut ("…"), which is a trimmed line too, never reported as sent whole.
             const whole = oneLine(pg.name, Infinity).replace(/"/g, "'"), cut = whole.length > 120;
-            const name = (cut ? whole.slice(0, 119) + "…" : whole) || "a page";
+            const name = (cut ? cutUnits(whole, 119) + "…" : whole) || "a page";
             if (said(name).length <= room) { pageLine = said(name); page = cut ? "trimmed" : "sent"; }
             else {
               const keep = room - said("…").length;
-              if (keep >= 1) { pageLine = said(name.slice(0, keep) + "…"); page = "trimmed"; }
+              if (keep >= 1) { pageLine = said(cutUnits(name, keep) + "…"); page = "trimmed"; }
             }
           }
           const line = about + pageLine;

@@ -10,7 +10,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 import { agentPartTpl, openPick, PWORDS } from "./agent-pick.mjs";   // an app's agent: the header part and the pick step
-import { TWORDS, rememberAgent, pageNow } from "../../shell/talk.mjs";   // the agent sidebar: its words, the last agent, the page line
+import { TWORDS, rememberAgent, pageNow, sendNote } from "../../shell/talk.mjs";   // the agent sidebar: its words, the last agent, the page line
 import { kernelRole } from "../agents/names.mjs";
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 
@@ -499,7 +499,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
             // A page whose address is too long to send goes without the page line, and the note says so.
             const page = pageNow(doc, globalThis.location);
             const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, ...(page.path ? { page } : {}) } });
-            note.textContent = r?.page === "left out" ? (r.pageWhy === "address" ? TWORDS.noAddress : TWORDS.leftOut) : !page.path && r?.delivered !== false ? TWORDS.noAddress : "";   // the person's whole text went; only the page line didn't
+            note.textContent = sendNote(r, !!page.path);   // a send that went: the person's whole text went; only the page line didn't
             return r;
           } } });
       };

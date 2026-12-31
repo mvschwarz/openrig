@@ -2285,7 +2285,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null, 
         const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
         const said = t?.typing ?? (paired ? null : "unknown");
-        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); again(); return; }
       }
       typeTimer = setTimeout(recheckTyping, typingEvery);
     };
@@ -2311,7 +2311,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null, 
         if (f.kind === "front") {
           // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
           const quit = f.shell && (f.why === "quit" || agentSeat);
-          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
+          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { again(); return; } }
           frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
           if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;

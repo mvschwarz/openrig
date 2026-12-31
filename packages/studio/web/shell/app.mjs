@@ -464,6 +464,9 @@ export async function render({ soft = false } = {}) {
   if (route.unknown) mainEl.innerHTML = `<p class="empty">There's nothing at this address. <a class="or-link" href="/${place.id}">Go to ${esc(place.label)}</a></p>`;
   else drawn = guard(Promise.resolve(place.main(mainEl, route, ctx, signal)), mainEl);
   drawn.finally(stopMain);
+  // The top bar's Talk to names what it opens on this page (an app's own agent, else the one last talked to): drawn again once the page
+  // has drawn, never by a route already replaced.
+  drawn.then(() => { if (!signal.aborted) drawHeader(); });
   if (scrolls) requestAnimationFrame(() => [...app.querySelectorAll(".vmain, .vside")].forEach((el, i) => { if (scrolls[i] !== undefined) el.scrollTop = scrolls[i]; }));
   const backTop = backRestore.take(location.pathname + location.search, soft);
   if (backTop > 0) {
