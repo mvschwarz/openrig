@@ -475,24 +475,31 @@ export async function recordedProcessStillRunning(
  *  hidden from it (EPERM/EACCES: a live process this daemon can't read is not an ended one); and no recorded pid is a
  *  process that started at or before the observation. `census` must begin its census when called, after the evidence
  *  is read: a process recorded before then is listed if it still runs, while one recorded during the census may have
- *  started after it began, so it can't be listed. Anything else is not evidence of an end (false), unlike
+ *  started after it began, so it can't be listed. It's given the recorded pids: the process table's own census
+ *  (readProcessTableCensusNow) then lists as hidden one that Linux's hidepid=2 leaves out of /proc's listing while a
+ *  process still holds it. Anything else is not evidence of an end (false), unlike
  *  recordedProcessStillRunning's null, which also covers "can't tell". Limit: the proof covers only the LAST recorded
  *  process; a replacement no poll had recorded by the second read, followed by a lost socket, is outside it. */
 export async function recordedProcessEnded(
   db: Database.Database,
   session: { nodeId: string; sessionName: string; createdAt: string | null | undefined },
-  census: () => Promise<ProcessTableCensus | null>,
+  census: (pids: number[]) => Promise<ProcessTableCensus | null>,
 ): Promise<boolean> {
   const store = new SeatIdentityStore(db);
   const evidence = store.getProcessEvidence(session.nodeId);
   if (!evidence || evidence.sessionName !== session.sessionName) return false;
   const observedAt = Date.parse(evidence.observedAt) / 1000;
-  const createdAt = typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(session.createdAt)
-    ? Date.parse(session.createdAt.replace(" ", "T") + "Z") / 1000 : Number.NaN;
+  // The session row's start is SQLite's `datetime('now')`, whole seconds: evidence observed in that same second may come from
+  // before the session registered (its predecessor's), so only evidence from after that whole second counts. A start with
+  // milliseconds is compared as it is.
+  const wholeSecond = typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(session.createdAt);
+  const startedBy = wholeSecond ? Date.parse(session.createdAt!.replace(" ", "T") + "Z") / 1000 + 1
+    : typeof session.createdAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z$/.test(session.createdAt)
+      ? Date.parse(session.createdAt) / 1000 : Number.NaN;
   const pids = [evidence.panePid, evidence.pid]
     .filter((pid): pid is number => typeof pid === "number" && pid > 0);
-  if (!pids.length || Number.isNaN(observedAt) || Number.isNaN(createdAt) || observedAt < createdAt) return false;
-  const table = await census();
+  if (!pids.length || Number.isNaN(observedAt) || Number.isNaN(startedBy) || observedAt < startedBy) return false;
+  const table = await census(pids);
   if (!table) return false;
   const after = store.getProcessEvidence(session.nodeId);
   if (after?.observedAt !== evidence.observedAt || after.sessionName !== evidence.sessionName

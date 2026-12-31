@@ -285,6 +285,26 @@ describe("POST /api/rigs/:rigId/expand", () => {
   // service test exercised RigExpansionService directly and bypassed this
   // ingress. These pins ride the REAL HTTP route and observe the
   // service/materialized-spec boundary (the materializeStructured argument).
+  // rig expand's pod fragment can opt its seats into cold start at the pod (its members' default) or per member, as a rig
+  // spec does. Both reach the materialized spec, so the new seats' launch recipes hold the flag cold start reads.
+  it("a pod's cold_start and a member's own cold_start survive the expand ingress to the materialized spec", async () => {
+    const rig = seedRig("cold-start-rig");
+    const materializeSpy = vi.spyOn(setup.podInstantiator, "materializeStructured");
+    await setup.app.request(`/api/rigs/${rig.id}/expand`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pod: { id: "ondemand", label: "On demand", cold_start: true, members: [
+        { id: "worker", runtime: "claude-code", agent_ref: "local:agents/impl", profile: "default", cwd: "/tmp" },
+        { id: "quiet", runtime: "claude-code", agent_ref: "local:agents/impl", profile: "default", cwd: "/tmp", cold_start: false },
+      ], edges: [] } }),
+    });
+    expect(materializeSpy).toHaveBeenCalled();
+    const specObject = materializeSpy.mock.calls[0]![0] as { pods: Array<Record<string, unknown> & { members: Array<Record<string, unknown>> }> };
+    expect(specObject.pods[0]!["cold_start"]).toBe(true);
+    expect(specObject.pods[0]!.members.map((m) => m["cold_start"])).toEqual([undefined, false]);
+    materializeSpy.mockRestore();
+  });
+
   it("agent_image session_source with a version pin survives the real expand ingress to the materialized spec", async () => {
     const rig = seedRig("image-pin-rig");
     const materializeSpy = vi.spyOn(setup.podInstantiator, "materializeStructured");

@@ -3382,7 +3382,8 @@ export class QueueRepository {
       if (newest?.status === "exited" || newest?.status === "detached") return "stopped";
       // A crash the daemon never recorded leaves the row running, bound to a pane that's gone. The transport's own verdict
       // that the session or its pane is gone (gated to this session, binding and occupant) is the same evidence, so the
-      // seat reaches the cold starter without a `rig seat clean` first.
+      // seat reaches the cold starter without a `rig seat clean` first. An agent that exited into its shell isn't either: its
+      // verdict is a mismatch, or agent_exited_to_shell, and neither counts. The cold starter's own gates decide the launch.
       const nodeId = resolveSessionNodeId(this.db, physical);
       return nodeId && nodeExecutorStoppedReason(this.db, nodeId) !== null ? "stopped" : null;
     } catch {

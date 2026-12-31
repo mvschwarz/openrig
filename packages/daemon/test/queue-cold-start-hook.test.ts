@@ -48,6 +48,14 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
     f.db.close();
   });
 
+  // A seat whose tmux session ended (a crash) while its row still reads running: the identity poll's session_missing
+  // verdict for its current session and pane is positive no-receiver evidence, so queued work cold-starts it. A verdict
+  // that doesn't prove the session gone (an agent that exited into its shell reads as a mismatch), or one for another pane,
+  // changes nothing.
+  const verdict = (db: Database.Database, v: { verdict: string; reason: string; pane?: string; observedAt?: string }) => new SeatIdentityStore(db).upsert({
+    nodeId: "n0", verdict: v.verdict as never, evidenceSource: "tmux_session" as never, reason: v.reason as never,
+    evidence: { registeredPane: v.pane ?? "%0" } as never, sessionName: "dev-peer@home", observedAt: v.observedAt ?? new Date(Date.now() + 1000).toISOString(),
+  });
   // A crash the daemon never recorded: the row still reads running, bound to a pane that's gone, and the transport's own
   // current verdict says the session is missing. That's the same evidence as a recorded stop, so the cold start is asked for
   // without a `rig seat clean` first. A running seat with no such verdict isn't.
@@ -60,6 +68,25 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
     } as never);
     await f.repo.maybeNudge("q-crash", "dev-peer@home");
     expect(f.notified).toEqual(["dev-peer@home"]);
+    f.db.close();
+  });
+  it.each([
+    ["an agent that exited into its shell (mismatch)", { verdict: "mismatch", reason: "process_identity_mismatch" }],
+    ["a verdict for another pane", { verdict: "pane_missing", reason: "session_missing", pane: "%9" }],
+  ] as const)("%s isn't proof the session is gone: no cold start", async (_name, v) => {
+    const f = repo(() => {});
+    verdict(f.db, v);
+    await f.repo.maybeNudge("q-other", "dev-peer@home");
+    expect(f.notified).toEqual([]);
+    f.db.close();
+  });
+  // A session_missing verdict observed before the seat's current session began (as after a restart under the same name)
+  // describes an earlier session, so it isn't evidence about this one.
+  it("a session_missing verdict from before the current session began requests no cold start", async () => {
+    const f = repo(() => {});
+    verdict(f.db, { verdict: "pane_missing", reason: "session_missing", observedAt: new Date(Date.now() - 3_600_000).toISOString() });
+    await f.repo.maybeNudge("q-stale", "dev-peer@home");
+    expect(f.notified).toEqual([]);
     f.db.close();
   });
 

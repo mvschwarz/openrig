@@ -325,6 +325,33 @@ describe("readProcessTable", () => {
     expect(Array.isArray(nowCensus.permissionHiddenPids)).toBe(true);
   });
 
+  // Linux's hidepid=2 leaves another user's process out of /proc's listing altogether, with no EPERM to mark it. For the
+  // pids a caller will read absence of, the kernel decides (kill(pid, 0)): only ESRCH means no process holds the pid.
+  it("lists a named pid the census doesn't show as hidden while a process holds it (hidepid=2), and only then", async () => {
+    const unlisted = 4_194_305; // above any pid_max, so no listing has it
+    const answer = { code: "EPERM" };
+    const real = process.kill.bind(process);
+    const kill = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid !== unlisted) return real(pid, signal);
+      if (answer.code) throw Object.assign(new Error(`kill ${answer.code}`), { code: answer.code });
+      return true;
+    }) as typeof process.kill);
+    try {
+      // Another user's process: EPERM.
+      expect((await readProcessTableCensusNow([unlisted, process.pid])).permissionHiddenPids).toContain(unlisted);
+      // One this daemon may signal.
+      answer.code = "";
+      expect((await readProcessTableCensusNow([unlisted])).permissionHiddenPids).toContain(unlisted);
+      // None holds it.
+      answer.code = "ESRCH";
+      expect((await readProcessTableCensusNow([unlisted])).permissionHiddenPids).not.toContain(unlisted);
+      expect((await readProcessTableCensusNow()).permissionHiddenPids).not.toContain(unlisted);
+      expect(kill.mock.calls.filter(([pid]) => pid === unlisted)).toEqual([[unlisted, 0], [unlisted, 0], [unlisted, 0]]);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it("clears both shared accessors after a failed census so a later read can recover", async () => {
     const root = fakeProc(0, { 7: { stat: stat(7, "bash", "S", 1, 7, 7, 0), cmdline: "bash\0" } });
     serveProcRoot(path.join(root, "missing"));
