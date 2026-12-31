@@ -93,27 +93,29 @@ Every pass writes to the append-only `events` table as `seat.reaped`:
 | `decision` | a seat was considered but not reaped, or observe mode would reap | `decision`, plus the idle/threshold minutes and the eligibility snapshot when eligible |
 | `capture` | the resume snapshot was persisted, immediately before any stop | `sessionId`, `resumeToken`, `resumeType` |
 | `effect` | a checked stop was attempted | `result`, `stopPhase`, `budgetConsumed`, `attentionRequired` |
-| `terminal` | the reaper self-terminated | `decision`: `reap-cap`, `failed-passes` or `stop_uncertain` |
+| `terminal` | the reaper self-terminated | `decision`: `failed-passes` or `stop_uncertain`; older ledgers may also hold `reap-cap` |
 
 Decision values are `would-reap-observe`, `pending-work`, `dirty-workspace`,
-`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and the terminal
-reasons above. The same `events` ledger that records `session.stopped` carries
+`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and `reap-cap` when
+the rolling limit first pauses reaping. The same `events` ledger that records `session.stopped` carries
 the receipts; no separate notification is sent per seat in this slice.
 
 ## Circuit breaker and escalation
 
-- After `max_reaps_per_24h` stops that consumed effect (a completed stop or a
-  partial effect) in the rolling 24 hours, the reaper ends its pass, records a
-  `terminal` receipt with `reap-cap`, and stops its job. The terminal state is
-  durable across restarts.
-- Three consecutive failed passes (such as a shared probe or stop failure)
-  self-disable with a `failed-passes` terminal receipt. A seat-only workspace
-  probe failure defers that seat but does not count as a failed pass.
+- After `max_reaps_per_24h` stops that consumed effect in the rolling 24 hours,
+  the reaper pauses further stops and records a `decision` receipt with `reap-cap`.
+  A partial effect consumes budget, but ends the pass with `stop_uncertain`
+  before any cap-pause receipt. Reaping resumes when earlier effects
+  leave that window, if still enabled and not stopped for another reason. The
+  idle clock starts fresh; time spent paused does not make a seat reapable.
+- Three consecutive failed passes (such as a shared workspace probe or stop
+  failure) self-disable with a `failed-passes` terminal receipt. A seat-only
+  workspace probe failure defers that seat but does not count as a failed pass.
 - A `stop_uncertain` result, a stop with a partial effect, or an error after the
   stop was tried ends the pass immediately with a `stop_uncertain` terminal
   receipt and marks that seat `attention_required`.
 
-Self-termination is a safety stop, not a crash. To restore reaping after an
+Self-termination for `failed-passes` or `stop_uncertain` is a safety stop, not a crash. To restore reaping after an
 operator has investigated, clear the control row in the daemon database
 **while the daemon is down**, then start the daemon again — the terminal
 reason is read once per pass and latches an in-memory `ended` flag that the

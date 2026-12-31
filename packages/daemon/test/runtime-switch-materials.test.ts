@@ -21,6 +21,7 @@ import { piAccountSwitchStateRoot } from "../src/domain/pi-account-state.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { managedBlockText } from "../src/domain/managed-blocks.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
+import { roleMcpReader } from "../src/domain/role-mcp.js";
 
 const AGENT_YAML = `name: impl
 version: "1.0.0"
@@ -115,6 +116,17 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     expect(materials.dropped).toContainEqual({ setting: "model (agent spec, profile default, declared for claude-code)", value: "claude-opus-5-5" });
   });
 
+  it("a switch to a community harness adds the notes pointer to the identity, and a switch back drops it", () => {
+    const pointer = "rig context trace --rig seat-rig --seat dev-impl --name LEARNED.md";
+    const node = seat("claude-code");
+    const toCommunity = plan(node, "claude-code", "agy");
+    expect(toCommunity.firstTurn).toContain(pointer);
+    const back = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "codex", explicit: {},
+      saved: { ...savedContext(node, "claude-code"), startupActions: toCommunity.actions }, openrigHome: home,
+      resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
+    expect(back.firstTurn).not.toContain(pointer);
+  });
+
   it.each(["codex", "claude-code"] as const)("prepares %s → Pi in isolated successor storage with target settings", async from => {
     const node = seat(from, { model: "source-model" });
     const materials = plan(node, from, "pi");
@@ -152,6 +164,41 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     const materials = plan(seat("codex"), "codex", "claude-code", { model: "claude-sonnet-5", effort: "max" });
     expect(materials.settings.model).toEqual({ value: "claude-sonnet-5", source: "explicit" });
     expect(materials.settings.effort).toEqual({ value: "max", source: "explicit" });
+  });
+
+  it.each(["codex", "claude-code"] as const)("Pi → %s carries target role selection without changing the predecessor's saved context", to => {
+    writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML
+      .replace("  skills:\n", "  runtime_resources:\n    - id: tools\n      runtime: '*'\n      type: mcp_servers\n      path: tools.json\n  skills:\n")
+      .replace("      skills: [review]", "      skills: [review]\n      runtime_resources: [tools]"));
+    writeFileSync(nodePath.join(agentDir, "tools.json"), JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "target-fixture" } } }));
+    const node = seat("pi");
+    db.prepare("INSERT INTO node_startup_context(node_id, runtime, projection_entries_json, resolved_files_json, startup_actions_json) VALUES (?, 'pi', '[]', '[]', '[]')").run(node.id);
+    const read = roleMcpReader(db);
+    const materials = plan(node, "pi", to);
+    const additions = materials.bindingAdditions();
+    expect(read(node.id, to, additions.roleMcpEntries).args.join(" ")).toContain("target-fixture");
+    expect(read(node.id, to).args).toEqual([]);
+    expect(db.prepare("SELECT runtime, projection_entries_json FROM node_startup_context WHERE node_id = ?").get(node.id))
+      .toEqual({ runtime: "pi", projection_entries_json: "[]" });
+    // An explicit empty target selection must not fall back to the saved selection.
+    db.prepare("UPDATE node_startup_context SET projection_entries_json = ? WHERE node_id = ?").run(JSON.stringify(materials.plan.entries), node.id);
+    expect(read(node.id, to, []).args).toEqual([]);
+  });
+
+  it("reports an unsupported role declaration in the runtime-switch warnings", () => {
+    writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML
+      .replace('version: "1.0.0"', 'version: "1.0.0"\nimports:\n  - ref: local:../lib')
+      .replace("  skills:\n", "  runtime_resources:\n    - id: tools\n      runtime: '*'\n      type: mcp_servers\n      path: tools.json\n  skills:\n")
+      .replace("      skills: [review]", "      skills: [review]\n      runtime_resources: [tools]"));
+    const library = nodePath.join(agentDir, "..", "lib");
+    mkdirSync(library, { recursive: true });
+    writeFileSync(nodePath.join(library, "agent.yaml"), 'name: lib\nversion: "1.0.0"\nresources:\n  skills:\n    - id: review\n      path: skills/review\nprofiles: {}\n');
+    const materials = plan(seat("codex"), "codex", "pi");
+    expect(materials.warnings.join(" ")).toContain("role MCP declarations are not supported by pi; no role servers configured.");
+    expect(materials.warnings.filter(warning => warning.includes("role MCP declarations"))).toHaveLength(1);
+    expect(materials.plan.diagnostics.join(" ")).toContain("Collision in skills");
+    expect(materials.warnings.join(" ")).not.toContain("Collision in skills");
+    expect(materials.plan.entries.some(entry => entry.resourceType === "mcp_servers")).toBe(false);
   });
 
   it("the successor gets the target's own materials: its skills in its own seat storage, its pointer, no Codex catalog, and an identity naming the new runtime", () => {

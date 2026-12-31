@@ -6,6 +6,7 @@ import { Command } from "commander";
 import { statusCommand, type StatusDeps } from "../src/commands/status.js";
 import { DaemonClient } from "../src/client.js";
 import { DAEMON_RESTART_HINT } from "../src/daemon-restart-hint.js";
+import { CLI_VERSION } from "../src/version.js";
 import {
   STATE_FILE,
   type LifecycleDeps,
@@ -905,6 +906,14 @@ describe("rig status --json", () => {
       expect(parsed.daemon.bearerChecks).toEqual({ operator: "empty", terminal: "absent" });
     });
 
+    it("gives the installed version beside the running daemon's, as rig daemon status does, leaving daemon as it was", async () => {
+      const deps = runningDeps(port);
+      deps.lifecycleDeps.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ pid: 123, semver: "0.0.1", commit: "0f0e0d0c0b0a", dirty: false }) }));
+      const parsed = JSON.parse(await run(deps, ["--json"]));
+      expect(parsed.version).toEqual({ installed: CLI_VERSION, daemon: "0.0.1 (0f0e0d0c)", same: false });
+      expect(parsed.daemon).toEqual({ state: "running", reachable: true, pid: 123, port, healthy: true, bearerChecks: { operator: "unknown", terminal: "unknown" } });
+    });
+
     it("leaves the text output without --json unchanged", async () => {
       const out = await run(runningDeps(port), []);
       expect(out).toContain(`Daemon running on port ${port}`);
@@ -954,6 +963,8 @@ describe("rig status --json", () => {
         clientFactory: noClient(),
       });
       expect(parsed.daemon).toEqual({ state: "stopped", reachable: false, message: "Daemon not running.", lifecycle: noLifecycle });
+      // The installed version is known on every path; the daemon's is null (unknown) when it wasn't read.
+      expect(parsed.version).toEqual({ installed: CLI_VERSION, daemon: null, same: null });
     });
 
     it("stale (state file names a dead pid): reachable false", async () => {
@@ -1034,6 +1045,7 @@ describe("rig status --json", () => {
         clientFactory: noClient(),
       });
       expect(parsed.daemon).toEqual({ state: "running", reachable: null, pid: 123, port: 7433, healthy: false, reason: "unresponsive", bearerChecks: { operator: "unknown", terminal: "unknown" } });
+      expect(parsed.version).toEqual({ installed: CLI_VERSION, daemon: null, same: null });
     });
   });
 

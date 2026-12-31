@@ -1,0 +1,10 @@
+# Claude Code 2.1.357 Linux native capture; synthetic path substituted. R1 own-notes check, 31 Dec 2026.
+ Adding a new directory:
+ /fixture/topology/rigs/demo/seats/dev-builder
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git settings of its repository. Your answer holds for this
+ session. Starting Claude Code in this directory and trusting it there lasts, and covers its whole repository or everything below it.
+ Learn more
+ ❯ No, start without it
+   Yes, add it
+ enter to confirm · esc to exit

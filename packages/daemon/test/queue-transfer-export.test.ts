@@ -37,7 +37,9 @@ it("matches the migrated queue and source history column inventories", () => {
     mission_control_actions: [...QUEUE_TRANSFER_COLUMNS.mission_control_actions, "imported_from"],
     queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"],
     // #4345: a marker's record kind stays on its host; a transferred marker has none, and keeps the rule for unknown kinds.
-    queue_erased_ids: [...QUEUE_TRANSFER_COLUMNS.queue_erased_ids, "record_kind"] })) {
+    queue_erased_ids: [...QUEUE_TRANSFER_COLUMNS.queue_erased_ids, "record_kind"],
+    // 241: the filing version names one of this host's transitions, which an import renumbers; a moved row starts at NULL.
+    queue_items: [...QUEUE_TRANSFER_COLUMNS.queue_items, "filing_transition_id"] })) {
     expect(db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all().map(row => row.name).sort()).toEqual([...columns].sort());
   }
   expect(QUEUE_TRANSFER_COLUMNS.queue_items).toHaveLength(42);
