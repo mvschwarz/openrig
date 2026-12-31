@@ -36,7 +36,7 @@ import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
 import { enumArg, renderCaughtTransportError, writeStdout } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
-import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
+import { resolveWorkPosition, resolveWorkProject, type WorkInstallPlan } from "../lib/work-install.js";
 import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
@@ -800,6 +800,32 @@ Examples:
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
         if (opts.project !== undefined) params.set("project", opts.project);
+        else if (opts.mission !== undefined) {
+          // #5775 keeps a profile that names no project on workspace.slices_root, and so does this whenever that walk can serve the
+          // mission. Only when it can't (the mission isn't there) does a scoped profile take the project work-install selects (the
+          // seat's rig, else the working directory), when that project has the mission, and it says so. Neither has it: the request
+          // goes as before, and the warning names the --project to pass.
+          const store = new ConfigStore();
+          const slicesRoot = String(store.resolveWithSource("workspace.slices_root").value);
+          if (!existsSync(join(slicesRoot, opts.mission))) {
+            const selection = resolveWorkProject({
+              workspaceRoot: String(store.resolveWithSource("workspace.root").value),
+              catalogPath: String(store.resolveWithSource("workspace.catalog_path").value),
+              cwd: process.cwd(),
+              ...(process.env["OPENRIG_SESSION_NAME"] ? { sessionName: process.env["OPENRIG_SESSION_NAME"] } : {}),
+            }, []);
+            const chosen = "error" in selection || selection.selectedBy === "workspace" || !selection.projectId ? null : selection;
+            if (chosen && existsSync(join(chosen.missionsRoot, opts.mission))) {
+              params.set("project", chosen.projectId!);
+              console.error(`Note: mission '${opts.mission}' isn't under ${slicesRoot}; composed it from project '${chosen.projectId}' (selected by ${chosen.selectedBy}, as work-install selects it).`);
+            } else {
+              const pass = chosen ? `this seat's project is '${chosen.projectId}', which doesn't have it either: pass --project <the project that has it>`
+                : "error" in selection && selection.error.candidates?.length ? `pass --project, one of: ${selection.error.candidates.join(", ")}`
+                : "pass --project <the project that has it>";
+              console.error(`Warning: mission '${opts.mission}' isn't under ${slicesRoot}; ${pass}.`);
+            }
+          }
+        }
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
