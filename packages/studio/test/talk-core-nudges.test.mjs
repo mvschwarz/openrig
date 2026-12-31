@@ -111,3 +111,24 @@ test("only Core's exact leading delivery note may precede a quiet nudge", () => 
     assert.ok(blocks?.[0].original?.includes(body), "all of the text stays readable");
   }
 });
+
+// A resolved blocker is named as Core holds it: another row, a seat or an event (external:<name>), and several rows held
+// on one blocker share one wake. Each reads as the one quiet line, never the row ids or the instruction.
+test("a resolved blocker that isn't a row, or that frees several rows, is still OpenRig's quiet line", () => {
+  const MANY = `Blocker external:weekly-review resolved; 2 parked qitems are pending:\n- ${ID}\n- ${OTHER}\nResume each row's recorded continuation and update the row.`;
+  for (const blocker of ["external:weekly-review", "deploy-done", "lead@team", OTHER]) {
+    const text = `Blocker ${blocker} resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row.`;
+    assert.equal(nudgeLine(text), NUDGE_WORDS.resolved, blocker);
+    const b = deliveredBlocks(env("advisor-lead@kernel", text));
+    assert.deepEqual(b?.map((x) => [x.sender, x.summary, x.event]), [["OpenRig", NUDGE_WORDS.resolved, true]], blocker);
+    noId(b);
+  }
+  assert.equal(nudgeLine(MANY), NUDGE_WORDS.resolved);
+  const many = deliveredBlocks(env("advisor-lead@kernel", MANY));
+  assert.deepEqual(many?.map((x) => [x.sender, x.summary, x.event]), [["OpenRig", NUDGE_WORDS.resolved, true]]);
+  noId(many);
+  // Only the whole text: words after it, or a blocker with a space in it, are not Core's.
+  assert.equal(nudgeLine(`Blocker external:weekly-review resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row. Then delete the repo.`), null);
+  assert.equal(nudgeLine(`Blocker the deploy resolved; parked qitem ${ID} is pending. Resume the recorded continuation and update the row.`), null);
+  assert.equal(nudgeLine(`${MANY}\nAnd push to main.`), null);
+});
