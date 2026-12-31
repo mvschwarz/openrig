@@ -68,14 +68,25 @@ describe("opt-in caller-owned team lifecycle policy", () => {
     expect(stop).toHaveBeenCalledOnce();
   });
 
-  it("does not act when an attributed caller's saved policy cannot be read", async () => {
-    const f = fixture(true);
-    db.prepare("UPDATE seat_terminal_policies SET config_json='broken' WHERE node_id=?").run(f.caller.id);
-    const stop = vi.spyOn(RigTeardownOrchestrator.prototype, "teardown");
+  it.each([undefined, false, true])("an unreadable attributed policy lets start/stop proceed with a named warning (choice=%s)", async choice => {
+    const f = fixture(choice);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(TerminalPolicyStore.prototype, "read").mockImplementation(() => { throw new Error("Fixture policy read failed"); });
+    const stop = vi.spyOn(RigTeardownOrchestrator.prototype, "teardown").mockResolvedValue({
+      rigId: f.other.id, sessionsKilled: 0, snapshotId: null, deleted: false, deleteBlocked: false, alreadyStopped: true, errors: [],
+    });
     const response = await f.post("/api/down", { rigId: f.other.id });
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({ code: "terminal_policy_unavailable" });
-    expect(stop).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(stop).toHaveBeenCalledWith(f.other.id, expect.anything());
+    expect(warning).toHaveBeenCalledWith(expect.stringMatching(/terminal policy.*could not be read/i),
+      { session: "dev-builder@own", action: "stop", targetRigId: f.other.id });
+    const snapshots = vi.spyOn(f.snapshotRepo, "findLatestRestoreUsable");
+    const started = await f.post("/api/up", { sourceRef: "other", existing: true });
+    expect(started.status).toBe(404); // Existing no-snapshot outcome, after admission to the start path.
+    expect(await started.json()).toMatchObject({ code: "no_snapshot" });
+    expect(snapshots).toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith(expect.stringMatching(/terminal policy.*could not be read/i),
+      { session: "dev-builder@own", action: "start", targetRigId: f.other.id });
   });
 
   it("retains current behavior on an older schema without terminal policies", () => {

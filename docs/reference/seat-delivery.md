@@ -222,7 +222,9 @@ the seat account before relying on the restriction.
 
 This uses the existing cooperative transport caller, not a body `operator`
 claim or an authentication system. Missing or unresolved caller identities and
-older schemas retain current behaviour. It does not restrict direct tmux,
+older schemas retain current behaviour. If the caller's terminal policy cannot be read,
+the team action proceeds and the daemon logs a warning naming that policy and request.
+It does not restrict direct tmux,
 individual-seat lifecycle actions, runtime handovers, automatic daemon-start recovery or
 explicit kernel boot (`POST /api/kernel/boot`). It does not add cross-host caller
 authentication or a general role permission system.

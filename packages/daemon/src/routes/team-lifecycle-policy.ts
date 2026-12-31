@@ -16,6 +16,7 @@ export function teamLifecyclePolicyResponse(c: Context, action: "start" | "stop"
   } catch (error) {
     if (error instanceof TeamLifecyclePolicyRefusal) return c.json({ ok: false, code: error.code, error: error.message,
       action, ownRigId: error.ownRigId, ownRigName: error.ownRigName, targetRigId, targetRigName: error.targetRigName }, 403);
-    return c.json({ ok: false, code: "terminal_policy_unavailable", error: "The caller's terminal policy could not be read; no team start or stop was attempted." }, 503);
+    console.warn("[team-lifecycle] terminal policy could not be read; continuing.", { session, action, targetRigId });
+    return null;
   }
 }
