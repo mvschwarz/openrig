@@ -133,7 +133,8 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
+import { readProcessTableCensusNow } from "./domain/process-table.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -822,8 +823,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // The seat's own Claude config dir when it declares one, where its Claude writes pid.json.
       const sessionsDir = nodePath.join(claudeConfigRootFor(db, seatNodeId), "sessions");
       // The verified native process's own pid.json is the seat's after a /rename; the name match stays the fallback.
-      const pid = verifiedSelfReportPid(selfReportIdentities.getForNode(seatNodeId), sessionName);
-      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid });
+      const verdict = selfReportIdentities.getForNode(seatNodeId);
+      const pid = verifiedSelfReportPid(verdict, sessionName);
+      // The same verdict's start time binds that PID's file to the process (a reused PID's leftover file isn't it).
+      const pidStartedAt = pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined;
+      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid, ...(pidStartedAt ? { pidStartedAt } : {}) });
     },
     // pi and omp: after a restart, a runner seat takes its last recorded hook (current session and generation only).
     restoreHookEvidence: (seat, runtime) => restoredRunnerHookEvidence(agentActivityStore, seat, runtime),
@@ -2239,6 +2243,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexRunningHomes: readRunningCodexHomes,
     sessionTransport: (() => {
       const t = new SessionTransport({
+        // A Claude dialog the seat itself reports (its own current process's `waiting`) holds a send, as a recognised one does.
+        // Bracketed by fresh process reads (a census that begins now) before and after: the verified PID still holds the
+        // verdict's own start time, so a reused PID's leftover file can't hold a send.
+        claudeDialogOwnsInput: (nodeId, sessionName) => {
+          // The PID and start the censuses check, read again after each: a verdict that moved to another process meanwhile
+          // means the report isn't the checked process's, so it holds nothing.
+          const identity = () => {
+            const verdict = selfReportIdentities.getForNode(nodeId);
+            const pid = verifiedSelfReportPid(verdict, sessionName);
+            return { pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined };
+          };
+          const { pid, startedAt } = identity();
+          return claudeDialogHeldByCurrentProcess({ pid, startedAt, identity,
+            census: async () => (await readProcessTableCensusNow()).rows,
+            owns: () => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName) });
+        },
         runnerChannel,
         contextUsageStore,
         db,
