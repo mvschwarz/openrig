@@ -325,6 +325,34 @@ describe("restore-check current-state eligibility correction", () => {
     expect(input).toMatchObject({ status: "yellow", evidence: expect.stringContaining(`It would start no seat; every seat would wait for a decision: ${WAITING}; ${LEAD_WAITING}.`) });
   });
 
+  it("a seat whose tokenless Pi occupant restore resumes from its written session file isn't forecast as waiting; eligibility is unchanged (#5224)", async () => {
+    const { rig, moved } = seedPartial("partial-pi-written", "lead-context-no-token");
+    setup.db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(moved.id);
+    const live = setup.rigRepo.getRig(rig.id)!;
+    const LEAD_WAITING = "node dev.lead has saved startup context but no resume token: restore leaves it unstarted, waiting for a decision";
+    const occupantId = setup.sessionRegistry.getSessionsForRig(rig.id).find((session) => session.nodeId === moved.id)!.id;
+    // dev.moved's own launch named a session file Pi wrote: restore resumes it, so a seat starts and only dev.lead waits.
+    const written = vi.fn((occupant: { id: string }, runtime: string | null) => runtime === "pi" && occupant.id === occupantId);
+    expect(eligibility.assessCurrentStateRehydrateEligibility(setup.db, live, written))
+      .toEqual({ ok: true, blockers: [], awaitingDecision: [LEAD_WAITING] });
+    // Without that evidence, the forecast is as before: both wait and no seat starts. The eligibility decision is the same.
+    expect(eligibility.assessCurrentStateRehydrateEligibility(setup.db, live, () => false))
+      .toEqual({ ok: true, blockers: [], awaitingDecision: [WAITING, LEAD_WAITING], noSeatStarts: true });
+    // Through restore-check, with the Pi adapter's sidecar read, the seat's own run grant and a written file.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-written-"));
+    try {
+      const file = path.join(dir, "2026-12-21T00-00-00-000Z_0197.jsonl");
+      fs.writeFileSync(file, "first message\n");
+      setup.db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, run_id, session_id)
+        VALUES ('agrant-moved', ?, 'g', 'sha-moved', 'runner-launch', '2026-12-21T00:00:00Z', 'launch-moved', ?)`).run(moved.id, occupantId);
+      const pi = { readRunnerSidecar: () => ({ state: { launchId: "launch-moved", sessionFile: file } }) };
+      const result = createRestoreCheckService(setup.rigRepo, setup.snapshotRepo, { pi }).check({ rig: rig.name, noQueue: true, noHooks: true }) as any;
+      const input = result.checks.find((c: { check: string }) => c.check.endsWith(".restore-preconditions"));
+      expect(input).toMatchObject({ status: "yellow", evidence: expect.stringContaining(`It would not start every seat: ${LEAD_WAITING}.`) });
+      expect(input.evidence).not.toContain("It would start no seat");
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each([
     ["its current occupant is ambiguous", "ambiguous"],
     ["its restore policy starts it fresh", "relaunch-fresh"],

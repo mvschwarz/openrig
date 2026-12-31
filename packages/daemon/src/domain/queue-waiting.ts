@@ -5,12 +5,14 @@ import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
-import { isoOrNull, nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt, projectedNextFire } from "./watchdog-due.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { genuineRelayOf } from "./return-route.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
@@ -86,6 +88,7 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
  * schema checks can't go stale under it, and a fresh instance checks again. */
 export class WaitingStatements {
   private readonly tables = new Map<string, boolean>();
+  private readonly columns = new Map<string, boolean>();
   constructor(private readonly db: Database.Database) {}
 
   statement(sql: string): Database.Statement {
@@ -100,6 +103,26 @@ export class WaitingStatements {
     }
     return known;
   }
+
+  hasColumn(table: string, column: string): boolean {
+    const key = `${table}.${column}`;
+    let known = this.columns.get(key);
+    if (known === undefined) {
+      known = this.statement("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column) !== undefined;
+      this.columns.set(key, known);
+    }
+    return known;
+  }
+}
+
+/** #5310: whether a stored row is OpenRig's own relay to a person's conversation (genuineRelayOf, on its stored tags). */
+function isRelayRow(row: { qitem_id: string; source_session: string; tags: string | null }): boolean {
+  if (!row.tags) return false;
+  try {
+    const tags: unknown = JSON.parse(row.tags);
+    return Array.isArray(tags) && tags.every((tag) => typeof tag === "string")
+      && genuineRelayOf({ qitemId: row.qitem_id, sourceSession: row.source_session, tags }, OPENRIG_SENDER) !== null;
+  } catch { return false; }
 }
 
 /** Whether a row's stored tags (a JSON array, or null) carry every one of `wanted`. */
@@ -168,12 +191,28 @@ export interface NetworkWait {
   observedAt: string;
 }
 
+/** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
+ *  restart starts every such wait `unknown` / `unchecked` until the next check. `unknown` never carries a state: it says
+ *  why the item's state isn't known now, and what was last seen of it. */
+export interface RemoteBlockerObservation {
+  status: "observed" | "unknown";
+  reason?: "unreachable" | "auth-failed" | "remote-error" | "missing" | "host-unresolved" | "unchecked";
+  state: string | null;
+  owner: string | null;
+  lastObservedState: string | null;
+  observedAt: string | null;
+  checkedAt: string | null;
+  nextCheckAt: string | null;
+}
+
+export type RemoteBlockerView = { hostId: string; qitemId: string } & Omit<RemoteBlockerObservation, "owner">;
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait; remote?: RemoteBlockerView } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;
@@ -242,16 +281,23 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
       view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
         mechanism: "none (OpenRig's standing instructions for a network: information to read, not work; no timed sweep)" };
     }
+    // #5310: so is OpenRig's relay to a person's conversation: it's read on their next turn, and it retires once its work ends.
+    if (isRelayRow(row)) {
+      view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
+        mechanism: "none (OpenRig's relay to a person's conversation: read on their next turn, and retired once its work ends; no timed sweep)" };
+    }
   }
   if (row.state === "blocked") {
     const hasTimers = statements.hasTable("queue_transition_wakes");
-    const timer = hasTimers ? readWithCurrentParkBoundary(boundary => statements.statement(`SELECT j.job_id, j.policy, j.last_evaluation_at, j.registered_at, j.interval_seconds, j.scan_interval_seconds, j.spec_yaml
+    // #5132: a paused timer's wake won't come at its due time, so a database that has the pause columns reads them too.
+    const pauseColumns = hasTimers && statements.hasColumn("watchdog_jobs", "paused_at") ? ", j.paused_at, j.paused_until" : "";
+    const timer = hasTimers ? readWithCurrentParkBoundary(boundary => statements.statement(`SELECT j.job_id, j.policy, j.last_evaluation_at, j.registered_at, j.interval_seconds, j.scan_interval_seconds, j.spec_yaml${pauseColumns}
       FROM queue_transition_wakes w JOIN watchdog_jobs j ON j.job_id = w.wake_ref
       WHERE w.qitem_id = ? AND w.phase = 'armed' AND j.state = 'active'
         AND w.transition_id = (SELECT MAX(a.transition_id) FROM queue_transition_wakes a
           WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
         ${boundary}
-      ORDER BY w.transition_id DESC LIMIT 1`).get(id), db) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
+      ORDER BY w.transition_id DESC LIMIT 1`).get(id), db) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string; paused_at?: string | null; paused_until?: string | null } | undefined : undefined;
     // The scheduler's own due time: a never-evaluated reminder fires one interval after registration (#801),
     // and the wake-now marker is due now (#860).
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
@@ -266,6 +312,16 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
         ? `watchdog:${timer.job_id} (due time unknown: its ${timer.scan_interval_seconds ?? timer.interval_seconds}s cadence reaches past the latest date a timer can hold)`
         : `watchdog:${timer.job_id}`,
     } :{ owner: liveBlocker ? blocker.destination_session : row.destination_session, mechanism: liveBlocker ? "blocker-transition / queue-stuck-sweep" : NO_TIMED_BACKSTOP, dueAt: null, intervalSeconds: liveBlocker ? sweepInterval : null };
+    if (timer?.paused_at) {
+      const until = timer.paused_until ? `paused until ${timer.paused_until}` : "paused with no end";
+      view.nextBackstop = {
+        owner: row.destination_session, intervalSeconds: timer.interval_seconds,
+        dueAt: projectedNextFire({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
+          intervalSeconds: timer.interval_seconds, scanIntervalSeconds: timer.scan_interval_seconds, lastEvaluationAt: timer.last_evaluation_at,
+          pausedAt: timer.paused_at, pausedUntil: timer.paused_until ?? null }, Date.now()).nextDueAt,
+        mechanism: `watchdog:${timer.job_id} (${until}; rig watchdog resume ${timer.job_id} turns it back on)`,
+      };
+    }
     if (timer) {
       let notice: { at: string; deliveryStatus: string } | undefined;
       try {

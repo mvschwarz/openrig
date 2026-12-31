@@ -111,8 +111,10 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     return { rigId: rig.id, nodeIds: [n1.id, n2.id] };
   }
 
-  /** Capture the supplied private roster and startup contexts for subset-launch checks. */
-  function seedSnapshot(rigId: string, nodeIds: string[], nodeStartupContext: Record<string, unknown> = {}) {
+  /** Capture the supplied private roster and startup contexts for subset-launch checks. `driver` gives the first seat's
+   *  snapshot a model, and its session a resume. */
+  function seedSnapshot(rigId: string, nodeIds: string[], nodeStartupContext: Record<string, unknown> = {},
+    driver: { model?: string; session?: Record<string, unknown> } = {}) {
     const sessions = nodeIds.map((nid, i) => ({
       nodeId: nid,
       id: `sess-${i}`,
@@ -121,6 +123,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       resumeType: "none",
       resumeToken: null,
       restorePolicy: "relaunch_fresh",
+      ...(i === 0 ? driver.session : {}),
     }));
     const data = {
       rig: { id: rigId, name: "test-rig" },
@@ -130,6 +133,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         rigId,
         runtime: i === 0 ? "claude-code" : "codex",
         podId: "pod-1",
+        ...(i === 0 && driver.model ? { model: driver.model } : {}),
       })),
       sessions,
       edges: [],
@@ -780,6 +784,32 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     expect(error).toContain(`attach to tmux session '${session.sessionName}'`);
   });
 
+  it.each([
+    ["its own launch's run grant", "sess-0", "that snapshot records no resume token, and launch resumes the session file Pi wrote for this occupant"],
+    ["another occupant's run grant", "sess-other", "has no resume token for this seat, so launch would start nothing and ask for a decision"],
+  ])("a tokenless Pi occupant whose written session file has %s is told what stop-then-launch really does (#5224)", async (_label, grantSession, says) => {
+    const { rigId, nodeIds, session, snapshotId } = seedPreservedShell("pi");
+    setSavedSession(snapshotId, { restorePolicy: "resume_if_possible", resumeType: null, resumeToken: null });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-written-"));
+    try {
+      const file = path.join(dir, "2026-12-21T00-00-00-000Z_0197.jsonl");
+      fs.writeFileSync(file, "first message\n");
+      db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, run_id, session_id)
+        VALUES ('agrant-pi', ?, 'g', 'sha-pi', 'runner-launch', '2026-12-21T00:00:00Z', 'launch-own', ?)`).run(nodeIds[0], grantSession);
+      const pi = { readRunnerSidecar: () => ({ state: { launchId: "launch-own", sessionFile: file } }) };
+      const error = (await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { adapters: { pi } as never })).launched![0].error!;
+      expect(error).toContain(says);
+      // The resume route is offered only with the occupant's own evidence; the pane is kept until the person chooses.
+      const resumable = grantSession === "sess-0";
+      expect(error.includes(`rig seat stop ${session.sessionName} --reason`)).toBe(resumable);
+      expect(error.includes(`rig launch ${rigId} dev.driver --snapshot-id ${snapshotId}`)).toBe(resumable);
+      if (!resumable) expect(error).toContain(`launching from snapshot ${snapshotId} won't resume this conversation`);
+      expect(error).not.toContain("resumes from that snapshot's resume token");
+      expect(error).toContain(`rig seat launch ${session.sessionName} --fresh --stop --reason`);
+      expect(tmux.killSession).not.toHaveBeenCalled();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each(["subset", "single-seat"])("%s launch leaves an agent starting between the two samples running, not told to restart", async (route) => {
     const { rigId } = seedPreservedShell();
     const startedAt = "Fri Oct 9 07:00:01 2026";
@@ -1328,9 +1358,100 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeLaunch: expect.objectContaining({
           args: ["--settings", "/custom rules.json", "--model", "opus"], configDir: "/custom config",
         }) }), expect.anything());
-        expect(result.warnings?.join(" ")).toContain("Kept mapped running Claude options");
+        expect(result.warnings?.join(" ")).toContain("Kept mapped running Claude options, including settings; the running launch had --model opus;");
         expect(JSON.stringify(result)).not.toContain("transient-only");
         expect(JSON.stringify(db.prepare("SELECT * FROM snapshots").all())).not.toContain("transient-only");
+      } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
+    }, 15_000);
+
+    // #4797's kept model reaches the one route with captured arguments too: it goes with the captured launch, whose
+    // --model it replaces (resolveContinuationModel), and the result names it as on every other route.
+    it.skipIf(!["darwin", "linux"].includes(process.platform))("a kept model reaches a kept pane's captured Claude launch, and the result names it", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-keep-model-"));
+      const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
+      fs.writeFileSync(executable, '#!/bin/sh\nprintf "  --settings <file>  Settings\\n  --model <model>  Model\\n  --resume <id>  Resume\\n"\n', { mode: 0o755 });
+      fs.writeFileSync(script, 'console.log("ready");setInterval(()=>{},1000)');
+      const child = spawn(process.execPath, [script, "--settings", "/custom rules.json", "--model", "opus"], {
+        env: { PATH: process.env.PATH!, HOME: root }, stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        await once(child.stdout!, "data");
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        liveDriver(rigId, nodeIds[0]!);
+        (tmux as any).differingSessionEnv = vi.fn(async () => []);
+        tmux.getPanePid.mockResolvedValue(child.pid! as never);
+        processes = [{ pid: child.pid!, ppid: process.pid, pgid: child.pid!, tpgid: child.pid!, command: `${executable} --session-id original`, executableName: "claude", startedAt: "Fri Oct 9 07:00:00 2026" }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, keepClaudeLaunch: true,
+          keepModel: "claude-opus-5-5" });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ model: "claude-opus-5-5", claudeLaunch: expect.objectContaining({
+          args: ["--settings", "/custom rules.json", "--model", "opus"], keepModel: "claude-opus-5-5",
+        }) }), expect.anything());
+        expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: "claude-opus-5-5", insteadOf: null } });
+        // The seat's saved model is unchanged: it was given for this launch only.
+        expect((db.prepare("SELECT model FROM nodes WHERE id = ?").get(nodeIds[0]!) as { model: string | null }).model).toBeNull();
+      } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
+    }, 15_000);
+
+    // Captured arguments decide the model only on a resume (the adapter uses them only with a resume token). A kept pane's
+    // fresh start launches the seat's saved model, so its restore still says that model replaced the snapshot's.
+    it.skipIf(!["darwin", "linux"].includes(process.platform))("a kept pane's fresh start with captured arguments still says the saved model replaced the snapshot's", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-fresh-note-"));
+      const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
+      fs.writeFileSync(executable, '#!/bin/sh\nprintf "  --settings <file>  Settings\\n  --model <model>  Model\\n  --resume <id>  Resume\\n"\n', { mode: 0o755 });
+      fs.writeFileSync(script, 'console.log("ready");setInterval(()=>{},1000)');
+      const child = spawn(process.execPath, [script, "--settings", "/custom rules.json", "--model", "opus"], {
+        env: { PATH: process.env.PATH!, HOME: root }, stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        await once(child.stdout!, "data");
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") }, { model: "claude-sonnet-5-5" });
+        db.prepare("UPDATE nodes SET model = ? WHERE id = ?").run("claude-opus-5-5", nodeIds[0]!);
+        liveDriver(rigId, nodeIds[0]!);
+        (tmux as any).differingSessionEnv = vi.fn(async () => []);
+        tmux.getPanePid.mockResolvedValue(child.pid! as never);
+        processes = [{ pid: child.pid!, ppid: process.pid, pgid: child.pid!, tpgid: child.pid!, command: `${executable} --session-id original`, executableName: "claude", startedAt: "Fri Oct 9 07:00:00 2026" }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, keepClaudeLaunch: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ model: "claude-opus-5-5", claudeLaunch: expect.objectContaining({
+          args: ["--settings", "/custom rules.json", "--model", "opus"] }) }), expect.anything());
+        expect(result.warnings?.join(" ")).toContain("Restore: dev.driver: this restore launched the seat's saved model claude-opus-5-5, not claude-sonnet-5-5 from the snapshot.");
+      } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
+    }, 15_000);
+
+    // On a resume, captured arguments keep their own --model (resolveContinuationModel), so a kept model is in place of
+    // that one, not the seat's saved model, and the result and its note say so.
+    it.skipIf(!["darwin", "linux"].includes(process.platform))("a kept model on a resumed kept pane names the running --model it replaced", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-resume-keep-"));
+      const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
+      fs.writeFileSync(executable, '#!/bin/sh\nprintf "  --settings <file>  Settings\\n  --model <model>  Model\\n  --resume <id>  Resume\\n"\n', { mode: 0o755 });
+      fs.writeFileSync(script, 'console.log("ready");setInterval(()=>{},1000)');
+      const child = spawn(process.execPath, [script, "--settings", "/custom rules.json", "--model", "opus"], {
+        env: { PATH: process.env.PATH!, HOME: root }, stdio: ["ignore", "pipe", "ignore"],
+      });
+      try {
+        await once(child.stdout!, "data");
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") },
+          { session: { resumeType: "claude_id", resumeToken: "tok-resume", restorePolicy: "resume_if_possible" } });
+        db.prepare("UPDATE nodes SET model = ? WHERE id = ?").run("claude-sonnet-5-5", nodeIds[0]!);
+        liveDriver(rigId, nodeIds[0]!);
+        (tmux as any).differingSessionEnv = vi.fn(async () => []);
+        tmux.getPanePid.mockResolvedValue(child.pid! as never);
+        processes = [{ pid: child.pid!, ppid: process.pid, pgid: child.pid!, tpgid: child.pid!, command: `${executable} --session-id original`, executableName: "claude", startedAt: "Fri Oct 9 07:00:00 2026" }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, keepClaudeLaunch: true,
+          keepModel: "claude-opus-5-5" });
+        // The premise: this launch resumes, with the captured arguments.
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeLaunch: expect.objectContaining({ keepModel: "claude-opus-5-5" }) }),
+          expect.objectContaining({ resumeToken: "tok-resume" }));
+        expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: "claude-opus-5-5", insteadOf: "opus" } });
+        expect(result.warnings?.join(" ")).toContain("selected claude-opus-5-5 for this launch (--keep-model) in place of opus, the model it would otherwise use;");
       } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
     }, 15_000);
 

@@ -5,11 +5,22 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { PsmuxAdapter, defaultPsmuxFileOps } from "../src/adapters/psmux.js";
-import { renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
+import { hasOnlyWindowsTerminalResponseDraft, renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
 
 describe("PsmuxAdapter staged launch", () => {
   let dir: string | undefined;
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+
+  it("recognizes only a colour reply alone in the ruled Codex box", () => {
+    const rule = "─".repeat(80);
+    const reply = "› ]11;rgb:0000/0000/0000\\";
+    const pane = (rows: string[]) => [...rows, rule, "  GPT-6.3-Astra default · C:\\work"].join("\r\n");
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply]))).toBe(true);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane(["• Done", reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, "› my draft", "  " + reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply, "  my draft"]))).toBe(false);
+  });
 
   it.runIf(process.platform === "win32").each([0, 23])("returns child exit %i to a cmd pane", async (status) => {
     dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));

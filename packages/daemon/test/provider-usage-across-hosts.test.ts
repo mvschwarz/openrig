@@ -628,6 +628,18 @@ describe("round 3: every rendered field checked, failures kept to their host, a 
   ];
   const REASON = { rows: "this host served usage rows in a shape this daemon doesn't recognize", seats: "this host served seat accounts in a shape this daemon doesn't recognize" };
 
+  it("a Claude token-probe row, whose identity is a credential label, is a usage row; a malformed credential label is not", () => {
+    const probe: ProviderUsageAllowance = {
+      ...claudeRow("org-1", "dev@example.com"),
+      identity: { source: "configured credential label", credentialLabel: "team-a", credentialRef: "/tokens/team-a", limitId: "provider-reported windows" },
+      source: { kind: "claude_token_probe", host: "local" },
+    };
+    expect(isUsageRow(probe)).toBe(true);
+    expect(isUsageRow({ ...probe, identity: { ...(probe.identity as object), credentialLabel: 5 } })).toBe(false);
+    // A token row is never linked to another host's allowance: it stays its own entry.
+    expect(groupUsageAcrossHosts([obs("a", probe), obs("b", probe)]).map((g) => [g.key, g.linkage])).toEqual([[null, "unknown"], [null, "unknown"]]);
+  });
+
   it("#3625: a host's seats carry its assignment verbatim; a host from before assignments still reads", async () => {
     const assignment = { provider: "codex", state: "follows", intended: { label: "team", reference: "the login team saved in /h", requestedBy: "lead@r", at: "t" },
       applied: { kind: "switched", label: "team", detail: "restarted in place", at: "t" } };
@@ -765,6 +777,17 @@ describe("round 4: the identity keys the label reads, from either provider", () 
     await refreshDirect(extra, "codex");
     const hub = await host("hub", { registry: [extra.entry()] });
     expect((await view(hub)).body.hosts.find((h) => h.hostId === "extra")).toMatchObject({ usage: "served" });
+  });
+});
+
+describe("#5537: a Claude row's paid-use fact from another host", () => {
+  it("is accepted with the fact or without it (an older daemon), and not with a malformed one", () => {
+    const older = claudeRow("org-1", "dev@example.com");
+    const claudeCredits = { observedAt: NOW, freshness: "fresh", creditAvailability: "available", availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    expect(isUsageRow(older)).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits })).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, creditAvailability: "yes" } })).toBe(false);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, observedAt: undefined } })).toBe(false);
   });
 });
 

@@ -4,6 +4,7 @@
 // profile, and nothing is matched by percentages or reset times: the key is the only join.
 import type Database from "better-sqlite3";
 import type { UsageAllowanceIdentity, ClaudeTokenIdentity, ClaudeTokenProbe, CodexReportedFacts } from "./provider-types.js";
+import { isReadablePercent } from "./usage-reading.js";
 import type { UsageReading, UsageReadWindow } from "./usage-windows.js";
 
 /** Exhaustion episodes kept per allowance key. */
@@ -41,6 +42,8 @@ function selectWindow(w: UsageReadWindow): UsageReadWindow {
     durationMins: typeof w.durationMins === "number" ? w.durationMins : null,
     usedPercent: typeof w.usedPercent === "number" ? w.usedPercent : null,
     resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : null,
+    ...(w.resetUnreadable === true ? { resetUnreadable: true } : {}),
+    ...(w.percentUnreadable === true ? { percentUnreadable: true } : {}),
   };
 }
 
@@ -98,7 +101,7 @@ function toReading(row: Row, windows: UsageReadWindow[]): UsageReading<UsageAllo
 
 /** The episodes one stored reading shows: each exhausted window under its reset, or the limit evidence alone. */
 function episodesOf(row: Row, windows: UsageReadWindow[]): Array<Omit<ExhaustionEpisode, "lastObservedAt"> & { id: string }> {
-  const exhausted = windows.filter((w) => (w.usedPercent !== null && w.usedPercent >= 100) || w.status === "rejected");
+  const exhausted = windows.filter((w) => (isReadablePercent(w.usedPercent) && w.usedPercent >= 100) || w.status === "rejected");
   if (exhausted.length > 0) {
     return exhausted.map((w) => ({ id: `${w.window}|${w.resetsAt ?? ""}`, window: w.window, resetsAt: w.resetsAt, evidence: row.limit_evidence ?? "at the limit" }));
   }
@@ -112,7 +115,7 @@ function episodesOf(row: Row, windows: UsageReadWindow[]): Array<Omit<Exhaustion
 export class ProviderAccountReadingsStore<I extends UsageAllowanceIdentity | ClaudeTokenIdentity = UsageAllowanceIdentity> {
   constructor(private readonly db: Database.Database, private readonly provider: "codex" | "claude" = "codex") {}
 
-  /** Store one reading of `key`. Only the identity labels, the windows' four fields, the limit evidence and the
+  /** Store one reading of `key`. Only the identity labels, the windows' selected fields, the limit evidence and the
    *  observation time are written. The same observation (time and values) isn't written twice; a newer observation
    *  with equal values is. Then the key's rows are pruned (other keys are untouched). */
   record(key: string, reading: UsageReading<I>): void {

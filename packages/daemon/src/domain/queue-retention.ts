@@ -122,6 +122,7 @@ export const PRUNABLE_EVENT_TYPES = [
   "queue.unclaimed",
   "queue.handed_off",
   "queue.answer_recorded",
+  "queue.answer_conversation_stopped",
   // #3728: refusals and unknown remote outcomes, kept as long as the other high-volume history.
   "queue.create_refused",
   "queue.create_remote_unknown",
@@ -133,6 +134,7 @@ export const PRUNABLE_EVENT_TYPES = [
 ] as const;
 
 export interface RetentionOptions {
+  eventBus?: import("./event-bus.js").EventBus;
   /** injected clock (ISO-8601); deterministic for VM seeding */
   nowIso: string;
   terminalStates?: readonly string[];
@@ -706,7 +708,8 @@ export interface RetentionSweepSummary {
   eventsBatches: number;
   /** the events low-water seq persisted after the pass (null when none is stored) */
   eventsLowWater: number | null;
-  /** closed rows whose content was removed, rows deleted, and rows a workflow kept (queue-erasure, routine) */
+  /** closed rows whose content was removed, rows deleted, and rows kept (queue-erasure, routine): a workflow still references
+   *  them, a handoff chain's work is still open, or they changed during the run */
   closedScrubbed: number;
   closedDeleted: number;
   closedKept: number;
@@ -762,7 +765,7 @@ export async function runQueueRetentionSweep(
     try {
       const closed = await eraseQueue(db, {
         scope: { kind: "routine", contentDays: closedContentDays, metadataDays: closedMetadataDays },
-        apply: true, nowIso: opts.nowIso, batchSize: opts.batchSize ?? RETENTION_DEFAULTS.batchSize, maxBatches,
+        apply: true, nowIso: opts.nowIso, batchSize: opts.batchSize ?? RETENTION_DEFAULTS.batchSize, maxBatches, eventBus: opts.eventBus,
         ...(opts.erasureLedgerPath ? { ledgerPath: opts.erasureLedgerPath } : {}),
       });
       summary.closedScrubbed = closed.qitems.filter((row) => row.action === "scrub").length;

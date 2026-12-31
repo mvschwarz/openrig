@@ -3,6 +3,7 @@ import { redactCoreAppSubmissions } from "./core-app-access.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
+import type { EventBus } from "./event-bus.js";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
@@ -190,6 +191,8 @@ export class EraseRefusal extends Error {
 }
 
 export interface EraseOptions {
+  /** Transient reader invalidations, published only after an affected batch commits. */
+  eventBus?: EventBus;
   scope: EraseScope;
   /** false: report what would be erased and write nothing */
   apply: boolean;
@@ -210,7 +213,7 @@ export interface EraseOptions {
 
 type Stage = "ledger" | "select" | "events" | "rows" | "unlinked" | "rig";
 type CopyTable = "outbox_entries" | "inbox_entries" | "stream_reader_actions" | "stream_dispositions";
-export type EraseGap = { code: "workflow-reference" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
+export type EraseGap = { code: "workflow-reference" | "open-successor" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
 
 export interface EraseReport {
   ok: true;
@@ -329,6 +332,26 @@ function workflowReferenced(st: Statements, ids: string[]): Set<string> {
   return new Set(rows.map((row) => row.id));
 }
 
+/** How far down a chain of handoffs the hold below looks, as far as the connector follows one (FINAL_ITEM_HOPS). */
+const SUCCESSOR_HOPS = 20;
+
+/** Rows that were handed on or replaced with a successor still open, directly or through later handoffs (the rows whose
+ *  handed_off_from names them, and theirs, up to 20 hops): the work goes on, and its history can still be read back
+ *  through every one of them (a carried network request's refusal walks back through each row it was handed on from).
+ *  Routine retention keeps them until that work closes; a person's erase by id and an account deletion don't. */
+function openSuccessorHeld(st: Statements, ids: string[]): Set<string> {
+  if (ids.length === 0) return new Set();
+  const rows = st.get(`WITH RECURSIVE down(root, id, hop) AS (
+        SELECT value, value, 0 FROM json_each(@ids)
+        UNION ALL
+        SELECT down.root, s.qitem_id, down.hop + 1 FROM down JOIN queue_items s ON s.handed_off_from = down.id
+          WHERE down.hop < ${SUCCESSOR_HOPS})
+      SELECT DISTINCT down.root AS id FROM down JOIN queue_items q ON q.qitem_id = down.id
+        WHERE down.hop > 0 AND q.state IN ('pending', 'in-progress', 'blocked')`)
+    .all({ ids: JSON.stringify(ids) }) as Array<{ id: string }>;
+  return new Set(rows.map((row) => row.id));
+}
+
 type Candidate = { qitemId: string; state: string; action: EraseAction; source: string; destination: string };
 type Copy = { table: CopyTable; id: string; qitemId: string; sessions: Array<string | null> };
 type Current = { qitemId: string; state: string; tsUpdated: string; erasedAt: string | null; source: string; destination: string };
@@ -392,8 +415,31 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
   }
 }
 
+/** A network request's recorded questions and tags (a request to the seat's own person, askPerson; migration 241) go with its content. */
+function clearRequestChoices(st: Statements, params: { ids: string }): void {
+  if (st.hasColumn("network_requests", "human_questions")) {
+    st.get(`UPDATE network_requests SET human_questions = NULL, forward_tags = NULL WHERE local_qitem_id IN ${IDS}`).run(params);
+    // Any other receipt whose local item is gone or erased too: an earlier Core's erasure, or a replayed deletion of a row
+    // already gone, doesn't clear these columns.
+    st.get(ORPHANED_CHOICES).run();
+  }
+}
+
+/** The receipts whose local item was deleted or had its content erased keep no questions or tags. A live request's local
+ *  item is written in the same transaction as its receipt, so only an erased one matches. */
+const ORPHANED_CHOICES = `UPDATE network_requests SET human_questions = NULL, forward_tags = NULL
+  WHERE (human_questions IS NOT NULL OR forward_tags IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM queue_items q WHERE q.qitem_id = network_requests.local_qitem_id AND q.content_erased_at IS NULL)`;
+
+/** Clears the questions and tags an earlier Core's erasure left on a receipt (run at daemon start). Returns how many. */
+export function clearOrphanedRequestChoices(db: Database.Database): number {
+  const columns = db.prepare("PRAGMA table_info(network_requests)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "human_questions")) return 0;
+  return db.prepare(ORPHANED_CHOICES).run().changes;
+}
 function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   const params = { ids: JSON.stringify(ids) };
+  clearRequestChoices(st, params);
   // A scrubbed reply's wait for the item it answers (#4345) goes with its content.
   if (st.hasTable("queue_pull_unresolved_replies")) st.get(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id IN ${IDS}`).run(params);
   // Closure targets that don't name a successor, found here: SQLite has no pattern match for the id shapes.
@@ -527,6 +573,7 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_transitions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions_archive WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
+  clearRequestChoices(st, params);
   // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
   if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
   // A pulled reply's wait for the item it answers (#4345) goes with the row.
@@ -1127,7 +1174,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       if (seen === 0) break;
       const referenced = workflowReferenced(st, rows.map((row) => row.qitemId));
       for (const id of referenced) report.gaps.push({ code: "workflow-reference", qitemId: id });
-      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId)));
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, rows.map((row) => row.qitemId).filter((id) => !referenced.has(id))) : new Set<string>();
+      for (const id of held) report.gaps.push({ code: "open-successor", qitemId: id });
+      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId) && !held.has(row.qitemId)));
       if (last !== null) after = last;
       offset += seen;
       if (seen < batchSize) break;
@@ -1152,6 +1201,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           source_session AS source, destination_session AS destination FROM queue_items WHERE qitem_id IN ${IDS}`)
         .all({ ids: JSON.stringify(chunkIds) }) as Current[]).map((row) => [row.qitemId, row]));
       const referenced = workflowReferenced(st, chunkIds);
+      // Rechecked at the batch too: a row handed on after selection may have an open successor now.
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, chunkIds) : new Set<string>();
       const plan: BatchPlan = { rows: [], absent: [], dropped: [], owned: { scrub: [], delete: [] }, kept: [],
         counts: { transitions: 0, archivedTransitions: 0, missionControl: 0 }, events: { rewrite: [], remove: [], seqs: [] }, unreadable: [] };
       for (const candidate of chunk) {
@@ -1162,6 +1213,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           else plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
         } else if (referenced.has(candidate.qitemId)) {
           plan.dropped.push({ code: "workflow-reference", qitemId: candidate.qitemId });
+        } else if (held.has(candidate.qitemId)) {
+          plan.dropped.push({ code: "open-successor", qitemId: candidate.qitemId });
         } else if (scope.kind === "members" && !accountRow(now.source, now.destination)) {
           // Rerouted since selection (a fallback, say): no longer the account's own row.
           plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
@@ -1241,6 +1294,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       const chunk = candidates.slice(start, start + perTransaction);
       // Ids scope: an id can also be a staged pull item still waiting here (#3269); it goes in the same batch as the row.
       let stagedWithRows: string[] = [];
+      let conversationKeys: string[] = [];
       const plan = inBatch((batch) => {
         const planned = planBatch(chunk);
         stagedWithRows = scope.kind === "ids" ? awaitingStagedPulls(db, plainOnly([...planned.rows.map((row) => row.qitemId), ...planned.absent])) : [];
@@ -1274,6 +1328,14 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         eraseCopies(st, planned.owned.delete, "delete", erasureOutbox, opts.nowIso);
         const scrub = planned.rows.filter((row) => row.action === "scrub").map((row) => row.qitemId);
         const remove = [...planned.rows.filter((row) => row.action === "delete").map((row) => row.qitemId), ...planned.absent];
+        // Capture before ON DELETE CASCADE removes membership; a qitem event cannot match it afterwards.
+        if (opts.eventBus && st.hasTable("queue_answer_questions")) {
+          const affected = [...scrub, ...remove];
+          const rows = db.prepare<{ ids: string }, { conversation_key: string }>(`SELECT DISTINCT conversation_key
+            FROM queue_answer_questions WHERE question_id IN (SELECT value FROM json_each(@ids))`)
+            .all({ ids: JSON.stringify(affected) });
+          conversationKeys = rows.map(row => row.conversation_key);
+        }
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
@@ -1285,6 +1347,10 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           opts.nowIso, reason, "merge", STAGED_PULL_STATE);
         return planned;
       });
+      // Never persist erased ids/content again, and never wake on a dry run or a rolled-back batch.
+      for (const conversationKey of conversationKeys) {
+        opts.eventBus?.publishTransient({ type: "queue.answer_conversation_changed", conversationKey, summary: null });
+      }
       const all = [...plan.owned.scrub, ...plan.owned.delete];
       report.linked.transitions += plan.counts.transitions;
       report.linked.archivedTransitions += plan.counts.archivedTransitions;
