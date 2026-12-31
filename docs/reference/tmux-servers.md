@@ -376,6 +376,8 @@ the daemon's current server, that restart keeps the current server, as above, so
 those seats first. That restart follows `TMUX` only for a home on `inherit`: a home on a
 server of its own (`isolated`, whether set or chosen at its first kernel boot) keeps that
 server whatever `TMUX` says, so run `rig config set terminal.tmux_server inherit` first.
+If `OPENRIG_TMUX_SERVER` sets isolation where the daemon starts, change it to `inherit`
+there instead.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the
