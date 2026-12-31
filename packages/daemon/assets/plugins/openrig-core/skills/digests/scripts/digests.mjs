@@ -604,12 +604,14 @@ export const sameTeam = (a, b) => !!a && !!b && a.pod === b.pod && (a.rig ?? nul
 /** A team's post id, which keys its posts and its daily window: its pod, else <host>-<rig>-<pod> for another rig's team, and
  * <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). */
 export const teamIdOf = (t) => slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : t.rig ? [t.host, t.rig, t.pod].filter(Boolean).join("-") : t.pod) ?? "team";
-/** A team's rig-named id, <rig>--<pod>. When that wouldn't say both names exactly (a capital or "_" folds, or it's over 64), a short
- *  digest of the two names ends it, so no two teams ever share one. */
+/** A team's rig-named id, <rig>--<pod>. When that wouldn't say both names exactly (a capital or "_" folds, or it's over 64), it's
+ *  <rig>--<pod>--<digest of the two names>. No part is empty, holds "--" or ends in "-", so a bare id has no "--", an exact rig-named id
+ *  has one and a digest id two: the three can't meet. */
 const namedId = (rig, pod) => {
   const r = slugOf(rig), p = slugOf(pod), id = `${r}--${p}`;
   if (r === rig && p === pod && id.length <= 64) return id;
-  return `${String(r).slice(0, 26)}--${String(p).slice(0, 25)}-${createHash("sha256").update(`${rig}\0${pod}`).digest("hex").slice(0, 8)}`;
+  const cut = (x) => (x ?? "x").slice(0, 25).replace(/-+$/, "");   // a name with no letter or digit has no slug
+  return `${cut(r)}--${cut(p)}--${createHash("sha256").update(`${rig}\0${pod}`).digest("hex").slice(0, 8)}`;
 };
 /** The id a team's post is filed under, and what else counts as its own: { id, own: { slug, rig, also } | null }. Teams in two rigs on
  *  this machine can share a pod name, so each then names its rig as <rig>--<pod>, and one that has keeps it. "--" is in no pod's own id

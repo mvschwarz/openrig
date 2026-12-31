@@ -179,3 +179,22 @@ test("rig names that shorten or fold to the same words still get ids of their ow
     for (const id of ids) assert.match(id, press.SLUG);
   }
 });
+
+test("no two teams get one id, even when names are built from other teams' ids", { skip }, () => {
+  const idOf = (rig, pod) => filedAs({ pod }, { rig, teams: [{ pod, readRig: rig }, { pod, readRig: "another-rig" }] }).id;
+  const names = ["dev", "build", "Build", "starter", "_", "__", "a--b", "a-b", "a_b", "a", "b", "x-", "r".repeat(24) + "-east",
+    "r".repeat(31) + "-west", "z".repeat(80), "dev-b96c42bf"];
+  // Feed the first round's ids, and their own pieces, back in as rig and pod names.
+  const first = [idOf("Build", "dev"), idOf("build", "dev"), idOf("_", "a--b"), idOf("z".repeat(80), "dev")];
+  const all = [...new Set([...names, ...first, ...first.flatMap((id) => id.split("--")), ...first.map((id) => id.slice(id.indexOf("--") + 2))])];
+  const seen = new Map();
+  const claim = (id, team) => {
+    assert.equal(seen.get(id) ?? team, team, `${seen.get(id)} and ${team} share ${id}`);
+    seen.set(id, team);
+    assert.match(id, press.SLUG, team);
+  };
+  assert.notEqual(idOf("Build", "dev"), idOf("build", "dev-b96c42bf"));
+  for (const rig of all) for (const pod of all) claim(idOf(rig, pod), JSON.stringify([rig, pod]));
+  // A pod filed under its bare name never reads as a rig-named id.
+  for (const pod of all) assert.ok(!(filedAs({ pod }, { rig: "solo" }).id ?? "").includes("--"), pod);
+});
