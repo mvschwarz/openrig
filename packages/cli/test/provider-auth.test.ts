@@ -64,7 +64,7 @@ describe("claude_auth through the login shell", () => {
   const TIMED_OUT = { code: "ETIMEDOUT", status: null, signal: "SIGTERM" };
   // The new terminal's command prints `<nonce>=<claude's status>` only after claude returns; the shell itself then exits 0. A shell that
   // didn't reach the command (a startup file's exit, a spawn error) prints no such line, so nothing is claimed for claude.
-  const markOf = (cmd: string) => /echo (openrig-claude-status-[0-9a-f]{16})=\$\?/.exec(cmd)?.[1] ?? "";
+  const markOf = (cmd: string) => /echo (openrig-claude-status-[0-9a-f]{16})=\$openrig_status/.exec(cmd)?.[1] ?? "";
   const shellDeps = (env: NodeJS.ProcessEnv, loginShellSignedIn: boolean, loginShellFails: Record<string, unknown> = NOT_SIGNED_IN) => {
     calls.length = 0;
     return deps({ env, exec: (cmd: string, opts?: { timeoutMs?: number; forceKill?: boolean }) => {
@@ -76,7 +76,8 @@ describe("claude_auth through the login shell", () => {
     } });
   };
   const reEscape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${reEscape(shell)} -lic 'claude auth status >/dev/null 2>&1; echo openrig-claude-status-[0-9a-f]{16}=\\$\\?' </dev/null$`);
+  // claude's status is kept before the line is printed, and the line starts on its own, after anything a startup file printed.
+  const NEW_TERMINAL = (shell: string) => new RegExp(`^exec ${reEscape(shell)} -lic 'claude auth status >/dev/null 2>&1; openrig_status=\\$\\?; echo; echo openrig-claude-status-[0-9a-f]{16}=\\$openrig_status' </dev/null$`);
   const LOGIN_WORDS = "Claude Code isn't signed in here or in a new terminal on this machine, which is where your team's agents start. "
     + "If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs. In your own terminal, add "
     + "`export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it), then run `rig setup` again. "
@@ -121,6 +122,23 @@ describe("claude_auth through the login shell", () => {
       + "in your own terminal, check that your shell's startup file (the one a new terminal reads: ~/.zshrc for zsh; for bash, the first of ~/.bash_profile, ~/.bash_login or ~/.profile that you already have, or ~/.bashrc if that file sources it) has `export CLAUDE_CODE_OAUTH_TOKEN=<your token>`, "
       + "then run `rig setup` there. Otherwise, run `claude auth login` (or open `claude` once), then run `rig setup` again.");
     expect(check.fix).not.toMatch(/or in a new terminal/);
+  });
+  // A timeout can come after claude has already answered: something the startup file left running holds the output open. The status line
+  // it printed still counts; only a timeout with no complete status line is "didn't answer".
+  it.each([
+    ["a complete signed-in line", (m: string) => `Logged in\n${m}=0\n`, "pass", /^$/],
+    ["a complete not-signed-in line", (m: string) => `\n${m}=1\n`, "fail", /^Claude Code isn't signed in here or in a new terminal/],
+    ["no status line", () => "Welcome back\n", "fail", /didn't answer in 15 s/],
+    ["half a status line", (m: string) => `\n${m}=`, "fail", /didn't answer in 15 s/],
+  ] as const)("a new terminal that timed out after printing %s: read as printed", (_name, printed, status, fix) => {
+    calls.length = 0;
+    const check = checkClaudeAuth(deps({ env: { CLAUDECODE: "1", SHELL: "/bin/zsh" }, exec: (cmd: string, opts?: { timeoutMs?: number; forceKill?: boolean }) => {
+      calls.push({ cmd, ...(opts ? { opts } : {}) });
+      if (cmd === "claude auth status") throw failed(NOT_SIGNED_IN);
+      throw failed({ ...TIMED_OUT, stdout: printed(markOf(cmd)) });
+    } }), true);
+    expect(check.status).toBe(status);
+    expect(check.fix ?? "").toMatch(fix);
   });
   const NOT_ASKED_WORDS = "Claude Code isn't signed in here. If you signed in with a token (claude setup-token), Claude Code doesn't pass it to the commands it runs: "
     + "run `rig setup` from your own terminal instead, after adding `export CLAUDE_CODE_OAUTH_TOKEN=<your token>` to your shell's startup file if it isn't there, "
@@ -262,6 +280,14 @@ describe.skipIf(REAL_SHELLS.length === 0).each(REAL_SHELLS)("claude_auth through
   it("a startup file that never finishes: the new terminal is ended at its bound, and the check says it didn't answer", () => {
     const s = setup("while :; do :; done\n", { cap: 800 });
     try { const t0 = Date.now(), c = s.check(); expect(Date.now() - t0).toBeLessThan(5_000); expect(c.status).toBe("fail"); expect(c.fix).toMatch(/didn't answer in 15 s/); expect(s.runs()).toBe(1); } finally { s.done(); }
+  });
+  it("a startup file that prints without a newline: claude's status line still starts on its own and is read", () => {
+    const s = setup("printf 'Welcome back'\n");
+    try { const c = s.check(); expect(c.status).toBe("fail"); expect(c.fix).toMatch(/^Claude Code isn't signed in here or in a new terminal/); expect(s.runs()).toBe(2); } finally { s.done(); }
+  });
+  it("a startup file that leaves something holding the output: claude's answer, already printed, still counts at the bound", () => {
+    const s = setup("export CLAUDE_CODE_OAUTH_TOKEN=test-only\n(sleep 5 &)\n", { cap: 800 });
+    try { const t0 = Date.now(), c = s.check(); expect(Date.now() - t0).toBeLessThan(5_000); expect(c.status).toBe("pass"); } finally { s.done(); }
   });
   it("a claude that hangs in the new terminal: ended at the bound too, since only the shell holds the output", () => {
     const s = setup("", { cap: 800, claude: "sleep 30\n" });

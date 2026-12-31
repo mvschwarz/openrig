@@ -63,7 +63,7 @@ export function loginShellOf(env: NodeJS.ProcessEnv): string | null {
 const LOGIN_SHELL_MS = 15_000;
 
 /** What a new terminal said when asked, as its login shell: signed in; "not-signed-in" only when claude ran there and exited non-zero;
- *  "timed-out" when it didn't answer in LOGIN_SHELL_MS; "not-asked" when there was no shell to ask (one this doesn't know), or claude
+ *  "timed-out" when no complete status line came in LOGIN_SHELL_MS; "not-asked" when there was no shell to ask (one this doesn't know), or claude
  *  didn't run there: the shell couldn't start, a startup file exited before the command, or claude couldn't be run (126 or 127).
  *  Claude's answer is the line the command prints only after `claude auth status` returns, with claude's own exit status and a nonce made
  *  for this one check, so a startup file's ordinary output isn't read as it. The shell's own exit status is never taken as claude's: a
@@ -73,20 +73,23 @@ function askNewTerminal(deps: ProviderAuthDeps, env: NodeJS.ProcessEnv): NewTerm
   const shell = loginShellOf(env);
   if (!shell) return "not-asked";
   const mark = `openrig-claude-status-${randomBytes(8).toString("hex")}`;
-  let out = "";
+  let out = "", timedOut = false;
   try {
     // exec: the login shell replaces sh, so the timeout's signal reaches it on any /bin/sh.
     // claude's own output goes nowhere (only the status line is read), so the shell is the one thing holding the pipe; at the timeout it's
     // killed outright, since an interactive shell ignores SIGTERM: a startup file that never ends, or a claude that hangs, still ends here.
-    out = String(deps.exec(`exec ${shell} -lic 'claude auth status >/dev/null 2>&1; echo ${mark}=$?' </dev/null`, { timeoutMs: LOGIN_SHELL_MS, forceKill: true }) ?? "");
+    // claude's status is kept first, then the line starts on its own: a startup file's output with no newline at its end can't run into it.
+    out = String(deps.exec(`exec ${shell} -lic 'claude auth status >/dev/null 2>&1; openrig_status=$?; echo; echo ${mark}=$openrig_status' </dev/null`, { timeoutMs: LOGIN_SHELL_MS, forceKill: true }) ?? "");
   } catch (err) {
-    // execSync's error: a timeout is ETIMEDOUT with its signal; otherwise what the command printed before the shell exited.
+    // execSync's error: a timeout is ETIMEDOUT with its signal; otherwise what the command printed before the shell exited. Either way
+    // what it printed is read first: a timeout can come after claude answered (something a startup file left running holds the output).
     const e = err as { code?: unknown; stdout?: unknown };
-    if (e.code === "ETIMEDOUT") return "timed-out";
+    timedOut = e.code === "ETIMEDOUT";
     out = typeof e.stdout === "string" ? e.stdout : e.stdout instanceof Buffer ? e.stdout.toString("utf8") : "";
   }
   const said = new RegExp(`(?:^|\\n)${mark}=(\\d{1,3})\\s*$`, "m").exec(out);
-  if (!said) return "not-asked";   // claude never ran: the shell didn't reach the command
+  // No complete status line: a timeout didn't answer; otherwise claude never ran, since the shell didn't reach the command.
+  if (!said) return timedOut ? "timed-out" : "not-asked";
   const status = Number(said[1]);
   return status === 0 ? "signed-in" : status === 126 || status === 127 ? "not-asked" : "not-signed-in";
 }
