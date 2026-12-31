@@ -313,6 +313,8 @@ test("the shell: the restart's words are redrawn at their deadline, and Apps is 
   const src = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
   assert.match(src, /clearTimeout\(turnOn\.expires\); turnOn\.expires = setTimeout\(drawUpdate, TURNING_FRESH_MS\);/);
   assert.match(src, /watchAdded\(\{ t, current: \(x\) => turnOn\.turning === x && upd\.state === "ok", list: \(\) => api\("\/api\/studio\/apps"\),/);
-  // Its app opened while Studio answers (any route): the restart is over, so a later check doesn't offer it again.
-  assert.match(src, /if \(turnOn\.turning && upd\.state === "ok" && onAppPage\(turnOn\.turning\.id\)\) turnOn\.turning = null;/);
+  // An answer before the restart (ok, the same version) and a page already on the app's URL don't end the restart: the restart's words
+  // and the later offer stay until Apps lists the app (watchAdded's done), and only then does a page already on it skip the offer.
+  assert.doesNotMatch(src, /turnOn\.turning && upd\.state === "ok" && onAppPage\(turnOn\.turning\.id\)\) turnOn\.turning = null/);
+  assert.match(src, /done: \(x\) => \{ turnOn\.turning = null; turnOn\.added = onAppPage\(x\.id\) \? null : \{ id: x\.id, name: x\.name \}; drawUpdate\(\); \} \}\);/);
 });

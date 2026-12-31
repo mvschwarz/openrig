@@ -75,3 +75,11 @@ test("the Table view's Where column reads the team's name, and keeps a Hosted bo
   const hosted = buildModel({ hereName: "General team", hereLocation: "Hosted machine 1", agents: [agent("lead@hosted", "Lead", "claude-code", { rig: "hosted", rigLabel: undefined })] });
   assert.match(toHtml(tableTpl(hosted, hosted.rows, parseScope(""), ctx)), /<td class="v2-where">hosted · /, "never 'General team · General team'");
 });
+
+// The kernel's lead keeps its own first action even when Core labels its rig: "Talk to Advisor", never "your Kernel team's lead".
+test("a labeled kernel's lead still reads as the kernel's: Talk to its lead by name", () => {
+  const kernel = buildModel({ hereName: "Office server", agents: [{ ...agents[0], id: "advisor-lead@kernel", seat: "advisor-lead@kernel", name: "Advisor", rig: "kernel", pod: "advisor", rigLabel: "Kernel" }] });
+  const fa = firstAction(kernel, "advisor-lead@kernel");
+  assert.equal(fa.team, "kernel");
+  assert.equal(LWORDS.talkTo(fa.name, fa.team, fa.rig), "Talk to Advisor →");
+});
