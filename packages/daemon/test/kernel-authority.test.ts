@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -15,7 +16,7 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { observeClaudePaneProcess } from "../src/domain/native-process-lineage.js";
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { decisionsReaderAllow, operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -168,6 +169,31 @@ describe("kernel operational launch default", () => {
       expect(await observeClaudePaneProcess({ ...input, listProcesses: async () => [{ ...root, command }] })).not.toBeNull();
       expect(await observeClaudePaneProcess({ ...input, listProcesses: async () => [{ ...root, command: command + " --unknown" }] })).toBeNull();
       expect(await observeClaudePaneProcess({ ...input, expectedToken: "other", listProcesses: async () => [{ ...root, command }] })).toBeNull();
+    }
+  });
+  it("decisionsReaderAllow emits tilde spelling for '..'-prefixed OPENRIG_HOME inside home and omits it outside home", () => {
+    const tmp = mkdtempSync(join(os.tmpdir(), "kernel-authority-dotdot-"));
+    try {
+      const home = join(tmp, "home");
+      const insideOpenrig = join(home, "..openrig");
+      const scriptRel = join("plugins", "openrig-core", "skills", "decisions", "scripts", "decisions.mjs");
+      const manifestRel = join("plugins", "openrig-core", ".claude-plugin", "plugin.json");
+      for (const dir of [insideOpenrig, join(tmp, "other-openrig")]) {
+        mkdirSync(join(dir, "plugins", "openrig-core", ".claude-plugin"), { recursive: true });
+        mkdirSync(join(dir, "plugins", "openrig-core", "skills", "decisions", "scripts"), { recursive: true });
+        writeFileSync(join(dir, manifestRel), "{}");
+        writeFileSync(join(dir, scriptRel), "// stub\n");
+      }
+
+      vi.stubEnv("OPENRIG_HOME", insideOpenrig);
+      const insideRules = decisionsReaderAllow(home);
+      expect(insideRules).toContain("Bash(node ~/..openrig/plugins/openrig-core/skills/decisions/scripts/decisions.mjs)");
+
+      vi.stubEnv("OPENRIG_HOME", join(tmp, "other-openrig"));
+      const outsideRules = decisionsReaderAllow(home);
+      expect(outsideRules.some((r) => r.includes("~/"))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

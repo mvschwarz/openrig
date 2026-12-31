@@ -105,7 +105,9 @@ export function decisionsReaderAllow(home: string = os.homedir()): string[] {
   try { real = realpathSync(script); } catch { /* the path as vendored */ }
   const fromHome = (at: string) => {
     const rel = home && path.isAbsolute(home) ? path.relative(home, at) : "";
-    return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? [`~/${rel.split(path.sep).join("/")}`] : [];
+    return rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+      ? [`~/${rel.split(path.sep).join("/")}`]
+      : [];
   };
   const spellings = [script, real].flatMap(at => [at, ...fromHome(at)]);
   return [...new Set(spellings)].filter(at => !/[\s*()]/.test(at))
