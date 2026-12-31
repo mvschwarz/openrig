@@ -116,6 +116,17 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     expect(materials.dropped).toContainEqual({ setting: "model (agent spec, profile default, declared for claude-code)", value: "claude-opus-5-5" });
   });
 
+  it("a switch to a community harness adds the notes pointer to the identity, and a switch back drops it", () => {
+    const pointer = "rig context trace --rig seat-rig --seat dev-impl --name LEARNED.md";
+    const node = seat("claude-code");
+    const toCommunity = plan(node, "claude-code", "agy");
+    expect(toCommunity.firstTurn).toContain(pointer);
+    const back = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "codex", explicit: {},
+      saved: { ...savedContext(node, "claude-code"), startupActions: toCommunity.actions }, openrigHome: home,
+      resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
+    expect(back.firstTurn).not.toContain(pointer);
+  });
+
   it.each(["codex", "claude-code"] as const)("prepares %s → Pi in isolated successor storage with target settings", async from => {
     const node = seat(from, { model: "source-model" });
     const materials = plan(node, from, "pi");

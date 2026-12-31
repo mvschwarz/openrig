@@ -29,7 +29,7 @@ import { parseSourceRef, SourceResolutionError } from "./profile-source-resolver
 // served prose references — inert text content, never executed. An unlisted
 // suffix still rejects loud, so a genuinely new pack file type fails at ingest
 // rather than serving a silently-incomplete bundle.
-const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"];
+const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"];
 
 function hasAllowedSuffix(path: string, allowed: readonly string[]): boolean {
   const lower = path.toLowerCase();
