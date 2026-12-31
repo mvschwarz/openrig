@@ -151,24 +151,6 @@ it("keeps a team project and its plan discoverable while its Files link is unava
   _closeStores();
 });
 
-it.each([false, true])("keeps the workspace Press after its roots are emptied and Studio restarts (path-like root name: %s)", async collision => {
-  const f = fixture({});
-  fs.cpSync(path.resolve(import.meta.dirname, "../../studio/test/fixtures/press/project/press"), path.join(f.project, "project/press"), { recursive: true });
-  const { readPress } = await import("../../studio/server/places/lib/press-read.mjs");
-  const { loadConfig } = await import("../../studio/server/host.mjs");
-  const before = await startManagedStudio(f.options);
-  expect(readPress(f.ui(), { today: "2026-12-03" }).has.front).toBe(true);
-  await before.close();
-  fs.writeFileSync(f.file, JSON.stringify({ appsRoot: path.join(f.options.studioDir, "apps"), roots: collision ? { [f.project]: f.team } : {}, autoTeamRoots: false }));
-  const after = await startManagedStudio(f.options);
-  const cfgFile = path.join(f.options.studioDir, ".runtime/core/studio-ui.json");
-  expect(readPress(loadConfig(cfgFile), { today: "2026-12-03" }).has.front).toBe(true);
-  await after.close();
-  await startManagedStudio(f.options);
-  expect(readPress(loadConfig(cfgFile), { today: "2026-12-03" }).has.front).toBe(true);
-});
-
-
 it("a team Press with no configured roots is readable on the first restricted start", async () => {
   const f = fixture({ roots: {}, autoTeamRoots: false });
   fs.cpSync(path.resolve(import.meta.dirname, "../../studio/test/fixtures/press/project/press"), path.join(f.team, "project/press"), { recursive: true });

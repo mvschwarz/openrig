@@ -5,8 +5,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { filesBridge, loadConfig, configReloader, studioHostArgs } from "../server/host.mjs";
-import { homeRoot, pressDir } from "../server/places/lib/press.mjs";
-import { editionsDir } from "../server/places/lib/briefing.mjs";
 import { handle as home } from "../server/places/home.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
@@ -60,15 +58,6 @@ test("the config reload restarts Files only for its selected roots, while discov
   assert.equal(Object.hasOwn(cfg, "filesRoots"), false, "on/default returns to the ordinary roots");
   assert.deepEqual(restarted.at(-1), { team: "/srv/team", selected: path.join(d, "chosen") });
   assert.equal(studioHostArgs({ socket: "/fixture/files.sock", roots: restarted[0] }).includes("--root"), false);
-});
-
-test("a saved content folder is literal even if a root has the same name; named roots still resolve as names", () => {
-  const roots = { "/srv/content": "/srv/archive", content: "/srv/content" };
-  const cfg = { roots, home: { editions: { folder: "/srv/content", path: "project/briefings" } } };
-  assert.equal(homeRoot(cfg).folder, "/srv/content");
-  assert.equal(pressDir(cfg).dir, "/srv/content/project/press");
-  assert.equal(editionsDir(cfg).dir, "/srv/content/project/briefings");
-  assert.equal(homeRoot({ roots, home: { editions: { root: "/srv/content" } } }).folder, "/srv/archive", "existing named-root semantics");
 });
 
 test("Home reads its edition but marks unselected file mentions unavailable", async () => {

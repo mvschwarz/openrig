@@ -340,9 +340,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The place servers: their data folder, the install's stable id, the Briefing editions folder; the person.
     dataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null,
     daemonId: typeof c.daemonId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(c.daemonId) ? c.daemonId : null,
-    home: { editions: c.home?.editions && (typeof c.home.editions.root === "string" || typeof c.home.editions.folder === "string")
-      ? { ...(typeof c.home.editions.folder === "string" ? { folder: c.home.editions.folder } : { root: c.home.editions.root }), path: String(c.home.editions.path ?? "") }
-      : { root: "", path: "project/briefings/" } },
+    home: { editions: c.home?.editions && typeof c.home.editions.root === "string" ? { root: String(c.home.editions.root), path: String(c.home.editions.path ?? "") } : { root: "", path: "project/briefings/" } },
     person: typeof c.person === "string" && c.person ? c.person : null,
     // Display only: routing entities can remain addressable without appearing in the person's picker.
     hiddenPeople: Array.isArray(c.hiddenPeople) ? c.hiddenPeople.filter((id) => typeof id === "string" && /^[A-Za-z0-9][\w.@:-]{0,160}$/.test(id)) : [],

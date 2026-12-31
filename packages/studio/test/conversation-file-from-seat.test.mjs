@@ -36,7 +36,7 @@ test("from the seat's folder, a bare name finds the agent's file; without it, th
 
 test("the host reads the seat's folder only for a conversation's resolve with no root; the conversation names its agent", () => {
   assert.ok(HOST.includes('if (p === "/api/studio/files/resolve" && files && url.searchParams.get("seat") && !url.searchParams.get("root")) {'));
-  assert.ok(HOST.includes('const at = seatFolder(cfg.roots, await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null));'));
+  assert.ok(HOST.includes('const at = seatFolder(localFilesRoots(cfg), await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null));'));
   assert.equal(AGENTS.split("toFile, seat: a.seat ?? a.id").length - 1, 2, "both conversation renders pass the agent (any options after it, such as pathLinks)");
 });
 

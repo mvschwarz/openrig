@@ -493,7 +493,7 @@ it("a later team cannot add a seed root when automatic roots are off and no root
   expect(studio.restartUi).not.toHaveBeenCalled();
 });
 
-it.each(["false", null])("a malformed Files setting on refresh keeps the earlier selection and reports the setting without stopping Studio: %j", async autoTeamRoots => {
+it.each(["false", null])("a malformed Files setting keeps both root lists when a name points to a new folder: %j", async autoTeamRoots => {
   const selected = { project: "/fixture/selected", earlierTeam: "/fixture/earlier-team" };
   const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; }, { studioConfig: { roots: { project: "/fixture/other" } } });
   const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -501,32 +501,10 @@ it.each(["false", null])("a malformed Files setting on refresh keeps the earlier
   await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
   // The Files map intentionally doesn't change; wait for the observable refresh result, not only its identity read.
   await vi.waitFor(() => expect(studio.entry()).toMatchObject({ state: "ready", notice: expect.stringMatching(/autoTeamRoots.*true or false/) }));
-  expect(studio.config().filesRoots).toEqual(selected);
-  expect(studio.config().roots).toEqual({ project: "/fixture/other", later: "/fixture/later" });
+  expect(studio.config()).not.toHaveProperty("filesRoots");
+  expect(studio.config().roots).toEqual(selected);
   expect(warning).toHaveBeenCalledWith("[studio]", studio.entry()?.notice);
-  expect(studio.restartUi).toHaveBeenCalledTimes(1);
-});
-
-
-it.each([false, true])("preserves the first team's Home when refresh disables automatic Files roots (path-like root name: %s)", async collision => {
-  const content = tempRoot(), other = tempRoot();
-  const teams = [{ folder: content, team: "original" }];
-  fs.cpSync(path.resolve(import.meta.dirname, "../../studio/test/fixtures/press/project/press"), path.join(content, "project/press"), { recursive: true });
-  // Real default composition with an explicitly empty configured map: Home is implicit in its first team root.
-  const studio = await bootStudio(CAPABLE, ADA, () => {}, {
-    studioConfig: { roots: {}, autoTeamRoots: true }, initialTeams: teams, compositionRoots: {},
-  });
-  expect(studio.config()).not.toHaveProperty("home");
-  expect(Object.values(studio.config().roots ?? {})).toEqual([content]);
-  const selected = collision ? { [content]: other } : {};
-  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: selected, autoTeamRoots: false }));
-  await studio.changeTeams([...teams, { folder: "/fixture/later", team: "new" }]);
-  // The legacy helper watches identity reads; this assertion waits for the observable atomic config write itself.
-  await vi.waitFor(() => expect(studio.config()).toMatchObject({ filesRoots: selected, home: { editions: { folder: content, path: "project/briefings" } } }));
-  expect(Object.values(studio.config().roots ?? {})).toContain(content);
-  const { readPress } = await import("../../studio/server/places/lib/press-read.mjs");
-  expect(readPress(studio.config(), { today: "2026-12-03" }).has.front).toBe(true);
-  expect(studio.entry()).toEqual(studio.ready());
+  expect(studio.restartUi).not.toHaveBeenCalled();
 });
 
 

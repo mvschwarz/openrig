@@ -10,7 +10,7 @@ import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry,
 import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { z } from "zod";
 import { configFileStamp } from "./domain/config-file-stamp.js";
-import { studioFilesRoots, studioAutoTeamRoots, studioHome, studioOwner, studioOwnerTimeZone, studioUiConfigChange, STUDIO_FILES_SETTING_NOTICE } from "./domain/studio-local-composition.js";
+import { studioFilesRoots, studioAutoTeamRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange, STUDIO_FILES_SETTING_NOTICE } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
@@ -727,7 +727,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       let filesNotice: string | undefined;
       let validFilesSetting = false;
       // Discovery keeps the normal roots. Only Files operations use the restricted selection. A malformed switch keeps the
-      // running Files selection, while teams and the other places can still refresh.
+      // running discovery and Files maps together, so the same name cannot point to different folders.
       try {
         const configured = z.object({ roots: z.record(z.string(), z.string()).optional(), autoTeamRoots: z.unknown().optional() })
           .parse(JSON.parse(await fs.promises.readFile(studioJson, "utf8")));
@@ -735,13 +735,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         if (!setting.ok) {
           filesNotice = setting.notice;
           console.warn("[studio]", filesNotice);
-          config.filesRoots = previous.filesRoots ?? previous.roots ?? {};
-          config.home = studioHome({ roots: {}, studioDir, environment: process.env }, previous);
-          config.roots = studioFilesRoots(configured.roots ?? studioSeedRoots, teamRoots);
         } else {
           validFilesSetting = true;
           if (!setting.value) {
-            config.home = studioHome({ roots: {}, studioDir, environment: process.env }, previous);
             config.filesRoots = configured.roots ?? {};
           } else delete config.filesRoots;
           config.roots = studioFilesRoots(configured.roots ?? studioSeedRoots, teamRoots);

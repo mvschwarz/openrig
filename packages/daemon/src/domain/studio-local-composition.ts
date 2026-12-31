@@ -1,5 +1,4 @@
 import path from "node:path";
-import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { configFileStamp } from "./config-file-stamp.js";
 import type { StudioRuntimeOptions } from "./studio-runtime.js";
@@ -37,8 +36,6 @@ export interface LocalStudioCompositionOptions {
   teamRoots?: readonly TeamFolder[];
   /** studio.json autoTeamRoots; absent: include team folders as before. */
   autoTeamRoots?: boolean;
-  /** Home's content location when automatic Files folders are off; otherwise its implicit default stays unchanged. */
-  home?: ReturnType<typeof studioHome>;
   bearerToken: string | null;
   terminalBearerToken: string | null;
   /** The key this daemon carries an agent's drive, focus and annotations to Studio with (rig studio drive|focus|annotate): made once per
@@ -118,25 +115,6 @@ export function studioFilesRoots(configured: Record<string, string>, teamRoots: 
     roots[name] = folder;
   }
   return roots;
-}
-
-const savedContentSchema = z.object({
-  roots: z.record(z.string(), z.string()).optional(),
-  home: z.object({ editions: z.object({ root: z.string().optional(), folder: z.string().optional(), path: z.string().optional() }) }).optional(),
-});
-
-/** Keep Home and the Press at the resolved location the last UI used, before changing discovery or Files roots.
- *  A content folder is literal; a legacy editions.root still names a root first, even when that name looks like an absolute path. */
-export function studioHome(options: Pick<LocalStudioCompositionOptions, "roots" | "teamRoots" | "studioDir" | "environment">, previous?: unknown) {
-  const saved = savedContentSchema.safeParse(previous);
-  const roots = saved.success ? saved.data.roots ?? {} : studioFilesRoots(options.roots, options.teamRoots);
-  const editions = saved.success ? saved.data.home?.editions : undefined;
-  const named = editions?.root;
-  const folder = editions?.folder || (named ? roots[named] ?? (path.isAbsolute(named) ? named : "") : Object.values(roots)[0]);
-  // Match the UI host's rootsOf expansion, in the directory and environment its process runs with.
-  const environment = { ...process.env, ...options.environment };
-  const resolved = folder ? path.resolve(options.studioDir, folder.startsWith("~") ? path.join(environment.HOME ?? "", folder.slice(1)) : folder) : "";
-  return { editions: { folder: resolved, path: editions?.path ?? "project/briefings" } };
 }
 
 /** The UI config keys a UI re-reads from its file while it runs, by the capability that declares it. */
@@ -250,7 +228,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots),
-    ...(options.autoTeamRoots === false ? { filesRoots: options.filesRoots ?? options.roots, home: options.home ?? studioHome(options) } : {}),
+    ...(options.autoTeamRoots === false ? { filesRoots: options.filesRoots ?? options.roots } : {}),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set
