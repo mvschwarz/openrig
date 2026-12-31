@@ -7,7 +7,8 @@ import { planProjection } from "../src/domain/projection-planner.js";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  cleanSeatSkills, ensureSeatSkillPlugin, followSeatSkills, recordSeatSkillFollowing, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillPaths, seatSkillReplay,
+  cleanSeatSkills, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, recordSeatSkillFollowing, recordSeatSkillWrite, rehydrateSeatSkills, seatSkillPaths,
+  seatSkillReplay,
 } from "../src/domain/seat-skill-storage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
@@ -392,6 +393,82 @@ describe("a restore brings a following skill's copy up to its source, and keeps 
     expect(out.warnings).toEqual([`Restore: infra-review follows its source, but ${sourceOf("infra-review")} can't be read as a skill; its saved copy is kept`]);
     expect(copy("infra-review", "SKILL.md")).toBe("v1");
   });
+
+  // Discussion #5420: `rig skill loadout --seat <seat> --apply` brings the skills the seat's spec declares today up to their
+  // sources by OpenRig's record of writing them, whatever their restore policy.
+  it("declaredOnly: brings OpenRig's unedited copies up to their sources and copies in a newly declared skill; none is set to follow, nothing is removed", () => {
+    const { paths, sourceOf, put, launched, copy } = seat();
+    launched("tdd", { "SKILL.md": "tdd v1" }, false); // keeps its saved copy at a restore (on_restore: keep_saved)
+    launched("old", { "SKILL.md": "old v1" }, false); // no longer declared
+    put(join(sourceOf("tdd"), "SKILL.md"), "tdd v2");
+    put(join(sourceOf("aws"), "SKILL.md"), "aws v1");
+
+    const out = followSeatSkills(paths, { selected: new Set(["tdd", "aws"]),
+      following: [{ id: "tdd", source: sourceOf("tdd") }, { id: "aws", source: sourceOf("aws") }] }, { declaredOnly: true });
+
+    expect(out).toEqual({ refreshed: ["tdd"], added: ["aws"], removed: [], warnings: [] });
+    expect(copy("tdd", "SKILL.md")).toBe("tdd v2");
+    expect(copy("aws", "SKILL.md")).toBe("aws v1");
+    expect(copy("old", "SKILL.md")).toBe("old v1");
+    // Their restore policy stays as their resources say: a restore with nothing following changes nothing.
+    expect(hasFollowingSeatSkills(paths)).toBe(false);
+    expect(followSeatSkills(paths, { selected: new Set(["tdd", "aws"]), following: [] })).toEqual({ refreshed: [], added: [], removed: [], warnings: [] });
+    // Recorded as OpenRig's at today's bytes, so rig down removes them like any other unedited copy.
+    expect(cleanSeatSkills(paths).removed).toEqual(expect.arrayContaining([join(paths.skillsRoot, "tdd", "SKILL.md"), join(paths.skillsRoot, "aws", "SKILL.md")]));
+  });
+
+  it("declaredOnly: names a skill whose source is a single file as that, not as unreadable, and keeps its saved copy", () => {
+    const { paths, sourceOf, put } = seat();
+    const file = join(sourceOf("tdd"), "SKILL.md");
+    put(file, "tdd as one file");
+    const out = followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source: file }] }, { declaredOnly: true });
+    expect(out.warnings).toEqual([`Apply: tdd is declared today, but its source ${file} is a single file, and this step brings up only skill folders; its saved copy is kept`]);
+  });
+
+  it("declaredOnly: puts back a recorded file missing from the seat's copy, rather than reading the copy as today's", () => {
+    const { paths, sourceOf, launched, copy } = seat();
+    launched("tdd", { "SKILL.md": "tdd v1" }, false);
+    // rig down removed OpenRig's unedited copy, whose source still has its bytes.
+    expect(cleanSeatSkills(paths).removed).toContain(join(paths.skillsRoot, "tdd", "SKILL.md"));
+    const out = followSeatSkills(paths, { selected: new Set(["tdd"]), following: [{ id: "tdd", source: sourceOf("tdd") }] }, { declaredOnly: true });
+    expect(existsSync(join(paths.skillsRoot, "tdd", "SKILL.md"))).toBe(true);
+    expect(copy("tdd", "SKILL.md")).toBe("tdd v1");
+    expect(out).toEqual({ refreshed: ["tdd"], added: [], removed: [], warnings: [] });
+  });
+
+  it("declaredOnly: keeps an edited copy and a person's own folder, naming each as an apply", () => {
+    const { paths, sourceOf, put, launched, copy } = seat();
+    launched("tdd", { "SKILL.md": "tdd v1" }, false);
+    put(join(paths.skillsRoot, "tdd", "SKILL.md"), "the seat's edit");
+    put(join(sourceOf("tdd"), "SKILL.md"), "tdd v2");
+    put(join(sourceOf("mine"), "SKILL.md"), "from the source");
+    put(join(paths.skillsRoot, "mine", "SKILL.md"), "the person's own");
+
+    const out = followSeatSkills(paths, { selected: new Set(["tdd", "mine"]),
+      following: [{ id: "tdd", source: sourceOf("tdd") }, { id: "mine", source: sourceOf("mine") }] }, { declaredOnly: true });
+
+    expect(out).toEqual({ refreshed: [], added: [], removed: [], warnings: [
+      `Apply: kept ${join(paths.skillsRoot, "tdd")}: ${join(paths.skillsRoot, "tdd", "SKILL.md")} was edited; it is declared today, but an edit is never overwritten`,
+      `Apply: kept ${join(paths.skillsRoot, "mine")}: ${join(paths.skillsRoot, "mine", "SKILL.md")} is not a file OpenRig wrote; it is declared today, but an edit is never overwritten`,
+    ] });
+    expect(copy("tdd", "SKILL.md")).toBe("the seat's edit");
+    expect(copy("mine", "SKILL.md")).toBe("the person's own");
+  });
+
+  it("declaredOnly: leaves a skill that follows its source as it is, and keeps the saved copy of a source it can't read", () => {
+    const { paths, sourceOf, launched, copy } = seat();
+    launched("repo-docs", { "SKILL.md": "docs v1" }); // follows its source; not declared in this apply
+    launched("gone", { "SKILL.md": "gone v1" }, false);
+    rmSync(sourceOf("gone"), { recursive: true });
+
+    const out = followSeatSkills(paths, { selected: new Set(["gone"]), following: [{ id: "gone", source: sourceOf("gone") }] }, { declaredOnly: true });
+
+    expect(out).toEqual({ refreshed: [], added: [], removed: [],
+      warnings: [`Apply: gone is declared today, but ${sourceOf("gone")} can't be read as a skill; its saved copy is kept`] });
+    expect(copy("repo-docs", "SKILL.md")).toBe("docs v1");
+    expect(copy("gone", "SKILL.md")).toBe("gone v1");
+    expect(hasFollowingSeatSkills(paths)).toBe(true);
+  });
 });
 
 describe("a launch records which of a seat's skills follow their source", () => {
@@ -650,5 +727,54 @@ resources:
       expect(reasons[1]).toContain("agent.yaml");
       expect(reasons[2]).toContain("path");
     } finally { for (const c of cases) c.db.close(); }
+  });
+
+  it("#5420: lists every agent-spec skill the profile declares today with its source, whatever its restore policy", async () => {
+    const { db, setup, rigId, nodeId, rigRoot } = seatWithRecipe(`name: impl
+version: "1.0"
+resources:
+  skills:
+    - id: infra-review
+      path: skills/infra-review
+      on_restore: follow_source
+    - id: tdd
+      path: skills/tdd
+    - id: unused
+      path: skills/unused
+profiles:
+  default:
+    uses:
+      skills: [infra-review, tdd]
+`);
+    for (const id of ["infra-review", "tdd", "unused"]) {
+      mkdirSync(join(rigRoot, "agents", "impl", "skills", id), { recursive: true });
+      writeFileSync(join(rigRoot, "agents", "impl", "skills", id, "SKILL.md"), `---\nname: ${id}\ndescription: d\n---\n`);
+    }
+    try {
+      const out = await setup.podInstantiator.seatSkillSelection(rigId, nodeId);
+      expect(out.ok, JSON.stringify(out)).toBe(true);
+      if (!out.ok) return;
+      expect([...(out.selection.declared ?? [])].sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+        { id: "infra-review", source: join(rigRoot, "agents", "impl", "skills", "infra-review") },
+        { id: "tdd", source: join(rigRoot, "agents", "impl", "skills", "tdd") },
+      ]);
+    } finally { db.close(); }
+  });
+
+  it("resolves the seat with the rig's startup layers, as its launch does", async () => {
+    const { db, setup, rigId, nodeId } = seatWithRecipe(`name: impl\nversion: "1.0"\nprofiles:\n  default: {}\n`);
+    // A rig whose layers are recorded apart from its launch recipe's spec (a rig grown without YAML, for one).
+    setup.rigRepo.setRigStartupLayers(rigId, { root: home, startup: { files: [], actions: [
+      { type: "send_text", value: "the rig's own startup line", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true }] } });
+    type Resolved = { ok: true; config: { startup: { actions: Array<{ value: string }> } } } | { ok: false; reason: string };
+    const instantiator = setup.podInstantiator as unknown as { resolvePersistedSeatConfig(rigId: string, nodeId: string): Promise<Resolved> };
+    try {
+      const resolved = await instantiator.resolvePersistedSeatConfig(rigId, nodeId);
+      expect(resolved.ok, JSON.stringify(resolved)).toBe(true);
+      if (!resolved.ok) return;
+      const launch = await setup.podInstantiator.inspectStartupActions(rigId, nodeId);
+      expect(launch?.map((action) => action.value)).toContain("the rig's own startup line");
+      expect(resolved.config.startup.actions).toEqual(launch);
+    } finally { db.close(); }
   });
 });

@@ -166,7 +166,20 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon status` | — | — |
 | `rig daemon restart` | — | — |
 | `rig daemon startup` | `[on\|off]` | `--print` |
+| `rig daemon rig-links` | — | `--point-to <path>`<br>`--json` |
 | `rig daemon logs` | — | `--follow` |
+
+A seat launch puts a folder first on the seat's PATH, holding one `rig` link to the CLI that launched it
+(`$OPENRIG_HOME/run/seat-bin/<folder>/rig`). When the daemon starts, it points the links OpenRig made in its home at its
+own CLI, so a seat kept running across an upgrade to an install in another folder runs that CLI at its next `rig` call.
+A link counts as OpenRig's only when its folder is named for where it leads, or the home's record
+(`run/seat-bin-links.json`) says OpenRig pointed it there. A folder holding anything besides `rig`, a `rig` that isn't a
+link, or a link something else changed is left as it is and named in `daemon.log`. Windows folders hold scripts, not
+links, and are left alone. `rig daemon rig-links` lists where each link leads, with no daemon needed; `--point-to` points
+the links OpenRig made at another installed OpenRig CLI (its package folder or rig entry file) and exits 1 when one
+couldn't be pointed. Run it with the daemon stopped before starting a release that doesn't point the links itself
+(0.8.5 or earlier), so that release's launches find their own link, and before removing the current release, whose
+`rig` has this command.
 
 ### status
 

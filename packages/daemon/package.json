@@ -69,6 +69,10 @@
       "types": "./dist/seat-recap-store-surface.d.ts",
       "import": "./dist/seat-recap-store-surface.js"
     },
+    "./seat-rig-links": {
+      "types": "./dist/seat-rig-links-surface.d.ts",
+      "import": "./dist/seat-rig-links-surface.js"
+    },
     "./gateway-slack": {
       "types": "./dist/gateway-slack-surface.d.ts",
       "import": "./dist/gateway-slack-surface.js"
