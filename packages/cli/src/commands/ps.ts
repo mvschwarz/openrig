@@ -1,4 +1,5 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { turnResultLine } from "../lib/turn-results.js";
 import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
@@ -76,6 +77,10 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  lastWokeAt?: string;
   keepAlive?: boolean;
   keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
@@ -106,7 +111,8 @@ export interface NodeEntry {
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
@@ -153,6 +159,7 @@ export interface NodeEntry {
   // older daemons may not emit it.
   contextUsage?: {
     source?: string | null;
+    reporter?: "harness" | null;
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
@@ -267,6 +274,10 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "wakeState",
+  "wakeReason",
+  "wakeStartedAt",
+  "lastWokeAt",
   "keepAlive",
   "keepAliveIncident",
   "startupStatus",
@@ -729,11 +740,18 @@ function livenessLine(seat: string, node: NodeEntry): string {
  *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
  *  policy. Not known stopped: the agent can run behind a wrapper. */
 function agentNotVerified(node: NodeEntry): boolean {
-  return node.agentLiveness?.state === "not_verified";
+  return node.agentLiveness?.state === "not_verified" || node.agentLiveness?.state === "exited";
 }
 
-function agentLivenessLine(seat: string, node: NodeEntry): string {
-  const { command, observedAt } = node.agentLiveness!;
+function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): string {
+  const liveness = node.agentLiveness!;
+  const { command, observedAt } = liveness;
+  if (liveness.state === "exited") {
+    // An adopted seat (origin=claimed) refuses rig seat stop, so it gets rig unclaim, as rig seat status gives it.
+    return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
+      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat, remoteHost)
+        : exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })}`;
+  }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
     + `wrapper; rig capture ${seat} shows the pane.`;
@@ -895,6 +913,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    for (const key of ["wakeState", "wakeReason", "wakeStartedAt", "lastWokeAt"] as const) if (n[key]) compact[key] = n[key];
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
       const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
@@ -969,7 +988,7 @@ const IDENTITY_SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "tcsh", "c
 function identityContradiction(n: NodeEntry): "shell" | "otherRuntime" | "proofFailed" | null {
   const verdict = n.identityVerdict;
   const command = verdict?.evidence?.observedCommand?.trim().toLowerCase();
-  if (verdict?.verdict !== "mismatch" || verdict.reason !== "process_identity_mismatch" || !command) return null;
+  if (verdict?.verdict !== "mismatch" || (verdict.reason !== "process_identity_mismatch" && verdict.reason !== "agent_exited_to_shell") || !command) return null;
   if (IDENTITY_SHELLS.has(command)) return "shell";
   // The identity check's own order: the seat's runtime matches first, then the other runtime contradicts it.
   if (n.runtime === "claude-code" && !command.includes("claude") && command.includes("codex")) return "otherRuntime";
@@ -1775,7 +1794,8 @@ async function handleNodes(
       }
     }
     if (n.contextUsage?.source === "runner_reported") {
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const label = n.contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported";
+      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (${label}); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
     }
   }
   // Keep an actionable startup continuation outside the table's clipped cells.
@@ -1792,7 +1812,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (terminalNotAnswering(n)) console.log(notAnsweringLine(n.canonicalSessionName ?? n.logicalId, n));
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
-    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {

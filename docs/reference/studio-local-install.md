@@ -10,7 +10,7 @@ Studio configuration, registered extensions and data live under `OPENRIG_HOME/st
 
 ## No sign-in door
 
-Studio has no sign-in in this release. If `studio.environment_file` is set, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
+By default Studio has no sign-in: it answers only this computer. To put your own admission in front of it, such as a sign-in, set `studio.environment_file` to a JSON file that names a door, a server hooks module that Studio's UI and its SDK both load (the Studio package's `server/door.md` describes the file and the module). Core reads and checks the file at every Studio start. If it can't be read or fails a check, Studio stays off: `/healthz` shows `studio.state` as `failed` with the reason, and `rig daemon start` prints it. Fix the file, or clear it with `rig config set studio.environment_file ""`; Studio starts on the daemon's next try, with no restart.
 
 ## Turning off the Press
 
@@ -34,7 +34,7 @@ want the reminders stopped.
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.
 
-Studio comes with three apps: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. Apps can also show a local preview of your own project, under Your product.
+Studio starts with three apps on: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. It ships other apps turned off: `rig ui apps` lists every app it ships and whether each is on, and `rig ui enable-app <id>` turns one on (Studio restarts for a moment). Apps can also show a local preview of your own project, under Your product.
 
 ### The Terminal app's Shell tab needs ttyd
 

@@ -217,16 +217,20 @@ add buttons, they do not replace the explanation.
 Work the person does in **steps** (connect the drive, copy the files, check the
 backup) goes in one decision with one question per step, each with options
 `[{"id": "done", "label": "Done"}, {"id": "not-yet", "label": "Not yet"}]`.
-Studio's Needs you shows each step as a line they tick on its own, so the card
-stays partly done instead of all or nothing. Each step marked done while others
+In Studio's Needs you each step has its own Done: held a moment with Undo, then
+that step's answer goes by itself, and the card stays open for the rest instead
+of all or nothing. Each step marked done while others
 are open sends you a reply tagged `human-answer-progress`
 ("<person> marked "<step>" done: 2 of 3 done, 1 to go."), which wakes you and
 leaves the decision open; the last step's answer is the ordinary full reply.
 Offer an option with id `done` only on a step: any question offering one counts
 as a step. A step changed back to Not yet before the last one isn't announced.
-A person may also answer `Already done.` for the whole card: check that the work
-really is done, then carry on, and tell them if it isn't. Check a ticked step
-the same way before you build on it.
+A person may also answer the whole card. On a card with a words box, they can
+answer it in their own words, such as that it's already done. Where a card
+offers Already done, it sends the fixed words "Already done." (on a card with
+only steps, that's the one whole-card answer). Either way, check that the work really is
+done, then carry on, and tell them if it isn't. Check a ticked step the same way
+before you build on it.
 
 If an existing agent-owned row must wait for a **decision**, block it on the **new live qitem ID**
 (`rig queue block <work-id> --on <human-qitem-id> ...`), not on the human address.
