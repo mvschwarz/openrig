@@ -1412,6 +1412,62 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect((await findingsFor(row.qitemId)).filter((f) => f.state === "pending")).toHaveLength(1);
   });
 
+  // #4489: on a long-running install, old rows for seats that weren't running came back to every pass long after their
+  // findings were settled: each was judged again and took one of the pass's places under the row cap, so new stuck work
+  // waited behind them. gone@r isn't running, so its rows' findings go to their creator, who settles them.
+  const notRunning = { sessionConfirmedMissing: (s: string) => s === "gone@r" };
+  /** An old row for gone@r whose wake its draft-aware delivery held long ago, as most such rows on that install. */
+  async function heldRow(ageMinutes: number): Promise<QueueItem> {
+    const row = await mkRow("gone@r");
+    ageCreated(row.qitemId, ageMinutes);
+    setNudgeResult(row.qitemId, "retained:draft_aware", new Date(Date.now() - ageMinutes * 60_000));
+    return row;
+  }
+  function settle(findingQitemId: string): void {
+    repo.update({ qitemId: findingQitemId, actorSession: "sender@r", state: "done", closureReason: "no-follow-on", transitionNote: "seen" });
+  }
+  async function reportAndSettle(row: QueueItem, deps: Record<string, unknown>): Promise<void> {
+    const { result } = await runSweep(deps);
+    const reported = result.findings.find((f) => f.qitemId === row.qitemId && f.action === "created");
+    expect(reported).toBeDefined();
+    expect(repo.getById(reported!.findingQitemId)?.destinationSession).toBe("sender@r");
+    settle(reported!.findingQitemId);
+  }
+
+  it("#4489 an old row its settled finding still covers takes no place under the row cap; new and changed rows are still found", async () => {
+    const capped = { ...notRunning, maxRowsPerPass: 1 };
+    const old = await heldRow(54 * 24 * 60);
+    await reportAndSettle(old, capped);
+
+    // The old row stays as it was. New work for the same seat waits past the unclaimed age, and is found at once.
+    const fresh = await heldRow(120);
+    const second = await runSweep(capped);
+    expect(second.result.findings).toContainEqual(expect.objectContaining({ qitemId: fresh.qitemId, action: "created" }));
+    expect(second.result.deferredCount).toBeUndefined();
+    expect(second.result.findings.filter((f) => f.qitemId === old.qitemId)).toEqual([]);
+
+    // That finding is settled too. Then the old row changes (a newer failed wake): it alone is found again.
+    settle(second.result.findings.find((f) => f.qitemId === fresh.qitemId)!.findingQitemId);
+    setNudgeResult(old.qitemId, "failed:tmux session not found", new Date(Date.now() + 60_000));
+    const third = await runSweep(capped);
+    expect(third.result.findings).toContainEqual(expect.objectContaining({ qitemId: old.qitemId, action: "created" }));
+    expect(third.result.findings.filter((f) => f.qitemId === fresh.qitemId)).toEqual([]);
+    expect(third.result.deferredCount).toBeUndefined();
+  });
+
+  it("#4489 an old row its settled finding still covers isn't judged again; once someone notes on it, it is", async () => {
+    const old = await heldRow(54 * 24 * 60);
+    await reportAndSettle(old, notRunning);
+    const reads = vi.spyOn(repo, "getById");
+    try {
+      await runSweep(notRunning);
+      expect(reads.mock.calls.filter(([id]) => id === old.qitemId)).toEqual([]);
+      await repo.update({ qitemId: old.qitemId, actorSession: "sender@r", transitionNote: "still needed; gone@r's person will start it" });
+      await runSweep(notRunning);
+      expect(reads.mock.calls.filter(([id]) => id === old.qitemId).length).toBeGreaterThan(0);
+    } finally { reads.mockRestore(); }
+  });
+
   it("EXACTLY-ONCE UNDER CONCURRENCY: two overlapping sweeps mint one finding row", async () => {
     const row = await mkRow();
     failNudge(row.qitemId);
