@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { heldUsageLimitOf } from "./held-usage-limit.js";
+import { heldUsageLimitOf, activityUnderUsageLimit } from "./held-usage-limit.js";
 import type { NodeInventoryEntry, NodeLifecycleState, RigLifecycleState } from "./types.js";
 import { identityVerdictConfirmsExecutorStopped, identityVerdictNotAnswering } from "./types.js";
 import {
@@ -359,7 +359,11 @@ export class PsProjectionService {
           : providerFailureActivity(retainedProviderFailure(this.agentActivity, { nodeId: node.nodeId, sessionName: session,
             runtime: node.runtime, now: nowDate }, hook), structural, node.runtime)
             ?? hookOrPaneActivity(hook, structural, false, node.runtime)?.activity ?? hook;
-        if (seatNeedsAttention(node, activity, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
+        // #99: while the oracle holds a usage limit, the row serves the limit (activityUnderUsageLimit), so the total reads
+        // the same: the limit's own menu isn't a person's question unless the oracle counts one.
+        const heldLimit = heldUsageLimitOf(arbitrated, nowDate);
+        const served = heldLimit ? activityUnderUsageLimit(activity, heldLimit, node.runtime, (arbitrated?.needsInput.count ?? 0) > 0) ?? activity : activity;
+        if (seatNeedsAttention(node, served, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
       }
 
       return {

@@ -110,4 +110,18 @@ describe("a seat held at its usage limit (#99)", () => {
         .toMatchObject({ activeCount: 1, usageLimitCount: 0, activeAtUsageLimitCount: 0 });
     } finally { db2.close(); }
   });
+
+  // The rig's attention total reads the same: the limit's own menu, which the pane shows as a selection prompt, isn't a
+  // person's question while the oracle holds the limit and counts none. One the oracle counts is.
+  it.each([[0, 0], [1, 1]] as const)("rig ps counts no attention for the limit's own menu (oracle questions: %i, attention: %i)", (questions, expected) => {
+    const base = seatWith(db, `r8-${questions}`, LIMIT, false);
+    const seatActivity = { ...base, getSeatStateBySession: () => ({ ...base.getSeatStateBySession(),
+      needsInput: { count: questions, reason: questions ? "permission_prompt" : null } }) };
+    const structuralActivity = { getStructuralActivity: () => ({ state: "attention", reason: "selection_prompt",
+      evidence: "❯ 1. Stop and wait for limit to reset", observedAt: NOW.toISOString() }) };
+    const agentActivity = { getLatestForNode: () => null };
+    const [rig] = new PsProjectionService({ db, seatActivity: seatActivity as never, structuralActivity: structuralActivity as never,
+      agentActivity: agentActivity as never }).getEntries();
+    expect(rig!.attentionCount).toBe(expected);
+  });
 });
