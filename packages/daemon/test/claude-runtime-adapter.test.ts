@@ -22,6 +22,7 @@ import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
 import { prepareCodexSeatFolder } from "../src/domain/codex-team-workspace.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { shellWords } from "../src/adapters/shell-quote.js";
 
 describe("Claude's own topology folder", () => {
   const name = "dev-builder@lab";
@@ -96,7 +97,7 @@ describe("Claude's own topology folder", () => {
     } finally { warn.mockRestore(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("an in-place restart keeps its recorded directories without preparing a new one", async () => {
+  it("an in-place restart prepares its current folder while keeping captured directories", async () => {
     const prepareSeatFolder = vi.fn(() => "/new-topology/own");
     const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(), prepareSeatFolder });
     const result = await adapter.buildRestartCommand(makeBinding(), { resumeToken: "same", executable: "claude", configDir: null,
@@ -104,9 +105,25 @@ describe("Claude's own topology folder", () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.command).toContain("/recorded/own");
-      expect(result.command).not.toContain("/new-topology/own");
+      const settings = JSON.parse(lastClaudeSettingsEntry(shellWords(result.command)!)!.value);
+      expect(settings.permissions.additionalDirectories).toEqual(["/recorded/own", "/new-topology/own"]);
     }
-    expect(prepareSeatFolder).not.toHaveBeenCalled();
+    expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(makeBinding().tmuxSession);
+  });
+
+  it.each([false, true])("in-place restart (managed: %s) survives a malformed folder configuration", async managed => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-restart-config-"));
+    try {
+      const config = nodePath.join(root, "config.json"); fs.writeFileSync(config, "{broken");
+      const prepareSeatFolder = vi.fn(() => String(new SettingsStore(config).resolveOne("topology.root").value));
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(), prepareSeatFolder, ...(managed ? {
+        claudeManagedLaunch: { prepare: async () => ({ warnings: [], command: () => "managed-claude" }) } as never,
+      } : {}) });
+      const result = await adapter.buildRestartCommand({ ...makeBinding(), ...(managed ? { permissionMode: "plan" } : {}) }, {
+        resumeToken: "same", executable: "claude", configDir: null, args: ["--model", "kept"] });
+      expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder")] });
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(makeBinding().tmuxSession);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it.each([false, true].flatMap(managed => ["fresh", "resume", "fork"].map(kind => ({ managed, kind }))))(

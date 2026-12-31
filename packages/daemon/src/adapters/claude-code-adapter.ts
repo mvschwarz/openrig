@@ -916,11 +916,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
     // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
+    let seatFolder: string | undefined;
+    try { seatFolder = this.prepareSeatFolder?.(session); }
+    catch { warnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: session,
-        paneSession: session, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
+        paneSession: session, seatFolder, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
         warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
-    }
+    } else composed = withClaudeSeatFolder(composed, seatFolder, settingsSeat, binding.cwd, warnings);
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (fellBack) {
       const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);

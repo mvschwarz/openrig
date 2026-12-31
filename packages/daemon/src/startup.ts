@@ -1097,7 +1097,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
-      keepProjectSettings: input.keepProjectSettings,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
       onStatusLineDecision: input.onStatusLineDecision,
       prepareLocalCleanup: collector && !input.keepProjectSettings

@@ -9,8 +9,9 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
-import { ownClaudeSettings, transportClaudeSettings, lastClaudeSettingsEntry, composeClaudeLaunchSettings } from "../src/adapters/claude-settings-transport.js";
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { ownClaudeSettings, transportClaudeSettings, lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
+import { operationalLaunchArgs, withHookBridge } from "../src/adapters/kernel-authority.js";
+import { composeClaudeRestartArguments } from "../src/domain/claude-restart-compose.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.js";
@@ -485,44 +486,63 @@ it.each(["fresh", "fork", "resume", "legacy"] as const)("keeps the own folder an
   expect(fs.readFileSync(source, "utf8")).toBe(original);
 });
 
-it.each(["inline", "file", "private-inline"] as const)("kept-arguments restart preserves the recorded own folder in %s settings", async kind => {
+it.each([
+  { kind: "inline", bridge: "kept" }, { kind: "file", bridge: "kept" }, { kind: "private-inline", bridge: "kept" },
+  { kind: "private-inline", bridge: "added" }, { kind: "private-inline", bridge: "cleared" },
+])("in-place restart prepares the folder after real composition: $kind, bridge $bridge", async ({ kind, bridge }) => {
   const f = fixture(), folder = path.join(f.openrigHome, "recorded own notes");
   const source = path.join(f.cwd, "operator.json");
+  const local = '{"env":{"PROJECT_SETTING":"untouched"}}'; fs.writeFileSync(f.local, local);
+  const cleanup = vi.fn(() => ({ file: f.local, apply: () => fs.writeFileSync(f.local, "{}") }));
+  const customLine = { type: "command", command: "echo custom" };
+  if (kind === "private-inline") fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({ statusLine: customLine }));
   const original = JSON.stringify({ privateMarker: "restart-only fixture", permissions: {
-    additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true } });
+    additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true },
+    ...(kind === "private-inline" ? { statusLine: { type: "command", command: managedClaudeNodeCommand(durableNodeExecutable(), f.collector,
+      contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome)) } } : {}) });
   fs.writeFileSync(source, original);
   let args = ["--settings", kind === "file" ? source : original];
-  if (kind === "private-inline") args = composeClaudeLaunchSettings(args, f.material, f.cwd, [], (settings, requirePrivateFile) => {
-    requirePrivateFile(); return { ...settings, privateFixture: true };
-  });
+  const script = path.join(f.cwd, "claude-hook-bridge.cjs"); fs.writeFileSync(script, "");
+  if (bridge === "cleared") args = withHookBridge(args, true, script);
   const captured = withClaudeLaunchTelemetry(args, { ...f.material, seatFolder: folder }, []);
   expect(f.read(captured).permissions.additionalDirectories).toEqual(["/authored", folder]);
   if (kind !== "inline") expect(lastClaudeSettingsEntry(captured)!.value).toMatch(/\/private-(?:inline-)?[a-f0-9]{64}\.json$/);
-  const edited = JSON.stringify({ env: { EDITOR: "new authored value" }, permissions: { additionalDirectories: ["/edited"] } });
+  const edited = JSON.stringify({ ...JSON.parse(original), env: { EDITOR: "new authored value" },
+    permissions: { ...JSON.parse(original).permissions, additionalDirectories: ["/edited"] } });
   if (kind === "file") fs.writeFileSync(source, edited);
-  const prepareSeatFolder = vi.fn(() => "/changed-topology/new-folder");
+  const composed = composeClaudeRestartArguments(captured, { hookBridge: { on: bridge === "added" } }, f.material, script);
+  if (bridge !== "kept") {
+    expect(composed.settings[0]?.result).toBe(bridge === "added" ? "set" : "cleared");
+    expect(lastClaudeSettingsEntry(composed.args)!.value).toMatch(/^\{/);
+  }
+  const prepareSeatFolder = vi.fn(() => folder);
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.openrigHome, prepareSeatFolder,
     launchTelemetry: async input => withClaudeLaunchTelemetry(input.args, { ...f.material,
-      seatFolder: input.seatFolder, keepProjectSettings: input.keepProjectSettings }, input.warnings) });
+      ...input, configDir: input.configDir ?? f.configDir,
+      prepareLocalCleanup: input.keepProjectSettings ? undefined : cleanup }, input.warnings) });
   const result = await adapter.buildRestartCommand({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, {
     resumeToken: "same", executable: "claude", configDir: f.configDir,
-    args: [...captured, "--permission-mode", "plan", "--model", "same-model"],
+    args: [...composed.args, "--permission-mode", "plan", "--model", "same-model"], liveArgs: captured,
   });
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(result.error);
   const restarted = shellWords(result.command)!, settings = f.read(restarted);
-  expect(settings).toMatchObject({ permissions: { additionalDirectories: ["/authored", folder],
+  expect(settings).toMatchObject({ permissions: { additionalDirectories: [kind === "file" ? "/edited" : "/authored", folder],
     deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true }, privateMarker: "restart-only fixture",
-    statusLine: { command: expect.stringContaining(f.collector) }, hooks: { SessionStart: expect.any(Array) } });
+    hooks: { SessionStart: expect.any(Array) } });
+  expect(settings.statusLine).toEqual(kind === "private-inline" ? customLine : expect.objectContaining({ command: expect.stringContaining(f.collector) }));
   expect(restarted[restarted.indexOf("--permission-mode") + 1]).toBe("plan");
-  expect(prepareSeatFolder).not.toHaveBeenCalled();
+  expect(restarted[restarted.indexOf("--model") + 1]).toBe("same-model");
+  expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(f.session);
+  expect(restarted.filter(arg => arg === "--settings" || arg.startsWith("--settings="))).toHaveLength(1);
   expect(restarted).not.toContain("--add-dir");
-  expect(result.command).not.toContain("/changed-topology/new-folder");
   if (kind !== "inline") {
     expect(result.command).not.toContain("restart-only fixture");
     expect(fs.statSync(lastClaudeSettingsEntry(restarted)!.value).mode & 0o777).toBe(0o600);
   }
   expect(fs.readFileSync(source, "utf8")).toBe(kind === "file" ? edited : original);
-  // The restart preserves its snapshot without severing the source pointer used by an ordinary subsequent resume.
-  if (kind === "file") expect(f.read(f.compose(restarted))).toMatchObject(JSON.parse(edited));
+  expect(fs.readFileSync(f.local, "utf8")).toBe(local);
+  expect(cleanup).not.toHaveBeenCalled();
+  // The former stage is still available to the running Claude until stopping is actually authorized.
+  if (kind !== "inline") expect(fs.existsSync(lastClaudeSettingsEntry(captured)!.value)).toBe(true);
 });
