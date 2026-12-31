@@ -191,6 +191,19 @@ function daemonWithRows(rows: unknown[]) {
 const BAD_ROWS: Array<[string, unknown]> = [["null", null], ["a primitive", 7], ["a row without an id", { name: "zzz" }]];
 
 describe("a malformed row in the rig list never refuses a valid id, and doesn't hide a match", () => {
+  it("keeps the raw handle when the only local name match has no id", async () => {
+    const d = daemonWithRows([null, { name: "alpha", archivedAt: null }]);
+    await launch(d, ["alpha", "worker"]);
+    expect(d.posts.map((p) => p.path)).toEqual(["/api/rigs/alpha/nodes/worker/launch"]);
+  });
+
+  it("still refuses an ambiguous local name when one match has no id", async () => {
+    const d = daemonWithRows([{ name: "alpha", archivedAt: null }, ...RIGS]);
+    await launch(d, ["alpha", "worker"]);
+    expect(d.posts).toEqual([]);
+    expect(err.join("\n")).toContain("'alpha' matches 2 rigs");
+  });
+
   for (const [badName, bad] of BAD_ROWS) {
     for (const where of ["before", "after"] as const) {
       for (const r of ROUTES) {
@@ -207,11 +220,10 @@ describe("a malformed row in the rig list never refuses a valid id, and doesn't 
           }
         });
       }
-      it(`local, ${badName} ${where}: by name resolves over the readable rows, or keeps the raw name`, async () => {
+      it(`local, ${badName} ${where}: by name resolves over the readable rows`, async () => {
         const d = daemonWithRows(listWithBadRow(bad, where, "summary"));
         await launch(d, ["alpha", "worker"]);
-        // The shared local resolver throws on a null row; the launch then keeps the raw handle, as before this change.
-        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${bad === null ? "alpha" : ALPHA}/nodes/worker/launch`]);
+        expect(d.posts.map((p) => p.path)).toEqual([`/api/rigs/${ALPHA}/nodes/worker/launch`]);
       });
       it(`rig down --host, ${badName} ${where}: by id and by name tear down that rig`, async () => {
         for (const handle of [ALPHA, "alpha"]) {

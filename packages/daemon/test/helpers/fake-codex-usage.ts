@@ -85,19 +85,28 @@ export function rateLimitsAnswer(opts: {
   secondaryResets?: number;
   reached?: string | null;
   byLimitId?: boolean;
+  /** `RateLimitSnapshot.credits` (Codex 0.163.0 schema: optional, nullable; `{ hasCredits, unlimited, balance? }`).
+   *  "omit" leaves the key out. Default null, as before. */
+  credits?: unknown;
+  /** `RateLimitSnapshot.spendControlReached` (optional, nullable boolean). "omit" leaves the key out. Default null. */
+  spendControlReached?: unknown;
+  /** Leave out the primary and secondary windows (both null). */
+  noWindows?: boolean;
 }): unknown {
   const limitId = opts.limitId ?? "codex";
-  const snapshot = {
+  const snapshot: Record<string, unknown> = {
     limitId,
     limitName: null,
-    primary: { usedPercent: opts.primaryUsed ?? 41, windowDurationMins: 300, resetsAt: opts.primaryResets ?? 1_918_000_000 },
-    secondary: { usedPercent: opts.secondaryUsed ?? 59, windowDurationMins: 10080, resetsAt: opts.secondaryResets ?? 1_918_400_000 },
-    credits: null,
+    primary: opts.noWindows ? null : { usedPercent: opts.primaryUsed ?? 41, windowDurationMins: 300, resetsAt: opts.primaryResets ?? 1_918_000_000 },
+    secondary: opts.noWindows ? null : { usedPercent: opts.secondaryUsed ?? 59, windowDurationMins: 10080, resetsAt: opts.secondaryResets ?? 1_918_400_000 },
+    credits: opts.credits === undefined ? null : opts.credits,
     individualLimit: null,
-    spendControlReached: null,
+    spendControlReached: opts.spendControlReached === undefined ? null : opts.spendControlReached,
     planType: "plus",
     rateLimitReachedType: opts.reached ?? null,
   };
+  if (opts.credits === "omit") delete snapshot.credits;
+  if (opts.spendControlReached === "omit") delete snapshot.spendControlReached;
   return {
     rateLimits: snapshot,
     rateLimitsByLimitId: opts.byLimitId === false ? null : { [limitId]: snapshot },

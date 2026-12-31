@@ -538,7 +538,9 @@ export default function openrigSeat(pi) {
         if (ctx.ui.getEditorText() !== "") return { consume: true };
         // Dispatch a short marker through the native focus route first. setEditorText alone also changes a
         // detached composer while a selector owns Enter, so it cannot prove that this paste reached the editor.
-        const marker = `OPENRIG_INPUT_${request.id}`;
+        // Spaces keep the marker out of OMP v19+'s single-token high-entropy secret detector, which treats a
+        // whitespace-free `PREFIX_<uuid>` as a credential and opens a confirmation dialog instead of pasting.
+        const marker = `openrig input ${request.id}`;
         setImmediate(() => {
           let ownedText = marker;
           let acknowledged = false;

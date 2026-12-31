@@ -35,6 +35,7 @@ function herdr(launch?: { socketPath: string }) {
   const panes: Pane[] = [];
   const socket: string[] = [];
   const cli: string[][] = [];
+  const focusedPanes: string[] = [];
   const state: { attached: boolean; focus: "ok" | "throws" | "other-tab"; flags: string; readOnly: "0" | "1"; flagsFor: Record<string, string> } =
     { attached: true, focus: "ok", flags: "attached,focused", readOnly: "0", flagsFor: {} };
   const transport: HerdrTransport = {
@@ -65,6 +66,7 @@ function herdr(launch?: { socketPath: string }) {
         return { type: "layout_apply", layout: { workspace_id, tab_id, root: echoed(params["root"]) } };
       }
       if (method === "pane.list") return { type: "pane_list", panes: panes.filter(pane => pane.workspace_id === params["workspace_id"]) };
+      if (method === "pane.focus") { focusedPanes.push(String(params["pane_id"])); return { type: "pane_focused" }; }
       if (method === "tab.close") tabs.splice(tabs.findIndex(tab => tab.tab_id === params["tab_id"]), 1);
       if (method === "tab.focus") {
         if (state.focus === "throws") throw new Error("tab not found");
@@ -98,8 +100,53 @@ function herdr(launch?: { socketPath: string }) {
   };
   let token = 0;
   const adapter = new HerdrAdapter({ transportFactory: () => transport, newLaunchToken: () => `l${++token}`, liveWorkspace, ...(launch ? { launch } : {}) });
-  return { adapter, workspaces, socket, cli, state };
+  return { adapter, workspaces, socket, cli, state, focusedPanes };
 }
+
+describe("an agent's own Open in Herdr lands on its pane (focusSeat)", () => {
+  it("focuses that seat's pane in a fresh workspace, and again when the live one is reused", async () => {
+    const h = herdr();
+    const first = await h.adapter.openView(demoView(), { reuseLive: true, focusSeat: "advisor" });
+    expect(first).toMatchObject({ ok: true, opened: SEATS, focusedSeat: "advisor" });
+    expect(h.focusedPanes).toEqual(["w1:t1-advisor"]);
+    const second = await h.adapter.openView(demoView(), { reuseLive: true, focusSeat: "operator" });
+    expect(second).toMatchObject({ reusedWorkspace: { id: "w1" }, focusedSeat: "operator" });
+    expect(h.focusedPanes).toEqual(["w1:t1-advisor", "w1:t1-operator"]);
+    expect(h.workspaces).toHaveLength(1);
+  });
+
+  it("a seat that isn't in the view, or a pane it can't tell apart, leaves the view on its first tab and says so", async () => {
+    const h = herdr();
+    const r = await h.adapter.openView(demoView(), { focusSeat: "nobody" });
+    expect(r).toMatchObject({ ok: true, opened: SEATS });
+    expect(r.focusedSeat).toBeUndefined();
+    expect(r.notes).toContain("nobody isn't in this view, so it opened on its first tab.");
+    expect(h.focusedPanes).toEqual([]);
+    // Two seats whose labels a truncated pane label can't tell apart: no guess.
+    const view = composeView("pair", [{ seat: "ops", label: "ops" }, { seat: "ops2", label: "ops2" }].map((m) => ({ ...m, tmuxSession: `fixture-${m.seat}`, host: null, readOnly: false, alive: true })),
+      { resolveHost: () => null, localTmux: TMUX, localTmuxServer: SERVER });
+    const transport = { probe: async () => ({ alive: true }), request: async (method: string) => method === "pane.list"
+      ? { panes: [{ pane_id: "p1", label: "ops" }, { pane_id: "p2", label: "ops…" }] } : { type: "ok" } } as unknown as HerdrTransport;
+    const { focusSeatPane } = await import("../src/domain/terminal/herdr-adapter.js");
+    const notes: string[] = [];
+    expect(await focusSeatPane(transport, "w9", { ...view, planId }, "ops2", notes)).toBe(false);
+    expect(notes).toEqual(["Herdr's panes didn't show which one is ops2, so it opened on its first tab."]);
+    // Its exact label is enough, even beside a seat it's a prefix of.
+    expect(await focusSeatPane(transport, "w9", { ...view, planId }, "ops", notes)).toBe(true);
+    // A shortened label that could be another seat's is never taken: "ops…" alone could be ops2's or ops's.
+    const one = { probe: async () => ({ alive: true }), request: async (method: string) => method === "pane.list"
+      ? { panes: [{ pane_id: "p2", label: "ops…" }] } : { type: "ok" } } as unknown as HerdrTransport;
+    expect(await focusSeatPane(one, "w9", { ...view, planId }, "ops2", [])).toBe(false);
+    // An exact "ops" may be ops2's shortened label when ops2 shows no other pane: no guess either.
+    const uneven = { probe: async () => ({ alive: true }), request: async (method: string) => method === "pane.list"
+      ? { panes: [{ pane_id: "p1", label: "ops" }, { pane_id: "p3", label: "x" }] } : { type: "ok" } } as unknown as HerdrTransport;
+    expect(await focusSeatPane(uneven, "w9", { ...view, planId }, "ops", [])).toBe(false);
+    // ...nor when ops2's only other pane could be ops's too ("op…").
+    const both = { probe: async () => ({ alive: true }), request: async (method: string) => method === "pane.list"
+      ? { panes: [{ pane_id: "P-ops2", label: "ops" }, { pane_id: "p4", label: "op…" }] } : { type: "ok" } } as unknown as HerdrTransport;
+    expect(await focusSeatPane(both, "w9", { ...view, planId }, "ops", [])).toBe(false);
+  });
+});
 
 describe("#3052 --provider herdr reuses a live workspace for the same view", () => {
   it("focuses the workspace that still shows every tile, instead of creating a numbered copy", async () => {
@@ -141,6 +188,7 @@ describe("#3052 --provider herdr reuses a live workspace for the same view", () 
       // CodeRabbit (PR 3068): the kept-workspace note claims nothing about this open; the creation says so itself
       "Workspace w1 has this view, but its tiles' live attachments could not be confirmed, so it was kept.",
       'A view named "demo" is already open, so this one is "demo (2)".',
+      "OpenRig couldn't keep the restart script for operator, advisor, so those tiles have no restart command; after a Herdr restart, reopen this view.",
     ]);
   });
 
@@ -158,6 +206,7 @@ describe("#3052 --provider herdr reuses a live workspace for the same view", () 
     expect(second.notes).toEqual([
       "Workspace w1 shows this view with tiles an OpenRig before 0.7.10 opened, which keep a fixed size and attach that way again after every seat restart; it was kept. Close it to remove those tiles (its agents keep running): herdr workspace close 'w1'",
       'A view named "demo" is already open, so this one is "demo (2)".',
+      "OpenRig couldn't keep the restart script for operator, advisor, so those tiles have no restart command; after a Herdr restart, reopen this view.",
     ]);
     expect(h.socket).not.toContain("workspace.close");
   });
@@ -256,6 +305,14 @@ describe("#3052 the open request carries reuseLive to the provider", () => {
     expect(provider.calls).toEqual([{ reuseLive: true }]);
     expect(body.reusedWorkspace).toEqual({ id: "w1", tabId: "w1:t1", view: "rig:demo" });
     expect(body.notes?.some(note => note.includes("attach directly"))).toBe(false);
+  });
+
+  it("passes focusSeat from the request body to the provider (an agent's own button)", async () => {
+    const { provider, open } = setup();
+    const res = await open({ view: "rig:demo", provider: "herdr", reuseLive: true, focusSeat: " operator@demo " });
+    expect(res.status).toBe(200);
+    expect(provider.calls).toEqual([{ reuseLive: true, focusSeat: "operator@demo" }]);
+    expect((await open({ view: "rig:demo", provider: "herdr", focusSeat: 7 })).status).toBe(400);
   });
 
   it("a request without reuseLive (or with a non-true value) asks for nothing", async () => {

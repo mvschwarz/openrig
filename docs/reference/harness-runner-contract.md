@@ -191,7 +191,11 @@ Stored values, JSON/API payloads and identity
 comparisons retain the original spelling. Observation Pi paths opt into format characters without changing ordinary
 launch/resume validation; their absolute-path, traversal, length and `.jsonl` checks remain.
 Their source is `runner_reported`, displayed as “runner-reported”; existing Claude/Codex/Pi native model
-readers retain their evidence paths and labels. Omitted components retain their own sample times.
+readers retain their evidence paths and labels. A plain preset that opts into `context_reports` gets a credential for
+context observations only, in `OPENRIG_CONTEXT_REPORT_TOKEN` and `OPENRIG_CONTEXT_REPORT_RUN_ID`; its reading is
+labelled **harness-reported** and carries `reporter: "harness"`, while the source stays `runner_reported`. That
+credential cannot post turns, results, identity, model or session observations, cannot reach permission or runner
+channel routes, and cannot use the Pi usage routes. Omitted components retain their own sample times.
 An unreadable binding or report is unknown (`binding_unverified`), not evidence of replacement. The grant and
 existing receipt remain intact; retrying after verification recovers the same accepted receipt. A standing that becomes
 unverified during observation admission, including a failed standing read, returns retryable `409 runner_observation_unverified`.
@@ -380,7 +384,7 @@ After native protocol submission/acceptance the runner posts `submitted`; native
 
 `POST /api/seat/command/:seatRef` accepts `{requestId,type:"wake",question}` and returns its saved custody stage. `GET` at the same resource with `?requestId=...` reads its result. `rig ask <rig> <question> --wake <seat>` uses this live path only when the seat explicitly selects `native`; unavailable native capability is a refusal. Historical Claude/Codex one-shot wakes and raw session tokens retain their existing semantics.
 
-A wake waits for the current execution to finish and then gets its own native prompt. Pi's ordinary busy input continues to steer; dsh's ordinary busy input continues to queue. During the dedicated wake, later managed input waits. Pi gates the dedicated prompt on native control-state evidence and pending person/startup preflight, not on a guessed idle flag. Person controls remain usable; a person steering into the wake makes its attribution unknown. Only that prompt's actual assistant text and terminal native outcome become `{kind:"wake",answer:string|null,nativeTurnId,completion:"completed"|"interrupted"|"failed"|"unknown"}`. Tools, old output and partial streaming text are not substituted for an answer. Known terminal native outcomes release the managed barrier. Pi waits for the authoritative prompt disposition before committing any answer: only a dedicated `started` invocation can answer. A queued or otherwise uncorrelated execution reports `{completion:"unknown",answer:null,ownershipUnknown:true}` and quarantines all managed input for that run as `native_ownership_unknown`. Core persists that fence atomically with the result; reconnect, restart and content erasure cannot clear it. A handled command with no execution evidence returns no answer and can release normally. A caller timeout returns the request ID and latest saved stage for lookup; it neither clears the native barrier nor cancels the prompt.
+A wake waits for the current execution to finish and then gets its own native prompt. Pi's ordinary busy input continues to steer; dsh's ordinary busy input continues to queue. During the dedicated wake, later managed input waits. Pi gates the dedicated prompt on native control-state evidence and pending person/startup preflight, not on a guessed idle flag. Person controls remain usable; a person steering into the wake makes its attribution unknown. Only that prompt's actual assistant text and terminal native outcome become `{kind:"wake",answer:string|null,nativeTurnId,completion:"completed"|"interrupted"|"failed"|"unknown"}`. Tools, old output and partial streaming text are not substituted for an answer. When Pi ends a run with `willRetry: true`, the wake stays open for the retried run and reports that run's outcome (text from before the retry cannot by itself complete the wake); if Pi emits `agent_settled` or an `auto_retry_end` with `success: false` without starting one, it reports the failed attempt. The retried invocation has a new native turn ID, which the wake result names, and keeps the wake's managed ownership, so it can be cancelled by that ID; if a person typed into the wake, the next run is not OpenRig's to cancel. Known terminal native outcomes release the managed barrier. Pi waits for the authoritative prompt disposition before committing any answer: only a dedicated `started` invocation can answer. A queued or otherwise uncorrelated execution reports `{completion:"unknown",answer:null,ownershipUnknown:true}` and quarantines all managed input for that run as `native_ownership_unknown`. Core persists that fence atomically with the result; reconnect, restart and content erasure cannot clear it. A handled command with no execution evidence returns no answer and can release normally. A caller timeout returns the request ID and latest saved stage for lookup; it neither clears the native barrier nor cancels the prompt.
 
 Consumer fixtures exercise Pi RPC shapes from the installed Pi 1.5.0 SDK and dsh's ACP implementation at 0.2.1-rc.2. Stand-in native backends prove the runner/Core plumbing, not actual program or provider qualification. Separate opt-in tests execute installed Pi 1.5.0 and dsh 0.2.1-rc.2 against a loopback fake Anthropic provider with scratch homes and dummy keys. They exercise actual idle/busy input and dedicated wake sequencing, not a real vendor backend, named cancellation or other versions/forks; no program default is promoted. Set `OPENRIG_NATIVE_PROGRAM_PROOF=1`, `OPENRIG_NATIVE_PI_BIN` and `OPENRIG_NATIVE_DSH_BIN` to explicit installed executables, then run the existing `runner-conformance-real-routes.test.ts` in a private network namespace with loopback enabled.
 
@@ -424,6 +428,75 @@ Pi never clears queued words for managed cancellation. Unknown or person-owned n
 - **Whether the provider stopped work or spend is unknown.** Don't claim it.
 
 ## 7. Permissions: a person answers, and the default is permit
+
+### Optional fail-closed runner policy (agy example)
+
+The updated [agy runner example](community-harness-examples/agy/openrig-agy-runner.mjs) supports an opt-in policy on the
+existing permission-request endpoint. It checks only callbacks the agent emits; it does not make every tool ask for
+permission. Select it in that member's existing, persisted `env:` block in `rig.yaml`:
+
+```yaml
+env:
+  RUNNER_PERMISSION_POLICY: >-
+    {"version":1,"rules":[
+      {"effect":"allow","kind":"execute","rawInput":{"command":"printf policy-ok","cwd":"/fixture"}},
+      {"effect":"deny","kind":"execute","rawInput":{"command":"printf blocked","cwd":"/fixture"}}
+    ]}
+```
+
+This is an example of **synthetic input**, not a promise that an agy version uses these operand names. Inspect the
+structured input that your agent actually supplies before authoring a rule. The policy is JSON, version 1, with a
+`rules` array. Each rule has exactly `effect` (`allow` or `deny`), an ACP `kind`, and the complete non-null `rawInput`
+JSON value. Objects match without regard to key order; arrays, strings and all operands match exactly. Extra or
+missing operands do not match. Deny wins over allow; unmatched input is refused. There are no patterns, command
+parsing, title matching, path expansion or path canonicalization. The default fallback cannot be changed to allow.
+Unknown policy fields, malformed JSON and missing structured input are refused.
+
+Apply the member environment through the ordinary rig workflow and relaunch the runner to change its selection.
+The daemon reads the saved effective seat environment; a request cannot choose its own server policy. The runner
+knows the selected mode **before** making a network request and sends a SHA-256 digest of its launch-time policy.
+In this selected runner mode, only a successful policy grant acknowledging the same digest is recognized. Different
+selections (including after a policy edit), an older daemon, an unavailable endpoint, a failed response or an unknown
+answer refuse. If an older daemon creates a human ask, the runner attempts to withdraw it before refusing and reports
+an unconfirmed withdrawal. Removing the selection and relaunching returns to the ordinary answered path. An inherited
+selection with no matching saved server selection refuses too. Use this updated runner, not an older copy that
+ignores the mode.
+
+Blanket `--deny` is checked before policy evaluation or predecessor cleanup. A selected policy answers every
+request itself: no person is asked, even if `rig seat set-permissions-to` names one. Only policy decisions and
+the ordinary path that opens an ask retire pending asks from an earlier seat generation; an unselected default
+permit leaves those asks unchanged.
+
+When the daemon has a saved policy, absent or mismatched request digests are refused using the existing
+`denied_by_seat` response, which older unselected agy and dsh examples already treat as a refusal. Policy refusals also
+carry `refusalSource: "policy"`; the selected agy runner uses its offered once rejection and displays the daemon's
+reason. Blanket `--deny` does not carry that marker and keeps its existing cancellation behavior. This compatibility
+does not change an unselected runner's
+ordinary endpoint-outage fallback. Successful policy grants use the existing best-effort, idempotent stream permit
+record with the policy digest; raw tool input is not recorded there.
+
+The runner retains `kind` and `rawInput` from ACP v1 `tool_call` and `tool_call_update` notifications and the permission
+request's own patch, keyed by `toolCallId` in the current turn. A provided field replaces its old value; omitted/null
+input retains it. It never borrows another call's or an earlier turn's input. Duplicate initial call identities are
+ambiguous and refused. Input changed while the daemon was deciding cannot receive that earlier grant, even if a later
+patch restores the original kind and input. Unchanged content, metadata-only changes and null patches retain the grant.
+
+A matching allow uses only one unambiguous offered `allow_once`; `allow_always` is never an automatic substitute.
+A policy refusal uses an unambiguous offered `reject_once`, or ACP `cancelled` when none is available, and holds the
+seat at needs input until the next prompt. It never chooses `reject_always`. Existing blanket `--deny` takes priority
+and retains its cancelled/needs-input behavior. Native permission hooks and seats without the selection keep their
+current behavior. The plain agy terminal launcher and other runners do not implement this policy mode.
+
+**Boundary:** this checks only permission requests the agent sends to the runner, using the inputs it reports. It
+does not constrain tools run without asking, verify the agent's account of its execution, resolve filesystem aliases,
+or provide process isolation. Use a separate isolation layer where that is needed. Protocol-fixture tests prove
+transport and decisions, not every native tool's permission behavior.
+
+In a native check with agy 1.5.25 using its subscription login, an exact permitted shell write created its marker;
+a selected-policy command was refused when the permission endpoint was unavailable and created no marker. The agent
+ended its refused turn without retrying, and a new plain prompt received a response. An in-workspace `read_file`
+operation returned a synthetic canary without emitting a permission callback. Read refusal was therefore not
+qualified: this mode is not general read enforcement, including for paths named in a deny rule.
 
 ### The first version: refuse every request (history; still what `--deny` does)
 
@@ -487,8 +560,11 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
   answer, the question and the options, and the person is told once who decides and in what recorded state.
 - **The runner keeps reading `pending`.** The agent decides with `rig seat decide-permission <askId> --option <id>
   --reason "…"` (`POST <base>/api/activity/permission-requests/<askId>/decide` with `{"optionId", "reason"}`).
-  - A team seat named as `agents.operator_session` runs it with no prompt. Any other team Claude seat asks its person
-    first, so a seat can't approve its own waiting tool call.
+  - A team seat named as `agents.operator_session` runs it with no prompt. Any other team Claude Code seat asks its
+    person first, so that seat's `rig seat decide-permission` doesn't approve its own waiting tool call without its
+    person. That ask covers only a team Claude Code seat's `rig seat decide-permission` command: a kernel seat or a
+    Codex seat runs it with no ask from OpenRig, and the route itself (over HTTP, or the `rig_seat_decide_permission`
+    MCP tool) doesn't check who is calling. The decision records who decided.
   - It accepts only an option the agent offered.
   - It records an agent's decision: who decided, why, and the person's words.
   - A request that's no longer pending comes back as it is, and nothing is written.
@@ -538,6 +614,13 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
    - **`requestId` and `turnId`** may be strings or numbers. Pass the agent's id unchanged: a number is read as its
      decimal string, so `7` and `"7"` are the same request.
    - **Resubmitting** the same generation, conversation and request id returns the same `askId`.
+   - **A failed saved-policy read** is logged and adds `"policyReadFailed": true` to the existing reply, without policy
+     or environment contents. With no `policyDigest`, the ordinary ask or no-person behavior (including the offered-option
+     checks) still applies; the diagnostic says the read failed, not that no policy is selected. A carried digest,
+     including an empty or invalid value, receives the existing `denied_by_seat` policy refusal, whose message says the
+     policy couldn't be read. Successful reads keep the selected-policy checks. Failed cleanup of an earlier ask is
+     logged and does not stop submission of the new ask;
+     if creating the new ask fails, it is not reported as created.
 2. **Read** the answer with `GET <base>/api/activity/permission-requests/<askId>?waitSeconds=25` (25 at most), and read
    again until the agent's turn ends.
    - **The `state`** is `pending` (read again, don't cancel), `answered` or `permitted` (each with `optionId`),
@@ -559,6 +642,8 @@ that runs without asking gains no approval step. Ordinary conversation and `rig 
    `POST <base>/api/activity/permission-requests/<askId>/withdraw` with
    `{"reason": "turn_cancelled" | "turn_ended" | "exited"}`.
    - A later answer isn't sent.
+   - A `withdrawn` response's `approvalWorkClosed` says whether this host also closed the routed approval work.
+     `false` means the handoff could not be followed; absence on an older daemon leaves that closure unconfirmed.
    - A relaunch makes the earlier occupant's open requests stale on its own.
 
 **Refusals, at submit or while reading.** One rule covers both. Cancel only a request that certainly isn't the current
@@ -567,7 +652,7 @@ answer. Only the seat's opt-in refuses and holds attention.
 
 | Code | Status | Meaning | The runner |
 |---|---|---|---|
-| `denied_by_seat` | 409 | The seat's operator opted in to refusal (`--deny`). | refuses and holds attention |
+| `denied_by_seat` | 409 | Blanket `--deny`, or a policy refusal marked `refusalSource: "policy"`. | refuses and holds attention; a selected agy policy uses an offered `reject_once` |
 | `options_unsupported` | 422 | No one can be asked, and the agent offered no allow option to permit. | refuses and holds attention |
 | `stale_generation` | 409 | With the activity token: the post isn't from the seat's current occupant. | answers `cancelled` |
 | `activity_grant_wrong_seat` | 403 | The grant speaks for another seat. | answers `cancelled` |

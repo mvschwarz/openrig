@@ -5,6 +5,7 @@ import { DaemonClient } from "../client.js";
 import {
   getDaemonStatus,
   getDaemonUrl,
+  kernelStartupFailed,
   type LifecycleDeps,
   statusBearerChecks,
   statusGuardMessage,
@@ -13,7 +14,9 @@ import {
 import { readLifecycleDescription } from "../daemon-lifecycle-status.js";
 import { realDeps } from "./daemon.js";
 import { ConfigStore } from "../config-store.js";
-import { attentionLines, checkKernelAttention } from "../seat-attention.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } from "../seat-attention.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { runningVersion } from "../daemon-running-version.js";
 
 export interface StatusDeps {
   lifecycleDeps: LifecycleDeps;
@@ -46,8 +49,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // (or could not) read are null rather than absent.
     const emit = (daemon: Record<string, unknown>, rest: Record<string, unknown> = {}): void => {
       // #3315: `terminals` (whether the daemon reaches its tmux server) is read from healthz, apart from `healthy`.
+      // `version`: the installed OpenRig beside the running daemon's (null when it reported none), as rig daemon status says.
       console.log(JSON.stringify({ daemon: { ...daemon, ...(status.databaseWarnings ? { databaseWarnings: status.databaseWarnings } : {}) }, kernel: null, workspaceRoot: null, rigs: null, cmux: null,
-        terminals: status.terminals ?? null, ...rest }, null, 2));
+        terminals: status.terminals ?? null, version: runningVersion(status.version), ...rest }, null, 2));
     };
 
     const deps = depsOverride ?? {
@@ -131,10 +135,22 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       client.get<{ available: boolean }>("/api/adapters/cmux/status").catch(() => null),
       client.get<{
         kernel_state?: string;
+        detail?: string | null;
         error?: string;
         last_boot_failure?: { state: string; detail: string | null; at: string | null } | null;
+        sign_in_unconfirmed?: string;
+        tmux_server_note?: string;
       }>("/api/kernel/status").catch(() => null),
     ]);
+    // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work.
+    const signInNote = kernelRes?.status === 200 && typeof kernelRes.data?.sign_in_unconfirmed === "string" && kernelRes.data.sign_in_unconfirmed
+      ? kernelRes.data.sign_in_unconfirmed : null;
+    // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
+    const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
+      ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
+    // This home chose a tmux server of its own at its first kernel boot, beside another home's seats: why, and how to undo it.
+    const tmuxServerNote = kernelRes?.status === 200 && typeof kernelRes.data?.tmux_server_note === "string" && kernelRes.data.tmux_server_note
+      ? kernelRes.data.tmux_server_note : null;
 
     if (json) {
       let workspaceRoot: { value: string | number | boolean; source: string } | null = null;
@@ -144,12 +160,17 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       } catch {
         // config resolution unavailable - null rather than a guess.
       }
-      // A kernel short of ready: its seats that need attention, and any it couldn't check (never read as none).
-      const attention = kernelRes?.status === 200 && kernelRes.data?.kernel_state && kernelRes.data.kernel_state !== "ready"
+      // A kernel short of ready, or started with Claude's sign-in unconfirmed: its seats that need attention, and any it couldn't
+      // check (never read as none). claudeSignIn is "confirmed" only once every Claude seat has answered a turn.
+      const attention = kernelRes?.status === 200 && kernelRes.data?.kernel_state && (kernelRes.data.kernel_state !== "ready" || signInNote)
         ? await checkKernelAttention(client) : null;
       const kernel = kernelRes && kernelRes.status === 200 && kernelRes.data?.kernel_state
-        ? { state: kernelRes.data.kernel_state, lastBootFailure: kernelRes.data.last_boot_failure ?? null,
-          ...(attention && (attention.attention.length || attention.unknown.length) ? { attention } : {}) }
+        ? { state: kernelRes.data.kernel_state,
+          ...(kernelFailure ? { detail: kernelFailure.detail && (withoutContinueAdvice(kernelFailure.detail, attention?.signIn?.signedOut ?? []) || null) } : {}),
+          lastBootFailure: kernelRes.data.last_boot_failure ?? null,
+          ...(tmuxServerNote ? { tmuxServerNote } : {}),
+          ...(signInNote ? { claudeSignIn: kernelSignInConfirmed(attention?.signIn) ? "confirmed" : "unconfirmed", signInUnconfirmed: signInNote } : {}),
+          ...(attention && (attention.attention.length || attention.unknown.length || attention.signIn) ? { attention } : {}) }
         : { state: kernelRes && kernelRes.status === 503 ? "not_tracked" : "unknown", lastBootFailure: null };
       const daemon = { state: "running", reachable: true, pid: status.pid, port: status.port, healthy: true, bearerChecks: statusBearerChecks(status) };
       if (summaryRes.status !== 200) {
@@ -172,16 +193,33 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // it as "here's what's currently true," never as a guarantee that downstream
     // agents are healthy.
     if (kernelRes && kernelRes.status === 200 && kernelRes.data?.kernel_state) {
-      console.log(`Kernel: ${kernelRes.data.kernel_state} (boots on daemon-start; distinct from daemon health)`);
+      // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why. With Claude's sign-in
+      // unconfirmed, every Claude seat is checked, and the kernel reads as started until each has answered a turn.
+      const check = kernelRes.data.kernel_state !== "ready" || signInNote ? await checkKernelAttention(client) : null;
+      const signInOpen = !!signInNote && !kernelSignInConfirmed(check?.signIn);
+      // "Started" only for a kernel whose seats started (ready or partial_ready); a failed or unfinished boot keeps its own state.
+      const started = kernelRes.data.kernel_state === "ready" || kernelRes.data.kernel_state === "partial_ready";
+      console.log(signInOpen && started
+        ? `Kernel: started, Claude sign-in unconfirmed (kernel_state=${kernelRes.data.kernel_state}; boots on daemon-start; distinct from daemon health)`
+        : `Kernel: ${kernelRes.data.kernel_state} (boots on daemon-start; distinct from daemon health)`);
+      if (signInOpen) console.log(`  ${signInNote}`);
+      if (tmuxServerNote) console.log(`  ${tmuxServerNote}`);
+      if (kernelFailure) {
+        // As rig start does (#5275): a seat whose Claude sign-in failed gets its one recovery from the seat lines below, so the
+        // reason drops its advice to continue that seat.
+        const detail = kernelFailure.detail === null
+          ? "The daemon recorded no reason; its log (daemon.log in the OpenRig home) has the boot's lines."
+          : withoutContinueAdvice(kernelFailure.detail, check?.signIn?.signedOut ?? []);
+        for (const line of detail.split("\n")) {
+          if (line.trim()) console.log(`  ${line.trim()}`);
+        }
+      }
       // #1042: a boot failure every kernel seat has since recovered from is history, shown apart from the state.
       const failure = kernelRes.data.last_boot_failure;
       if (failure) {
         console.log(`  Recovered from an earlier boot failure (${failure.state}${failure.at ? ` at ${failure.at}` : ""}): ${failure.detail ?? "no detail recorded"}`);
       }
-      // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why.
-      if (kernelRes.data.kernel_state !== "ready") {
-        for (const line of attentionLines(await checkKernelAttention(client), "pane")) console.log(`  ${line}`);
-      }
+      if (check) for (const line of attentionLines(check, "pane")) console.log(`  ${line}`);
     } else if (kernelRes && kernelRes.status === 503) {
       console.log("Kernel: not tracked (no kernel-boot tracker wired)");
     } else {
@@ -223,7 +261,11 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // OPR.0.3.3.04.2 (AC-1): reinforcing HINT back to the one canonical ordered
     // path - status does not re-author the sequence (that lives in `rig setup`
     // next-steps + docs/reference/getting-started.md).
-    if (rigs.length === 0) {
+    if (kernelRes?.status === 200 && kernelStartupFailed(kernelRes.data?.kernel_state) && !rigs.some((rig) => rig.name === "kernel")) {
+      // The kernel boots when the daemon starts, so a failed one comes back with a restart, not with `rig up`. A degraded one
+      // may still be booting, and a restart would interrupt it.
+      console.log(`\nNext: deal with the kernel's reason above, then restart the daemon to boot the kernel again: ${DAEMON_RESTART_HINT}.`);
+    } else if (rigs.length === 0) {
       console.log("\nNext: launch a rig with `rig up <rig-spec>`. Guided path: `rig setup` output or docs/reference/getting-started.md");
     }
   });

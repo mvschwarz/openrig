@@ -77,7 +77,12 @@ scripts remain blocked. Keep these approvals in the project, without changing
 user or global npm settings.
 
 `npm test` builds the daemon and runs repository checks before the package suites. Read the
-specific failure. Each shipped skill has one editable home in this repository (see
+specific failure. The whole run can take hours on a small machine: about four on a 2-CPU machine
+with 4 GB of memory. While you work, run only the package you changed, for example
+`npm run test -w packages/cli`, or a single file with `npx vitest run test/<name>.test.ts` from
+that package's folder. To run a whole package suite in parts, give vitest's `--shard` option, for
+example `npm run test -w packages/daemon -- --shard=1/12` through `--shard=12/12`. CI splits the
+daemon suite the same way. Each shipped skill has one editable home in this repository (see
 ["A shipped skill" in ARCHITECTURE.md](ARCHITECTURE.md#a-shipped-skill)). Edit its home, run
 `npm run mirror-skills` to regenerate its other copies and refresh the digests, then run
 `npm run mirror-skills:check` and commit the result. The apply reads nothing outside the repository.
@@ -87,9 +92,10 @@ tracked file under `docs/` must be in `docs/as-built/`, `docs/reference/` or `do
 commands that exist, and they validate the context-pack sources;
 `npm run generate-context-packs` rebuilds the generated packs locally, which aren't committed.
 The UI unit-test suite is separate from `npm test`: run `npm run test:ui`. CI runs it on every pull
-request as `package-tests (ui)`, so a change has to pass it. The macOS `package-tests (daemon)` and
-`package-tests (cli)` checks start when a maintainer approves your pull request's current head, so
-they show as expected until then, and a later push needs a new approval to run them. On a first pull
+request as `package-tests (ui)`, so a change has to pass it. The macOS `package-tests (cli)` check
+starts when a maintainer approves your pull request's current head, so it shows as expected until then,
+and a later push needs a new approval to run it. Your pull request runs the daemon suite on Ubuntu; on
+macOS the daemon suite runs on `main` after merges, in batches. On a first pull
 request here, GitHub also holds its workflow runs until a maintainer approves them.
 [docs/as-built/test-layers.md](docs/as-built/test-layers.md) lists every test layer, what CI runs,
 and what each layer can and cannot prove.
@@ -112,6 +118,10 @@ your working copy.
   and what was simulated; a stub alone does not prove the native interaction works.
 - Do not edit `CHANGELOG.md`. Maintainers write release notes at the tag.
 - Do not bump versions.
+- If the change touches dependencies, bin entries, build scripts or files a package ships, also
+  run `npm run build:package`, which assembles the publishable `@openrig/cli`. It leaves an
+  assembled copy of the daemon in `packages/cli/daemon/`. If you change daemon source after that,
+  run it again or delete that folder, or `npm test` can fail on the stale copy.
 - Match the surrounding style. `npm run lint` typechecks; it does not format code.
 - Write commit messages in the form the log already uses: `fix(cli): …`, `feat(daemon): …`,
   `docs(reference): …`, `test: …`.

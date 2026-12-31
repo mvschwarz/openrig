@@ -28,3 +28,11 @@ export function resolveFileReference(roots, target, { root = "", path: from = ""
   }
   return null;
 }
+
+/** What a resolved reference is on disk, "folder" or "file" (null when it can't be read now), so a page links a folder to Files and a file,
+ *  an extensionless Dockerfile too, to its preview. @param {Record<string, string>} roots @param {{ root: string, path: string }} file */
+export function referenceKind(roots, file) {
+  const base = roots?.[file?.root];
+  if (typeof base !== "string") return null;
+  try { return fs.statSync(path.join(base, file.path)).isDirectory() ? "folder" : "file"; } catch { return null; }
+}

@@ -229,6 +229,67 @@ window.harness.run = async () => {
   check("unknown request: the words stay and Send is off", h.ta().value === "maybe sent" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
   h.ta().value = "maybe sent!"; h.ta().dispatchEvent(new Event("input"));
   check("unknown request: an edit turns Send back on", !sendBtn().disabled);
+  // On its way (#5164 round, O3 and +1): a conversation read's repaint keeps Send off until the answer, and words typed meanwhile stay.
+  let reply = null;
+  request.send = (text) => new Promise((r) => { reply = (v) => { H.requests.push(text); r(v); }; });
+  req().checked = true; h.ta().value = "one request"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  check("pending request: Send is off", sendBtn().disabled);
+  await tick();
+  check("pending request: a conversation read's repaint keeps Send off", sendBtn().disabled && !!reply);
+  h.ta().value = "one request, and more"; h.ta().dispatchEvent(new Event("input"));
+  reply({ ok: true }); await h.wait(50);
+  check("pending request: words typed while it was on its way stay after it's sent", h.ta().value === "one request, and more" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // O1: the person leaves while it's on its way, its outcome is unknown, and they come back: the same words are still held.
+  req().checked = true; h.ta().value = "sent while I left"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: false, unknown: true, why: "We couldn't confirm it was sent." }); await h.wait(50);
+  await h.open({ request });
+  check("left and back: the unconfirmed words are still held, Send off", h.ta().value === "sent while I left" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // And a request that went through while the person was away: back, its words are gone and Send is free.
+  req().checked = true; h.ta().value = "went through while away"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); reply({ ok: true }); await h.wait(50);
+  await h.open({ request });
+  check("left and back after it went: no words held, Send on", h.ta().value === "" && !sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  // A request whose page closed before its answer (no answer ever comes back to it) holds Send only for a while; then it
+  // reads as unconfirmed: its words stay held, and an edit lets them go.
+  request.send = () => new Promise(() => {});
+  req().checked = true; h.ta().value = "closed mid-send"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  h.leave(); await h.wait(120);
+  await h.open({ request, requestPendingMs: 100 });
+  check("an old pending request reads as unconfirmed: its words held, Send off", h.ta().value === "closed mid-send" && sendBtn().disabled, `${h.ta().value} ${sendBtn().disabled}`);
+  h.ta().value = "closed mid-send, again"; h.ta().dispatchEvent(new Event("input"));
+  check("an old pending request: an edit turns Send back on", !sendBtn().disabled);
+  // CodeRabbit 5031633576: an older request settling late never clears a newer one's hold.
+  const replies = [];
+  request.send = () => new Promise((r) => { replies.push(r); });
+  h.leave(); await h.open({ request, requestPendingMs: 100 });
+  req().checked = true; h.ta().value = "request A"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(150);   // A pending, past its 100 ms
+  req().checked = true; h.ta().value = "request B"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
+  replies[0]({ ok: true }); await h.wait(50);   // A settles after B started
+  check("an older request settling never clears a newer one's hold", sendBtn().disabled && h.ta().value === "request B", `${sendBtn().disabled} ${h.ta().value}`);
+  // CodeRabbit 5031633585 / 4992060117: B settles while the view is closed; back, the status says its outcome, never "Sending…".
+  h.leave(); replies[1]({ ok: true }); await h.wait(50);
+  await h.open({ request, requestPendingMs: 100 });
+  check("a request settled while the view was closed: back, its outcome shows, never 'Sending…'", document.querySelector("#sent")?.textContent === "Added to lead's queue.", document.querySelector("#sent")?.textContent);
+  // 7. Every message starts with its sender's name (#5355). Where the look has no name (your own bubble, a follow-on reply) it's there for
+  // screen readers only and takes no room. An unmarked input could be anyone's, so it never reads "You".
+  const from = (who, m) => [who, { text: "Hi.", at: new Date(Date.UTC(2026, 10, 21, 20, 0)).toISOString(), ...m }];
+  const said = [from("You, ", { from: "me", by: "you" }), from("lead · ", { from: "agent" }), from("lead, ", { from: "agent" }), from("To lead, ", { from: "me" }),
+    from("Sam · ", { from: "me", byName: "Sam" }), from("From reviewer · ", { from: "other", sender: "reviewer" }), from("You", { from: "me", by: "you", at: undefined })];
+  H.messages = said.map(([, m]) => m); await h.reload();
+  const names = h.rows().map((r) => r.firstElementChild.textContent);
+  check("every message starts with its sender's name, and its time where it has one", names.length === said.length
+    && said.every(([who, m], i) => (m.at ? names[i].startsWith(who) && /\d:\d\d/.test(names[i].slice(who.length)) : names[i] === who)), names.join(" | "));
+  const unheard = h.rows().map((r) => r.firstElementChild).filter((n) => n.closest('[aria-hidden="true"]') || !n.checkVisibility({ visibilityProperty: true })).length;
+  check("no name is hidden from screen readers", unheard === 0, unheard);
+  const roomless = h.rows().filter((r) => r.offsetHeight === r.querySelector(".bub").offsetHeight).length;
+  check("a name the look leaves out takes no room", roomless === 4, roomless);
+  // A long earlier session scrolls in its own box: the names hidden in it don't stretch the page.
+  await h.open({ api: { sessions: async () => ({ ok: true, supported: true, current: {}, earlier: [{ id: "s1" }] }),
+    earlier: async () => ({ ok: true, messages: Array.from({ length: 60 }, (_, i) => msg(i)) }) } });
+  await h.wait(50); document.querySelector("[data-earlier-toggle]")?.click(); await h.wait(300);
+  const hidden = [...document.querySelectorAll("[data-earlier-msgs] .vh")], pageHeight = () => document.scrollingElement.scrollHeight, withNames = pageHeight();
+  for (const n of hidden) n.style.display = "none";
+  check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
   h.leave();
   return out;
 };

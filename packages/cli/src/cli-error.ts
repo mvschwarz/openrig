@@ -29,6 +29,19 @@ export function positiveIntArg(value: string): number {
   return n;
 }
 
+// Commander option parser. InvalidArgumentError (like positiveIntArg/enumArg) is what Commander
+// renders as its usual "option ... argument ... is invalid" error; a plain Error would escape parse.
+const WAKE_DURATION_FORMAT = "must be a positive integer with an optional s, m or h suffix (for example 90s, 15m, 168h)";
+export function wakeDurationSeconds(value: string): number {
+  const match = /^(\d+)(s|m|h)?$/i.exec(value.trim());
+  if (!match) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  const amount = Number.parseInt(match[1]!, 10);
+  const factor = match[2]?.toLowerCase() === "h" ? 3600 : match[2]?.toLowerCase() === "m" ? 60 : 1;
+  const seconds = amount * factor;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new InvalidArgumentError(`${WAKE_DURATION_FORMAT}; got '${value}'`);
+  return seconds;
+}
+
 /** Commander option parser factory — the value must be one of `allowed` (finding 3). */
 export function enumArg(allowed: readonly string[]): (value: string) => string {
   return (value: string): string => {
@@ -101,7 +114,7 @@ export interface RunProgramIo {
  */
 export function renderDaemonTransportError(
   e: unknown,
-  io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
+  io: { out: (l: string) => void; err: (l: string) => void; json: boolean; check?: string },
 ): boolean {
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
@@ -160,28 +173,34 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
+  const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {
     // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
     const { code, outcome, ...rest } = parts;
-    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest, ...(check ? { check } : {}) } }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);
     io.err(`  ${parts.action}`);
+    if (check) io.err(`  To check: ${check}`);
   }
   return true;
 }
 
 /** For a command's own catch around a daemon request: renders a daemon transport error as the shared
  *  path does (a timeout says the outcome is unknown and to check its effect before any retry) and returns
- *  true; returns false for any other error, which the caller reports as before. */
-export function renderCaughtTransportError(e: unknown, json = false): boolean {
-  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json });
+ *  true; returns false for any other error, which the caller reports as before. `check`, when the outcome is unknown, says how
+ *  to check this command's own effect. */
+export function renderCaughtTransportError(e: unknown, json = false, check?: string): boolean {
+  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json, ...(check ? { check } : {}) });
 }
 
 /** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),
- *  that write fails with EPIPE after the text is out: the output simply ends. Any other stdout failure is still raised. */
-const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (e.code !== "EPIPE") throw e; };
+ *  that write fails after the text is out: with EPIPE, or with ENOTCONN where stdout is a socket whose reader has shut down
+ *  (as on macOS). The output simply ends. Any other stdout failure is still raised. */
+const CLOSED_READER_CODES = new Set(["EPIPE", "ENOTCONN"]);
+const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (!CLOSED_READER_CODES.has(e.code ?? "")) throw e; };
 const writeHelpOut = (text: string) => {
   if (!process.stdout.listeners("error").includes(endOnClosedReader)) process.stdout.on("error", endOnClosedReader);
   process.stdout.write(text);

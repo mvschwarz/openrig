@@ -1,4 +1,4 @@
-import { OutboxHandler } from "./outbox-handler.js";
+import { OutboxHandler, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
 import { resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./queue-wake-ladder.js";
 import type Database from "better-sqlite3";
@@ -6,7 +6,7 @@ import type { DeliveryFn, DeliveryOutcome, MissedDutyPhase, WatchdogDeliverySour
 import { isQueueOnlyDeliveryCode, QUEUED_AS_ROW, type QueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogUsageLimitState } from "./watchdog-usage-limit.js";
 
-const PREFIX = "watchdog-occurrence-";
+const PREFIX = WATCHDOG_OCCURRENCE_PREFIX;
 
 /** The id of the cold row a reminder occurrence becomes at a queue-only seat: a retried occurrence (or digest) finds the
  *  same row. */
@@ -303,7 +303,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       }
     })();
     const initialTarget = resolveTarget();
-    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
+    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached", recipientUnresolved: true };
     if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
     // Queue-only artifact receipts commit in the queue writer's transaction, before control returns to this wrapper.
     let queued: typeof selected = [];

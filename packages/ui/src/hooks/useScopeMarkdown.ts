@@ -123,7 +123,7 @@ export function useScopeMarkdown(
   // enabled:false; the query below never fires for them.
   const enabled = (opts?.enabled ?? true) && absoluteScopePath !== null;
   const rootsQuery = useFilesRoots({ enabled });
-  const rootsResp = rootsQuery.data;
+  const rootsResp = enabled ? rootsQuery.data : undefined;
   const rootsList: AllowlistRoot[] | null =
     rootsResp && "roots" in rootsResp ? rootsResp.roots : null;
 
@@ -154,7 +154,7 @@ export function useScopeMarkdown(
   let resolvedOut: { rootName: string; relPath: string } | null = null;
   let isLoading = false;
 
-  if (!absoluteScopePath) {
+  if (!enabled) {
     // caller gated — no scope selected / remote selection (the query never fired)
     state = "idle";
   } else if (rootsQuery.isError) {

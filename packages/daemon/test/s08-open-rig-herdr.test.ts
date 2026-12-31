@@ -104,8 +104,8 @@ const cellSeats = (root: unknown, composed: ComposedView): string[] => {
   return out;
 };
 
-describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
-  it("17 live seats → workspace named after the rig, tabs of 16 then 1, each cell on its own seat, in order", async () => {
+describe("S08 — the rig opens as one Herdr space, 3×3 cells per tab, in the fewest tabs", () => {
+  it("17 live seats in one pod → workspace named after the rig, tabs of 9 then 8, each cell on its own seat, in order", async () => {
     const { transport, requests } = herdrTransport();
     const { svc } = service(new HerdrAdapter({ transportFactory: () => transport, newLaunchToken: () => "tok" }));
     const preview = await svc.previewView({ view: `rig:${RIG}` });
@@ -117,17 +117,17 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     expect(create.params).toEqual({ focus: false, label: RIG });
     const applies = requests.filter((r) => r.method === "layout.apply");
     expect(applies.map((a) => a.params["tab_label"])).toEqual([`openrig:rig:${RIG}#${preview.planId.slice(0, 16)}#tok/1`, `openrig:rig:${RIG}#${preview.planId.slice(0, 16)}#tok/2`]);
-    expect(applies.map((a) => cellSeats(a.params["root"], preview.composed).length)).toEqual([16, 1]);
+    expect(applies.map((a) => cellSeats(a.params["root"], preview.composed).length)).toEqual([9, 8]);
     expect([...cellSeats(applies[0]!.params["root"], preview.composed), ...cellSeats(applies[1]!.params["root"], preview.composed)]).toEqual(rows.map((r) => r.canonicalSessionName));
   });
 
-  it("the first tab is a 4×4 equal grid; the preview plan pages the same way", async () => {
+  it("the first tab is a 3×3 equal grid; the preview plan pages the same way", async () => {
     const { transport } = herdrTransport();
     const { svc } = service(new HerdrAdapter({ transportFactory: () => transport }));
     const preview = await svc.previewView({ view: `rig:${RIG}` }) as { grids: Array<{ columns: number; rows: number; blanks: number }>; composed: ComposedView };
-    expect(preview.composed.pages.map((p) => p.length)).toEqual([16, 1]);
-    expect(preview.grids.map((g) => [g.columns, g.rows, g.blanks])).toEqual([[4, 4, 0], [1, 1, 0]]);
-    expect(HERDR_PANES_PER_PAGE).toBe(16);
+    expect(preview.composed.pages.map((p) => p.length)).toEqual([9, 8]);
+    expect(preview.grids.map((g) => [g.columns, g.rows, g.blanks])).toEqual([[3, 3, 0], [3, 3, 1]]);
+    expect(HERDR_PANES_PER_PAGE).toBe(9);
   });
 
   it("after layout it focuses the first populated tab, then closes the blank starting tab", async () => {
@@ -230,8 +230,8 @@ describe("S08 — the rig opens as one Herdr space, 16 cells per tab", () => {
     });
     const { svc } = service(new HerdrAdapter({ transportFactory: () => transport }));
     const res = await svc.openView({ view: `rig:${RIG}` });
-    expect(res.opened).toHaveLength(16);
-    expect(res.degraded.map((d) => d.seat)).toEqual([rows[16]!.canonicalSessionName]);
+    expect(res.opened).toHaveLength(9);
+    expect(res.degraded.map((d) => d.seat)).toEqual(rows.slice(9).map((r) => r.canonicalSessionName));
     expect(res.degraded[0]!.reason).toContain("page refused");
   });
 });
@@ -254,9 +254,9 @@ describe("S08 correction — the starting tab is kept unless it is known blank",
     const res = await svc.openView({ view: `rig:${RIG}` });
     expect(closes(requests)).toEqual([]);
     expect(requests.find((r) => r.method === "tab.focus")!.params).toEqual({ tab_id: "t2" });
-    expect(res.opened).toEqual([rows[16]!.canonicalSessionName]);
-    expect(res.degraded.map(d => [d.seat, d.code])).toEqual(rows.slice(0, 16).map(row => [row.canonicalSessionName, "pane_unconfirmed"]));
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, HERDR_PANES_UNCONFIRMED_NOTE, KEPT, noRestartNote(rows.slice(16))]);
+    expect(res.opened).toEqual(rows.slice(9).map((r) => r.canonicalSessionName));
+    expect(res.degraded.map(d => [d.seat, d.code])).toEqual(rows.slice(0, 9).map(row => [row.canonicalSessionName, "pane_unconfirmed"]));
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, HERDR_PANES_UNCONFIRMED_NOTE, KEPT, noRestartNote(rows.slice(9))]);
   });
 
   it("no page reports a tab id: no focus or close, with direct attach recovery", async () => {
@@ -293,9 +293,9 @@ describe("S08 correction — the starting tab is kept unless it is known blank",
     const { svc } = service(new HerdrAdapter({ transportFactory: () => transport }));
     const res = await svc.openView({ view: `rig:${RIG}` });
     expect(closes(requests)).toEqual([]);
-    expect(res.opened).toEqual([rows[16]!.canonicalSessionName]);
-    expect(res.degraded).toHaveLength(16);
-    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, KEPT, noRestartNote(rows.slice(16))]);
+    expect(res.opened).toEqual(rows.slice(9).map((r) => r.canonicalSessionName));
+    expect(res.degraded).toHaveLength(9);
+    expect(res.notes).toEqual([INCOMPLETE_OWNERSHIP_NOTE, TEAM_HANDOFF_NOTE, KEPT, noRestartNote(rows.slice(9))]);
   });
 
   it("every page fails: nothing is focused or closed", async () => {
@@ -333,13 +333,13 @@ describe("S08 correction — catalog pages match the Herdr open", () => {
   }
 
   for (const batch of [false, true]) {
-    it(`${batch ? "batch" : "fallback"} inventory: saved and derived entries show 1 page for 10 seats, like preview`, async () => {
+    it(`${batch ? "batch" : "fallback"} inventory: saved and derived entries show 2 pages for 10 seats (3×3 a tab), like preview`, async () => {
       const svc = catalogService(batch);
       const views = await svc.listViews(true);
       const pages = Object.fromEntries((views.catalog ?? []).map((e) => [e.view, e.pages]));
-      expect(pages).toEqual({ "saved:ten": 1, [`rig:${RIG}`]: 1 });
+      expect(pages).toEqual({ "saved:ten": 2, [`rig:${RIG}`]: 2 });
       const preview = await svc.previewView({ view: "saved:ten" }) as { composed: ComposedView };
-      expect(preview.composed.pages).toHaveLength(1);
+      expect(preview.composed.pages).toHaveLength(2);
     });
   }
 });

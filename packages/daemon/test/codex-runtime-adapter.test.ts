@@ -112,7 +112,7 @@ function expectedFreshLaunchCommand(options: { cwd?: string; model?: string; eff
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}${effortArg}`;
 }
 
 // A resume and a fork add the same git metadata dir as the fresh launch, after the conversation id (`gitCwd` null: none,
@@ -125,14 +125,14 @@ function expectedResumeCommand(token = "sess-456", queueRoot: string | null = te
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
   const modelArg = model ? ` -m ${quote(model)}` : "";
   const effortArg = effort ? ` -c ${quote(`model_reasoning_effort="${effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
 function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null; cwd?: string } = {}): string {
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
 }
 
 function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: string; model?: string; queueRoot?: string | null } = {}): string {
@@ -583,6 +583,42 @@ describe("Codex runtime adapter", () => {
 
     expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "echo hello");
     expect(tmux.sendKeys).toHaveBeenCalledWith("r01-qa", ["Enter"]);
+  });
+
+  // The startup check runs before each file Codex types: a file it holds gets neither its text nor its Enter.
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), undefined, beforeTyping);
+
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
+  });
+
+  // The same check runs before a file goes through the orchestrator's interactive send (native Windows).
+  it("awaits the startup check before handing a send_text file to the interactive send, and hands on nothing it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const calls: string[] = [];
+    const beforeTyping = vi.fn<() => Promise<void>>()
+      .mockImplementationOnce(async () => { calls.push("check"); })
+      .mockImplementationOnce(async () => { calls.push("check"); throw new Error("held: the agent exited"); });
+    const sendInteractiveText = vi.fn<(text: string) => Promise<void>>(async (text) => { calls.push(`send ${text}`); });
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), sendInteractiveText, beforeTyping);
+
+    expect(calls).toEqual(["check", "send first", "check"]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
   });
 
   // OPR.0.3.3.16 - a >100KB send_text startup pack must still travel through the

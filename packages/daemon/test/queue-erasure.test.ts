@@ -46,7 +46,8 @@ async function row(id: string, source: string, destination: string, history: Arr
   wakeTrigger?: "openrig") {
   const secret = `secret-${id}`;
   await repo.create({ qitemId: id, sourceSession: source, destinationSession: destination, body: `${secret} body`, summary: `${secret} summary`,
-    tags: [`${secret}-tag`], wakeTrigger });
+    // Place and gate tags too: queue.created copies them onto its event (Live), so the scrub must take those copies with the tags.
+    tags: [`${secret}-tag`, `project:${secret}-project`, `mission:${secret}-mission`, `slice:${secret}-slice`, "gate:review"], wakeTrigger });
   db.prepare("UPDATE queue_transitions SET ts = ?, transition_note = ? WHERE qitem_id = ?").run(ago(400), `${secret} created`, id);
   for (const step of history) {
     const { transitionId } = log.append({ qitemId: id, state: step.state, actorSession: destination, transitionNote: `${secret} note` });
@@ -64,13 +65,13 @@ async function row(id: string, source: string, destination: string, history: Arr
     VALUES (?, 'approve', ?, ?, ?, ?)`).run(`mc-${id}`, id, destination, NOW, `${secret} reason`);
 }
 
-it("scrubbing evidence also scrubs its recorded root names", async () => {
+it("scrubbing evidence also scrubs its recorded root names and the close's own selection", async () => {
   await row("roots-scrub", A, B);
-  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
-    .run("/fixture/chart.png", '["private-fixture-root"]', "roots-scrub");
+  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ?, close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
+    .run("/fixture/chart.png", '["private-fixture-root"]', "/fixture/answer.png", '["private-fixture-root"]', "roots-scrub");
   await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "roots-scrub", action: "scrub" }] }, apply: true, nowIso: NOW });
-  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
-    .toEqual({ evidence_ref: null, evidence_ref_roots: null });
+  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots, close_evidence_ref, close_evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
+    .toEqual({ evidence_ref: null, evidence_ref_roots: null, close_evidence_ref: null, close_evidence_ref_roots: null });
 });
 
 /** Every value in every table, so a check can say no copy of a secret is left anywhere. */
@@ -184,9 +185,20 @@ describe("routine closed-work retention", () => {
     expect(repo.getById("r-old-done")).not.toHaveProperty("relayedAnswers");
     const event = db.prepare("SELECT payload FROM events WHERE json_extract(payload, '$.qitemId') = 'r-old-done'").get() as { payload: string };
     expect(JSON.parse(event.payload)).toMatchObject({ type: "queue.created", qitemId: "r-old-done", contentErased: true });
+    // The event's copies of the row's tags go with them: no place, no filing source, no gates (an erased event reads as unknown).
+    for (const key of ["project", "mission", "slice", "missions", "filedFrom", "gates"]) expect(JSON.parse(event.payload)).not.toHaveProperty(key);
     // A second sweep finds nothing more to do.
     const again = await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 90 }, apply: true, nowIso: NOW });
     expect(again.qitems).toEqual([]);
+  });
+
+  // #5282: each window is its own, so one longer than JavaScript's date range keeps what it covers and the other still applies.
+  it("a window longer than JavaScript's date range keeps everything it covers", async () => {
+    const actions = async (contentDays: number, metadataDays: number) =>
+      (await eraseQueue(db, { scope: { kind: "routine", contentDays, metadataDays }, apply: false, nowIso: NOW })).qitems.map((q) => [q.qitemId, q.action]);
+    expect(await actions(1e9, 1e9)).toEqual([]);
+    expect(await actions(1e9, 90)).toEqual([["r-ancient-canceled", "delete"]]);
+    expect(await actions(30, 1e9)).toEqual([["r-ancient-canceled", "scrub"], ["r-old-done", "scrub"]]);
   });
 
   it("a retried create for a scrubbed row returns that row and makes no new work", async () => {
@@ -883,6 +895,44 @@ describe("round 2 controls", () => {
     expect(payloads()).toContain("secret-k-reopen");
     expect(payloads()).toContain("secret-k-workflow");
     expect([exists("k-workflow"), exists("k-stays")]).toEqual([true, false]);
+  });
+
+  // A carried network request's refusal walks back through the item it was handed on from (its transitions): routine
+  // retention keeps a handed-off item while its successor is open, and says so. A deliberate erase by id still erases it.
+  it("routine retention keeps a handed-off item whose successor is still open, and reports it; one whose successor closed goes", async () => {
+    await row("h-open-pred", A, B, [{ state: "handed-off", daysAgo: 100 }]);
+    await row("h-open-succ", A, B, [{ state: "blocked", daysAgo: 100 }]);
+    await row("h-done-pred", A, B, [{ state: "handed-off", daysAgo: 100 }]);
+    await row("h-done-succ", A, B, [{ state: "done", daysAgo: 100 }]);
+    db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run("h-open-pred", "h-open-succ");
+    db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run("h-done-pred", "h-done-succ");
+    const report = await eraseQueue(db, { scope: routine, apply: true, nowIso: NOW });
+    expect(report.gaps).toEqual(expect.arrayContaining([{ code: "open-successor", qitemId: "h-open-pred" }]));
+    expect(report.qitems.map((q) => q.qitemId)).toEqual(expect.arrayContaining(["h-done-pred", "h-done-succ"]));
+    expect(report.qitems.map((q) => q.qitemId)).not.toContain("h-open-pred");
+    expect(db.prepare("SELECT body FROM queue_items WHERE qitem_id = 'h-open-pred'").get()).toEqual({ body: "secret-h-open-pred body" });
+    expect(db.prepare("SELECT transition_note FROM queue_transitions WHERE qitem_id = 'h-open-pred' AND state = 'handed-off'").get())
+      .toEqual({ transition_note: "secret-h-open-pred note" });
+    // An erase by id is the person's own choice: it still erases the handed-off item.
+    const byId = await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "h-open-pred", action: "scrub" }] }, apply: true, nowIso: NOW });
+    expect(byId.gaps.filter((g) => g.code === "open-successor")).toEqual([]);
+  });
+
+  it("a chain of handoffs is kept whole while its last item is open: every earlier item in it, not just the one before", async () => {
+    await row("c-w0", A, B, [{ state: "handed-off", daysAgo: 100 }]);
+    await row("c-w1", A, B, [{ state: "handed-off", daysAgo: 100 }]);
+    await row("c-w2", A, B, [{ state: "blocked", daysAgo: 100 }]);
+    db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run("c-w0", "c-w1");
+    db.prepare("UPDATE queue_items SET handed_off_from = ? WHERE qitem_id = ?").run("c-w1", "c-w2");
+    const report = await eraseQueue(db, { scope: routine, apply: true, nowIso: NOW });
+    expect(report.gaps).toEqual(expect.arrayContaining([{ code: "open-successor", qitemId: "c-w0" }, { code: "open-successor", qitemId: "c-w1" }]));
+    expect(report.qitems.map((q) => q.qitemId)).not.toContain("c-w0");
+    expect(db.prepare("SELECT body FROM queue_items WHERE qitem_id = 'c-w0'").get()).toEqual({ body: "secret-c-w0 body" });
+    // Once its last item closes, a later run erases the chain, with nothing held.
+    db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = 'c-w2'").run();
+    const after = await eraseQueue(db, { scope: routine, apply: true, nowIso: NOW });
+    expect(after.gaps.filter((g) => g.code === "open-successor")).toEqual([]);
+    expect(after.qitems.map((q) => q.qitemId)).toEqual(expect.arrayContaining(["c-w0", "c-w1"]));
   });
 
   it("K2: a ledger that can't be written stops the run before anything changes", async () => {

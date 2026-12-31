@@ -430,7 +430,7 @@ export function putBackSeatGuidance(input: {
   if (linked) return { notes: [...notes, `${linked} is now a link, so nothing was put back in ${guidance.targetPath}`], startedWithoutRequired: withoutRequired() };
   if (guidance.items.length === 0) return { notes, startedWithoutRequired: [] };
   const repair = restoreMissingGuidance(guidance, input.fs, input.records);
-  if (repair.restored.length > 0) notes.push(`put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files`);
+  if (repair.restored.length > 0) notes.push(`OpenRig put back ${repair.restored.length} missing startup block${repair.restored.length === 1 ? "" : "s"} (${repair.restored.join(", ")}) in ${guidance.targetPath}`);
   if (repair.refreshed.length > 0) notes.push(`refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files`);
   return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired(),
     ...(input.startupCtx?.runtime === "codex" && input.cwd && nodePath.resolve(guidance.targetPath) === nodePath.resolve(input.cwd, "AGENTS.md")

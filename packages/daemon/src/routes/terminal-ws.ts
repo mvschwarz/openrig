@@ -202,7 +202,10 @@ export function registerTerminalWs(
           openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
         });
       }
+      // `broker` is set once early frames have drained, so new frames go to it directly. `attached` is set as soon as
+      // attach succeeds, so a close during the drain detaches at once and the broker can drop input still queued.
       let broker: TerminalSessionBroker | null = null;
+      let attached: TerminalSessionBroker | null = null;
       let subscriber: TerminalSubscriber | null = null;
       // The WebSocket can close DURING the async attach (before the broker
       // reference resolves). Without this flag, onClose would find broker===null
@@ -214,33 +217,38 @@ export function registerTerminalWs(
       // land here while onOpen is still awaiting attach. Buffer those frames and
       // drain them once the broker resolves; dropping them loses the one
       // pre-populated CHAT frame every time attach is slower than the client.
-      const earlyFrames: string[] = [];
+      // Each keeps the failure count of the session's broker when it arrived (see TerminalSessionBroker.input). Attach
+      // registers this broker before any frame arrives, so a frame never counts against another one.
+      const earlyFrames: { data: string; generation: number }[] = [];
       let earlyFrameBytes = 0;
 
-      const handleFrame = async (data: string): Promise<void> => {
-        if (!broker) return;
+      // `generation`: for a frame that waited for attach, the broker's failure count when it arrived (see input).
+      const handleFrame = async (target: TerminalSessionBroker, data: string, generation?: number): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await broker.input({ type: "keys", keys: msg.keys as string[] });
+            await target.input({ type: "keys", keys: msg.keys as string[] }, generation);
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await broker.input({ type: "text", text: msg.text });
+            await target.input({ type: "text", text: msg.text }, generation);
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
             // viewer scrolls independently (read-only on the shared pane).
-            if (subscriber) await broker.scroll(subscriber, msg.offset);
+            if (subscriber) await target.scroll(subscriber, msg.offset);
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
           // multiple viewers cannot shrink the shared pane.
         } catch (error) {
-          const reason = (error as { code?: unknown })?.code;
+          const failure = error as { code?: unknown; cancelQueued?: boolean; inputIssued?: boolean } | undefined;
+          const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
+          // A failed native Windows text (cancelQueued) may already be in the console.
+          const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane" : "was not sent";
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
-          try { subscriber?.send(`\r\n[OpenRig: terminal input was not sent (${code}).]\r\n`); } catch { /* disconnected */ }
+          try { subscriber?.send(`\r\n[OpenRig: terminal input ${status} (${code}).]\r\n`); } catch { /* disconnected */ }
         }
       };
 
@@ -274,16 +282,19 @@ export function registerTerminalWs(
             sub.close(1011, "terminal attach failed");
             return;
           }
-          broker = b;
           // If the socket closed while attach was in flight, detach now so the
           // broker does not retain a dead subscriber (detach is idempotent).
+          attached = b;
           if (closed) { b.detach(sub); return; }
-          // Drain any frames that arrived while attach was in flight, in order.
+          // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
+          // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
+          // On native Windows a text that failed after a frame arrived, from any viewer, cancels it.
           while (earlyFrames.length > 0 && !closed) {
             const next = earlyFrames.shift()!;
-            earlyFrameBytes -= Buffer.byteLength(next, "utf8");
-            await handleFrame(next);
+            earlyFrameBytes -= Buffer.byteLength(next.data, "utf8");
+            await handleFrame(b, next.data, next.generation);
           }
+          broker = b;
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -300,17 +311,17 @@ export function registerTerminalWs(
               try { ws.close(1009, "terminal input before ready exceeded buffer limit"); } catch { /* already closed */ }
               return;
             }
-            earlyFrames.push(data);
+            earlyFrames.push({ data, generation: registry?.get(sessionName)?.inputGeneration ?? 0 });
             earlyFrameBytes += bytes;
             return;
           }
-          await handleFrame(data);
+          await handleFrame(broker, data);
         },
 
         async onClose() {
           closed = true;
-          if (broker && subscriber) {
-            broker.detach(subscriber);
+          if (attached && subscriber) {
+            attached.detach(subscriber);
           }
         },
       };

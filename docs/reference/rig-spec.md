@@ -392,7 +392,7 @@ Codex members can record their own sandbox and approval choice, even when they s
 ```yaml
 codex_permissions:
   sandbox: workspace-write        # workspace-write or read-only
-  approval: never                 # never, on-request or untrusted
+  approval: never                 # never, on-request or untrusted (untrusted: Codex before 0.149.0)
   network_access: false           # workspace-write only
   writable_roots: ["/abs/lease"]  # workspace-write only; absolute paths
   exclude_tmpdir_env_var: false   # workspace-write only
@@ -414,6 +414,12 @@ that Codex enforces them, so check the seat's actual behaviour before relying on
 envelope. An OpenRig older than 0.7.3 doesn't read a recorded envelope, so after a downgrade
 the seat launches without it. The field is also supported on legacy flat Codex nodes; other
 runtimes reject it.
+
+Codex 0.149.0 retired the `untrusted` approval: it refuses `-a untrusted` and the same choice in
+its configuration. On those versions OpenRig doesn't start a seat whose approval is `untrusted`;
+the launch says why and names `on-request` and `never` instead. With `on-request`, OpenRig also
+names you as the seat's approvals reviewer, as on the plain floor (see the
+[agent startup guide](agent-startup-guide.md)).
 
 A seat in a narrower sandbox still has to run `rig` and reach the OpenRig daemon, which `rig`
 talks to over 127.0.0.1: `rig up`, `rig up --plan`, a seat's first `rig launch` and
@@ -748,8 +754,9 @@ pods:
 - To change one existing seat's own `env` without a new launch, run `rig seat set-env <seat> KEY=VALUE --reason "<why>"`, or `--unset KEY` to remove the seat's declaration. The result shows the remaining launch setting, including any rig default or selected account home. It keeps the seat's other names, its peers and the rig's `env`. It records a `node.env_changed` event with the names it changed only when the seat's saved environment changes. The running process keeps the environment it started with. The next managed launch, restore or handover uses the saved values as launch settings, including when restoring from an older snapshot. A runtime can override individual values, such as OMP setting its own `HOME`. `rig export` carries the saved values. A rig made again from a spec file takes that spec's `env:`, so change the spec too to keep them there. For `CLAUDE_CONFIG_DIR` on Claude Code or `CODEX_HOME` on Codex, use `rig seat record-runtime-home` with a replacement absolute path. `rig seat set-env` cannot unset those matching homes. Pi's `PI_CODING_AGENT_DIR` can be set or unset here, with a selected account home still taking precedence.
 - `rig up <spec> --env KEY=VALUE` (repeatable) adds or overrides a value for one launch, except `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, which the CLI leaves out with a note (see "A seat's own account" below). A one-off value belongs to the terminal that launch creates: it stays in that terminal's environment for as long as the terminal lives, and OpenRig removes it from the tmux session's environment as soon as the terminal has started, so a terminal started later in that session does not get it. If OpenRig can't take it out, the seat keeps running and the launch warns, naming the variable and the tmux command to put it back or remove it. Until then, a terminal started later in that session would get it. A restore, a handover successor or any later launch starts from the saved `env:` alone, so the value is not saved and does not carry forward. To keep a value, put it in `env:`, or save it for one existing seat with `rig seat set-env`. One exception to "does not carry forward", for a managed Claude seat (see below): a one-off name that the seat's spec does not declare stays on the session's list of names, `OPENRIG_SEAT_ENV_KEYS` (names only, no values), because the first launch and an in-place restart of the same terminal read that list. So if a later pane in that session gets a value for that name from the tmux server's own environment, its managed Claude launch can forward that value, where a launch without `--env` would leave it out. The first launch's one-off value itself is not passed on to that pane. This comes from reading the code and has not been measured. `--env` does not apply to `rig up <rig-name>` (a restore) or to a topology (several rigs from their own specs); the CLI refuses both. For a topology, put `env:` in each rig's spec.
 - **Daemon credentials in the launch environment.** The default scoped launch filters the daemon's own credentials from inherited values: OpenRig's activity-hook, operator bearer, terminal and relay tokens, the Slack connector's tokens, the notification target (`OPENRIG_NOTIFICATIONS_TARGET`), and the bearer variables named by a readable, parseable `hosts.yaml`. If the registry can't be read or parsed, its bearer variables aren't excluded by this filter. With `terminal.inherit_tmux_environment` on, OpenRig skips the scoped environment, so credential variables already in tmux's environment can reach a seat. Filtering the client environment when OpenRig starts a server does not remove values already held by an existing server or added later. If the scoped environment cannot be prepared, OpenRig warns that it is retaining the previous environment for that launch. For a seat that runs cross-host `rig` commands, point that host's entry at a `bearer_file` readable by the process sending the command. Don't put the token itself in the seat's `env:`: spec values travel with exports and bundles.
-- **The runtime directory, on Linux.** When the daemon runs with an absolute `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), a seat gets the same `XDG_RUNTIME_DIR`, so a tool that keeps its socket there, such as an MCP server's daemon or `gpg-agent`, works inside the seat without per-tool setup. It comes with `DBUS_SESSION_BUS_ADDRESS=disabled:`, an address that D-Bus clients refuse. sd-bus, GDBus and libdbus look for your session bus at `$XDG_RUNTIME_DIR/bus`, or start one, only when that variable is unset, so a seat doesn't find your session bus (the keyring, notifications) on its own. This is a default, not isolation: `systemctl --user` reaches your service manager through its own socket in the runtime directory, as any tool there can.
-  - A seat's own value wins. Set `DBUS_SESSION_BUS_ADDRESS` in `env:` to give a seat a bus. Set `XDG_RUNTIME_DIR` there to choose the directory yourself; the seat then gets no bus address, as before, so its D-Bus clients find the bus in that directory. A name listed in tmux's `update-environment` counts as the seat's own too.
+- **The runtime directory, on Linux.** When the daemon runs with an absolute `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), a seat gets the same `XDG_RUNTIME_DIR`, so a tool that keeps its socket there, such as an MCP server's daemon or `gpg-agent`, works inside the seat without per-tool setup. It comes with `DBUS_SESSION_BUS_ADDRESS=disabled:`, an address that D-Bus clients refuse. sd-bus, GDBus and libdbus look for your session bus at `$XDG_RUNTIME_DIR/bus`, or start one, only when that variable is unset, so a seat doesn't find your session bus (the keyring, notifications) on its own. A seat can still reach sockets in that directory, including the user service manager's own socket.
+  - Some `systemctl --user` calls need a working session bus. On systemd 255 even `systemctl --user is-active default.target` can report `Failed to connect to bus` with `disabled:`. That leaves the unit's state unknown. To check the unit, run the query from your login shell. For a seat that needs the bus, set `DBUS_SESSION_BUS_ADDRESS` in its `env:` to your session's actual bus address.
+  - A seat's own value wins. If you set `XDG_RUNTIME_DIR` in the seat's `env:`, OpenRig leaves both variables alone. D-Bus clients use the address you set in `DBUS_SESSION_BUS_ADDRESS`. With no address set, they can look for the bus in that directory. A name listed in tmux's `update-environment` counts as the seat's own too.
   - A shell startup file that runs in the seat's terminal can still change either name. One that sets only `XDG_RUNTIME_DIR` now leaves the seat with `disabled:`, where before its clients found your bus; set the bus address in `env:` or in that file to keep it.
   - With `terminal.inherit_tmux_environment` on, a seat gets tmux's environment as before, and OpenRig adds neither name. On macOS, and for a daemon started without `XDG_RUNTIME_DIR`, nothing changes.
   - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets the runtime directory only when its entry in `config.toml` names it: `env_vars = ["XDG_RUNTIME_DIR"]`. Codex's hooks and shell commands get it without that, and so do Claude Code's MCP servers and hooks. Pi and OMP agent processes don't get it (see below).
@@ -771,7 +778,7 @@ pods:
 
 - Plain Claude Code (no permission mode selected), Codex and terminal seats take a spec `HOME`, `PATH` or `CLAUDE_CONFIG_DIR` as given.
 - The cleared environment (`env -i`) belongs only to a managed Claude launch, which is the one used when a permission mode is selected for the seat (for example `permission_policy: builtin:auto`). It forwards the declared names through the cleared environment, except `PATH`, `HOME` and `CLAUDE_CONFIG_DIR`, which OpenRig sets for that launch itself, and `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN`, for which it sets its own renderer setting. A spec value for any of those four is not forwarded as such; an absolute `CLAUDE_CONFIG_DIR` becomes the config dir OpenRig sets (see "A seat's own account" below). A seat that selected the shipped `openrig-core` plugin also has `CLAUDE_CODE_PLUGIN_DIRS` (the vendored plugin, added after a list the seat declares itself) among its declared names, so it is forwarded like the others and the plugin's hooks load in a seat with a permission mode as in one without; a seat that didn't select the plugin has no such name added. Beyond the declared names, the launch also forwards, by name and only when the seat's terminal has them set, the terminal and locale variables (`TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LANG` and the `LC_*` names) and the person's editor and display session: `EDITOR`, `VISUAL`, `DISPLAY`, `XAUTHORITY` and `WAYLAND_DISPLAY`. They let Claude's external-editor action open the person's editor and let image paste reach the clipboard, without a value in a spec. `WAYLAND_DISPLAY` is passed as an absolute path: an absolute value is kept, and a relative one is joined to the terminal's `XDG_RUNTIME_DIR`; if the terminal has no `XDG_RUNTIME_DIR` for it, the name is left out. The runtime directory and its `disabled:` bus address (see "The runtime directory, on Linux" above) are forwarded together, and the runtime directory is also forwarded beside a declared `DBUS_SESSION_BUS_ADDRESS`. A terminal's own `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`, from a shell startup file or tmux's `update-environment`, is not, because D-Bus clients look for the session bus at `$XDG_RUNTIME_DIR/bus` when no address is set; declare it in `env:` to forward it. `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` are not forwarded. The SSH agent socket (`SSH_AUTH_SOCK`) is forwarded when OpenRig itself was started with one, so git over SSH works in the seat; a socket only the seat's terminal has stays out. To check, run `ssh-add -l` inside the seat. If it can't reach an SSH agent, start the OpenRig daemon from a terminal where `ssh-add -l` works. On macOS and Linux, a seat on its default Claude login (no account home and no token of its own) also keeps a `CLAUDE_CODE_OAUTH_TOKEN` its terminal exports, for example one from `claude setup-token` in a shell startup file, as a seat without a permission mode does; a seat on an account home or its own token doesn't. On Windows, a managed launch without an account home can keep a terminal's `CLAUDE_CODE_OAUTH_TOKEN` through the rig or seat's `env:`, one-off names from `rig up --env`, or configured provider-auth forwarding. A usable token or API key selected for the seat takes precedence. A running seat picks the names up at its next managed Claude launch, not before: `rig seat launch <seat> --fresh --stop --reason "<why>"` for that seat alone (a new conversation), or a restore of the whole rig (`rig down <rig>`, then `rig up <rig> --existing`, which resumes each conversation but restarts every seat in the rig), or a handover. A seat that is up keeps the environment it started with.
-- Codex seats run OpenRig's own Codex executable whatever a spec `PATH` says. They use the seat's own `CODEX_HOME` when its `env:` declares an absolute one, else the daemon's when the daemon has one.
+- Codex seats run OpenRig's own Codex executable whatever a spec `PATH` says. Supported entry points on the daemon's launch `PATH` are a native binary, a direct interpreter shebang (e.g. `#!/bin/bash`), or `#!/usr/bin/env node` (whose Node interpreter is pinned to that same `PATH`). Other `/usr/bin/env` shebang forms, including `#!/usr/bin/env bash`, assignments and `env -S`, refuse an isolated launch with a reason and the supported forms; best-effort launches keep their previous command and log the reason. A first line too long to read in full is not refused on suspicion alone: when the part that can be read could still be `#!/usr/bin/env node`, the launch goes ahead as it would have before, and only a form positively identified as unsupported refuses. They use the seat's own `CODEX_HOME` when its `env:` declares an absolute one, else the daemon's when the daemon has one.
 - On Pi and OMP seats the values reach the terminal. The agent process gets only what the runner passes on, so a spec or one-off value reaches it only for the names the runner always passes: `PATH`, `HOME`, `USER`, `LOGNAME`, `SSH_AUTH_SOCK`, `TERM`, `LANG`, `LC_ALL`, `SHELL` and `TMPDIR`. Pi's agent process receives the runner's `HOME`, so a spec or one-off `HOME` value that reaches the runner is passed to Pi; OMP's agent process gets its seat state directory (`$OPENRIG_HOME/state/omp/<seat>`, see Oh My Pi below) as `HOME`, so a `HOME` value does not reach it. The selected provider's variables are passed separately, as described under each runtime.
 
 **A seat's own account.** Claude Code keeps its login in its config dir and Codex in its home, so a seat whose `env:`
@@ -959,7 +966,9 @@ path, exactly like a saved subscription login. Prepare it using native `codex lo
 with the key on stdin, then `rig auth save <name> --codex-home <home>` (with `--host <id>`, on that registered machine over its
 SSH entry; the login stays there); never put a key in argv.
 Use the seat's existing home. Preparing a login replaces that home's active credentials, so do it
-before running seats there, or prepare/import a native auth profile separately. Switches preserve
+before running seats there, or prepare/import a native auth profile separately. For a subscription login, `rig auth login <name> --codex-home <home>`
+(with `--host <id>` on another registered machine) signs in in a fresh home of its own and saves only that login as the
+named profile, leaving the home's active credentials and its running seats as they are; it activates nothing. Switches preserve
 an outgoing credential copy and report peers sharing the home. A native keyring or administrator
 policy can override `auth.json`; the report remains unverified until native account verification.
 
@@ -1147,6 +1156,12 @@ to set or clear) and what is `unknown`.
 - When both lists are empty, a run returns `nothing_to_change` and stops nothing. `--restart-anyway` restarts anyway.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
+
+**The model.** The restart keeps the running launch's own `--model`, and a model saved since with `rig seat set-model`
+is listed as not applied. A running launch with no `--model` gets the seat's saved model, so a shared default can't
+pick another one; with no saved model either, it sends none and Claude's own resume choice applies. The plan's
+`launch.modelSource` (`captured`, `saved` or `none`) and `launch.modelNote` say which. Carrying the saved model isn't a
+reason to restart on its own.
 
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
 applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
@@ -1336,7 +1351,11 @@ Following and cancelling restart nothing, so they don't take `--keep-conversatio
   seat's pane is read once more under its lease before anything stops, and its input box must read empty: a draft,
   or a box that can't be read, isn't idle (Claude's faint suggestion is an empty box). Text typed after that reading
   isn't seen.
-  Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
+  Seats never seen idle are reported as not restarted. So is an idle seat whose pane still shows the banner of a
+  Claude Code version OpenRig hasn't recorded, since its input box can't be read; the result names that version.
+  Check that seat for unsent text (`rig capture <seat>`), then restart it on its own: the single-seat restart doesn't
+  look for any.
+  Without `--wait-for-idle`, activity is shown, not refused, as for one seat.
 - **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
 - **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
   as a preview never acts.
@@ -1500,6 +1519,11 @@ runner alive for nothing: when queued work targets the seat and the queue cannot
 deliver — the seat has no live runner — the daemon launches just that seat through
 the existing single-seat launch path, resuming its saved conversation when a resume
 token exists and never silently replacing a live conversation with a fresh one.
+
+The opt-in comes from each seat's launch recipe, saved when the seat is created.
+Editing `cold_start` in the rig spec later does not update existing seats, even if
+`rig spec validate` passes. There is no supported command to change this setting
+in place for an existing seat; seats created from the updated spec use its new value.
 
 The daemon cold-starts a seat only when all of these hold:
 
@@ -1685,7 +1709,7 @@ members:
 - **Native child and `exec` contract:** The wrapper prefixes the resolved Codex entry, prefixes the resolved Pi child executable inside the host runner, or prefixes the real Claude executable and native arguments. Managed Claude applies it after rebuilding the environment; pinned continuations retain their executable. The wrapper must `exec` its child in place, preserving working directory, environment, signals, exit status and TTY stdio (Claude/Codex) or RPC pipes (Pi). Supervising wrappers are unsupported.
 - **Classic Claude lookup:** Wrapped classic launch supports bash, zsh, sh and dash and requires `command -v claude` to resolve to an executable file. OpenRig doesn't look past an alias or function named `claude`, which may carry your settings: the pane prints `OpenRig: claude is a shell function here, and a launch_wrapper needs claude to be an executable file; no agent started.` (or `shell alias`), and the seat's ready check reports that reason with the remedy. Any other lookup failure prints `launch_wrapper unavailable; no agent started.` To keep custom flags or environment, put them in a `#!` script named `claude` on `PATH`; the wrapper runs that script ([#1477](https://github.com/mvschwarz/openrig/issues/1477)).
 - **Fail-closed (never unwraps):** The selected wrapper applies across fresh launch, relaunch, rebuild, resume, fork, restore, handover and supported runtime switches. Invalid stored metadata, non-POSIX panes, unavailable wrapper support, missing session identity or an unusable wrapper refuses launch. Failures after dispatch remain visible in the pane or Pi runner's markers; OpenRig never runs unwrapped, including Pi's long-command (`launch_path_too_long`) host-runner retry.
-- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. There is no live edit verb: change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
+- **Persistence and clear:** On new seats, absent or `launch_wrapper: []` stores no wrapper. Applying an authored spec to an existing seat retains the stored selection when absent, clears it with `launch_wrapper: []`, and replaces it with a non-empty array. Recreation/import uses the incoming spec; older snapshots preserve the current selection. First-start retry refuses wrapper changes. Runtime switches carry it to supported successors; validation occurs at execution. For an existing seat, `rig seat set-launch-wrapper <seat> --argv-file <json> --reason <text>` (or `--clear`) saves a wrapper for its next launch, resume, restore or runtime switch without changing the running process; otherwise change the spec and use the supported create/recreate/apply flow. Export and node inventory include the configured value.
 - **Boundary:** An argv prefix is not proof of sandbox isolation, tooling availability, memory wiring or governance enforcement. Verify the wrapper and runtime independently.
 
 ### Process limits (Linux/systemd)
@@ -1713,7 +1737,8 @@ members:
 - **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
   doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
   `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
-  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
+  launches without `process_limits` or `seat_slice` stays with the terminal server (except a newly created built-in
+  kernel's seats on Linux, which are grouped; see [Seat grouping by rig](#seat-grouping-by-rig-seat_slice-linuxsystemd)): in `openrig-tmux-<id>.scope` when
   the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
   `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
@@ -1802,9 +1827,23 @@ members:
   (the stored request can't be read; only this seat is affected, and the value is kept). A seat with no limit stored
   shows nothing and is not read at all, so a seat whose limit was cleared while it ran stays in its launch's scope,
   unreported, until its next fresh launch starts it without one. With `tasks_max`, it also shows `pids.current` and how many times a fork hit the limit (`pids.events` `max`). With `memory_max`, apart from those, it shows `memory.current`, how many times the seat's usage was about to go over the limit (`memory.events` `max`), and how many processes in its scope an OOM killer killed (`memory.events` `oom_kill`: any OOM killer, so a kill there is not proof that this limit ended the seat). Never
-  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. Stopping a seat ends its session,
-  not its scope: a process the seat left running detached stays in that old scope, under its limit, until it exits,
-  and the status, which reads only the running seat's pane, doesn't show it.
+  stop a seat's scope by hand: that kills every process in it; use `rig seat stop`. By default a stop ends the session,
+  leaving detached processes in its old scope, under its limit, until they exit. On Linux/systemd, `rig seat stop <seat>
+  --reason <text> --stop-scopes` or `rig down <rig> --stop-scopes` also stops the exact scope observed from the process
+  before shutdown. The unit must match this seat's launch name and contain neither the terminal server nor the daemon;
+  an inner seat inheriting an outer seat's scope leaves that scope alone. Each scope and session outcome is reported separately. No scope, no running process, or an unsupported
+  host is reported without a process-name search or fallback. An unloaded unit counts as stopped; repeating a stop with
+  this flag succeeds when the session is already gone. Scope names are not saved with launches: after an earlier agent
+  exit or failed scope cleanup, a later stop cannot rediscover the old unit. A failed captured-unit stop names that unit
+  for manual cleanup. A scope stop waits up to two minutes; a timeout is unconfirmed and the unit may still be stopping.
+  A final session-target refusal leaves the captured scope alone, even if an earlier check passed. Whole-rig cleanup
+  starts independent scope stops together after the guarded session stops, so their wait windows do not add. Both
+  local and remote CLI requests allow that scope window in addition to the existing teardown window.
+  With this flag, failures after cleanup starts retain the exact scope report, including in JSON: a single-seat
+  bookkeeping failure returns `stop_uncertain`, and whole-rig teardown collects started scope reports alongside later
+  errors. An unconfirmed target is left alone. Without the flag, ordinary stop errors keep their existing behavior.
+  A CLI talking to a daemon that does not report scope cleanup exits unsuccessfully, preserving its session result.
+  Status reads only the running pane and does not show those old scopes.
 - **Values:** `tasks_max` takes any count from 1 (systemd's own minimum) to 4194304 (the kernel's `PID_MAX_LIMIT`). No
   floor is imposed for every runtime: how many tasks a harness needs is the operator's choice, and a fork past the
   limit fails visibly as a limit hit. `memory_max` takes an integer number of bytes or a string `<n>K`, `<n>M`, `<n>G`
@@ -1932,6 +1971,19 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   each carries the rig, the seat's node and logical id, the incident id and the attempts spent.
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
+
+**Upgrade note for built-in kernels:** newly created kernels conditionally group seats in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. At each launch, grouping is tried only on Linux where the daemon
+runs as a systemd user service or the user's linger setting is on. Otherwise, including macOS, Windows and hosts without
+systemd, these seats launch ungrouped and silently. A failed grouping attempt also falls back silently. A person's explicit
+`seat_slice: rig` keeps the behavior and warnings below. Existing kernels keep their stored setting, and running seats are
+not moved; turning linger off affects future launches of a new built-in kernel. Grouped kernel seats leave the terminal
+server's scope, so limits on that scope no longer cover them; apply desired resource policy to `openrigseats-kernel.slice`
+or the individual seat scopes instead. Migrating an existing kernel is a separate step.
+
+Turning linger off does not remove already grouped seats from the user manager. If that manager then stops at logout,
+those seats stop with it; the conditional default governs each new launch, not a running seat's lifetime.
 
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:
@@ -2290,30 +2342,33 @@ and returns `edge_not_found` (HTTP 404, exit 1), so a repeated removal reports n
 Rig names resolve only among unarchived rigs, and an ambiguous name requires an
 explicit ID. These commands target the local daemon, as `rig add` does.
 
-Managed Claude compaction also uses the delegation parent for two diagnostic notices: repeated
+Managed Claude compaction also uses the delegation topology for two diagnostic notices: repeated
 automatic preparation attempts that end without `/compact` (three for one occupant, whether the
 request was never delivered or was delivered and no complete restore map followed) and repeated
-restore-delivery failures. If the seat has no recorded
-parent session (including when it is outside the recorded topology), these notices go to the
-configured registered human operator, or the default registered person when no operator is set.
-If no registered person can be selected, they go to the receiving agent (`agents.operator_session`,
-else the kernel operator seat when this host has one), and the notice says it is a receiver fallback,
-not the person's selection. With neither, OpenRig creates no notice rather than inventing a
-destination: `rig compact <seat> --state` reports a restore-delivery notice failure, and for a
-preparation notice its `preparationNotice` reads `not_addressed` with the reason; later polls try
-again. A parent is the source of a `delegates_to` edge
-to the seat; declare one when an agent should receive these notices. With multiple parents, the
-parent session with the latest creation time is selected; `escalates_to` is not used for these
-notices. The restore-delivery notice to a person omits local paths and
+restore-delivery failures. The recipient order is: a delegating parent that can act; otherwise the
+seat's `escalates_to` destination, when it has a running or idle recorded session and passes the
+same checks as a parent (it is not the seat itself, a registered person, or a bound terminal seat;
+its rig accepts the notice; and it is not recorded as unable to act); otherwise the configured registered human
+operator, or the default registered person when no operator is set; and then the receiving agent
+(`agents.operator_session`, else the kernel operator seat when this host has one), which is the
+receiver fallback rather than the person's selection. If no registered person can be selected and no
+receiving agent is available, OpenRig creates no notice rather than inventing a destination:
+`rig compact <seat> --state` reports a restore-delivery notice failure, and for a preparation
+notice its `preparationNotice` reads `not_addressed` with the reason; later polls try again. A
+parent is the source of a `delegates_to` edge to the seat; declare one when an agent should receive
+these notices. With multiple parents, the parent session with the latest creation time is selected.
+On upgrade, a seat that already declares `escalates_to` and has no delegating parent that can act
+sends these notices to that agent when it can take them, so the registered person no longer receives
+the first notice. The restore-delivery notice to a person omits local paths and
 points to `rig compact <seat> --state` on the host; the preparation notice includes its state-file
 evidence reference and attempt details, the latest context sample, the seat's newest complete restore
 map and the existing recovery choices (to a person, without local paths). Treat these notices and any
 chat relay accordingly.
 
-A recipient must be able to act. A parent or receiving agent whose own managed compaction OpenRig has
-recorded as failing (its own preparation notice's run: three automatic attempts ended without
-`/compact` for its current occupant, its usage still above the threshold) is passed over, with that
-named, for the next route. A notice already with an agent that becomes unable this way moves, as the
+A recipient must be able to act. A parent, an `escalates_to` destination, or a receiving agent whose
+own managed compaction OpenRig has recorded as failing (its own preparation notice's run: three
+automatic attempts ended without `/compact` for its current occupant, its usage still above the
+threshold) is passed over, with that named, for the next route. A notice already with an agent that becomes unable this way moves, as the
 same row with its history, to the next capable recipient: a pending notice with a wake, a claimed one
 without. Unknown or unread capacity is not inability. When no capable recipient resolves, the notice
 stays with the first agent the route reached and says plainly that no capable recipient was
