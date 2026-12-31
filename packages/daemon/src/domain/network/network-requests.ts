@@ -92,13 +92,20 @@ export const FINAL_ITEM_HOPS = 20;
 /** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
  *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
 export function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
+  const last = handoffChain(repo, start).at(-1)!;
+  return last.state === "handed-off" ? null : last;
+}
+/** The items from `start` down its local handoffs, as far as one successor each goes (at most FINAL_ITEM_HOPS): `start` first. */
+export function handoffChain(repo: QueueRepository, start: QueueItem): QueueItem[] {
+  const chain = [start];
   let current = start;
   for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
     const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
-    if (next.length !== 1) return null;
+    if (next.length !== 1) break;
     current = next[0]!;
+    chain.push(current);
   }
-  return current.state === "handed-off" ? null : current;
+  return chain;
 }
 /** The closure reasons a local done close takes from the hub's. Any other reads as no-follow-on, with the hub's reason in
  *  the note: escalation and handed_off_to need a closure target here, which a hub item can't give. */
@@ -339,7 +346,7 @@ export const ASK_PERSON_PEER = "your person";
 // By its peer text, and only with no pinned connection and no requester relation, which a question to the person never has:
 // a request pinned to a connection stays that connection's, whatever text its caller gave its peer. An erased one (its
 // questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
-const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
+export const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
   receipt.peer === ASK_PERSON_PEER && !receipt.peer_connection && !receipt.requester_hub_qitem_id;
 /** A tag a request to your person carries to the hub: lowercase words, a colon, then a value (`piece:garden-post`,
  *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */

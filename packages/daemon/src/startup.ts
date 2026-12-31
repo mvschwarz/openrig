@@ -133,7 +133,8 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
+import { readProcessTableCensusNow } from "./domain/process-table.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -143,7 +144,9 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { getSelfHostId as getSelfHostIdNow, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { makeIdleLeadNoticePolicy } from "./domain/policies/idle-lead-notice.js";
+import { idleLeadNoticeDeps } from "./domain/idle-lead-records.js";
 import { SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { OPENRIG_SENDER } from "./lib/pane-envelope.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
@@ -406,7 +409,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
-  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat goes through its queue create.
+  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat, and an idle lead notice for a
+  // lead on another host, go through its queue create.
   let selfApp: Hono | null = null;
   const daemonHome = os.homedir();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
@@ -819,8 +823,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // The seat's own Claude config dir when it declares one, where its Claude writes pid.json.
       const sessionsDir = nodePath.join(claudeConfigRootFor(db, seatNodeId), "sessions");
       // The verified native process's own pid.json is the seat's after a /rename; the name match stays the fallback.
-      const pid = verifiedSelfReportPid(selfReportIdentities.getForNode(seatNodeId), sessionName);
-      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid });
+      const verdict = selfReportIdentities.getForNode(seatNodeId);
+      const pid = verifiedSelfReportPid(verdict, sessionName);
+      // The same verdict's start time binds that PID's file to the process (a reused PID's leftover file isn't it).
+      const pidStartedAt = pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined;
+      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid, ...(pidStartedAt ? { pidStartedAt } : {}) });
     },
     // pi and omp: after a restart, a runner seat takes its last recorded hook (current session and generation only).
     restoreHookEvidence: (seat, runtime) => restoredRunnerHookEvidence(agentActivityStore, seat, runtime),
@@ -2236,6 +2243,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexRunningHomes: readRunningCodexHomes,
     sessionTransport: (() => {
       const t = new SessionTransport({
+        // A Claude dialog the seat itself reports (its own current process's `waiting`) holds a send, as a recognised one does.
+        // Bracketed by fresh process reads (a census that begins now) before and after: the verified PID still holds the
+        // verdict's own start time, so a reused PID's leftover file can't hold a send.
+        claudeDialogOwnsInput: (nodeId, sessionName) => {
+          // The PID and start the censuses check, read again after each: a verdict that moved to another process meanwhile
+          // means the report isn't the checked process's, so it holds nothing.
+          const identity = () => {
+            const verdict = selfReportIdentities.getForNode(nodeId);
+            const pid = verifiedSelfReportPid(verdict, sessionName);
+            return { pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined };
+          };
+          const { pid, startedAt } = identity();
+          return claudeDialogHeldByCurrentProcess({ pid, startedAt, identity,
+            census: async () => (await readProcessTableCensusNow()).rows,
+            owns: () => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName) });
+        },
         runnerChannel,
         contextUsageStore,
         db,
@@ -3215,6 +3238,33 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // destination-scoped obligations + wake status; the same derivation
         // `rig parked` serves) consumed by one rig-level supervisor job.
         // Attempt notes preserve prompt-refusal recovery; neither notes nor history suppress current reminders.
+        // 0.8.7 slice 05: a seat's lead hears once per sustained episode that the seat sits idle with no work. Registered per
+        // seat or per rig (`idle-lead-notice@<rig>`), off otherwise. It reads the same seat diagnosis the consumer below
+        // does, with the same inputs, and tells the lead on this host or another through the queue's own create.
+        makeIdleLeadNoticePolicy(idleLeadNoticeDeps(db, queueRepoInstance, {
+          diagnosis: {
+            getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),
+            listOpenObligations: (destinationSession: string, limit: number) => ({
+              rows: queueRepoInstance.listOpenObligations(destinationSession, limit),
+              limit,
+            }),
+            getParkWake: (qitemId: string) => queueRepoInstance.getParkWakeStatus(qitemId),
+            servedByOwnReminder: (qitemId: string) => queueRepoInstance.parkWakeServedByOwnReminder(qitemId),
+          },
+          // This daemon's own queue create with the host named, as `rig queue create --host` sends it, from OpenRig's own sender.
+          createOnHost: async (body) => {
+            if (!selfApp) return { status: 503, body: { error: "daemon_starting", message: "this daemon's routes aren't up yet" } };
+            const res = await selfApp.request("/api/queue/create", { method: "POST",
+              headers: { "content-type": "application/json", [SENDER_IDENTITY_HEADER]: OPENRIG_SENDER }, body: JSON.stringify(body) });
+            let answer: unknown = null;
+            try { answer = await res.json(); } catch { /* not JSON: said by the status */ }
+            return { status: res.status, body: answer };
+          },
+          selfHostId: () => getSelfHostIdNow(),
+          // The same two checks the parked-owner consumer makes: a seat waiting on sign-in or a compaction isn't idle.
+          seatSignedOut: (sessionName) => seatSignedOut(agentActivityStore, sessionName),
+          compactionPending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
+        })),
         (() => {
           const parkedOwnerDeps = {
             getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),

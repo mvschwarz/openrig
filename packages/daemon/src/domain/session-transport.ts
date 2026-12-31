@@ -2442,6 +2442,10 @@ export interface SendOpts {
    *  is chosen, so a mode change, drain or restore that took effect while it waited is seen; false writes nothing and
    *  returns HELD_RETRY_NOT_ADMITTED, so the message stays held. Never accepted from HTTP send options. */
   retryAdmission?: () => boolean;
+  /** Internal, with retryAdmission: a kept message's retry also reads, under the delivery lease, that its seat's pane is
+   *  still live (a stop can finish while the send waits for the lease). False writes nothing and returns
+   *  HELD_RETRY_NOT_ADMITTED, as retryAdmission does. Never accepted from HTTP send options. */
+  retryAdmissionAsync?: () => Promise<boolean>;
   /** Explicit internal composer-preservation request. Managed compaction instead uses ordinary draft-delivery defaults.
    *  `"typed"` (#2575) holds only a box that reads typed or typed-with-suggestion; any other reading that isn't empty is
    *  pasted over and named in `pastedOverInputBox`, never called empty. */
@@ -2750,6 +2754,9 @@ export interface TransportReadinessChecker {
 }
 
 interface SessionTransportDeps {
+  /** Whether a Claude dialog owns the seat's input now, by the seat's own current-process report
+   *  (SeatActivityService.claudeDialogOwnsInput). Only its positive answer holds a send; absent or false changes nothing. */
+  claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   runnerChannel?: RunnerChannel;
   contextUsageStore?: ContextUsageStore;
   db: Database.Database;
@@ -2829,6 +2836,7 @@ function ownLeftoversOf(db: Database.Database): Map<string, OwnLeftover> {
 
 export class SessionTransport {
   private readonly runnerChannel?: RunnerChannel;
+  private readonly claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   private contextUsageStore?: ContextUsageStore;
   readonly db: Database.Database;
   readonly guardedDelivery?: DraftAwareDelivery;
@@ -2867,6 +2875,7 @@ export class SessionTransport {
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
   constructor(deps: SessionTransportDeps) {
+    this.claudeDialogOwnsInput = deps.claudeDialogOwnsInput;
     this.ownLeftovers = ownLeftoversOf(deps.db);
     this.runnerChannel = deps.runnerChannel;
     this.contextUsageStore = deps.contextUsageStore;
@@ -3212,6 +3221,22 @@ export class SessionTransport {
   }
 
   deliveryTarget(sessionName: string) { return this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName) ?? null; }
+
+  /** Whether the seat's delivery target is a live pane: false for no target, or a pane that's dead (a stopped seat's kept
+   *  pane) or gone. One listing of every pane; where there's none (psmux lists panes per session, so it has no such
+   *  listing, or tmux didn't answer), the pane's own read, which is true for a dead or missing pane. A pane neither read
+   *  shows as dead counts as live, and the send's own guard decides, as for any send. */
+  async deliveryTargetLive(sessionName: string): Promise<boolean> {
+    const target = this.deliveryTarget(sessionName);
+    if (!target?.pane) return false;
+    const panes = await this.tmuxAdapter.readAllPaneProcesses();
+    if (panes) {
+      const pane = panes.get(target.pane);
+      if (!pane || pane.dead === true) return false;
+      if (pane.dead === false) return true;
+    }
+    return !await this.tmuxAdapter.isPaneDead(target.pane);
+  }
 
   get deliveryGuard() { return this.tmuxAdapter.deliveryGuard; }
 
@@ -3739,14 +3764,19 @@ export class SessionTransport {
         // held again by a drain or a pending restore (#3991), read under the lease and again at the paste. A mode change
         // doesn't hold one the bridge already has: its pass admitted it, and it goes once, as the bridge's waiter would.
         const admitted = row.heldRetry ? this.heldRetryAdmission : undefined;
-        // The seat's tmux server didn't answer, and nothing was typed: a plain message is put back for the bridge inside the
-        // same lease, ahead of anything a waiting poll could claim.
+        // The seat's tmux server didn't answer, or the seat is at a prompt or dialog a send mustn't type into, and nothing was
+        // typed: a plain message is put back for the bridge inside the same lease, ahead of anything a waiting poll could claim.
+        // Its sender already has the bridge's receipt, so ending it failed would lose it. It's tried again only where the
+        // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
+        // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
         const keepForBridge = (attempt: SendResult) => {
-          if (attempt.reason === "tmux_unavailable" && attempt.sent === false && attempt.inputPhase === "not_reached"
+          const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
+            : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
             && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
-              || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed");
+              || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
@@ -3971,6 +4001,11 @@ export class SessionTransport {
         if (opts?.retryAdmission) {
           let admitted = false;
           try { admitted = opts.retryAdmission(); } catch { /* a check that can't be read keeps the message held */ }
+          if (!admitted) return heldRetryNotAdmitted(sessionName);
+        }
+        if (opts?.retryAdmissionAsync) {
+          let admitted = false;
+          try { admitted = await opts.retryAdmissionAsync(); } catch { /* a check that can't be read keeps the message held */ }
           if (!admitted) return heldRetryNotAdmitted(sessionName);
         }
         const taken = this.takeFromHookBridge(sessionName, ids, opts);
@@ -6037,6 +6072,28 @@ export class SessionTransport {
     const permissionPending = latestHookPermissionPending(hookActivity, input.runtime);
     if (hookActivity && permissionPending && this.hookFreshForSend(hookActivity, now)) {
       return { ...hookActivity, state: "needs_input" };
+    }
+    // A Claude dialog no screen reader recognises (its settings panel, say) fires no hook, so the last hook still reads idle.
+    // The seat's own current-process report that a dialog owns input holds the send as a dialog does: nothing is typed into
+    // it. Only that positive report holds; an unread or older one changes nothing.
+    // Claude's input box recognised on screen is the hold's exit: no dialog covers it, whether or not Claude has rewritten its
+    // status since the dialog closed (closing one fires no hook).
+    if (input.runtime === "claude-code" && binding?.nodeId && await this.claudeDialogOwnsInput?.(binding.nodeId, input.sessionName)) {
+      // The pane a send goes to: the bound pane when there's a binding (a sibling pane's box says nothing about it), else the session.
+      const target = binding?.pane ?? input.sessionName;
+      const box = await this.captureInputBox(target, "claude-code", { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, target !== input.sessionName).catch(() => null);
+      const shown = box?.status;
+      // The box is there whatever its text reads as: a steady cursor (read, not moved) on its text rows shows the live box, even
+      // when the content can't be classified (a draft with the cursor moved back to its start). Classifying it stays with
+      // the draft checks; the dialog hold only asks whether the box is there.
+      // A possible suggestion needs that same cursor in the box: with no cursor read, it could be a box drawn above the
+      // dialog, and the send would type into the dialog.
+      const liveBox = (shown === "unknown" || shown === "likely-suggestion") && !!box?.cursor && !!box.input
+        && box.cursor.y >= box.input.startRow && box.cursor.y <= box.input.endRow;
+      if (!liveBox && shown !== "empty" && shown !== "typed" && shown !== "typed-with-suggestion") {
+        return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
+          reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
+      }
     }
     // Pane-only readiness never lets a hook authorise a send, but a fresh hook showing work or a
     // waiting person still refuses one, as it does for every other send.

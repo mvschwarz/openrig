@@ -971,6 +971,10 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
     // A declared rung that never reported needs-input is not a clear either.
     expect(classifyPromptAfterRefusal({ ...idle, changedAt: after, needsInputEvidence: null }, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal({ ...idle, needsInput: { count: 1, reason: "permission prompt" } }, refusedAt)).toBe("blocked");
+    // The seat's own report alone (Claude's `waiting`, which can outlive a closed settings panel) is neither blocked nor clear:
+    // the caller reads the stored hook next.
+    expect(classifyPromptAfterRefusal({ ...idle, needsInput: { count: 1, reason: "dialog owns input" },
+      needsInputEvidence: { rung: "self-report" as const, observedAt: before } }, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal({ ...idle, activity: "unknown", changedAt: after, needsInputEvidence: clearAt(after) }, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal(null, refusedAt)).toBe("unknown");
     expect(classifyPromptAfterRefusal({ ...idle, activity: "working", needsInputEvidence: clearAt(after) }, refusedAt)).toBe("clear");

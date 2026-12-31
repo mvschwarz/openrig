@@ -63,6 +63,21 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // odd answer): the page then says so and uses Core's canonical 90 columns. Read-only: tmux display-message changes nothing.
 // The target is `=<session>:`: a bare `=<name>` is read as a target PANE, so tmux looks for a WINDOW by that exact name
 // and prints an empty answer with exit 0 (tmux 3.6a, any session name); the colon makes it the session's active pane.
+/** Core's fresh-launch preview, as Studio acts on it (Core's convention, #5247): a known blocker is launchable false and refuses; a check
+ *  that couldn't finish (a startup source that reads unknown: /dev/null, a pipe, an unreadable file) is launchable null with warnings and
+ *  goes ahead, as the CLI does, with those warnings passed to the person (fail open). Anything else (an unreadable preview) refuses.
+ *  -> { go: boolean, warnings: string[] } */
+export function previewAllows(plan) {
+  const lp = plan?.body?.launchable;
+  if (lp === true) return { go: true, warnings: [] };
+  if (lp === null && plan?.status >= 200 && plan.status < 300) {
+    const warnings = (Array.isArray(plan.body.warnings) ? plan.body.warnings : []).filter((w) => typeof w === "string" && w.trim())
+      .slice(0, 3).map((w) => w.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 300));
+    return { go: true, warnings };
+  }
+  return { go: false, warnings: [] };
+}
+
 export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = execFile, timeoutMs = 1500 } = {}) {
   return new Promise((ok) => {
     if (typeof seat !== "string" || !/^[^\s:]{1,240}$/.test(seat)) { ok(null); return; }
@@ -1260,7 +1275,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,3} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,100}\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1271,6 +1286,9 @@ export const NUDGE_WORDS = { parked: "OpenRig reminded it about its open work.",
 // reminder (with or without the guidance paragraph and the "at most once" tail), a park's default wake (optionally with the continuation
 // preview), the several-rows wake, and the resolved blocker. Any other wording is an ordinary notice, never an event.
 const QID = "qitem-[A-Za-z0-9-]{8,80}", QIDS = `${QID}(?:, ${QID}){0,99}`;
+// What a row waited on, as Core names it in a resolved blocker's wake: another row, a seat, or an event (external:<name>),
+// any one word.
+const BLOCKER = "[^\\s;]{1,200}";
 const esc = (/** @type {string} */ x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PARK_HELP = esc("If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first "
   + "(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with "
@@ -1289,7 +1307,8 @@ const NUDGES = [
   [new RegExp(`^Wake timer fired for parked qitem ${QID}\\. Resume the recorded continuation and update the row\\.`
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
-  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  [new RegExp(`^Blocker ${BLOCKER} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
+  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,3} parked qitems are pending:(?:\\n- ${QID}){1,100}\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·
@@ -1931,10 +1950,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (runtime === "claude-code" && !(conv?.state === "none" || (conv?.state === "read" && !conv.hasUser))) continue;
         acted(seat, once, key);   // reserve before awaiting the preview; keep it after any dispatched or uncertain launch
         const s = encodeURIComponent(seat), body = { fresh: true, stop: true };
-        let previewWhy = "Core's preview didn't allow it";
+        let previewWhy = "Core's preview didn't allow it", unchecked = /** @type {string[]} */ ([]);
         const go = await holding(seat, async () => {
-          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-          if (plan.body?.launchable !== true) {
+          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+          unchecked = allows.warnings;
+          if (!allows.go) {
             // An explicit preview refusal dispatched no launch. Once its missing input is fixed, the same sign-in
             // may try again. An unreadable preview or a lost launch reply never proves that retry is safe.
             if (plan.body?.launchable === false) {
@@ -1951,7 +1971,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         });
         if (!go) { out.push({ seat, launched: false, why: previewWhy }); continue; }
         const ok = go.status >= 200 && go.status < 300 && go.body?.ok !== false;
-        out.push({ seat, launched: ok });
+        out.push({ seat, launched: ok, ...(ok && unchecked.length ? { warnings: unchecked } : {}) });
         if (ok) launched.push({ rigId: rig.rigId, seat });
       }
     }
@@ -4227,8 +4247,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // launch (stop first), previewed, with the predecessor's summary where Core's plan names recaps; it reads fresh, never resumed.
           if (rb?.fresh === true) {
             const s = encodeURIComponent(id), body = { fresh: true, stop: true };
-            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
+            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+            if (!allows.go) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
             const recap = plan.body?.recap?.available === true ? { recap: true } : {};
             const go = await nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Started a new session from Studio", ...(actor ? { operator: `${actor}@external` } : {}) }, 120000);
             nodesRecent = null; await rereadAgents(viewer);
@@ -4237,7 +4257,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (go.status === 503 && go.body === null) { holdOn(id); return json(res, 200, { ok: false, status: 504, why: "" }); }
             if (!(go.status >= 200 && go.status < 300 && go.body?.ok !== false)) return json(res, 200, { ok: false, stopped: true, why: why(go.body) || "Core didn't start a new session." });
             await freshenAgent(id, rigId, logical);
-            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh" });
+            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh", ...(allows.warnings.length ? { warnings: allows.warnings } : {}) });
           }
           // Core's native conversation for this node before the stop (its resume token, compared here and never sent on), so a launch Core calls
           // "resumed" that came back in a different conversation (a superseded one, on 0.7.29 too) isn't said to be
