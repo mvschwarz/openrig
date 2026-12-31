@@ -491,6 +491,13 @@ selects that agent's binding sends as that agent, as with any peer. A contact th
 and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
 the hub's words in `message`. Its history says when the wait starts and when it ends.
 
+Work that comes from an outside contact is for the seat's own network to decide about: its footer sends a decision or an
+OK to the network's owner (`rig network request person:owner`, which reaches their Needs you), not to the requester. When
+the connection ends, the hub refuses a request to that address with `outside_ended`. The refusal says the connection won't
+come back, since a reconnect is a new contact, so the work it was for should be closed with that reason or taken to the
+owner. An answer closed after the requester's side canceled its request at the cut isn't delivered, and the answering
+item says so in a note.
+
 To ask the original requester of imported network work, use its **local work id**:
 
 ```bash
