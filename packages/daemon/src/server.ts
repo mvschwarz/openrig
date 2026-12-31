@@ -294,6 +294,8 @@ export interface AppDeps {
   terminalReachability?: import("./domain/terminal-server-reachability.js").TerminalServerReachability;
   inboxHandler?: InboxHandler;
   outboxHandler?: OutboxHandler;
+  /** Wake on a send: keeps a send to a standby seat and wakes the seat (standby-send.ts). */
+  standbySends?: import("./domain/standby-send.js").StandbySends;
   shadowCapture?: import("./domain/shadow-capture.js").ShadowCapture;
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
@@ -751,6 +753,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
+    c.set("standbySends" as never, deps.standbySends);
     c.set("shadowCapture" as never, deps.shadowCapture);
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);

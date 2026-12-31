@@ -10,6 +10,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
 import { OpenShellDriver } from "./adapters/openshell-driver.js";
@@ -836,6 +837,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let rexSeatActivity: ((sessionName: string, current: import("./domain/terminal/rex-agent-status.js").SeatActivity) => void) | undefined;
   const currentSeatActivity = (sessionName: string) => readCurrentSeatActivity({ hooks: agentActivityStore,
     structural: seatStructuralActivityService, runtimeOf: (s) => sessionRegistry.findResumeContextByName(s)?.runtime ?? null }, sessionName);
+  // Set once the app's deps exist (below); an activity reading before then has no kept messages to send.
+  let standbySends: StandbySends | undefined;
   const retryPromptWakes = (sessionName: string) => {
     const { activity, runtime, structural } = currentSeatActivity(sessionName);
     const state = activity?.state;
@@ -850,6 +853,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // A plain message held only for that draft goes then too, in order, each through the same guarded delivery.
     void queueRepoInstance.deliverDraftHeldMessagesOnIdle(sessionName, state)
       .catch(error => console.warn(`Draft-held message delivery: ${error instanceof Error ? error.name : typeof error}`));
+    // A message kept while the seat slept goes once it's awake (running or idle), behind queue work owed from before it.
+    if (state === "idle" || state === "running") void standbySends?.deliverHeld(sessionName)
+      .catch(error => console.warn(`Kept-message delivery: ${error instanceof Error ? error.name : typeof error}`));
     restoredSeatActivity?.(sessionName, state);
     rexSeatActivity?.(sessionName, { activity, runtime });
   };
@@ -2279,6 +2285,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     queueRepo: queueRepoInstance,
     inboxHandler: new InboxHandler(db, eventBus, queueRepoInstance),
     outboxHandler: outboxHandlerInstance,
+    // Wake on a send: the seat's standby wake (the queue's and the watchdog's), then the ordinary guarded send once it runs.
+    standbySends: new StandbySends({ db,
+      wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
+      wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
+      // The one held-message pass, which the draft-held messages use too.
+      deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -2417,6 +2430,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     },
   };
   Object.assign(deps, { watchdogAutoRegistration });
+  standbySends = deps.standbySends;
 
   // Copy bundled reference docs to ~/.openrig/reference/ so agents can find them at a stable path
   try {
