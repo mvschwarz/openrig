@@ -157,7 +157,7 @@ describe("SpecLibraryService", () => {
   it("rename leaves other fields that reuse the name through a YAML alias", () => {
     const folder = join(tmpDir, "impl");
     mkdirSync(folder);
-    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML.replace("name: test-agent", "name: &label impl\ndescription: *label"));
+    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML.replace("name: test-agent", "name: &label impl\ndescription: *label # same as the name"));
     const lib = createLibrary();
     lib.scan();
     const entry = lib.list()[0]!;
@@ -165,7 +165,7 @@ describe("SpecLibraryService", () => {
     expect(lib.rename(entry.id, "builder")).toMatchObject({ ok: true });
     const renamed = lib.get(entry.id)!.yaml;
     expect(renamed).toMatch(/^name: builder$/m);
-    expect(renamed).toMatch(/^description: impl$/m);
+    expect(renamed).toMatch(/^description: impl # same as the name$/m);
   });
 
   it("scan discovers nested specs and preserves relative paths in IDs", () => {

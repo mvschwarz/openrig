@@ -241,7 +241,13 @@ export class SpecLibraryService {
     // Setting an anchored name changes its aliases too, so give each of them the old value first.
     const oldName = doc.get("name", true);
     if (isScalar(oldName) && oldName.anchor) {
-      visit(doc, { Alias: (_, alias) => (alias.resolve(doc) === oldName ? doc.createNode(oldName.value) : undefined) });
+      visit(doc, {
+        Alias: (_, alias) => {
+          if (alias.resolve(doc) !== oldName) return undefined;
+          const { comment, commentBefore, spaceBefore } = alias;
+          return Object.assign(doc.createNode(oldName.value), { comment, commentBefore, spaceBefore });
+        },
+      });
       delete oldName.anchor;
     }
     doc.set("name", trimmedName);
