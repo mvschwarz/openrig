@@ -279,6 +279,67 @@ it.each([[false, false], [false, true], [true, false], [true, true]])(
 
 describe("own seat folder launch settings", () => {
   const folder = "/topology/rigs/demo/seats/dev-builder";
+  const settingsOf = (args: string[]) => {
+    const value = lastClaudeSettingsEntry(args)?.value ?? "{}";
+    return JSON.parse(value.trimStart().startsWith("{") ? value : fs.readFileSync(value, "utf8"));
+  };
+
+  it.each([undefined, false, "true"])("does not add a notes grant without a true block (%s)", value => {
+    const context = seat(), warnings: string[] = [];
+    const args = ["--settings", JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: value } })];
+    expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings)).toEqual(args);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each(["user", "project", "local"])("uses a true block from the already-read %s source", source => {
+    const context = seat(), warnings: string[] = [];
+    const configDir = path.join(context.openrigHome, "config");
+    fs.mkdirSync(configDir);
+    fs.mkdirSync(path.join(context.openrigHome, ".claude"));
+    const file = source === "user" ? path.join(configDir, "settings.json")
+      : path.join(context.openrigHome, ".claude", source === "project" ? "settings.json" : "settings.local.json");
+    const original = JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } });
+    fs.writeFileSync(file, original);
+    const added: Array<string | null> = [];
+    const args = withClaudeSeatFolder(["--settings", '{"permissions":{"blockWritesOutsideWorkingDirectories":false}}'],
+      folder, context, context.openrigHome, warnings, { configDir, onSeatFolderAdded: value => added.push(value) });
+    expect(settingsOf(args).permissions.additionalDirectories).toEqual([folder]);
+    expect(added).toEqual([folder]);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    const excluded = withClaudeSeatFolder(["--setting-sources", "", "--settings", "{}"], folder,
+      context, context.openrigHome, [], { configDir });
+    expect(settingsOf(excluded).permissions).toBeUndefined();
+  });
+
+  it("recomputes the owned entry from the original inline source and preserves authored directories/denies", () => {
+    const context = seat(), warnings: string[] = [];
+    const original = { permissions: { blockWritesOutsideWorkingDirectories: true,
+      additionalDirectories: ["/authored"], deny: [`Edit(/${folder}/**)`] } };
+    const first = withClaudeSeatFolder(["--settings", JSON.stringify(original)], folder, context, context.openrigHome, warnings);
+    const captured = lastClaudeSettingsEntry(first)!.value;
+    expect(captured.trimStart().startsWith("{")).toBe(false);
+    expect(fs.statSync(captured).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(ownClaudeSettings(captured, context)!)).toEqual(original);
+    const moved = "/new-topology/rigs/demo/seats/dev-builder";
+    const resumed = withClaudeSeatFolder(first, moved, context, context.openrigHome, []);
+    expect(settingsOf(resumed).permissions).toEqual({ ...original.permissions, additionalDirectories: ["/authored", moved] });
+    expect(settingsOf(resumed).permissions.allow).toBeUndefined();
+    const unavailable = withClaudeSeatFolder(first, undefined, context, context.openrigHome, []);
+    expect(settingsOf(unavailable)).toEqual(original);
+    expect(fs.existsSync(captured)).toBe(true);
+  });
+
+  it("keeps a person's matching directory when a later launch prepares another folder", () => {
+    const context = seat();
+    const original = { permissions: { blockWritesOutsideWorkingDirectories: true, additionalDirectories: [folder] } };
+    const authored = ["--settings", JSON.stringify(original)];
+    const added: Array<string | null> = [];
+    expect(withClaudeSeatFolder(authored, folder, context, context.openrigHome, [],
+      { onSeatFolderAdded: value => added.push(value) })).toEqual(authored);
+    expect(added).toEqual([null]);
+    expect(settingsOf(withClaudeSeatFolder(authored, "/new-own", context, context.openrigHome, [])).permissions.additionalDirectories)
+      .toEqual([folder, "/new-own"]);
+  });
   it.each([false, true])("merges the effective settings once and preserves other options (equals: %s)", inline => {
     const context = seat(), warnings: string[] = [];
     const earlier = JSON.stringify({ permissions: { additionalDirectories: ["/ignored"] } });
@@ -287,38 +348,52 @@ describe("own seat folder launch settings", () => {
     const args = ["--settings", earlier, ...(inline ? [`--settings=${JSON.stringify(original)}`] : ["--settings", JSON.stringify(original)]),
       "--add-dir", "/explicit", "--permission-mode", "plan"];
     const composed = withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings);
-    expect(JSON.parse(lastClaudeSettingsEntry(composed)!.value)).toEqual({ ...original,
+    expect(settingsOf(composed)).toEqual({ ...original,
       permissions: { ...original.permissions, additionalDirectories: ["/authored", folder] } });
     expect(composed.slice(0, 2)).toEqual(["--settings", earlier]);
     expect(composed.slice(-4)).toEqual(["--add-dir", "/explicit", "--permission-mode", "plan"]);
     expect(withClaudeSeatFolder(composed, folder, context, context.openrigHome, warnings)).toEqual(composed);
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining("OpenRig added its notes folder"), expect.stringContaining("OpenRig added its notes folder")]);
   });
 
   it("composes a relative captured settings file privately without changing it", () => {
     const context = seat(), warnings: string[] = [];
-    const original = JSON.stringify({ privateMarker: "own-folder-fixture", permissions: { additionalDirectories: ["/authored"], ask: ["Write"] } });
+    const original = JSON.stringify({ privateMarker: "own-folder-fixture", permissions: { blockWritesOutsideWorkingDirectories: true, additionalDirectories: ["/authored"], ask: ["Write"] } });
     const source = path.join(context.openrigHome, "operator.json");
     fs.writeFileSync(source, original);
     const args = withClaudeSeatFolder(["--settings=operator.json"], folder, context, context.openrigHome, warnings);
     const file = lastClaudeSettingsEntry(args)!.value;
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ ...JSON.parse(original),
-      permissions: { additionalDirectories: ["/authored", folder], ask: ["Write"] } });
+      permissions: { blockWritesOutsideWorkingDirectories: true, additionalDirectories: ["/authored", folder], ask: ["Write"] } });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.readFileSync(source, "utf8")).toBe(original);
     expect(args.join(" ")).not.toContain("own-folder-fixture");
     const again = withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings);
     expect(again).toEqual(args);
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining("OpenRig added its notes folder"), expect.stringContaining("OpenRig added its notes folder")]);
   });
 
   it.each([{ permissions: null }, { permissions: { additionalDirectories: "invalid" } }])(
     "leaves malformed authored permissions intact and warns: %j", settings => {
       const context = seat(), warnings: string[] = [];
+      const configDir = path.join(context.openrigHome, "config");
+      fs.mkdirSync(configDir);
+      fs.writeFileSync(path.join(configDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
       const args = ["--settings", JSON.stringify(settings)];
-      expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings)).toEqual(args);
+      expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings, { configDir })).toEqual(args);
       expect(warnings).toEqual([expect.stringContaining("did not add the seat folder")]);
     });
+
+  it("does not announce or record a grant when private publication fails", () => {
+    const context = seat(), warnings: string[] = [], added = vi.fn();
+    const args = ["--settings", JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } })];
+    const failure = vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("injected publication failure"); });
+    try {
+      expect(withClaudeSeatFolder(args, folder, context, context.openrigHome, warnings, { onSeatFolderAdded: added })).toEqual(args);
+      expect(added).toHaveBeenCalledExactlyOnceWith(null);
+      expect(warnings).toEqual([expect.stringContaining("could not be staged privately")]);
+    } finally { failure.mockRestore(); }
+  });
 
   it("keeps unreadable captured settings and reports the missing composition", () => {
     const context = seat(), warnings: string[] = [];

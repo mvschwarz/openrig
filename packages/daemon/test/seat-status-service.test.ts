@@ -6,6 +6,8 @@ import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -34,6 +36,23 @@ describe("SeatStatusService", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  it("returns the recorded notes folder only for the current occupant, and clears a removed grant", () => {
+    const rig = rigRepo.createRig("notes-status");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const name = "worker@notes-status";
+    sessionRegistry.registerSession(node.id, name);
+    const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const store = new AppliedLaunchObservationStore(db);
+    store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode plan"), claudeNotesFolder: "/own-notes" });
+    expect(service.getStatus(name)).toMatchObject({ ok: true, status: { permissions: {
+      lastLaunchArguments: { claudeNotesFolder: "/own-notes" }, nativeEffect: "unverified" } } });
+    store.updateCurrentClaudeSettings(node.id, generation, { claudeNotesFolder: null });
+    const status = service.getStatus(name);
+    expect(status.ok && status.status.permissions.lastLaunchArguments).not.toHaveProperty("claudeNotesFolder");
+    sessionRegistry.registerSession(node.id, name);
+    expect(service.getStatus(name)).toMatchObject({ ok: true, status: { permissions: { lastLaunchArguments: null } } });
   });
 
   it("exposes the cached needs-input oracle without another pane read", () => {

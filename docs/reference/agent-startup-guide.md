@@ -62,6 +62,32 @@ selection down once and presses Enter only after it reads the focus on "Yes". An
 set, a prompt drawn without a cursor or a focus that does not reach "Yes" gets no confirmation.
 A fresh launch still stops at the trust prompt for you to answer.
 
+## Claude's own notes folder
+
+When `permissions.blockWritesOutsideWorkingDirectories` is `true` in a user, project,
+local or launch settings source OpenRig already reads, OpenRig adds only this seat's
+`<topology.root>/rigs/<rig>/seats/<seat>` folder to the launch's
+`permissions.additionalDirectories` through `--settings`. This gives file access;
+it does not trust the folder or load its skills, commands or agents. Claude's
+permission mode and explicit deny rules still apply. With no known true value,
+OpenRig adds no folder and does not resolve or create it.
+
+Managed-only policy is not inspected: an administrator can list the notes folder
+in Claude's own `permissions.additionalDirectories` when that policy alone enables
+the block. `--bare` and `--safe-mode` receive no automatic folder.
+
+Each start, fork, resume and in-place restart prepares the destination seat's
+current folder. OpenRig rebuilds its addition from the saved original settings
+source, so a moved topology or an unsafe, symlinked folder drops the old automatic
+entry. Directories you authored stay. An unreadable source or a private staging
+failure leaves the original settings in place and reports the failure.
+
+The launch notice names an actually added folder. `rig seat status <seat>` shows
+`Notes folder added at launch: ...`; `--json` records it under
+`permissions.lastLaunchArguments.claudeNotesFolder`. This records launch arguments,
+not proof that the running Claude enforces the access. A restart preview leaves
+that record unchanged.
+
 ## Continue a Codex fork whose child ID arrived late
 
 For a member with `session_source.mode: fork`, OpenRig waits for Codex's new

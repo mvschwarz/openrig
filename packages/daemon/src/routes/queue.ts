@@ -18,7 +18,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, handoffSuccessorTags, inheritedPlaceTags, namesPlace, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -170,6 +170,14 @@ export function hostQualifiedRoute(route: string): string | null {
 function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string | null): string[] | undefined {
   if (!notCarried) return tags;
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
+}
+
+/** Where a handoff successor's place tags came from, for its scope check: the source item's (no tags, or none naming a
+ *  place), the caller's, or the caller's with the source's place tags above the named level kept. */
+function handoffScopeSource(given: string[] | null | undefined, sourceTags: string[] | null): Pick<CreateScopeAdvisoryContext, "tagSource" | "keptFromSource"> {
+  if (given == null || !namesPlace(given)) return { tagSource: "inherited" };
+  const kept = inheritedPlaceTags(given, sourceTags);
+  return kept.length > 0 ? { tagSource: "mixed", keptFromSource: kept } : { tagSource: "explicit" };
 }
 
 /** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
@@ -1322,7 +1330,7 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    const effectiveTags = withRouteNotCarriedTag(handoffSuccessorTags(body.tags, source.tags) ?? undefined, routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1515,7 +1523,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      ...(hasAcceptedTags && acceptedTagsMatchRequest ? handoffScopeSource(body.tags, source.tags) : { tagSource: "unknown" as const }),
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -3102,7 +3110,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3218,7 +3226,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);

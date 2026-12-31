@@ -3,8 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { replaceWindowsPrivateTextFile } from "../domain/private-text-file.js";
 import { getOpenRigHome } from "../openrig-compat.js";
+import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
 
 export interface ClaudeSettingsSeat { openrigHome?: string | null; session: string }
+export type ClaudeSeatFolder = string | (() => string | undefined);
+type Settings = Record<string, unknown>;
+export type ClaudeSettingsLayer = { file: string; name: "user" | "project" | "local"; settings: Settings };
+type SeatFolderComposition = {
+  folder?: ClaudeSeatFolder;
+  layers?: Array<Settings | undefined>;
+  onSeatFolderAdded?: (folder: string | null) => void;
+};
+function asObject(value: unknown): Settings | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Settings : undefined;
+}
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 // A transport margin, not a settings limit: large values use Claude's native file form on every platform.
 const INLINE_MARGIN_BYTES = 64 * 1024;
@@ -105,10 +117,55 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
   } finally { fs.closeSync(fd); }
 }
 
+function readSettings(file: string): Settings | undefined {
+  try {
+    // Keep following settings-layer symlinks and check the opened target before reading it.
+    const text = readSettingsFile(file, { followSymlinks: true });
+    return text.trim() === "" ? {} : asObject(JSON.parse(text));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : undefined;
+  }
+}
+
+/** Scope follows Claude's own flags. Managed settings still outrank the launch's value. */
+export function claudeSettingsLayers(args: string[], cwd: string, configDir: string, warnings: string[]): Array<ClaudeSettingsLayer | undefined> {
+  let sources = "user,project,local";
+  for (const [index, arg] of args.entries()) {
+    if (arg === "--setting-sources") sources = args[index + 1] ?? "";
+    else if (arg.startsWith("--setting-sources=")) sources = arg.slice("--setting-sources=".length);
+  }
+  const enabled = sources.split(",");
+  const files: Array<{ file: string; name: ClaudeSettingsLayer["name"] }> = [
+    ...(enabled.includes("user") ? [{ file: path.join(configDir, "settings.json"), name: "user" as const }] : []),
+    ...(enabled.includes("project") ? [{ file: path.join(cwd, ".claude", "settings.json"), name: "project" as const }] : []),
+  ];
+  let localRootUnreadable = false;
+  if (enabled.includes("local")) {
+    files.push({ file: path.join(cwd, ".claude", "settings.local.json"), name: "local" });
+    try {
+      const localRoot = projectRootForLocalSettings(cwd);
+      if (localRoot && localRoot !== cwd) files.push({ file: path.join(localRoot, ".claude", "settings.local.json"), name: "local" });
+    } catch {
+      localRootUnreadable = true;
+    }
+  }
+  const layers = files.map(({ file, name }) => {
+    const settings = readSettings(file);
+    return settings && { file, name, settings };
+  });
+  if (localRootUnreadable) {
+    warnings.push("OpenRig could not read the Claude project root and left the status line to Claude.");
+    layers.push(undefined);
+  } else if (layers.includes(undefined)) {
+    warnings.push("OpenRig could not inspect a Claude settings file and left the status line to Claude.");
+  }
+  return layers;
+}
+
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
   compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
-  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void): string[] {
+  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void, notes?: SeatFolderComposition): string[] {
   const selected = lastClaudeSettingsEntry(args);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -121,6 +178,10 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
     return result;
   };
   let fallback = args;
+  const failed = (reason: "settings_unreadable" | "private_staging_failed") => {
+    notes?.onSeatFolderAdded?.(null);
+    onFallback?.(reason);
+  };
   try {
     if (fileBacked) {
       const file = path.resolve(cwd, raw);
@@ -137,15 +198,25 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
     settings = settingsObject(raw);
   } catch {
     warnings.push(`OpenRig kept the original --settings ${fileBacked ? "file" : "value"} because it could not read a settings object.`);
-    onFallback?.("settings_unreadable");
+    failed("settings_unreadable");
     return fallback;
   }
 
   const original = JSON.stringify(settings);
   let privateOverlay = false;
-  const composed = JSON.stringify(compose(settings, () => { privateOverlay = true; }));
-  if (composed === original) {
+  let addedFolder: string | null = null;
+  const requirePrivateFile = () => { privateOverlay = true; };
+  const withFolder = notes ? claudeSeatFolderSettings(settings, notes.folder, warnings, {
+    layers: notes.layers, requirePrivateFile, onAdded: folder => { addedFolder = folder; },
+  }) : settings;
+  const composed = JSON.stringify(compose(withFolder, requirePrivateFile));
+  const committed = () => {
+    notes?.onSeatFolderAdded?.(addedFolder);
+    if (addedFolder) warnings.push(`OpenRig added its notes folder for file access: ${addedFolder}.`);
     onComposed?.();
+  };
+  if (composed === original) {
+    committed();
     return fallback;
   }
   if (fileBacked || privateOverlay) {
@@ -154,17 +225,24 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
       raw = stageSettings(seat, composed, source ?? (fileBacked ? null : raw));
     } catch {
       warnings.push(`OpenRig kept the original ${fileBacked ? "--settings file" : "launch arguments"} because the composed launch settings could not be staged privately.`);
-      onFallback?.("private_staging_failed");
+      failed("private_staging_failed");
       return fallback;
     }
   } else raw = composed;
-  onComposed?.();
+  committed();
   return replaceSelected(raw);
 }
 
 /** Add only the prepared own folder; malformed authored permissions stay intact. Applied in the same composition
  *  as telemetry so a file-backed settings source is read once and neither overlay discards the other. */
-export function claudeSeatFolderSettings(settings: Record<string, unknown>, folder: string | undefined, warnings: string[]): Record<string, unknown> {
+export function claudeSeatFolderSettings(settings: Settings, prepare: ClaudeSeatFolder | undefined, warnings: string[],
+  opts: { layers?: Array<Settings | undefined>; requirePrivateFile?: () => void; onAdded?: (folder: string) => void } = {}): Settings {
+  // This key is restrictive: a true in any loaded source applies, even beside a higher-scope false.
+  // Reuse the sources OpenRig already reads, without claiming to resolve Claude's managed policy.
+  if (!prepare || ![settings, ...(opts.layers ?? [])].some(layer => asObject(layer?.permissions)?.blockWritesOutsideWorkingDirectories === true)) return settings;
+  let folder: string | undefined;
+  try { folder = typeof prepare === "function" ? prepare() : prepare; }
+  catch { warnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
   if (!folder) return settings;
   const raw = settings["permissions"];
   if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) {
@@ -179,12 +257,18 @@ export function claudeSeatFolderSettings(settings: Record<string, unknown>, fold
   }
   const kept = (directories ?? []) as string[];
   if (kept.includes(folder)) return settings;
+  // The existing private stage keeps the authored source, so every continuation rebuilds only our overlay.
+  opts.requirePrivateFile?.();
+  opts.onAdded?.(folder);
   return { ...settings, permissions: { ...permissions, additionalDirectories: [...kept, folder] } };
 }
 
 /** The same launch-settings composition when no telemetry composer is installed. */
-export function withClaudeSeatFolder(args: string[], folder: string | undefined, seat: ClaudeSettingsSeat, cwd: string, warnings: string[]): string[] {
-  return folder ? composeClaudeLaunchSettings(args, seat, cwd, warnings, settings => claudeSeatFolderSettings(settings, folder, warnings)) : args;
+export function withClaudeSeatFolder(args: string[], folder: ClaudeSeatFolder | undefined, seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
+  opts: { configDir?: string; onSeatFolderAdded?: (folder: string | null) => void } = {}): string[] {
+  const layers = opts.configDir ? claudeSettingsLayers(args, cwd, opts.configDir, warnings).map(layer => layer?.settings) : [];
+  return composeClaudeLaunchSettings(args, seat, cwd, warnings, settings => settings, undefined, undefined,
+    { folder, layers, onSeatFolderAdded: opts.onSeatFolderAdded });
 }
 
 /** After all composition, stage exact JSON bytes before dispatch; on write failure retain inline bytes and warn.

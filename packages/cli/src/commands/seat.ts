@@ -77,7 +77,7 @@ interface SeatStatusResponse {
   permissions?: {
     selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
-    lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
+    lastLaunchArguments: { value: string | null; approvalPolicy?: string; claudeNotesFolder?: string | null } | null;
     /** The mode Claude itself last reported from this occupant's hooks ("default" is Manual). */
     claudeModeNow?: { mode: string; observedAt: string | null };
     nativeEffect: "unverified";
@@ -451,6 +451,9 @@ function printHuman(status: SeatStatusResponse): void {
   }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
+  if (status.permissions?.lastLaunchArguments?.claudeNotesFolder) {
+    console.log(`Notes folder added at launch: ${terminalJson(status.permissions.lastLaunchArguments.claudeNotesFolder)}`);
+  }
   if (status.permissions?.account) {
     const p = status.permissions;
     const a = p.account!;

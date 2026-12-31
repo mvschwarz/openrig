@@ -656,8 +656,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let claudeNotesFolder: string | null = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(statusLineDecision ? { statusLineDecision } : {}) });
+      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}) });
     // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
     // rather than its Node.
     const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
@@ -665,14 +666,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const restorePolicy = this.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
-    let seatFolder: string | undefined;
-    try { seatFolder = this.prepareSeatFolder?.(opts.name); }
-    catch { tokenWarnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(opts.name, true) : undefined;
     const transportSettings = async (args: string[]) => {
-      if (!this.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, binding.cwd, tokenWarnings);
+      if (!this.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, binding.cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
       return transportClaudeSettings(await this.launchTelemetry?.({
         args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, seatFolder,
-        paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        paneSession: binding.tmuxSession!, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
         configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
         executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
       }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
@@ -809,8 +810,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
-    const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput)
-      : await sendClassic(classicCommand);
+    const inPlace = opts.inPlace === true && !opts.resumeToken;
+    let shellInvocation = managed ? cmd : classicCommand;
+    const onInvocation = inPlace ? (invocation: string) => { shellInvocation = invocation; } : undefined;
+    const textResult = managed
+      ? (onInvocation
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput))
+      : await sendClassic(classicCommand, onInvocation);
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -822,7 +829,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      inPlace, ...(inPlace ? { shellInvocation } : {}), executable: recordedExecutable,
       scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
@@ -873,12 +880,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; claudeNotesFolder?: string | null; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
-    const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
+    let claudeNotesFolder: string | null = null;
+    const decisionResult = () => ({ claudeNotesFolder, ...(statusLineDecision === undefined ? {} : { statusLineDecision }) });
     const settingsSeat = { openrigHome: this.stateDir, session: session };
     let fellBack = false;
     let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
@@ -916,14 +924,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
     // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
-    let seatFolder: string | undefined;
-    try { seatFolder = this.prepareSeatFolder?.(session); }
-    catch { warnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(session, true) : undefined;
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: session,
         paneSession: session, seatFolder, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
-    } else composed = withClaudeSeatFolder(composed, seatFolder, settingsSeat, binding.cwd, warnings);
+        warnings, keepProjectSettings: true, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; } });
+    } else composed = withClaudeSeatFolder(composed, seatFolder, settingsSeat, binding.cwd, warnings, {
+      configDir: opts.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+    });
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (fellBack) {
       const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
@@ -1139,7 +1147,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       status: "inconclusive" as const, code: "awaiting_runtime",
       detail: "The in-place launch's current Claude prompt could not be observed.",
     };
-    // A retained frame can precede the shell's echo while the fork already owns the foreground.
+    // A retained frame can precede the shell's echo while the new Claude already owns the foreground.
     // Use the command sent to this pane so the boundary works with any shell prompt.
     if (shellInvocation) {
       const rows = screen.split(/\r?\n/);

@@ -59,7 +59,7 @@ export interface InPlaceClaudeLauncher {
   restartRoleMcp(binding: NodeBinding): RoleMcpLaunch;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; claudeNotesFolder?: string | null; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -504,9 +504,11 @@ export class ClaudeInPlaceRestart {
       new AppliedLaunchObservationStore(this.deps.db).updateCurrentPermissionObservation(target.seat.nodeId, generation, built.appliedLaunch);
     }
     if (!launched.ok) {
-      if (launched.recovery === "attention_required" && generation && built.statusLineDecision !== undefined) {
+      if (launched.recovery === "attention_required" && generation && (built.statusLineDecision !== undefined || built.claudeNotesFolder !== undefined)) {
         const observations = new AppliedLaunchObservationStore(this.deps.db);
-        observations.updateCurrentStatusLineDecision(target.seat.nodeId, generation, built.statusLineDecision);
+        observations.updateCurrentClaudeSettings(target.seat.nodeId, generation, {
+          statusLineDecision: built.statusLineDecision, claudeNotesFolder: built.claudeNotesFolder,
+        });
       }
       const missing = launched.recovery === "retry_fresh";
       // attention_required: the replacement may be running (at a prompt, or still starting), so no resume is offered beside it.
@@ -521,10 +523,12 @@ export class ClaudeInPlaceRestart {
       };
     }
     progress.stage = "identity check";
-    // Preparation did not record a launch. Replace its status line choice now; an unchanged permission observation stays.
-    if (generation && built.statusLineDecision !== undefined) {
+    // Preparation did not record a launch. Replace only the dispatched launch settings facts.
+    if (generation && (built.statusLineDecision !== undefined || built.claudeNotesFolder !== undefined)) {
       const observations = new AppliedLaunchObservationStore(this.deps.db);
-      observations.updateCurrentStatusLineDecision(target.seat.nodeId, generation, built.statusLineDecision);
+      observations.updateCurrentClaudeSettings(target.seat.nodeId, generation, {
+        statusLineDecision: built.statusLineDecision, claudeNotesFolder: built.claudeNotesFolder,
+      });
     }
     const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null, observed.launchRecord);
     if (verified.outcome !== "restarted" || !held) return held ? { ...verified, paneHeld: held } : verified;

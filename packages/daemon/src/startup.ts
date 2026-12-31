@@ -1,3 +1,4 @@
+import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { roleMcpReader } from "./domain/role-mcp.js";
@@ -143,7 +144,9 @@ import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
 import { randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
-import { resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { getSelfHostId as getSelfHostIdNow, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
+import { makeIdleLeadNoticePolicy } from "./domain/policies/idle-lead-notice.js";
+import { idleLeadNoticeDeps } from "./domain/idle-lead-records.js";
 import { SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { OPENRIG_SENDER } from "./lib/pane-envelope.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
@@ -406,7 +409,8 @@ export function providerAuthCredentialNames(env: Record<string, string>): string
 
 /** Assemble the daemon services and runtime adapters using the selected installation assets. */
 export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> {
-  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat goes through its queue create.
+  // This daemon's own routes, once they exist: a watchdog reminder for another host's seat, and an idle lead notice for a
+  // lead on another host, go through its queue create.
   let selfApp: Hono | null = null;
   const daemonHome = os.homedir();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
@@ -1050,7 +1054,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
-    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) return input.args;
+    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
+      return withClaudeSeatFolder(input.args, undefined, { openrigHome: OPENRIG_HOME, session: input.session },
+        input.cwd, input.warnings, { onSeatFolderAdded: input.onSeatFolderAdded });
+    }
     const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
     const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
       ?? claudeManagedLaunch.configPaths(input.cwd, input.nodeId).configDir;
@@ -1098,7 +1106,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
-      onStatusLineDecision: input.onStatusLineDecision,
+      onStatusLineDecision: input.onStatusLineDecision, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
@@ -3215,6 +3223,33 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // destination-scoped obligations + wake status; the same derivation
         // `rig parked` serves) consumed by one rig-level supervisor job.
         // Attempt notes preserve prompt-refusal recovery; neither notes nor history suppress current reminders.
+        // 0.8.7 slice 05: a seat's lead hears once per sustained episode that the seat sits idle with no work. Registered per
+        // seat or per rig (`idle-lead-notice@<rig>`), off otherwise. It reads the same seat diagnosis the consumer below
+        // does, with the same inputs, and tells the lead on this host or another through the queue's own create.
+        makeIdleLeadNoticePolicy(idleLeadNoticeDeps(db, queueRepoInstance, {
+          diagnosis: {
+            getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),
+            listOpenObligations: (destinationSession: string, limit: number) => ({
+              rows: queueRepoInstance.listOpenObligations(destinationSession, limit),
+              limit,
+            }),
+            getParkWake: (qitemId: string) => queueRepoInstance.getParkWakeStatus(qitemId),
+            servedByOwnReminder: (qitemId: string) => queueRepoInstance.parkWakeServedByOwnReminder(qitemId),
+          },
+          // This daemon's own queue create with the host named, as `rig queue create --host` sends it, from OpenRig's own sender.
+          createOnHost: async (body) => {
+            if (!selfApp) return { status: 503, body: { error: "daemon_starting", message: "this daemon's routes aren't up yet" } };
+            const res = await selfApp.request("/api/queue/create", { method: "POST",
+              headers: { "content-type": "application/json", [SENDER_IDENTITY_HEADER]: OPENRIG_SENDER }, body: JSON.stringify(body) });
+            let answer: unknown = null;
+            try { answer = await res.json(); } catch { /* not JSON: said by the status */ }
+            return { status: res.status, body: answer };
+          },
+          selfHostId: () => getSelfHostIdNow(),
+          // The same two checks the parked-owner consumer makes: a seat waiting on sign-in or a compaction isn't idle.
+          seatSignedOut: (sessionName) => seatSignedOut(agentActivityStore, sessionName),
+          compactionPending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
+        })),
         (() => {
           const parkedOwnerDeps = {
             getSeatState: (seatNodeId: string) => nodeExecutorConfirmedStopped(db, seatNodeId) ? null : seatActivityService.getSeatState(seatNodeId),

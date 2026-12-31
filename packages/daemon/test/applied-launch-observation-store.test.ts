@@ -73,23 +73,38 @@ describe("AppliedLaunchObservationStore", () => {
     const prior = { ...permission, claudeAutoMode: { allow: ["Read"] }, statusLineDecision: { decision: "kept_custom", layer: "user", collectorAdded: false } } as const;
     expect(store.recordGeneration(generation, prior)).toBe(true);
     const added = { decision: "collector_added", collectorAdded: true } as const;
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, added)).toBe(true);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: added })).toBe(true);
     const current = store.readCurrent("node-1")!;
     expect(current.statusLineDecision).toEqual(added);
     expect(current).toMatchObject({ value: "acceptEdits", claudeAutoMode: { allow: ["Read"] } });
     expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
   });
 
+  it("records and replaces the actual notes overlay without inheriting it into a successor", () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const permission = observeClaudePermission("--permission-mode acceptEdits");
+    expect(store.recordGeneration(generation, { ...permission, claudeNotesFolder: "/old-own" })).toBe(true);
+    expect(new AppliedLaunchObservationStore(db).readCurrent("node-1")?.claudeNotesFolder).toBe("/old-own");
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { claudeNotesFolder: "/new-own" })).toBe(true);
+    expect(store.readCurrent("node-1")).toMatchObject({ value: "acceptEdits", claudeNotesFolder: "/new-own" });
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { claudeNotesFolder: null })).toBe(true);
+    expect(store.readCurrent("node-1")?.claudeNotesFolder).toBeUndefined();
+    registry.mintOccupantTenure("node-1", "handover");
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { claudeNotesFolder: "/stale" })).toBe(false);
+    expect(store.readCurrent("node-1")).toBeNull();
+  });
+
   it("creates no observation when the current generation has none, and never touches a successor", () => {
     registry.registerSession("node-1", "dev-impl@r1");
     const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
     const decision = { decision: "collector_added", collectorAdded: true } as const;
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, decision)).toBe(false);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: decision })).toBe(false);
     expect(store.readCurrent("node-1")).toBeNull();
     expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
     expect(store.recordGeneration(generation, observeClaudePermission("--permission-mode auto"))).toBe(true);
     registry.mintOccupantTenure("node-1", "handover");
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, decision)).toBe(false);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: decision })).toBe(false);
     expect(store.readCurrent("node-1")).toBeNull();
     expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
   });
@@ -118,7 +133,7 @@ describe("AppliedLaunchObservationStore", () => {
     try {
       broken.close();
       const brokenStore = new AppliedLaunchObservationStore(broken);
-      expect(brokenStore.updateCurrentStatusLineDecision("node-1", "generation", { decision: "collector_added", collectorAdded: true })).toBe(false);
+      expect(brokenStore.updateCurrentClaudeSettings("node-1", "generation", { statusLineDecision: { decision: "collector_added", collectorAdded: true } })).toBe(false);
     } finally {
       // Already closed; nothing to clean up.
     }
@@ -132,7 +147,7 @@ describe("AppliedLaunchObservationStore", () => {
     const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
     expect(store.recordGeneration(generation, { ...permission, statusLineDecision: added })).toBe(true);
     expect(store.readCurrent("node-1")?.statusLineDecision).toEqual(added);
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: unknown })).toBe(true);
     expect(store.readCurrent("node-1")?.statusLineDecision).toEqual(unknown);
     expect(store.recordGeneration(generation, { ...permission, statusLineDecision: { decision: "kept_custom", layer: "bogus", collectorAdded: false } as never })).toBe(true);
     expect(store.readCurrent("node-1")).not.toHaveProperty("statusLineDecision");

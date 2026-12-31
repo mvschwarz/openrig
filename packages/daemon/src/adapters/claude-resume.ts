@@ -175,9 +175,7 @@ export class ClaudeResumeAdapter {
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
-    let seatFolder: string | undefined;
-    try { seatFolder = this.options.prepareSeatFolder?.(tmuxSessionName); }
-    catch { tokenWarnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
+    const seatFolder = this.options.prepareSeatFolder ? () => this.options.prepareSeatFolder!(tmuxSessionName, true) : undefined;
     let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
@@ -212,11 +210,14 @@ export class ClaudeResumeAdapter {
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let claudeNotesFolder: string | null = null;
     const transportSettings = async (args: string[]) => {
-      if (!nodeId || !this.options.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, cwd, tokenWarnings);
+      if (!nodeId || !this.options.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
       return transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
         args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName, seatFolder,
-        onStatusLineDecision: decision => { statusLineDecision = decision; },
+        onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
         configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
         executable: managed?.executable ?? executable, warnings: tokenWarnings,
       }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
@@ -235,7 +236,7 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;
