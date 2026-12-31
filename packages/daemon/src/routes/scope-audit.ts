@@ -21,9 +21,9 @@ function extractFrontmatterRaw(content: string): string | null {
   return match ? match[1]! : null;
 }
 
-function directoryHasEntries(dir: string): boolean {
+function proofDirectoryHasEntries(dir: string): boolean {
   try {
-    return fs.readdirSync(dir).some((entry) => !entry.startsWith("."));
+    return fs.readdirSync(dir).some((entry) => !entry.startsWith(".") || entry.toLowerCase().endsWith(".md"));
   } catch {
     return false;
   }
@@ -317,7 +317,6 @@ export function scopeAuditRoutes(): Hono {
           const readmeOnlyMarker = sliceFm !== null && /^progress_rail\s*:\s*readme-only/m.test(sliceFm);
           const indexedSlice = indexer.get(entry);
 
-          const proofArtifacts = listProofArtifactsForAudit(proofDir);
           const sliceResult = classifyScopeItem({
             id: null,
             path: sliceDir,
@@ -330,11 +329,11 @@ export function scopeAuditRoutes(): Hono {
             proofFilePath: proofFile,
             proofDirExists: fs.existsSync(proofDir),
             proofDirPath: proofDir,
-            proofDirHasEntries: directoryHasEntries(proofDir) || (proofArtifacts?.length ?? 0) > 0,
+            proofDirHasEntries: proofDirectoryHasEntries(proofDir),
             hasProofPacket: indexedSlice?.proofPacket !== null && indexedSlice?.proofPacket !== undefined,
             sliceStatus: indexedSlice?.rawStatus ?? null,
             // OPR.0.4.4.19 FR-10 backstop inputs (parity with the CLI builder).
-            proofArtifacts,
+            proofArtifacts: listProofArtifactsForAudit(proofDir),
             implementationPrdExists: fs.existsSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md")),
             // OPR.0.4.4.23 convention-section advisory inputs (parity with the CLI builder).
             nodeFileName: path.basename(sliceReadme) as "SPEC.md" | "README.md",

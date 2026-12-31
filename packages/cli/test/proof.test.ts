@@ -512,6 +512,52 @@ describe("rig proof add --name traversal rejection (rev1-r2 fixback)", () => {
     expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
   });
 
+  it("rig scope audit still counts readable '..notes.md' beside a dangling hidden markdown sibling", async () => {
+    fs.writeFileSync(path.join(workRoot, "missions", "release-x", "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "README.md"), "---\nid: OPR.X.19\nstatus: done\n---\n# done\n");
+    fs.writeFileSync(path.join(sliceDir, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "PROOF.md"), "# Proof\n");
+    await runAdd("..notes.md");
+    expect(process.exitCode).toBeUndefined();
+    fs.symlinkSync(
+      path.join(workRoot, "does-not-exist.md"),
+      path.join(sliceDir, "proof", "..dangling.md"),
+    );
+
+    const hiddenSlice = path.join(workRoot, "missions", "release-x", "slices", "20-hidden-only");
+    fs.mkdirSync(path.join(hiddenSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(hiddenSlice, "README.md"), "---\nid: OPR.X.20\nstatus: done\n---\n# hidden\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROOF.md"), "# Proof\n");
+    fs.writeFileSync(path.join(hiddenSlice, "proof", ".DS_Store"), "finder metadata");
+
+    const buf: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    const origExit = process.exit;
+    process.stdout.write = ((c: unknown) => { buf.push(String(c)); return true; }) as typeof process.stdout.write;
+    process.exit = ((code?: number) => { throw new Error(`__EXIT__${code ?? 0}`); }) as typeof process.exit;
+    const program = new Command();
+    program.addCommand(scopeCommand());
+    program.exitOverride();
+    try {
+      await program.parseAsync(["node", "rig", "scope", "audit", "--mission", "release-x", "--json", "--workspace", workRoot]);
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (!msg.startsWith("__EXIT__")) throw err;
+    } finally {
+      process.stdout.write = origWrite;
+      process.exit = origExit;
+    }
+    const out = buf.join("");
+    const report = JSON.parse(out.slice(out.indexOf("{"))) as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = report.slices.find((s) => s.name === "19-signal-layer");
+    const hidden = report.slices.find((s) => s.name === "20-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
   it("accepts a --file source whose stem starts with '..' without --name", async () => {
     const source = path.join(workRoot, "..notes.txt");
     fs.writeFileSync(source, "dotdot stem evidence\n");
