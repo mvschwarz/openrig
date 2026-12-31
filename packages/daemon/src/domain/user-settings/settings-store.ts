@@ -1068,6 +1068,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const TERMINAL_SIZING_CHOICES: readonly string[] = ["lease", "latest"];
 const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
@@ -1139,8 +1140,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
-  "terminal.sizing": choiceConstraint(["lease", "latest"],
-    (raw) => `Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`),
+  "terminal.sizing": described({ choices: TERMINAL_SIZING_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !TERMINAL_SIZING_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`);
+    }
+  }),
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
   // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.

@@ -1283,8 +1283,8 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
     }
   },
-  "terminal.sizing": (raw) => {
-    if (raw !== "lease" && raw !== "latest") {
+  "terminal.sizing": (raw, value) => {
+    if (typeof value !== "string" || (value !== "lease" && value !== "latest")) {
       throw new Error(`Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`);
     }
   },
