@@ -38,7 +38,7 @@ import {
   type ComposerSnapshot,
 } from "./composer-prompts.js";
 export { inspectStartupStagedText } from "./startup-submission-evidence.js";
-import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
+import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, PERSON_DRAFT_HELD_TAG, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
 import { confirmedUnwrittenRetry, DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
@@ -4240,6 +4240,12 @@ export class SessionTransport {
             || memberOpts.activityDeliveryClaims?.get(id) === "retained" || state === "retained"
             || state === "sending" && !memberOpts.activityDeliveryClaims?.has(id);
         })) return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
+        // The held-message pass trying again a plain message held for a person's draft: through the same guarded delivery
+        // that held it, as at a draft-aware seat, so its record settles by this attempt's outcome (delivered once typed,
+        // held again while a person's draft is still there). Ordinary delivery runs inside it, with the draft rule below.
+        if (this.guardedDelivery && memberOpts?.retryAdmission && !memberOpts.queueWake && memberOpts.committedOutboxIds?.length
+          && memberOpts.committedOutboxIds.some(id => outbox.getById(id)?.tags?.includes(PERSON_DRAFT_HELD_TAG)))
+          return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
         const sent = await this.sendUnguarded(sessionName, memberText, memberOpts);
         // A draft identified as a person's kept this message out of the input, with nothing typed (sendUnguarded). It's held
         // as a draft-aware seat holds a message for a draft, through the same guarded delivery's records and wording, and
