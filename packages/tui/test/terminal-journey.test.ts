@@ -98,13 +98,13 @@ describe("terminal browser → preview → explicit Open", () => {
     expect(screen.lines.every(line => line.length <= cols && !/[\r\n]/.test(line))).toBe(true);
     expect(screen.lines.join("\n")).toContain("Open terminals");
     const preview = snap.terminals!.preview!;
-    // OPR.0.6.0.8: Herdr pages hold 16 (4×4); 19 openable members → 16 + 3 (2×2, one blank).
-    expect(preview.grids.map(g => [g.columns, g.rows, g.blanks])).toEqual([[4, 4, 0], [2, 2, 1]]);
-    view.dispatch({ type: "terminal-page", page: 1 }); await refresh();
+    // Herdr pages hold 9 (3×3, the fewest pages, pods kept together); 19 openable members → 9 + 9 + 1.
+    expect(preview.grids.map(g => [g.columns, g.rows, g.blanks])).toEqual([[3, 3, 0], [3, 3, 0], [1, 1, 0]]);
+    view.dispatch({ type: "terminal-page", page: 2 }); await refresh();
     const detail = terminalLines(view.get(), snap, 50).map(l => l.text).join("\n");
-    expect(detail).toContain("blank"); expect(detail).toContain("member-19"); expect(detail).toContain("Unavailable · missing"); expect(detail).toContain("remote-http");
+    expect(detail).toContain("member-19"); expect(detail).toContain("Unavailable · missing"); expect(detail).toContain("remote-http");
     screen = draw(cols, rows);
-    expect(screen.lines.join("\n")).toContain("Page 2/2");
+    expect(screen.lines.join("\n")).toContain("Page 3/3");
     expect(effects).toEqual([]); expect(requests.every(r => r.startsWith("GET /api/terminal/"))).toBe(true);
     // Attention is a side trip: Help and Back must preserve this exact preview page.
     view.dispatch(parseCommand("attention"));
@@ -116,15 +116,15 @@ describe("terminal browser → preview → explicit Open", () => {
     view.dispatch({ type: "back" });
     expect(view.get().attentionOpen).toBeNull();
     view.dispatch({ type: "back" }); await refresh();
-    expect(view.get()).toMatchObject({ section: "terminals", terminalView: "saved:fixture", terminalPage: 1 });
+    expect(view.get()).toMatchObject({ section: "terminals", terminalView: "saved:fixture", terminalPage: 2 });
     screen = draw(cols, rows);
-    expect(screen.lines.join("\n")).toContain("Page 2/2");
+    expect(screen.lines.join("\n")).toContain("Page 3/3");
     const open = screen.contentTargets.find(t => t.action.type === "act")!.action;
     if (open.type !== "act" || open.act !== "open-terminal") throw new Error("missing explicit Open");
     const result = await client.openTerminal(open.view, open.expectedPlan);
     expect(result.opened).toEqual(preview.composed.opened.map(m => m.seat));
     expect(result.absent).toHaveLength(1); expect(result.degraded).toHaveLength(1);
-    expect(effects.map(e => e.method)).toEqual(["workspace.list", "workspace.create", "layout.apply", "pane.list", "layout.apply", "pane.list", "tab.focus"]);
+    expect(effects.map(e => e.method)).toEqual(["workspace.list", "workspace.create", "layout.apply", "pane.list", "layout.apply", "pane.list", "layout.apply", "pane.list", "tab.focus"]);
     expect(effects.filter(e => e.method === "layout.apply").map(e => e.params.root)).toEqual((preview.grids as any[]).map(g => g.root));
     view.dispatch({ type: "back" }); await refresh();
     expect(view.get().terminalView).toBe(before.terminalView);
@@ -137,7 +137,7 @@ describe("terminal browser → preview → explicit Open", () => {
     const before = view.get();
     const preview = snap.terminals!.preview!;
     await expect(client.openTerminal(preview.view, preview.planId)).rejects.toThrow(/Unconfirmed: member-1/);
-    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(2);
+    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(3);
     expect(effects.some(e => e.method === "tab.focus" || e.method === "tab.close")).toBe(false);
     expect(view.get()).toEqual(before);
   });
@@ -146,13 +146,14 @@ describe("terminal browser → preview → explicit Open", () => {
     unconfirmed = "second-page";
     const preview = await client.previewTerminal("saved:fixture");
     const result = await client.openTerminal(preview.view, preview.planId);
-    expect(result.opened).toHaveLength(16);
-    expect(result.degraded.filter(d => d.code === "pane_unconfirmed").map(d => d.seat)).toEqual(["member-17", "member-18", "member-19"]);
+    // Page 2 (member-10 to member-18) is unconfirmed; pages 1 and 3 are confirmed.
+    expect(result.opened).toHaveLength(10);
+    expect(result.degraded.filter(d => d.code === "pane_unconfirmed").map(d => d.seat)).toEqual(Array.from({ length: 9 }, (_, i) => `member-${i + 10}`));
     const notice = terminalWindowNotice(preview.view, result);
-    expect(notice).toContain("16 tiles prepared; 1 absent; 4 degraded.");
-    expect(notice).toContain(`Unconfirmed: member-19 — ${HERDR_PANES_UNCONFIRMED_NOTE}`);
+    expect(notice).toContain("10 tiles prepared; 1 absent; 10 degraded.");
+    expect(notice).toContain(`Unconfirmed: member-18 — ${HERDR_PANES_UNCONFIRMED_NOTE}`);
     expect(notice).not.toContain("19 tiles prepared");
-    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(2);
+    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(3);
     expect(effects.find(e => e.method === "tab.focus")?.params).toEqual({ tab_id: "own-fixture:t1" });
   });
 
@@ -213,7 +214,7 @@ describe("terminal browser → preview → explicit Open", () => {
   it("preserves a failed Open as failure, without a success notice", async () => {
     const p = await client.previewTerminal("saved:fixture"); failPage = true;
     await expect(client.openTerminal(p.view, p.planId)).rejects.toThrow("fixture layout refused");
-    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(2);
+    expect(effects.filter(e => e.method === "layout.apply")).toHaveLength(3);
   });
 
   it("keeps wrapped partial/failure receipts readable across layout and refresh", async () => {

@@ -246,13 +246,13 @@ export function readNetworkSendFile(ref: string, roots: AllowlistRoot[], where: 
   if ("skipped" in read) {
     const outside = read.skipped.startsWith("outside the shared roots");
     // The reader's size skip reads "<n> bytes is over the <cap>-byte attachment cap" (slack-delivery.ts); the other side hears the
-    // size in MB, rounded up so it never reads as within the cap.
+    // size in MiB (tenths of 1024 * 1024 bytes), rounded up so it never reads as within the cap.
     const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
     return { name, skipped: outside ? scope ? `it isn't inside a shared root this caller's grant may read (${scope.length ? scope.join(", ") : "it names none"})`
         : "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)"
       : read.skipped === "missing or unreadable" ? "it's missing or can't be read" : read.skipped,
       reason: outside ? `it isn't in a folder shared on ${where}`
-        : size ? `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with ${withWhat} up to 2 MB`
+        : size ? `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MiB, and a file can travel with ${withWhat} up to 2 MiB`
         : unreadable };
   }
   const bytes = Buffer.from(read.bytes);

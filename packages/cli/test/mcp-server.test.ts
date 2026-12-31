@@ -9,6 +9,9 @@ import { DaemonClient, DaemonConnectionError, senderIdentityHeaders, type Daemon
 import type { HostRegistryLoadResult } from "../src/host-registry.js";
 import type { HostBindingsFile } from "../src/host-bindings.js";
 
+/** Server options shaped like the HTTP handler's: it passes each request's signal, which the stdio server never has. */
+const HTTP_SHAPED = { requestSignal: new AbortController().signal };
+
 function mockClient(overrides?: {
   get?: (path: string) => Promise<DaemonResponse>;
   post?: (path: string, body?: unknown, options?: { timeoutMs?: number }) => Promise<DaemonResponse>;
@@ -81,11 +84,12 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 41 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
-  it("lists all 40 tools", async () => {
-    await setup();
+  // worker's handoff and unclaim, the filing correction (tag), the answer to a seat's permission ask, and the wait for new work
+  // Over HTTP (the handler passes each request's signal). On stdio, rig_environment_export isn't listed: see below.
+  it("lists all 41 tools", async () => {
+    await setup(undefined, HTTP_SHAPED);
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
     expect(names).toEqual([
@@ -112,6 +116,7 @@ describe("MCP Server", () => {
       "rig_queue_handoff",
       "rig_queue_list",
       "rig_queue_show",
+      "rig_queue_tag",
       "rig_queue_unclaim",
       "rig_queue_update",
       "rig_queue_wait",
@@ -240,6 +245,8 @@ describe("MCP Server", () => {
         plan: false,
         autoApprove: true,
         targetRoot: undefined,
+        // The daemon checks a .rigbundle's minimum CLI version against it, as rig bundle install does
+        cliVersion: expect.stringMatching(/^\d+\.\d+\.\d+/),
       },
       { timeoutMs: 120_000 },
     );
@@ -247,6 +254,10 @@ describe("MCP Server", () => {
     const parsed = JSON.parse(content[0].text);
     expect(parsed.status).toBe("completed");
     expect(result.isError).toBeFalsy();
+    // One version-check override on every door: rig_up's skipVersionCheck reaches /api/up as rig up --skip-version-check does.
+    postFn.mockClear();
+    await mcpClient.callTool({ name: "rig_up", arguments: { sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true } });
+    expect(postFn).toHaveBeenCalledWith("/api/up", expect.objectContaining({ sourceRef: "/tmp/b.rigbundle", skipVersionCheck: true }), { timeoutMs: 120_000 });
     await cleanup();
   });
 
@@ -276,7 +287,7 @@ describe("MCP Server", () => {
   });
 
   it("declares read and change hints on every tool, so a client can let the reads through once", async () => {
-    await setup();
+    await setup(undefined, HTTP_SHAPED);
     const { tools } = await mcpClient.listTools();
     const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show", "rig_queue_wait",
       "rig_restore_status", "rig_rig_nodes", "rig_rig_validate", "rig_snapshot_list", "rig_status", "rig_telemetry_events", "rig_whoami",
@@ -285,7 +296,7 @@ describe("MCP Server", () => {
     // Discover refreshes and retires discovered facts; claim ends a blocked row's wait. Both change existing state.
     // A delegated decision closes the person's ask; a handoff closes the item passed on; an unclaim ends a claim; a
     // permission answer decides a seat's ask.
-    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_unclaim",
+    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_tag", "rig_queue_unclaim",
       "rig_queue_update", "rig_restore", "rig_seat_decide_permission", "rig_send", "rig_up"];
     // A title is a display name, not a hint (the plain-wording test checks it).
     const hints = Object.fromEntries(tools.map((tool) => [tool.name, { ...tool.annotations, title: undefined }]));
@@ -490,20 +501,25 @@ describe("MCP Server", () => {
       expect(FRONT_DOOR_WORKFLOW).toContain("say in resolution that you decided under their instruction, not that they answered");
       // Nothing wakes a plain chat, so its next turn is when it hears the team, whatever the person writes about. A
       // scheduled run in an app that asks before each call shows only "Needs your input" until the person approves.
-      for (const part of ["start each of your turns by listing your items (rig_queue_list with owned set)", "whatever the person's message is about",
+      for (const part of ["check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work",
+        "rig_queue_list, destination set to the returnRoute rig_queue_create gave, or owned with a seat",
         "tell them first about any question waiting for them", "an approval that lasts", "shows the person only 'Needs your input', not the team's question",
         "Don't promise that a wake will reach them by itself", "say a run can, not that it will",
-        "then answer what they wrote", "If their message answers that question, record it"]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
-      for (const gone of ["when they ask or come back", "by itself until then"]) expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
+        "then answer what they wrote", "if their message answers that question, record it"]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
+      // v9: the check is task-directed, not a list call on every turn (a person asking who's on their team paid for one), and a
+      // seatless front door lists by its returnRoute address, since owned needs a seat.
+      for (const gone of ["by itself until then", "start each of your turns", "whatever the person's message is about", "rig_queue_list with owned set"]) {
+        expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
+      }
       // It hands the team the person's work, so which assistant they mean is theirs to say when several fit. Its list shows
       // team seats and connected assistants: only a running team seat picks a request up on its own.
       // The front door says it in fewer words than an external connection does (it has to fit Claude Code's cut), with the same rules.
       for (const part of ["Before sending to another assistant, list the team's members.",
-        "ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory",
-        "If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
-        "If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered",
-        "a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back",
-        "If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
+        "ask which, by list names (like \"Sam's Claude\") or plain words (like \"the Claude chat agent\"), never an address or a guess from your own history",
+        "If it's detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
+        "If its person has left the team, don't send, even if asked: it would close unanswered",
+        "a running team seat, on its own; a connected assistant, as the list says, else unknown, with no promised time; one sent anyway, when it's back",
+        "If your person names one clearly, or says to send anyway, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
       expect(FRONT_DOOR_WORKFLOW).not.toContain("<name>");
       // An agent told to say the words are the person's wrapped them as `The person's answer: "…"`, so the stored answer wasn't what they typed.
       expect(FRONT_DOOR_WORKFLOW).not.toContain("saying they're the person's");
@@ -569,7 +585,7 @@ describe("MCP Server", () => {
       expect(instructions.length).toBeLessThanOrEqual(4096);
       expect(instructions.split("\n")[0]!.length).toBeLessThanOrEqual(512);
       for (const [text, within] of [
-        ["start each of your turns by listing your items (rig_queue_list with owned set)", 512],
+        ["check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work", 512],
         ["tell them once that an approval that lasts for OpenRig's read tools", 2048],
         ["Offer a wake only where their app has one", 2048],
         ["Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", 2048],
@@ -585,6 +601,62 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("is shorter than v8's 4,069 characters", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "claude-app@my-rig");
+      await setup({}, { frontDoor: true });
+      expect((mcpClient.getInstructions() ?? "").length).toBeLessThan(3900);
+      await cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("on stdio, lists no tool or argument only an authenticated HTTP caller can use; a stdio caller that sends one is still refused", async () => {
+    const post = vi.fn(async () => ({ status: 201, data: { qitemId: "q-1", state: "pending" } }));
+    await setup({ post });
+    const stdio = new Map((await mcpClient.listTools()).tools.map((tool) => [tool.name, tool]));
+    expect(stdio.has("rig_environment_export")).toBe(false);
+    expect(Object.keys(stdio.get("rig_queue_create")!.inputSchema.properties ?? {})).not.toEqual(expect.arrayContaining(["answerConversation"]));
+    for (const http of ["answerConversation", "lateAnswer"]) expect(stdio.get("rig_queue_create")!.inputSchema.properties).not.toHaveProperty(http);
+    for (const http of ["conversationId", "stop", "confirmedAnswerIds", "confirmedAttentionIds"]) expect(stdio.get("rig_queue_show")!.inputSchema.properties).not.toHaveProperty(http);
+    expect(stdio.get("rig_queue_show")!.description).not.toContain("Conversation mode");
+    // Unlisted is not silently dropped: the handler sees it and refuses as before, and nothing is created.
+    const refused = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "x", answerConversation: { id: "c", position: 0 } } });
+    expect(refused).toMatchObject({ isError: true, structuredContent: { code: "answer_conversation_refused" } });
+    const late = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "x", lateAnswer: true } });
+    expect(late).toMatchObject({ isError: true, structuredContent: { code: "late_answer_refused" } });
+    expect(post).not.toHaveBeenCalled();
+    await cleanup();
+    // Over HTTP they are all listed, as before.
+    await setup({ post }, HTTP_SHAPED);
+    const http = new Map((await mcpClient.listTools()).tools.map((tool) => [tool.name, tool]));
+    expect(http.has("rig_environment_export")).toBe(true);
+    for (const arg of ["answerConversation", "lateAnswer"]) expect(http.get("rig_queue_create")!.inputSchema.properties).toHaveProperty(arg);
+    for (const arg of ["conversationId", "stop", "confirmedAnswerIds", "confirmedAttentionIds"]) expect(http.get("rig_queue_show")!.inputSchema.properties).toHaveProperty(arg);
+    expect(http.get("rig_queue_show")!.description).toContain("Conversation mode");
+    await cleanup();
+  });
+
+  it("says who may name a host once, on the host argument, not in every description", async () => {
+    await setup();
+    const { tools } = await mcpClient.listTools();
+    const withHost = tools.filter((tool) => tool.inputSchema.properties && "host" in tool.inputSchema.properties);
+    expect(withHost.length).toBeGreaterThanOrEqual(8);
+    for (const tool of withHost) {
+      expect(tool.description, tool.name).not.toContain("host needs the daemon's owner");
+      expect(JSON.stringify(tool.inputSchema.properties!.host), tool.name).toContain("Needs this daemon's owner (the stdio server, an HTTP owner token or unauthenticated loopback), not a scoped grant");
+    }
+    await cleanup();
+  });
+
+  // Both were lost once in a shortening (v9's first cut): an answer must not be reused for a later, similar question, and the
+  // cross-run approval recommended for scheduled runs is for OpenRig's read tools only.
+  it("keeps the answer-reuse guard and the read-tools scope of a cross-run approval", () => {
+    expect(FRONT_DOOR_WORKFLOW).toContain("An answer covers only its question: a later one, even one like it, goes back to them.");
+    expect(FRONT_DOOR_WORKFLOW).toContain("each run waits and shows the person only 'Needs your input', not the team's question, until they approve it or choose an approval that lasts across runs for OpenRig's read tools ('Always allow', or 'Allow for all scheduled runs'), where the app offers one.");
   });
 
   it("conditions hook delivery on an address issued to this conversation", () => {
@@ -1102,6 +1174,23 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it("lets a grant change an item's tags only when the item's owner is in its scope, as rig_queue_update does", async () => {
+    // A team seat's item handed to another team: readable by the grant (its sender is in scope), not its to change.
+    const row = { qitemId: "qitem-away", sourceSession: "dev@team", destinationSession: "qa@other", state: "pending", tags: ["mission:a"] };
+    const post = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-away", added: ["mission:b"], removed: ["mission:a"], changed: true } }));
+    const server = createMcpServer(mockClient({ get: async () => ({ status: 200, data: row }), post }), { seat: "dev@team",
+      access: { principal: "p-1", owner: false, rigs: ["team"], roots: [], workspace: false } });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const member = new Client({ name: "member-client", version: "1.0.0" });
+    await server.connect(serverTransport);
+    await member.connect(clientTransport);
+    const r = await member.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-away", remove: ["mission:a"], add: ["mission:b"] } });
+    expect(r.structuredContent).toMatchObject({ code: "out_of_scope" });
+    expect(post).not.toHaveBeenCalled();
+    await member.close();
+    await server.close();
+  });
+
   it("gives an external caller its request workflow without member tools or authority", async () => {
     const server = createMcpServer(mockClient(), { seat: "cus-1-caller@team",
       access: { principal: "cus-1", owner: false, rigs: ["team"], roots: [], workspace: false, external: { objects: { queue: ["create", "show", "list"] } } } });
@@ -1164,7 +1253,10 @@ describe("MCP Server", () => {
     if (offered.has("rig_queue_create")) expect(instructions).toContain(`${ASK_LISTED} ${ASK_CONNECTED_PICKUP} ${ASK_GO_AHEAD} ${ASK_REMOVED_FACT}`);
     // A grant that can send and read back what it sent carries the retry rule; one that only works its inbox doesn't.
     expect(instructions.includes(RETRY_RULE)).toBe(offered.has("rig_queue_create"));
-    expect(instructions.includes("inputSchema.properties.requesterOf")).toBe(offered.has("rig_queue_create"));
+    // Core's rig_queue_create never offers requesterOf, so the old "check tools/list for requesterOf" probe always ended in
+    // "unsupported" here: it's said directly now. (A hub's own list may offer it; Core's network connector checks that.)
+    expect(instructions).not.toContain("requesterOf");
+    expect(instructions.includes("asking the requester is unsupported here")).toBe(offered.has("rig_queue_create"));
     if (offered.has("rig_queue_create")) {
       expect(instructions).toContain("write no question or name-based fallback");
       expect(instructions).toContain("A person address is not a blocker this scoped connection may name");
@@ -1403,7 +1495,7 @@ describe("MCP Server", () => {
   it("transport connects and disconnects cleanly", async () => {
     await setup();
 
-    // Verify server is responsive
+    // Verify server is responsive: 40 on stdio, everything but the HTTP-only export
     const result = await mcpClient.listTools();
     expect(result.tools.length).toBe(40);
 
@@ -2087,6 +2179,40 @@ describe("MCP Server", () => {
       expect(postFn.mock.calls[0]?.[1]).toMatchObject({ toSession: "qa@team", transitionNote: "needs a check" });
       expect(postFn.mock.calls[1]?.[0]).toBe("/api/queue/qitem-2/unclaim");
       expect(postFn.mock.calls[1]?.[1]).toEqual({ reason: "no capacity" });
+      await cleanup();
+    });
+    it("rig_queue_tag posts a filing correction to the item's tags route, remove beside add, as rig queue tag does", async () => {
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-3", added: ["mission:film"], removed: ["mission:release"], changed: true } }));
+      await setup({ post: postFn });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-3", remove: ["mission:release"], add: ["mission:film"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-4", add: ["ref:X-1"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-5", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: 7 } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-6", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: null } });
+      expect(postFn.mock.calls[0]?.[0]).toBe("/api/queue/qitem-3/tags");
+      expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["mission:film"], remove: ["mission:release"] });
+      expect(postFn.mock.calls[1]?.[1]).toEqual({ add: ["ref:X-1"] });
+      // The earlier view's filing transition id (null for a row never corrected), so a newer correction refuses this one.
+      expect(postFn.mock.calls[2]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: 7 });
+      expect(postFn.mock.calls[3]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: null });
+      await cleanup();
+    });
+    it("rig_queue_tag passes a caller's tags as create does: never a conversation-key tag, and nothing sent when that's all there was", async () => {
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-7", added: ["ref:X-1"] } }));
+      await setup({ post: postFn });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-7", add: ["conversation-key:abc", "ref:X-1"] } });
+      const only = await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-8", add: ["conversation-key:abc"] } });
+      expect(postFn.mock.calls).toHaveLength(1);
+      expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["ref:X-1"] });
+      expect(only.isError).not.toBe(true);
+      expect(only.structuredContent).toMatchObject({ qitemId: "qitem-8", added: [], dropped: ["conversation-key:abc"], message: expect.stringContaining("Nothing was written") });
+      await cleanup();
+    });
+    it("rig_queue_tag says nothing was removed when an older daemon answers without removed", async () => {
+      // A daemon from before remove adds the tags and ignores remove: its answer has added but no removed.
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-9", added: ["mission:film"] } }));
+      await setup({ post: postFn });
+      const r = await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-9", remove: ["mission:release"], add: ["mission:film"] } });
+      expect(r.structuredContent).toMatchObject({ added: ["mission:film"], notRemoved: ["mission:release"], message: expect.stringContaining("Nothing was removed") });
       await cleanup();
     });
     it("rig_seat_decide_permission posts to the route rig seat decide-permission uses, with the relay and the person's words", async () => {

@@ -676,3 +676,27 @@ test("a failed switch click says why; a Studio that makes no changes offers no s
   assert.match(src, /if \(a && a\.ok !== false\) redraw\(\); else if \(out\) render\(html` <span class="warn" role="status">\$\{why\(a, KWORDS\.lost\)\}<\/span>`, out\);/, "the switch says why");
   assert.equal((src.match(/else markSaid\(e, a\);/g) ?? []).length, 2, "both mark clicks say why");
 });
+
+test("behind a door, a link decision from someone with no person here is refused: Core would record it as this computer's person", async () => {
+  const ok = { status: 200, body: { ok: true, decision: "approve" } };
+  for (const viewer of [{ actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" }, { actorEntityId: null, actorSession: null, actorLocal: false }]) {
+    const w = world({ ...target(), post: async () => ok, viewer });
+    for (const decision of ["approve", "deny"]) {
+      const r = await w.call("/decide", { method: "POST", body: { request: "654321", decision } });
+      assert.deepEqual([r.status, r.body.reason], [403, "no_person"], JSON.stringify(viewer));
+      assert.match(r.body.why, /hasn't linked your sign-in to a person yet, so nothing was decided/);
+    }
+    assert.equal(w.posts.length, 0, "nothing reached Core");
+  }
+  // A person this machine knows still decides, as their person; the local route is unchanged.
+  const known = world({ ...target(), post: async () => ok, viewer: { actorEntityId: "sam", actorLocal: false } });
+  assert.equal((await known.call("/decide", { method: "POST", body: { request: "654321", decision: "approve" } })).status, 200);
+  assert.deepEqual(known.posts.at(-1), ["/api/hosts/pair-decision", { request: "654321", decision: "approve", author: "sam@external" }]);
+});
+
+test("a link card keeps its buttons after a refusal that isn't 409, so a no_person answer's 'Try again in a moment' can be done", () => {
+  const card = fs.readFileSync(new URL("../web/places/agents/link.mjs", import.meta.url), "utf8");
+  assert.ok(card.includes("if (a?.status !== 409) { buttons(card, false); syncTick(card); }"), "only a gone request (409) leaves the buttons off");
+  const place = fs.readFileSync(new URL("../server/places/link.mjs", import.meta.url), "utf8");
+  assert.match(place, /if \(viewer\?\.actorLocal === false && !author\) return \{ status: 403, /, "no_person is answered with a status the card retries from");
+});
