@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+import { z } from "zod";
 import { localStudioComposition, localStudioInitialConfig, studioAutoTeamRoots, studioHome, type LocalStudioCompositionOptions } from "./studio-local-composition.js";
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
@@ -262,18 +263,18 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   await fs.mkdir(runtimeDir, { recursive: true });
   const initialConfigFile = path.join(runtimeDir, "initial-studio.json");
   const uiConfigFile = path.join(runtimeDir, "studio-ui.json");
+  let previous: unknown;
+  try { previous = JSON.parse(await fs.readFile(uiConfigFile, "utf8")); }
+  catch (error) {
+    if (options.environmentFile?.port === undefined && !(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
   let preferred: number | undefined;
-  // A port the environment file declares wins (helperPorts' fixed port), so the saved one isn't read: a declared 65535, saved by the
-  // last start, would otherwise fail the saved pair's check (its partner port would be 65536) and keep Studio off.
-  if (options.environmentFile?.port === undefined) try {
-    const saved = JSON.parse(await fs.readFile(uiConfigFile, "utf8")) as { port?: unknown };
-    if (!Number.isInteger(saved.port) || Number(saved.port) < 1 || Number(saved.port) > 65535) {
-      throw new Error("Saved Studio UI port is not usable; inspect the existing runtime config.");
-    }
-    // Only a declared port can have saved 65535 (a chosen pair stays clear of the top), and its partner would be 65536: with that
-    // declaration gone, it's no saved port, and a new pair is chosen.
-    if (Number(saved.port) !== 65535) preferred = Number(saved.port);
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  // A declared port wins. The prior UI config is still needed to preserve its resolved content folder across a restart.
+  if (options.environmentFile?.port === undefined && previous !== undefined) {
+    const saved = z.object({ port: z.number().int().min(1).max(65535) }).safeParse(previous);
+    if (!saved.success) throw new Error("Saved Studio UI port is not usable; inspect the existing runtime config.");
+    if (saved.data.port !== 65535) preferred = saved.data.port;
+  }
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
   const door = options.environmentFile;
@@ -333,9 +334,10 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
       console.warn("[studio]", setting.notice);
       notice = [notice, setting.notice].filter(Boolean).join(" ");
     }
-    const roots = config.roots ?? (autoTeamRoots ? seedRoots : {});
+    const roots = config.roots ?? seedRoots;
     const composition = localStudioComposition({ ...options, autoTeamRoots, uiEntry: options.payload.uiEntry, uiConfigFile,
-      home: studioHome({ ...options, roots: config.roots ?? seedRoots }),
+      home: studioHome({ ...options, roots }, previous),
+      filesRoots: config.roots ?? {},
       ...("listener" in team ? { team: team.listener } : {}),
       uiPort: ports.ui, sdkPort: ports.sdk, sdkRoot, appsRoot: config.appsRoot,
       roots, versioned: await studioVersionedRoots(roots, options.writingRoot), served });

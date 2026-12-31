@@ -45,12 +45,19 @@ map. For example, these properties select one folder:
 An empty or missing `roots` map then shares no folders. A configured folder includes its contents, including any team folder inside it.
 The default (`true`, or the property absent) still adds teams' working folders automatically. A non-boolean value, such as `"false"`
 or `null`, shows a notice asking for `true` or `false`. Studio still starts, with Files using only listed roots. On a later refresh,
-an invalid value keeps the previous Files selection and shows the same notice.
+an invalid value keeps the previous Files selection and shows the same notice. Correcting it clears that notice on the next refresh,
+even when the selected folders have not changed; other notices stay.
 
-Restart the daemon after saving the change. Core applies the selection at Studio startup and when teams join or leave; it supplies the
-same selected roots to the Files server, so leaving a team out of the page also leaves it out of Files requests. Needs you, Work and
-the Press stay enabled. Home carries its content folder separately in `home.editions.root`, so existing Press content stays readable
-even when Files lists no folders. This selects Files folders; it does not change the other Studio apps' capabilities.
+Core applies the selection at Studio startup and on its regular refresh, including when teams join or leave. It supplies the same
+selected roots to the Files server and checks them for every file request, including links and previews from other places. Needs you
+keeps its items, Work still discovers team projects and plans, and the Press keeps its content location. The generated UI configuration
+records a separate Files selection; this is derived from `autoTeamRoots` and `roots`, not another setting to maintain.
+
+When automatic folders are off, Core saves Home's resolved content folder in `home.editions.folder`. It is a literal absolute folder,
+so a root with the same name cannot redirect it. The existing `home.editions.root` still resolves named roots as before. Core preserves
+the last UI's known location across refresh and restart, even if the listed roots are emptied. With no prior UI configuration, Home
+uses the ordinary first discovery root, including a team folder; it cannot recover a different historical location that was never saved.
+Home's content folder does not add a folder to Files. This selects Files folders; it does not change the other Studio apps' capabilities.
 
 ## What Studio needs
 

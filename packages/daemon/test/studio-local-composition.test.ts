@@ -238,7 +238,7 @@ describe("the teams' folders in Files, and no automatic home folder", () => {
   it.each([undefined, true])("keeps Home implicit when automatic folders are %s, including Core's precomputed location", autoTeamRoots => {
     const composed = localStudioComposition({ ...options(), roots: {}, autoTeamRoots,
       teamRoots: [{ folder: "/srv/team", team: "team" }],
-      home: { editions: { root: "/srv/team", path: "project/briefings" } } });
+      home: { editions: { folder: "/srv/team", path: "project/briefings" } } });
     expect(composed.uiConfig).not.toHaveProperty("home");
     expect(composed.uiConfig.roots).toEqual({ team: "/srv/team" });
   });
@@ -246,7 +246,7 @@ describe("the teams' folders in Files, and no automatic home folder", () => {
   it.each([["~/work", "/fixture/home/work"], ["relative", "/studio/relative"]])("keeps Home at the UI host's resolved content location for %s", (folder, resolved) => {
     const composed = localStudioComposition({ ...options(), studioDir: "/studio", environment: { HOME: "/fixture/home" },
       roots: { project: folder }, autoTeamRoots: false });
-    expect(composed.uiConfig.home?.editions.root).toBe(resolved);
+    expect(composed.uiConfig.home?.editions.folder).toBe(resolved);
     expect(composed.uiConfig.roots).toEqual({ project: folder });
   });
 
@@ -288,7 +288,8 @@ describe("the teams' folders in Files, and no automatic home folder", () => {
     expect(studioFilesRoots(configured, teamRoots, false)).toEqual(configured);
     expect(studioFilesRoots({}, teamRoots, false)).toEqual({});
     const composed = localStudioComposition({ ...options(), roots: configured, teamRoots, autoTeamRoots: false });
-    expect(composed.uiConfig.roots).toEqual(configured);
+    expect(composed.uiConfig.roots).toEqual({ ...configured, lab: "/srv/lab" });
+    expect(composed.uiConfig.filesRoots).toEqual(configured);
     expect(composed.sdkConfig.roots).toEqual(configured);
     expect(composed.uiConfig).not.toHaveProperty("pressDuties", false);
   });

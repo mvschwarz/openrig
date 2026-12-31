@@ -1,4 +1,5 @@
 import path from "node:path";
+import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { configFileStamp } from "./config-file-stamp.js";
 import type { StudioRuntimeOptions } from "./studio-runtime.js";
@@ -27,6 +28,8 @@ export interface LocalStudioCompositionOptions {
   /** The press.enabled setting, read at every Studio start. false: the UI config says pressDuties: false. */
   pressEnabled?: boolean;
   roots: Record<string, string>;
+  /** The configured Files selection, before adding discovery roots. Core writes it only while automatic folders are off. */
+  filesRoots?: Record<string, string>;
   /** Root ids whose saves Studio keeps as Git versions (studio-host --versioned): only the writing folder Core made and put in
    *  Git (studioVersionedRoots). Absent or empty: no versioned roots. */
   versioned?: string[];
@@ -90,10 +93,12 @@ export function localStudioInitialConfig(roots: Record<string, string>) {
 /** A folder one of the person's teams works in, and that team's name. */
 export interface TeamFolder { folder: string; team: string }
 
+export const STUDIO_FILES_SETTING_NOTICE = "studio.json autoTeamRoots couldn't be read; set it to true or false. Files uses only listed roots at startup and keeps its selected folders on refresh.";
+
 /** A bad optional Files setting must neither add folders nor prevent the other Studio apps starting. */
 export function studioAutoTeamRoots(value: unknown = true): { ok: true; value: boolean } | { ok: false; notice: string } {
   return typeof value === "boolean" ? { ok: true, value } : { ok: false,
-    notice: "studio.json autoTeamRoots couldn't be read; set it to true or false. Files uses only listed roots at startup and keeps its selected folders on refresh." };
+    notice: STUDIO_FILES_SETTING_NOTICE };
 }
 
 /** Studio's Files roots: the configured ones, then the folders the person's teams work in, each named after the folder ("bakery");
@@ -115,19 +120,29 @@ export function studioFilesRoots(configured: Record<string, string>, teamRoots: 
   return roots;
 }
 
-/** Keep Home and the Press at the location they used before the Files-only switch was applied. */
-export function studioHome(options: Pick<LocalStudioCompositionOptions, "roots" | "teamRoots" | "studioDir" | "environment">) {
-  const folder = Object.values(studioFilesRoots(options.roots, options.teamRoots))[0];
+const savedContentSchema = z.object({
+  roots: z.record(z.string(), z.string()).optional(),
+  home: z.object({ editions: z.object({ root: z.string().optional(), folder: z.string().optional(), path: z.string().optional() }) }).optional(),
+});
+
+/** Keep Home and the Press at the resolved location the last UI used, before changing discovery or Files roots.
+ *  A content folder is literal; a legacy editions.root still names a root first, even when that name looks like an absolute path. */
+export function studioHome(options: Pick<LocalStudioCompositionOptions, "roots" | "teamRoots" | "studioDir" | "environment">, previous?: unknown) {
+  const saved = savedContentSchema.safeParse(previous);
+  const roots = saved.success ? saved.data.roots ?? {} : studioFilesRoots(options.roots, options.teamRoots);
+  const editions = saved.success ? saved.data.home?.editions : undefined;
+  const named = editions?.root;
+  const folder = editions?.folder || (named ? roots[named] ?? (path.isAbsolute(named) ? named : "") : Object.values(roots)[0]);
   // Match the UI host's rootsOf expansion, in the directory and environment its process runs with.
   const environment = { ...process.env, ...options.environment };
-  const root = folder ? path.resolve(options.studioDir, folder.startsWith("~") ? path.join(environment.HOME ?? "", folder.slice(1)) : folder) : "";
-  return { editions: { root, path: "project/briefings" } };
+  const resolved = folder ? path.resolve(options.studioDir, folder.startsWith("~") ? path.join(environment.HOME ?? "", folder.slice(1)) : folder) : "";
+  return { editions: { folder: resolved, path: editions?.path ?? "project/briefings" } };
 }
 
 /** The UI config keys a UI re-reads from its file while it runs, by the capability that declares it. */
 const UI_RELOADED_KEYS: Record<string, readonly string[]> = {
   "config-reload:lead": ["lead", "customer", "owner", "humanPrincipals"],
-  "config-reload:roots": ["roots"],
+  "config-reload:roots": ["roots", "filesRoots"],
 };
 
 /** How a running UI takes a change to its config file. No change needs nothing. A UI that declares `config-reload:lead`
@@ -234,8 +249,8 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     ...(options.lead ? { lead: options.lead } : {}), ...(options.customer ? { customer: options.customer } : {}),
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
-    roots: studioFilesRoots(options.roots, options.teamRoots, options.autoTeamRoots),
-    ...(options.autoTeamRoots === false ? { home: options.home ?? studioHome(options) } : {}),
+    roots: studioFilesRoots(options.roots, options.teamRoots),
+    ...(options.autoTeamRoots === false ? { filesRoots: options.filesRoots ?? options.roots, home: options.home ?? studioHome(options) } : {}),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set
@@ -254,7 +269,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),
   };
   // The UI's Files place reads files; the shipped SDK Files app supplies editing.
-  const sdkConfig = { ...localStudioInitialConfig(options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
+  const sdkConfig = { ...localStudioInitialConfig(options.autoTeamRoots === false ? options.filesRoots ?? options.roots : options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
   const runtime: StudioRuntimeOptions = {
     uiEntry: options.uiEntry, uiConfig: options.uiConfigFile, uiPort: options.uiPort,
     sdkEntry: path.join(options.sdkRoot, "tools/studio.mjs"), sdkPort: options.sdkPort,

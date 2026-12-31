@@ -3,7 +3,8 @@
 // never writes one. The Press skill imports this module to check a file before it writes it, as the digests skill imports briefing.mjs:
 // it has no host imports and does nothing when imported (node:path only, for the folder rule).
 //
-// WHERE: Home's configured folder, cfg.home.editions {root, path}; root names a Files root or an independent absolute folder
+// WHERE: Home's configured folder, cfg.home.editions {folder, path} for a literal content folder, or {root, path} for a named root.
+// A legacy root may also name an independent absolute folder
 // (default <first Files root>/project/briefings). The Press lives in
 // press/ beside it: <that folder's parent>/press when its path ends in "briefings" (so the default is <first Files root>/project/press),
 // else <that folder>/press. pressDir(cfg) below is the one rule.
@@ -95,7 +96,7 @@ export const realDate = (d) => { if (typeof d !== "string" || !DATE.test(d)) ret
  * Where the Press is, from Home's configured folder (the rule above). Returns { dir, root, path } or { why }.
  * Links are checked from the Press folder down (press-read.mjs pressStat): the Press folder itself, its day folders and their files are never
  * followed when linked. A linked folder above it (the Files root, project/) is the owner's own setup and is followed like any configured path.
- * @param {{ roots?: Record<string, string>, home?: { editions?: { root?: string, path?: string } } }} cfg
+ * @param {{ roots?: Record<string, string>, home?: { editions?: { root?: string, folder?: string, path?: string } } }} cfg
  */
 export function pressDir(cfg) {
   const e = cfg?.home?.editions ?? null;
@@ -116,10 +117,12 @@ export function pressDir(cfg) {
   return { dir: path.join(folder, ...press), root, path: press.join("/") };
 }
 
-/** Home may name a Files root or its own absolute content folder; neither adds a Files root.
- * @param {{ roots?: Record<string, string>, home?: { editions?: { root?: string } } }} cfg */
+/** Home may name a root or its own literal absolute content folder; neither adds a Files root.
+ * @param {{ roots?: Record<string, string>, home?: { editions?: { root?: string, folder?: string } } }} cfg */
 export function homeRoot(cfg) {
   const roots = cfg?.roots ?? {};
+  const content = cfg?.home?.editions?.folder;
+  if (typeof content === "string" && path.isAbsolute(content)) return { root: content, folder: content };
   const root = cfg?.home?.editions?.root || Object.keys(roots)[0];
   return { root, folder: roots[root] ?? (typeof root === "string" && path.isAbsolute(root) ? root : null) };
 }

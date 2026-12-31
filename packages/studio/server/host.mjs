@@ -18,7 +18,7 @@ import { homedir, userInfo } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolveFileReference, referenceKind } from "./file-reference.mjs";
+import { resolveFileReference, referenceKind, localFilesRoots } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
@@ -242,14 +242,17 @@ export function configReloader(cfg, file, { statSync = fs.statSync, readFileSync
     const rootsOk = c.roots === undefined || (c.roots && typeof c.roots === "object" && !Array.isArray(c.roots));
     if (!rootsOk && said !== `roots:${now_}`) { log(`studio-ui: ${file} has roots that aren't a list of named folders; keeping the Files folders it had`); said = `roots:${now_}`; }
     if (typeof onRoots === "function" && rootsOk) {
-      const roots = rootsOf(c, env);
-      if (JSON.stringify(roots) !== JSON.stringify(cfg.roots)) { cfg.roots = roots; try { onRoots(roots); } catch { /* the next change tries again */ } }
+      const before = JSON.stringify(localFilesRoots(cfg));
+      cfg.roots = rootsOf(c, env);
+      if (Object.hasOwn(c, "filesRoots")) cfg.filesRoots = rootsOf({ roots: c.filesRoots }, env); else delete cfg.filesRoots;
+      const roots = localFilesRoots(cfg);
+      if (JSON.stringify(roots) !== before) { try { onRoots(roots); } catch { /* the next change tries again */ } }
     }
     return true;
   };
 }
 
-/** The config's Files roots, each an absolute folder ("~" is the home folder), as loadConfig reads them and a reload re-reads them. */
+/** The config's discovery roots, each an absolute folder ("~" is the home folder), as loadConfig reads them and a reload re-reads them. */
 export function rootsOf(c, env = process.env) {
   const home = env.HOME ?? "";
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
@@ -316,6 +319,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
     roots: rootsOf(c, env),
+    ...(Object.hasOwn(c, "filesRoots") ? { filesRoots: rootsOf({ roots: c.filesRoots }, env) } : {}),
     // Mirrors of other machines' folders here ("m:<machine>:<folder>" -> a folder): their same files are served from here (mirrorsOf).
     mirrors: mirrorsOf(c, env),
     // Files roots whose saves are versioned in git by studio-host (Writing): root ids from roots. Each is passed as --versioned <its
@@ -336,7 +340,9 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The place servers: their data folder, the install's stable id, the Briefing editions folder; the person.
     dataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null,
     daemonId: typeof c.daemonId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(c.daemonId) ? c.daemonId : null,
-    home: { editions: c.home?.editions && typeof c.home.editions.root === "string" ? { root: String(c.home.editions.root), path: String(c.home.editions.path ?? "") } : { root: "", path: "project/briefings/" } },
+    home: { editions: c.home?.editions && (typeof c.home.editions.root === "string" || typeof c.home.editions.folder === "string")
+      ? { ...(typeof c.home.editions.folder === "string" ? { folder: c.home.editions.folder } : { root: c.home.editions.root }), path: String(c.home.editions.path ?? "") }
+      : { root: "", path: "project/briefings/" } },
     person: typeof c.person === "string" && c.person ? c.person : null,
     // Display only: routing entities can remain addressable without appearing in the person's picker.
     hiddenPeople: Array.isArray(c.hiddenPeople) ? c.hiddenPeople.filter((id) => typeof id === "string" && /^[A-Za-z0-9][\w.@:-]{0,160}$/.test(id)) : [],
@@ -2602,7 +2608,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));
         const before = new Map((agentsServed.good?.agents ?? []).map((x) => [x.id, x.about]));
         const agents = r.agents.map((a, i) => {
-          const raw = r.list[i], node = bySession.get(a.id), about = aboutOf(node, { logicalId: raw?.logicalId ?? null, networkAlias: a.id === cfg.lead ? seats[0] ?? null : null, network: a.id === cfg.lead ? leadNet : null, roots: files ? cfg.roots : null, current, noShell: cfg.noShell === true });
+          const raw = r.list[i], node = bySession.get(a.id), about = aboutOf(node, { logicalId: raw?.logicalId ?? null, networkAlias: a.id === cfg.lead ? seats[0] ?? null : null, network: a.id === cfg.lead ? leadNet : null, roots: files ? localFilesRoots(cfg) : null, current, noShell: cfg.noShell === true });
           // A listed seat Core's enrichment didn't read this time is unknown, not back: it keeps the shell flags the last roster showed as
           // true, so Not running and Restart stay. A seat Core read sets both itself (aboutOf), false included, so a real return clears them.
           if (!node) {
@@ -3824,7 +3830,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             obj = { ...obj, ...networkRelationships(addresses) };
           }
           return json(res, code, obj);
-        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
+        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, filesRoots: { ...localFilesRoots(cfg) }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
         return;
       }
@@ -4441,13 +4447,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "told") {
           const t = await daemon(`/api/context/seat?${new URLSearchParams({ seat: a.seat })}`);
           // Each piece's file, where one of this Studio's roots holds it, so its page can open it in Files.
-          const filesRef = (f) => (typeof f === "string" && f.startsWith("/") ? filesRefOf(f, cfg.roots) : null);
+          const filesRef = (f) => (typeof f === "string" && f.startsWith("/") ? filesRefOf(f, localFilesRoots(cfg)) : null);
           if (t.status === 200 && Array.isArray(t.body?.pieces)) t.body.pieces = t.body.pieces.map((x) => ({ ...x, filesRef: filesRef(x.file) }));
           return json(res, 200, t.status === 200 && t.body?.seat ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig doesn't say what an agent was told." : "What this agent was told couldn't be read just now.") });
         }
         if (what === "check" && req.method === "POST") {
           const t = await daemonPost("/api/context/check", { seat: a.seat }, 30000);
-          if (t.status === 200 && Array.isArray(t.body?.seats)) for (const seat of t.body.seats) seat.findings = (seat.findings ?? []).map((f) => ({ ...f, filesRef: f.at?.file?.startsWith?.("/") ? filesRefOf(f.at.file, cfg.roots) : null }));
+          if (t.status === 200 && Array.isArray(t.body?.seats)) for (const seat of t.body.seats) seat.findings = (seat.findings ?? []).map((f) => ({ ...f, filesRef: f.at?.file?.startsWith?.("/") ? filesRefOf(f.at.file, localFilesRoots(cfg)) : null }));
           return json(res, 200, t.status === 200 && Array.isArray(t.body?.seats) ? { ok: true, ...t.body } : { ok: false, why: t.body?.message ?? (t.status === 404 ? "This version of OpenRig can't check an agent's context." : "The check couldn't run just now.") });
         }
         if (what === "propose" && req.method === "POST") {
@@ -4581,7 +4587,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // most specific Files root that holds it, never from the first root (a result read "(not
       // available)"). The root's containment is checked as before; an unknown seat or a folder outside every root changes nothing.
       if (p === "/api/studio/files/resolve" && files && url.searchParams.get("seat") && !url.searchParams.get("root")) {
-        const at = seatFolder(cfg.roots, await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null));
+        const at = seatFolder(localFilesRoots(cfg), await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null));
         if (at) { url.searchParams.set("root", at.root); url.searchParams.set("path", at.path ? `${at.path}/.` : "."); }
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
@@ -5045,8 +5051,8 @@ export function relInside(base, p) {
 }
 /** @param {any} cfg @param {number} internalPort @param {any} [fetchImpl] @param {{ timeoutMs?: number, isFile?: (p: string) => boolean, realpath?: (p: string) => string }} [opts] */
 export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = FILES_MS, isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }, realpath = (p) => fs.realpathSync.native(p) } = {}) {
-  const absOf = (root, rel) => {
-    const base = Object.hasOwn(cfg.roots, root) ? cfg.roots[root] : null; if (typeof base !== "string" || !base) return null;   // never a prototype name (constructor)
+  const absOf = (roots, root, rel) => {
+    const base = Object.hasOwn(roots, root) ? roots[root] : null; if (typeof base !== "string" || !base) return null;   // never a prototype name (constructor)
     if (String(rel ?? "").startsWith("/") || String(rel ?? "").includes("\0")) return null;   // relative to the root only
     const f = path.resolve(base, "." + path.sep + String(rel ?? ""));
     return f === base || f.startsWith(base + path.sep) ? f : null;
@@ -5065,6 +5071,7 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   const notAnswering = (res) => json(res, 503, { ok: false, why: FILES_NOT_ANSWERING });
   /** @param {any} req @param {any} res @param {URL} url @param {{ by?: { person: string } | { email: string } | null }} [opts] */
   return async (req, res, url, { by = null, body = undefined } = {}) => {
+    const roots = localFilesRoots(cfg);
     let v = url.pathname.slice("/api/studio/files/".length), root = url.searchParams.get("root") ?? "", rel = url.searchParams.get("path") ?? "";
     // A page's own address (a team's index.html with its style.css and app.js opened unstyled and dead from
     // raw?root=…&path=…, since its relative links resolved to /api/studio/files/style.css). page/<root>/<path> serves the same bytes, the same
@@ -5078,20 +5085,20 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       v = "raw";
     }
     // writes: whether edits are saved here (write below), so an app shows an edit box only where saving works.
-    if (v === "roots") return json(res, 200, { roots: Object.keys(cfg.roots).filter((id) => fs.existsSync(cfg.roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
+    if (v === "roots") return json(res, 200, { roots: Object.keys(roots).filter((id) => fs.existsSync(roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
     if (v === "resolve") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
       const entry = url.searchParams.get("entry") === "1";
-      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry });
+      const file = resolveFileReference(roots, url.searchParams.get("target"), { root, path: rel, entry });
       // Asked as an entry (a name the page took for a folder), the answer says what it found, so a file with no extension opens as a file.
-      const kind = file && entry ? referenceKind(cfg.roots, file) : null;
+      const kind = file && entry ? referenceKind(roots, file) : null;
       return file ? json(res, 200, { file: kind ? { ...file, kind } : file }) : json(res, 404, { ok: false });
     }
     // Search one of this machine's own folders by file name. studio-host bounds it (60 hits, about 2 s of walking, saying when it stopped
     // early) and this bridge bounds the wait. Paths come back relative to the folder; another machine's folders aren't searched here.
     if (v === "search") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
-      const base = Object.hasOwn(cfg.roots, root) ? cfg.roots[root] : null, q = String(url.searchParams.get("q") ?? "").trim();
+      const base = Object.hasOwn(roots, root) ? roots[root] : null, q = String(url.searchParams.get("q") ?? "").trim();
       if (typeof base !== "string" || !base) return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
       if (q.length < 2 || q.length > 100) return json(res, 400, { ok: false, why: "Search for 2 to 100 characters." });
       const r = await ask(up("/api/files/search", { q, root: base }));
@@ -5116,8 +5123,8 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
         const big = String(/** @type {any} */ (e)?.message) === "too large";
         return json(res, big ? 413 : 400, { ok: false, why: big ? WRITE_TOO_LONG : "That edit couldn't be read." });
       }
-      const at = absOf(String(b?.root ?? ""), String(b?.path ?? ""));
-      if (!at || at === cfg.roots[String(b?.root)]) return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+      const at = absOf(roots, String(b?.root ?? ""), String(b?.path ?? ""));
+      if (!at || at === roots[String(b?.root)]) return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
       if (typeof b.content !== "string") return json(res, 400, { ok: false, why: "That edit couldn't be read." });
       if (b.content.length > WRITE_MAX) return json(res, 413, { ok: false, why: WRITE_TOO_LONG });
       if (typeof b.baseMtime !== "number" || !Number.isFinite(b.baseMtime)) return json(res, 400, { ok: false, why: "Open the file again before saving it." });
@@ -5148,7 +5155,7 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       if (r.status === 400 || r.status === 500) return json(res, 500, { ok: false, why: "It couldn't be saved on this machine. Nothing was changed." });
       return json(res, 503, { ok: false, code: "maybe_saved", why: MAYBE_SAVED });
     }
-    const abs = absOf(root, rel);
+    const abs = absOf(roots, root, rel);
     // code: a stable, machine-readable reason (a box's ready check keys on 404 + code, not on these words, which can change).
     if (!abs) return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
     if (v === "tree") {
@@ -5188,7 +5195,7 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           .map((x) => ({ rev: x.rev, at: x.at, by: line(x.by, 120) || null, note: line(x.note, 200) }));
         return json(res, 200, { store: "git", versions });
       }
-      const base = cfg.roots[root];
+      const base = roots[root];
       const versions = b.versions.map((x) => ({ rel: relInside(base, x?.path), at: x?.at })).filter((x) => x.rel && typeof x.at === "string")
         .map((x) => ({ path: x.rel, at: x.at }));
       return json(res, 200, { versions });
@@ -5429,7 +5436,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   // account or a Funnel can reach it, and studio-host has no sign-in of its own. The folder is checked (or made) first. Where that can't
   // be done, or this Apps' studio-host predates --socket, Files is off and Studio says so; it never falls back to a port.
   let filesSock = null;
-  if (cfg.appsRoot && Object.keys(cfg.roots).length) {
+  if (cfg.appsRoot) {
     let where; try { where = filesTarget(cfg); } catch (e) { console.error(`studio-ui: ${e.message}`); process.exit(1); }
     if (!studioHostTakesSocket(cfg.appsRoot)) console.error("studio-ui: this Apps' studio-host can't listen on a private socket (Apps 0.2.100 and later can), so Files is off");
     else if (cfg.localSocket) { prepareLocalSocket(cfg.localSocket); filesSock = where.socket; }
@@ -5438,22 +5445,22 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   if (filesSock) {
     const sock = filesSock;
     try { if (fs.lstatSync(sock).isSocket()) fs.unlinkSync(sock); } catch { /* none */ }
-    // studio-host as a restartable child: each team's launch folders are Files roots, so a reload of roots restarts only
-    // this child with the new list (on the same socket), never the UI. The old one is stopped and gone before the new one binds.
+    // studio-host as a restartable child: only selected folders are passed to it. An empty selection launches no child;
+    // a later selection starts one on the same socket. The old one is stopped and gone before the new one binds.
     // --by-from-parent: studio-host's write journal takes who made an edit from this host (the x-openrig-by the files bridge sets from the
     // verified identity), honoured only on this private socket. An older studio-host ignores the flag and records no one, as before.
-    const startFiles = (roots) => spawn(process.execPath, [path.join(cfg.appsRoot, "providers/studio-host/host-server.mjs"), ...studioHostArgs({ socket: sock, roots, versioned: cfg.versioned })], { stdio: "inherit", env: { ...process.env, STUDIO_PROFILE: "" } });
-    let child = startFiles(cfg.roots);
+    const startFiles = (roots) => Object.keys(roots).length ? spawn(process.execPath, [path.join(cfg.appsRoot, "providers/studio-host/host-server.mjs"), ...studioHostArgs({ socket: sock, roots, versioned: cfg.versioned })], { stdio: "inherit", env: { ...process.env, STUDIO_PROFILE: "" } }) : null;
+    let child = startFiles(localFilesRoots(cfg));
     /** @type {Promise<void>} */ let restarting = Promise.resolve();
     restartFiles = (roots) => {
       restarting = restarting.then(() => new Promise((done) => {
-        const old = child, t = setTimeout(() => { try { old.kill("SIGKILL"); } catch { /* gone */ } }, 5000);
-        const next = () => { clearTimeout(t); if (sock) { try { if (fs.lstatSync(sock).isSocket()) fs.unlinkSync(sock); } catch { /* none */ } } child = startFiles(roots); console.error(`studio-ui: Files roots changed (${Object.keys(roots).join(", ")}); studio-host restarted`); done(); };
-        if (old.exitCode !== null || old.signalCode !== null) next(); else { old.once("exit", next); try { old.kill(); } catch { next(); } }
+        const old = child, t = setTimeout(() => { try { old?.kill("SIGKILL"); } catch { /* gone */ } }, 5000);
+        const next = () => { clearTimeout(t); if (sock) { try { if (fs.lstatSync(sock).isSocket()) fs.unlinkSync(sock); } catch { /* none */ } } child = startFiles(roots); console.error(`studio-ui: Files roots changed (${Object.keys(roots).join(", ")}); studio-host ${child ? "started" : "stopped"}`); done(); };
+        if (!old || old.exitCode !== null || old.signalCode !== null) next(); else { old.once("exit", next); try { old.kill(); } catch { next(); } }
       }));
     };
     // Stopping the host stops studio-host too: SIGTERM/SIGINT don't run "exit" handlers, so a child would outlive us.
-    const stop = () => { try { child.kill(); } catch { /* gone */ } };
+    const stop = () => { try { child?.kill(); } catch { /* gone */ } };
     process.on("exit", stop);
     for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { stop(); process.exit(0); });
     files = filesBridge(cfg, 0, socketFetch(sock));
@@ -5480,5 +5487,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;
-  server.listen(cfg.port, "127.0.0.1", () => { console.log(`studio-ui: http://127.0.0.1:${cfg.port}/  daemon ${cfg.daemon}  lead ${cfg.lead ?? "-"}  files ${Object.keys(cfg.roots).join(",") || "-"}  writes ${cfg.writes}`); warmNeeds(cfg).catch(() => {}); warmAgents(cfg).catch(() => {}); handler.reach.start(); handler.pressDuties.start(); handler.needsNotify.start(); handler.notesReminder.start(); publishStreams(cfg, storeFor(cfg)); });
+  server.listen(cfg.port, "127.0.0.1", () => { console.log(`studio-ui: http://127.0.0.1:${cfg.port}/  daemon ${cfg.daemon}  lead ${cfg.lead ?? "-"}  files ${Object.keys(localFilesRoots(cfg)).join(",") || "-"}  writes ${cfg.writes}`); warmNeeds(cfg).catch(() => {}); warmAgents(cfg).catch(() => {}); handler.reach.start(); handler.pressDuties.start(); handler.needsNotify.start(); handler.notesReminder.start(); publishStreams(cfg, storeFor(cfg)); });
 }

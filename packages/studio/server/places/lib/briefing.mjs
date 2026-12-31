@@ -172,7 +172,7 @@ export function editionFiles(names) {
 }
 
 /**
- * The editions folder from config: cfg.home.editions {root, path}; root names a Files root or an independent absolute folder.
+ * The editions folder from config: cfg.home.editions {folder, path} for literal content, or {root, path} for a named root.
  * Returns { dir } or { why } (no folder: Home says so).
  */
 export function editionsDir(cfg) {
