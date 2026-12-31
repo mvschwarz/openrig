@@ -113,7 +113,7 @@ function readPointed(home: string, ops: SeatRigLinkOps): { pointed: Record<strin
 
 /** Replace the record (written beside it, then renamed over it); the error's message when it couldn't be. */
 function writeRecord(home: string, ops: SeatRigLinkOps, pointed: Record<string, string>, previous: Record<string, string>): string | undefined {
-  const scratch = scratchPath(home, "seat-bin-links");
+  const scratch = scratchPath(path.dirname(seatRigLinksRecordPath(home)), "seat-bin-links");
   try {
     ops.writeFile(scratch, `${JSON.stringify({ version: 1, pointed, ...(Object.keys(previous).length > 0 ? { previous } : {}) }, null, 2)}\n`);
     ops.rename(scratch, seatRigLinksRecordPath(home));
@@ -124,9 +124,11 @@ function writeRecord(home: string, ops: SeatRigLinkOps, pointed: Record<string, 
   }
 }
 
-/** A unique name beside `seat-bin` for a link or record being made, then renamed into place. */
-function scratchPath(home: string, what: string): string {
-  return path.join(home, "run", `.${what}-${process.pid}-${randomBytes(6).toString("hex")}`);
+/** A unique name in `dir` for a link or record being made, then renamed into place in that same folder, so the rename never
+ *  crosses file systems (`seat-bin` can be a link to a folder on another one). It starts with a dot, so it's never taken
+ *  for a seat rig folder. */
+function scratchPath(dir: string, what: string): string {
+  return path.join(dir, `.${what}-${process.pid}-${randomBytes(6).toString("hex")}`);
 }
 
 /**
@@ -193,7 +195,8 @@ export function pointSeatRigLinks(home: string, cli: string,
         continue;
       }
       const link = path.join(folder, "rig");
-      const scratch = scratchPath(home, "seat-rig");
+      // Made in seat-bin itself, outside the per-CLI folders, so each stays rig-only and the rename stays on one file system.
+      const scratch = scratchPath(root, "seat-rig");
       try {
         ops.symlink(cli, scratch);
         ops.rename(scratch, link);

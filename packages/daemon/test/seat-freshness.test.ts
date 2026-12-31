@@ -207,6 +207,45 @@ describe("writeCodexSeatBlocks", () => {
     const withYes = fs.readFileSync(writeCodexSeatBlocks({ startupCtx, cwd, paths, seatSkillsLineYes: true })!.file, "utf8");
     expect(withYes).toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
   });
+
+  it("holds a block the repair kept because someone edited it as they left it, and OpenRig's refreshed text for its own", async () => {
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    const agents = path.join(cwd, "AGENTS.md");
+    const records = recordsOf();
+    for (const [id, body] of [["SOP.md", "sop v1"], ["RULES.md", "rules v1"]] as const) {
+      fs.writeFileSync(path.join(spec, id), body);
+      mergeManagedBlock(realFs, agents, id, body);
+      records.set(agents, id, body);
+    }
+    // The person edits RULES.md's block; an upgrade moves both sources on.
+    fs.writeFileSync(agents, fs.readFileSync(agents, "utf8").replace("rules v1", "my own rules"));
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+    fs.writeFileSync(path.join(spec, "RULES.md"), "rules v2");
+    const startupCtx = startupWithSop(spec, "codex", ["SOP.md", "RULES.md"]);
+    // The exact resume's repair before the launch refreshes SOP.md and keeps the edited RULES.md.
+    const putBack = putBackSeatGuidance({ startupCtx, cwd, claudeManagedBlockFile: null, seatSkillsLineYes: false, fs: realFs, linkInfo: () => null, records });
+    expect(putBack.repair).toMatchObject({ targetPath: agents, updated: ["SOP.md"] });
+    expect(fs.readFileSync(agents, "utf8")).toContain("my own rules");
+    const paths = { root: path.join(root, "seat") };
+    for (const text of [
+      fs.readFileSync(writeCodexSeatBlocks({ startupCtx, cwd, paths, records })!.file, "utf8"),
+      // Without OpenRig's record, a block that differs from its source is the seat's own too.
+      fs.readFileSync(writeCodexSeatBlocks({ startupCtx, cwd, paths })!.file, "utf8"),
+    ]) {
+      expect(text).toContain("sop v2");
+      expect(text).toContain(MANAGED_BLOCK_START("RULES.md"));
+      expect(text).toContain("my own rules");
+      expect(text).not.toContain("rules v2");
+    }
+    // The same through an exact resume's notice, with the record it's given.
+    const seat = { rigId: `rig-${path.basename(root)}`, nodeId: "n1", logicalId: "dev.impl", runtime: "codex", sessionName: "dev-impl@team",
+      startupCtx, cwd, guidance: putBack.repair };
+    expect(await tellRestoredSeat({ create: vi.fn(async () => ({ qitemId: "q" })), records }, seat)).toBe("sent");
+    const file = fs.readFileSync(codexSeatBlocksPath(seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, runtime: "codex" })), "utf8");
+    expect(file).toContain("my own rules");
+    expect(file).not.toContain("rules v2");
+  });
 });
 
 describe("putBackSeatGuidance names the blocks that hold other text than OpenRig last wrote", () => {
@@ -668,6 +707,30 @@ describe("seatFreshnessBeforeCompaction (a Claude seat's managed compaction)", (
       const next = seatFreshnessBeforeCompaction(s.deps, s.seat);
       expect(next).toContain("OpenRig updated its blocks SOP.md");
       expect(next).not.toContain("Skills whose source changed");
+    } finally { db.close(); }
+  });
+
+  it("an exact resume after a compaction whose request was never sent tells its updated blocks, and only once the row exists", async () => {
+    const db = createFullTestDb();
+    try {
+      const s = claudeSeat(db);
+      fs.writeFileSync(path.join(s.spec, "SOP.md"), "v2");
+      // The compaction's refresh updates the block, then its /compact is never sent: the line stays pending.
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toContain("OpenRig updated its blocks SOP.md");
+      // The exact resume's repair finds the block current, so it updated nothing itself.
+      const resume = { rigId: s.rigId, nodeId: s.node.id, logicalId: "impl", runtime: "claude-code", sessionName: "impl@team",
+        startupCtx: null, cwd: path.dirname(s.file), guidance: { file: s.file, updated: [], kept: [] } };
+      const refused = vi.fn(async (_row: { body: string }): Promise<{ qitemId: string }> => { throw new Error("queue unavailable"); });
+      expect(await tellRestoredSeat({ create: refused, claudeLaunch: () => null }, resume)).toBe("failed");
+      expect(refused.mock.calls[0]![0].body).toContain(`OpenRig updated its blocks SOP.md in ${s.file}`);
+      // Still pending after the failure: the next resume tells it.
+      const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+      expect(await tellRestoredSeat({ create, claudeLaunch: () => null }, resume)).toBe("sent");
+      expect(create.mock.calls[0]![0].body).toContain(`OpenRig updated its blocks SOP.md in ${s.file}`);
+      // Told once: neither the next resume nor the next compaction tells it again.
+      expect(await tellRestoredSeat({ create, claudeLaunch: () => null }, resume)).toBe("nothing");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(seatFreshnessBeforeCompaction(s.deps, s.seat)).toBeNull();
     } finally { db.close(); }
   });
 

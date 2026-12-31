@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { listSeatRigLinks, ownedSeatRigLink, pointSeatRigLinks, seatRigLinkLines, seatRigLinksRecordPath, realSeatRigLinkOps } from "../src/domain/seat-rig-links.js";
@@ -179,6 +179,38 @@ describe("pointSeatRigLinks: a home's seat rig links follow the daemon's CLI", (
     expect(pointSeatRigLinks(f.home, f.newCli, { ops })).toEqual([{ folder, outcome: "failed", why: "its rig link couldn't be replaced (EXDEV)" }]);
     expect(readlinkSync(path.join(folder, "rig"))).toBe(f.oldCli);
     expect(readdirSync(path.join(f.home, "run")).filter((name) => name.startsWith("."))).toEqual([]);
+    expect(readdirSync(f.seatBin).filter((name) => name.startsWith("."))).toEqual([]);
+  });
+
+  it("makes the new link on seat-bin's own file system, so a seat-bin linked to another one is still pointed", () => {
+    const f = fixture();
+    const folder = f.launchFolder(f.oldCli);
+    // seat-bin on another file system: a rename between it and anywhere outside it fails, as rename(2) does across devices.
+    const inSeatBin = (file: string) => file.startsWith(f.seatBin + path.sep);
+    const ops = { ...realSeatRigLinkOps, rename: (from: string, to: string) => {
+      if (inSeatBin(from) !== inSeatBin(to)) throw new Error("EXDEV: cross-device link not permitted");
+      realSeatRigLinkOps.rename(from, to);
+    } };
+    expect(pointSeatRigLinks(f.home, f.newCli, { ops })).toEqual([{ folder, outcome: "pointed", from: f.oldCli, to: f.newCli }]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.newCli);
+    expect(readdirSync(folder)).toEqual(["rig"]);
+    expect(readdirSync(f.seatBin).filter((name) => name.startsWith("."))).toEqual([]);
+    expect(JSON.parse(readFileSync(seatRigLinksRecordPath(f.home), "utf8"))).toEqual({ version: 1, pointed: { [path.basename(folder)]: f.newCli } });
+  });
+
+  // The same on a real second file system, where the machine has one (/dev/shm on Linux, a memory file system).
+  const shm = "/dev/shm";
+  const otherDevice = (() => { try { return existsSync(shm) && statSync(shm).dev !== statSync(tmpdir()).dev; } catch { return false; } })();
+  it.skipIf(!otherDevice)("points a link in a seat-bin that is a link into another file system", () => {
+    const f = fixture();
+    const elsewhere = mkdtempSync(path.join(shm, "seat-bin-")); roots.push(elsewhere);
+    rmSync(f.seatBin, { recursive: true });
+    symlinkSync(elsewhere, f.seatBin);
+    const folder = f.launchFolder(f.oldCli);
+    expect(pointSeatRigLinks(f.home, f.newCli)).toEqual([{ folder, outcome: "pointed", from: f.oldCli, to: f.newCli }]);
+    expect(readlinkSync(path.join(folder, "rig"))).toBe(f.newCli);
+    expect(readdirSync(folder)).toEqual(["rig"]);
+    expect(readdirSync(elsewhere).filter((name) => name.startsWith("."))).toEqual([]);
   });
 
   it.each([
