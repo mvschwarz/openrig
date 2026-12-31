@@ -1,5 +1,5 @@
 // The Agents conversation under the live-update case (the go/stop test): a fake ctx whose reads the test controls.
-import { conversation, _forgetConversations } from "/web/places/agents/index.mjs";
+import { conversation, firstSend, _forgetConversations } from "/web/places/agents/index.mjs";
 
 const msg = (i, from = i % 2 ? "agent" : "me") => ({ from, text: `Message ${i}: ${"words ".repeat(i % 5 + 1)}`, at: new Date(Date.UTC(2026, 10, 21, 20, i)).toISOString() });
 const H = {
@@ -17,7 +17,7 @@ const ctx = {
       // requestRefused: let go, but the row was refused (the words come back to the box).
       if (opts.body?.as === "request") { (H.requested ??= []).push({ heldId: opts.body.heldId, text: opts.body.text }); if (H.requestDelayMs) await new Promise((r) => setTimeout(r, H.requestDelayMs)); const answer = H.requestAnswer; H.requestAnswer = null; if (answer) return answer; return H.requestUnknown ? { ok: false, status: 502, retired: true, unknown: true, why: "x" } : H.requestRefused ? { ok: false, status: 502, retired: true, why: "It wasn't put in the queue." } : { ok: true, request: "qitem-h" }; }
       // cancelAnswer: what the held route answers this once (a Cancel after a conversion, a 409 that isn't a delivery, a host's why).
-      (H.cancelled ??= []).push(opts.body?.heldId); const once = H.cancelAnswer; H.cancelAnswer = null; return once ?? { ok: true };
+      (H.cancelled ??= []).push(opts.body?.heldId); if (H.cancelDelayMs) await new Promise(r => setTimeout(r, H.cancelDelayMs)); const once = H.cancelAnswer; H.cancelAnswer = null; return once ?? { ok: true };
     }
     if (path.endsWith("/send")) {
       // sendHold: the send hasn't answered yet; noEcho: the record doesn't have the message yet; sendFail: refused.
@@ -485,6 +485,42 @@ window.harness.run = async () => {
   const hidden = [...document.querySelectorAll("[data-earlier-msgs] .vh")], pageHeight = () => document.scrollingElement.scrollHeight, withNames = pageHeight();
   for (const n of hidden) n.style.display = "none";
   check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
+  h.leave();
+  H.sendHeld = true; H.noEcho = true; H.requestRefused = false; H.requestUnknown = false;
+  await h.open();
+  sendText("overnight held"); await h.wait(300);
+  const realNow = Date.now;
+  try { Date.now = () => realNow() + 7 * 3600000; await h.reload();
+    check("held survives an overnight reload", /overnight held/.test(pending()?.textContent ?? ""), pending()?.textContent);
+  } finally { Date.now = realNow; }
+  H.requestAnswer = { ok: false, status: 0 };
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  check("lost conversion response keeps the held identity and reconciliation controls", !!pending()?.querySelector("[data-cancel-held]") && /couldn't confirm.*queue/.test(statusLine()), statusLine());
+  H.requestDelayMs = 300;
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(30); h.leave(); await h.wait(450); await h.open();
+  check("conversion settles shared state after navigation", !pending(), pending()?.outerHTML);
+  H.requestDelayMs = 0;
+  sendText("cancel after leaving"); await h.wait(300);
+  H.cancelDelayMs = 300;
+  pending()?.querySelector("[data-cancel-held]")?.click(); await h.wait(30); h.leave(); await h.wait(450); await h.open();
+  check("Cancel settles shared state after navigation", !pending(), pending()?.outerHTML);
+  H.cancelDelayMs = 0;
+  sendText("failed conversion overnight"); await h.wait(300); H.requestRefused = true;
+  pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
+  try { Date.now = () => realNow() + 7 * 3600000; await h.reload();
+    check("failed conversion keeps its words and same-id Retry overnight", /failed conversion overnight/.test(pending()?.textContent ?? "") && !!pending()?.querySelector("[data-resend]"), pending()?.outerHTML);
+  } finally { Date.now = realNow; }
+  H.requestRefused = false; pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
+  h.leave();
+  const firstCtrl = new AbortController(), host = document.getElementById("host");
+  firstSend(host, agent, ctx, firstCtrl.signal);
+  const firstForm = host.querySelector("[data-first-send]"), firstBox = firstForm.querySelector("textarea");
+  let releaseFirst; H.sendHold = new Promise(r => { releaseFirst = r; });
+  firstBox.value = "  first message  "; firstBox.dispatchEvent(new Event("input")); firstForm.requestSubmit(); await h.wait(20);
+  firstBox.value = "my next draft"; firstBox.dispatchEvent(new Event("input")); releaseFirst(); await h.wait(100);
+  check("first-send held response preserves words typed while waiting", firstBox.value === "my next draft", firstBox.value);
+  firstCtrl.abort(); host.replaceChildren(); await h.open();
+  check("first-send newer draft is persisted for the conversation", h.ta().value === "my next draft", h.ta().value);
   h.leave();
   return out;
 };

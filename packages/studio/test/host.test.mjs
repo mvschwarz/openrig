@@ -219,7 +219,7 @@ test("a send the agent's typing guard holds says why and whether it waits, and c
   const fetchImpl = async (url, init = {}) => {
     const p = new URL(String(url)).pathname; calls.push({ p, method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : null });
     if (p.startsWith("/api/seat/retire-held-message/")) return new Response(JSON.stringify(p.endsWith("gone0000") ? { error: "not held" } : { ok: true }), { status: p.endsWith("gone0000") ? 404 : 200 });
-    return new Response("null", { status: 404 });
+    return new Response(JSON.stringify({ error: "qitem_not_found" }), { status: 404 });
   };
   const post = await serve(t, CFG, { boxChat: fakeChat([], () => answer), fetchImpl });
   const send = () => post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hi" }) });
@@ -235,7 +235,7 @@ test("a send the agent's typing guard holds says why and whether it waits, and c
   // Cancel: Core's retire of exactly that held message, with a reason and nothing else.
   const cancel = (heldId) => post("/api/studio/agents/lead%40team/held", { method: "POST", body: JSON.stringify({ heldId }) });
   const c = await cancel("guard-send-0b1c2d3e-aaaa"); assert.equal(c.status, 200); assert.deepEqual(await c.json(), { ok: true });
-  const retire = calls.at(-1);
+  const retire = calls.findLast(c => c.p.startsWith("/api/seat/retire-held-message/"));
   assert.equal(retire.p, "/api/seat/retire-held-message/lead%40team/guard-send-0b1c2d3e-aaaa"); assert.equal(retire.method, "POST");
   assert.deepEqual(Object.keys(retire.body), ["reason"]);
   assert.equal((await cancel("../../etc/passwd")).status, 400, "only a held message's id");
