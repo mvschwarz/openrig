@@ -184,6 +184,25 @@ test("a held queue conversion uses the admitted actor, not the person selected f
   }
 });
 
+test("held conversion keeps an admitted long guest email in full and retains the no-email fallback", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  const address = `${"p".repeat(64)}@${Array(3).fill("a".repeat(60)).join(".")}.test`;
+  assert.equal(address.length, 252);
+  for (const email of [address, null]) {
+    globalThis.__door = { principal: { person: "guest", email } };
+    const s = await studio(t, { door: doorFile("cookie"), customer: "owner@team" });
+    const r = await fetch(`${s.origin}/api/studio/agents/dev-qa%40team/held`, {
+      method: "POST", redirect: "manual", headers: { "content-type": "application/json", origin: s.origin, cookie: "s=ada; studio_person=owner" },
+      body: JSON.stringify({ heldId: "guard-send-longguest01", as: "request", text: "Check the draft" }),
+    });
+    assert.equal(r.status, 200, await r.text());
+    const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.equal(queued?.body.sourceSession, "human@host");
+    assert.deepEqual(queued?.body.tags, ["studio-ask", `acted-by:${email ?? "Someone signed in to this Studio"}`]);
+    if (email) assert.equal(queued.body.tags[1].slice("acted-by:".length), address, "no truncation of the admitted identity");
+  }
+});
+
 test("principalPerson takes only a person id in the people list's shape", () => {
   assert.equal(principalPerson({ person: "ada" }), "ada");
   assert.equal(principalPerson({ person: "a.b_c-1" }), "a.b_c-1");
