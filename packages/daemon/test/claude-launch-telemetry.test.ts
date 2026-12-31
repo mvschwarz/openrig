@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
@@ -16,6 +17,7 @@ import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain
 import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "../src/domain/claude-permission-rules.js";
 
 const CUSTOM_STATUS_LINE_NOTICE = "OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input";
 
@@ -424,6 +426,31 @@ describe("Claude seat launch telemetry", () => {
     expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeDenyInsteadOfPrompting: true, statusLineDecision: {
       decision: "kept_custom", layer: "user", collectorAdded: false,
     } }, warnings: [CUSTOM_STATUS_LINE_NOTICE] });
+  });
+
+  it.each(["fresh", "fork", "restore"] as const)("returns an unreadable saved prompt choice as a warning on the %s launch result", async kind => {
+    const f = fixture(), db = new Database(":memory:");
+    try {
+      db.exec("CREATE TABLE nodes(id TEXT, claude_deny_instead_of_prompting INTEGER); INSERT INTO nodes VALUES ('node', 2)");
+      const tmux = { sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: async () => ({ ok: true as const }),
+        getPaneCommand: async () => "claude", getPanePid: async () => null,
+        capturePaneContent: async () => `Claude Code v2.1.310\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+      const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+        withClaudeLaunchTelemetry(input.args, { ...f.material,
+          denyInsteadOfPrompting: readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings) }, input.warnings);
+      const result = kind === "restore"
+        ? await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, maxWaitMs: 1, sleep: async () => {} })
+          .resume(f.session, "claude_id", "previous", f.cwd, undefined, undefined, undefined, "node")
+        : await new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry,
+          fsOps: { readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, copyFile: fs.copyFileSync,
+            exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } })
+          .launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, { name: f.session,
+            ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeDenyInsteadOfPrompting: null },
+        warnings: [expect.stringMatching(/denyInsteadOfPrompting.*inherit/)] });
+      expect(tmux.sendText).toHaveBeenCalled();
+      expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes").get() as { v: number }).v).toBe(2);
+    } finally { db.close(); }
   });
 
   it.each(["fresh", "fork"] as const)("sends managed telemetry through the %s launch entry point without project settings writes", async kind => {

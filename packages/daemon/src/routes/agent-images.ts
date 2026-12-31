@@ -1,4 +1,4 @@
-import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting } from "../domain/claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPromptingForLaunch } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, readClaudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { readCodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { physicalSessionName } from "../domain/session-registry.js";
@@ -257,9 +257,9 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
     let sourceRules: ReturnType<typeof readClaudePermissionRules>;
     try { sourceRules = source.runtime === "claude-code" ? readClaudePermissionRules(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_rules_unavailable", message: (error as Error).message }, 409); }
-    let sourcePromptHandling: ReturnType<typeof readClaudeDenyInsteadOfPrompting>;
-    try { sourcePromptHandling = source.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(db, source.nodeId) : undefined; }
-    catch (error) { return c.json({ error: "prompt_handling_unavailable", message: (error as Error).message }, 409); }
+    const promptHandlingWarnings: string[] = [];
+    const sourcePromptHandling = source.runtime === "claude-code"
+      ? readClaudeDenyInsteadOfPromptingForLaunch(db, source.nodeId, promptHandlingWarnings) : undefined;
     // A source block that can't be read is left out of the fork and named in the response.
     const { block: sourceAutoMode, warning: autoModeWarning } = claudeAutoModeForLaunch(
       source.runtime === "claude-code" ? readClaudeAutoModeForLaunch(db, source.nodeId) : undefined);
@@ -386,7 +386,9 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       return c.json({ ...outcome, ...(hint ? { errors: [...("errors" in outcome && Array.isArray(outcome.errors) ? outcome.errors : []), hint], hint } : {}), ...(keptImage ? { image: keptImage } : {}) }, status);
     }
     const { launchAdditions: carry, ...result } = outcome.result;
-    return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
+    return c.json({ ok: true, result: { ...result,
+      ...(promptHandlingWarnings.length ? { warnings: [...(result.warnings ?? []), ...promptHandlingWarnings] } : {}) },
+      ...(keptImage ? { image: keptImage } : {}),
       ...(carry ? { launchAdditions: carry.status } : {}),
       ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}),
       ...(autoModeWarning ? { claudeAutoModeNote: `claude_auto_mode left out of the fork: ${autoModeWarning}` } : {}),

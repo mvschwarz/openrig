@@ -49,7 +49,16 @@ export function readClaudeDenyInsteadOfPrompting(db: Database.Database, nodeId: 
   const value = row?.claude_deny_instead_of_prompting;
   if (value === null || value === undefined) return undefined;
   if (value === 0 || value === 1) return value === 1;
-  throw new Error("Saved denyInsteadOfPrompting must be true, false or inherit; set it again before launching.");
+  throw new Error("Saved denyInsteadOfPrompting must be true, false or inherit; set it again.");
+}
+
+/** An unreadable optional choice does not stop a launch; its caller returns the warning with the launch result. */
+export function readClaudeDenyInsteadOfPromptingForLaunch(db: Database.Database, nodeId: string, warnings: string[]): boolean | undefined {
+  try { return readClaudeDenyInsteadOfPrompting(db, nodeId); }
+  catch {
+    warnings.push("OpenRig could not read the saved denyInsteadOfPrompting choice; using inherit for this launch. Set it again with rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason <reason>.");
+    return undefined;
+  }
 }
 
 /** null: no argument; absent: no observation; a private/foreign unreadable value stays unknown. */

@@ -12,7 +12,7 @@ import { SeatStatusService } from "../src/domain/seat-status-service.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { observeClaudePermission } from "../src/domain/permission-drift.js";
-import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting } from "../src/domain/claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting, readClaudeDenyInsteadOfPromptingForLaunch } from "../src/domain/claude-permission-rules.js";
 import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { LegacyRigSpecCodec, RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { LegacyRigSpecSchema, RigSpecSchema } from "../src/domain/rigspec-schema.js";
@@ -57,6 +57,9 @@ describe("a seat's denyInsteadOfPrompting choice", () => {
       expect(await f.service.setPermissions({ ...update, denyInsteadOfPrompting: value })).toMatchObject({ ok: true, changed: true });
       expect(readClaudePermissionRules(f.db, f.a.id)).toEqual({ allow: ["Read"], ask: ["Bash(example)"], deny: ["Write"] });
       expect(readClaudeDenyInsteadOfPrompting(f.db, f.a.id)).toBe(value === null ? undefined : value);
+      const warnings: string[] = [];
+      expect(readClaudeDenyInsteadOfPromptingForLaunch(f.db, f.a.id, warnings)).toBe(value === null ? undefined : value);
+      expect(warnings).toEqual([]);
       expect(readClaudeDenyInsteadOfPrompting(f.db, f.b.id)).toBeUndefined();
       expect(readClaudePermissionRules(f.db, f.b.id)).toBeUndefined();
     }
@@ -147,12 +150,16 @@ describe("a seat's denyInsteadOfPrompting choice", () => {
     expect(status(f).claudeDenyInsteadOfPrompting?.lastLaunch).toEqual({ state: "unknown" });
   });
 
-  it("keeps an unreadable saved choice visible and refuses launch selection rather than dropping it", () => {
+  it.each([2, -1, "hand-edited"])("keeps an unreadable saved choice %s visible while launches inherit with a warning", value => {
     const f = fixture();
     f.db.pragma("ignore_check_constraints=ON");
-    f.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=2 WHERE id=?").run(f.a.id);
+    f.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=? WHERE id=?").run(value, f.a.id);
     expect(() => readClaudeDenyInsteadOfPrompting(f.db, f.a.id)).toThrow(/denyInsteadOfPrompting/);
+    const warnings: string[] = [];
+    expect(readClaudeDenyInsteadOfPromptingForLaunch(f.db, f.a.id, warnings)).toBeUndefined();
+    expect(warnings).toEqual([expect.stringMatching(/denyInsteadOfPrompting.*inherit.*rig seat set-permissions/)]);
     expect(status(f).claudeDenyInsteadOfPrompting).toMatchObject({ saved: { state: "unavailable" }, matchesLastLaunch: null });
+    expect((f.db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes WHERE id=?").get(f.a.id) as { v: unknown }).v).toBe(value);
   });
 
   it("reports opaque settings as unknown and never resurrects an invalidated launch observation", async () => {

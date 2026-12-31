@@ -1,4 +1,4 @@
-import { readClaudeDenyInsteadOfPrompting } from "./domain/claude-permission-rules.js";
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
@@ -1075,7 +1075,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
-    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPrompting(db, input.nodeId);
+    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings);
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
       if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
       return input.args;

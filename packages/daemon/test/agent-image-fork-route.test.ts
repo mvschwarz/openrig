@@ -160,19 +160,29 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes WHERE id=?").get(childId) as {v:number|null}).v).toBe(choice === undefined ? null : choice ? 1 : 0);
   });
 
-  it("refuses an unreadable prompt-refusal choice before a fork or image capture", async () => {
+  it("forks with inherit and a visible warning when the source prompt-refusal choice is unreadable", async () => {
     seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
     const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
     db.pragma("ignore_check_constraints=ON");
     db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=2 WHERE id=?").run(source.id);
-    const addMember = vi.fn(), capture = vi.fn();
-    const app = buildApp({ addMember, capturer: { capture } as unknown as SnapshotCapturer });
+    const addMember = vi.fn(async () => ({ ok: true, result: { podId: "p1", podNamespace: "dev",
+      node: { logicalId: "dev.forked", nodeId: "child", status: "launched" }, warnings: ["Existing launch warning"] } }) as AddMemberOutcome);
+    const capture = vi.fn(() => ({ imageId: "fixture-image" }));
+    const pin = vi.fn();
+    const app = buildApp({ addMember, capturer: { capture } as unknown as SnapshotCapturer,
+      lib: { pin } as unknown as AgentImageLibraryService });
     for (const keepImage of [false, true]) {
       const res = await post(app, { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked", keepImage });
-      expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ error: "prompt_handling_unavailable" });
+      expect(res.status).toBe(201);
+      const response = await res.json();
+      expect(response).toMatchObject({ ok: true, result: { warnings: ["Existing launch warning",
+        expect.stringMatching(/denyInsteadOfPrompting.*inherit/)] } });
+      expect(JSON.stringify(response)).not.toContain(NATIVE_SECRET);
     }
-    expect(addMember).not.toHaveBeenCalled(); expect(capture).not.toHaveBeenCalled();
+    expect(addMember).toHaveBeenCalledTimes(2);
+    for (const call of addMember.mock.calls) expect((call as unknown[])[2]).not.toHaveProperty("claude_deny_instead_of_prompting");
+    expect(capture).toHaveBeenCalledTimes(1); expect(pin).toHaveBeenCalledWith("fixture-image");
+    expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes WHERE id=?").get(source.id) as { v: number }).v).toBe(2);
   });
 
   it("names malformed source rules before a fork or image effect", async () => {

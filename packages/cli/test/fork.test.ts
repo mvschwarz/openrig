@@ -91,6 +91,10 @@ describe("rig fork", () => {
           } else if (parsed.member === "dupe") {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify(CONFLICT));
+          } else if (parsed.member === "warning") {
+            res.writeHead(201, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ...OK, result: { ...OK.result,
+              warnings: ["OpenRig could not read the saved denyInsteadOfPrompting choice; using inherit for this launch."] } }));
           } else if (parsed.keepImage) {
             res.writeHead(201, { "Content-Type": "application/json" });
             res.end(JSON.stringify(OK_KEEP));
@@ -133,6 +137,14 @@ describe("rig fork", () => {
     prog.addCommand(forkCommand(runningDeps(), timing));
     return prog;
   }
+
+  it("prints the inherited prompt-choice warning in ordinary fork output", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "fork", "dev-impl@src", "--rig", "dst-rig", "--pod", "dev", "--member", "warning"]);
+    });
+    expect(exitCode).toBeUndefined();
+    expect(logs).toContain("  Warning: OpenRig could not read the saved denyInsteadOfPrompting choice; using inherit for this launch.");
+  });
 
   it("a fork slower than the client's 5 s default is reported as it ended, not as a timeout", async () => {
     forkPosts = 0;
