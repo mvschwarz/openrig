@@ -2117,6 +2117,7 @@ export function queueRoutes(opts: {
           item = await getRepo(c).create({
           qitemId: finalId,
           sourceSession,
+          admittedSourceSession: identity.session,
           destinationSession: body.destinationSession!, // required by createInputRefusal
           body: body.body!,
           priority: body.priority,

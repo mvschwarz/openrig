@@ -979,6 +979,8 @@ export interface QueueCreateInput {
    *  destination's wake window. Set only by that route, never taken from a request; any other create wakes at once. */
   wakeWindow?: boolean;
   qitemId?: string;
+  /** Internal: the route's admitted caller, only for an existing row's retry comparison; never a request-body field. */
+  admittedSourceSession?: string;
   sourceSession: string;
   destinationSession: string;
   body: string;
@@ -4923,7 +4925,8 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
           // warning when the body differs), and any other party is refused. Decided at the actual key conflict, rather
           // than by comparing a fresh create's post-nudge readback.
           const repeat = decideCreate({ id: input.qitemId, body: input.body, existing: workItemOf(existing), retired: false,
-            sameRequest: (stored) => stored.destination === input.destinationSession && stored.source === input.sourceSession });
+            sameRequest: (stored) => stored.destination === input.destinationSession
+              && (stored.source === input.sourceSession || stored.source === input.admittedSourceSession) });
           if (repeat.kind === "refused" && repeat.refusal) {
             throw new QueueRepositoryError(repeat.refusal.code, repeat.refusal.message, {
               qitemId: input.qitemId,

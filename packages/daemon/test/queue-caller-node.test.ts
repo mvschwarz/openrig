@@ -88,6 +88,25 @@ describe("a queue caller keeps its node across an awaited effect", () => {
     expect(rowSchema.parse(await res.json())).toMatchObject({ sourceSession: expected(mode), returnRoute: expected(mode) });
   });
 
+  it.each(["rename", "reuse"] as const)("same-ID retry returns the original row after %s during its blocker read", async mode => {
+    const events: PersistedEvent[] = [];
+    bus.subscribe(event => events.push(event));
+    const body = JSON.stringify({ qitemId: "qitem-node-retry", destinationSession: "review@demo", body: "work", nudge: false,
+      returnRoute: "lead@demo", blockedOn: "host:far/qitem-blocker" });
+    const request = () => app.request("/api/queue/create", { method: "POST", headers: headers("rename"), body });
+    const first = await request();
+    expect(first.status).toBe(201);
+    expect(rowSchema.parse(await first.json())).toMatchObject({ qitemId: "qitem-node-retry", sourceSession: OLD });
+    const stored = db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get("qitem-node-retry");
+    duringRead = () => change(mode);
+    const retry = await request();
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get("x-openrig-queue-created")).toBe("0");
+    expect(rowSchema.parse(await retry.json())).toMatchObject({ qitemId: "qitem-node-retry", sourceSession: OLD });
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get("qitem-node-retry")).toEqual(stored);
+    expect(events.filter(event => event.type === "queue.created")).toHaveLength(1);
+  });
+
   it("create refusal records the refreshed caller in the event log", async () => {
     const events: PersistedEvent[] = [];
     bus.subscribe(event => events.push(event));
