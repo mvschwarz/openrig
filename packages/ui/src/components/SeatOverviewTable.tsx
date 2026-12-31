@@ -45,6 +45,7 @@ import {
   getTimeInState,
   type ActivityState,
   type UsageLimitSummary,
+  currentProviderFailureLabel,
 } from "../lib/activity-visuals.js";
 import type { TopologyActivityVisual } from "../lib/topology-activity.js";
 import "./topology/topology-table-shimmer.css";
@@ -79,17 +80,21 @@ function activityLabelFromVisualState(state: TopologyActivityVisual["state"]): s
 }
 
 export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOverviewTableProps) {
-  const activityVisual = isCurrentUsageLimit(data.agentActivity)
+  const heldLimit = data.activityState?.usageLimit ?? null;
+  // A served hold beside a current sign-in or billing failure: the failure is the seat's state (the limit's reset won't fix
+  // it), so terminal output or a recent active visual doesn't read as active or idle. A question or a block still wins.
+  const heldFailure = heldLimit ? currentProviderFailureLabel(data.agentActivity) : null;
+  const activityVisual = (isCurrentUsageLimit(data.agentActivity) || heldFailure)
     && recentVisual?.state !== "needs_input" && recentVisual?.state !== "blocked" ? null : recentVisual;
   const { state: fallbackActivityState, source: fallbackActivitySource } = getActivityStateWithSource(data.agentActivity, data.terminalActive);
-  const activityState = activityVisual?.state ?? fallbackActivityState;
-  const heldLimit = data.activityState?.usageLimit ?? null;
+  const activityState = activityVisual?.state ?? (heldFailure ? "unknown" : fallbackActivityState);
   const activityLabel = activityVisual
     ? withHeldUsageLimit(activityLabelFromVisualState(activityVisual.state), heldLimit)
+    : heldFailure ? withHeldUsageLimit(heldFailure, heldLimit)
     : activityLabelFromState(fallbackActivityState, data.agentActivity, heldLimit);
   const activityIsActive = activityVisual
     ? activityVisual.state === "active"
-    : fallbackActivityState === "running";
+    : !heldFailure && fallbackActivityState === "running";
   const usingRecentActivityVisual = Boolean(activityVisual?.recent);
   const timeInState = usingRecentActivityVisual ? null : getTimeInState(data.agentActivity);
   const gradeLabel = !usingRecentActivityVisual && fallbackActivitySource !== "hook" && fallbackActivitySource !== "none" ? " (activity-grade)" : "";

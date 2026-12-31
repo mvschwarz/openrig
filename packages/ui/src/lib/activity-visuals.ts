@@ -140,6 +140,12 @@ export function usageLimitResetLabel(limit: UsageLimitSummary, now: Date = new D
   return reset === "passed" ? `reset ${minuteUtc(limit.resetsAt)} passed; not seen working since` : `resets ${minuteUtc(limit.resetsAt)}`;
 }
 
+/** A current sign-in or billing failure the hooks reported (a fresh StopFailure), in plain words; null for anything else. */
+export function currentProviderFailureLabel(activity?: AgentActivitySummary | null): string | null {
+  if (!activity || activity.state !== "unknown" || activity.stale || activity.fallback || activity.evidenceSource !== "runtime_hook") return null;
+  return activity.reason === "provider_auth_error" ? "sign-in failed" : activity.reason === "provider_billing_error" ? "billing failed" : null;
+}
+
 export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null, usageLimit?: UsageLimitSummary | null): string {
   if (state === "unknown" && isCurrentUsageLimit(activity)) return usageLimit ? `usage limit · ${usageLimitResetLabel(usageLimit)}` : "usage limit";
   return withHeldUsageLimit(ACTIVITY_LABELS[state], usageLimit);

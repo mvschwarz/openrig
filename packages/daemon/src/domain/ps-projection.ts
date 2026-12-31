@@ -363,7 +363,8 @@ export class PsProjectionService {
             ?? hookOrPaneActivity(hook, structural, false, node.runtime)?.activity ?? hook;
         // #99: while the oracle holds a usage limit, the row serves the limit (activityUnderUsageLimit), so the total reads
         // the same: the limit's own menu isn't a person's question unless the oracle counts one.
-        const heldLimit = heldUsageLimitOf(arbitrated, nowDate);
+        // A confirmed-stopped executor serves no activity (above), and no held limit's retained failure is reattached to it either.
+        const heldLimit = identityVerdictConfirmsExecutorStopped(node.identityVerdict) ? null : heldUsageLimitOf(arbitrated, nowDate);
         const served = heldLimit ? servedUnderUsageLimit(activity, heldLimit, { store: this.agentActivity, nodeId: node.nodeId, sessionName: session,
           runtime: node.runtime, now: nowDate, questionCounted: (arbitrated?.needsInput.count ?? 0) > 0 }) ?? activity : activity;
         if (seatNeedsAttention(node, served, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;

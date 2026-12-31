@@ -106,4 +106,23 @@ describe("current usage-limit display", () => {
       activityVisual={{ state: "needs_input", recent: true } as never} />);
     expect(screen.getByTestId("seat-overview-activity-state").textContent).not.toContain("usage limit");
   });
+
+  // A served hold beside a current sign-in or billing failure: the failure is what the seat shows, with the held reset, never
+  // active or idle from terminal output or a recent active visual, and no active shimmer. A question or a block still wins.
+  it.each([
+    ["sign-in failed", { state: "unknown", reason: "provider_auth_error", rawEvent: "StopFailure", rawSubtype: "authentication_failed", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z", stale: false, fallback: false }],
+    ["billing failed", { state: "unknown", reason: "provider_billing_error", rawEvent: "StopFailure", rawSubtype: "billing_error", evidenceSource: "runtime_hook", sampledAt: "2026-10-07T00:00:00.000Z", stale: false, fallback: false }],
+  ] as const)("a served hold beside a current failure shows the failure (%s) with the reset, not active", (words, activity) => {
+    const held = { usageLimit: { observedAt: "2020-01-01T00:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" } };
+    for (const visual of [undefined, { state: "active", recent: true }]) {
+      render(<SeatOverviewTable data={{ agentActivity: activity, terminalActive: true, activityState: held } as never} activityVisual={visual as never} />);
+      const cell = screen.getByTestId("seat-overview-activity-state");
+      expect(cell.textContent?.startsWith(`${words} · usage limit, resets 2099-01-01 09:00Z`)).toBe(true);
+      expect(cell.textContent).not.toMatch(/^(active|idle)/);
+      expect(cell.className).not.toContain("topology-table-active-shimmer");
+      cleanup();
+    }
+    render(<SeatOverviewTable data={{ agentActivity: activity, terminalActive: true, activityState: held } as never} activityVisual={{ state: "needs_input", recent: true } as never} />);
+    expect(screen.getByTestId("seat-overview-activity-state").textContent).toContain("needs input");
+  });
 });

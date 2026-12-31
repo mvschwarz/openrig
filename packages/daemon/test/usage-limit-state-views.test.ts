@@ -139,6 +139,28 @@ describe("a seat held at its usage limit (#99)", () => {
     expect(rig!.attentionCount).toBe(1);
   });
 
+  // A confirmed-stopped executor (its pane exited) gets no held-limit attention: the limit's retained sign-in failure isn't
+  // reattached to it. Its rig total is what the same stopped seat counts with no limit held; nothing else is suppressed.
+  it("rig ps doesn't reattach a held limit's sign-in failure to a confirmed-stopped executor", () => {
+    const failure = { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-30T17:30:00.000Z",
+      eventAt: "2026-12-30T17:30:00.000Z", evidence: "authentication_failed", rawEvent: "StopFailure", rawSubtype: "authentication_failed",
+      runtime: "claude-code", stale: false, fallback: false };
+    const attention = (rig: string, limit: typeof LIMIT | null) => {
+      const base = seatWith(db, rig, limit, false);
+      db.prepare("UPDATE sessions SET status = 'stopped' WHERE id = ?").run(`s-${rig}`);
+      new SeatIdentityStore(db).upsert({ nodeId: `n-${rig}`, sessionName: `dev@${rig}`, verdict: "mismatch", reason: "session_missing",
+        evidenceSource: "tmux_session", evidence: { registeredPane: null, observedPid: null, observedCommand: null, matchedLayer: null },
+        observedAt: "2026-12-30T17:40:00.000Z" } as never);
+      const rows = new PsProjectionService({ db, seatActivity: base as never,
+        agentActivity: { getLatestForNode: () => failure, latestUnsupersededProviderFailure: () => failure } as never,
+        structuralActivity: { getStructuralActivity: () => null } as never }).getEntries();
+      return rows.find((r) => r.name === rig)!.attentionCount;
+    };
+    // A quietly stopped seat (its session stopped and confirmed missing) needs no attention with no limit held, and none with one.
+    expect(attention("r12", null)).toBe(0);
+    expect(attention("r11", LIMIT)).toBe(0);
+  });
+
   // An agent that exited to its shell isn't at its limit any more: the row shows no limit for it, and the rig totals agree.
   it("rig ps doesn't count an agent that exited to its shell as held at its limit", () => {
     const base = seatWith(db, "r10", LIMIT, true);
