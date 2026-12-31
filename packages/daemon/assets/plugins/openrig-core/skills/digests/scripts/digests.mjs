@@ -21,6 +21,7 @@
 // the Studio UI host running on this machine (node <folder>/server/host.mjs --config <file>). --folder <editions folder> overrides the
 // folder Studio's config names. Studio's own validator and folder rule are used, never a copy of them.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -603,8 +604,13 @@ export const sameTeam = (a, b) => !!a && !!b && a.pod === b.pod && (a.rig ?? nul
 /** A team's post id, which keys its posts and its daily window: its pod, else <host>-<rig>-<pod> for another rig's team, and
  * <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). */
 export const teamIdOf = (t) => slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : t.rig ? [t.host, t.rig, t.pod].filter(Boolean).join("-") : t.pod) ?? "team";
-/** A team's rig-named id, <rig>--<pod>, each part cut so both fit in 64. */
-const namedId = (rig, pod) => [rig, pod].map((x) => slugOf(x)?.slice(0, 31).replace(/-+$/, "")).join("--");
+/** A team's rig-named id, <rig>--<pod>. When that wouldn't say both names exactly (a capital or "_" folds, or it's over 64), a short
+ *  digest of the two names ends it, so no two teams ever share one. */
+const namedId = (rig, pod) => {
+  const r = slugOf(rig), p = slugOf(pod), id = `${r}--${p}`;
+  if (r === rig && p === pod && id.length <= 64) return id;
+  return `${String(r).slice(0, 26)}--${String(p).slice(0, 25)}-${createHash("sha256").update(`${rig}\0${pod}`).digest("hex").slice(0, 8)}`;
+};
 /** The id a team's post is filed under, and what else counts as its own: { id, own: { slug, rig, also } | null }. Teams in two rigs on
  *  this machine can share a pod name, so each then names its rig as <rig>--<pod>, and one that has keeps it. "--" is in no pod's own id
  *  (slugOf collapses it), so that never lands on another pod. `rig`: the team's rig; `teams`: postingTeams' answer (null when

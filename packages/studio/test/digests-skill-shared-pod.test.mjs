@@ -169,3 +169,13 @@ test("with no daily records, a team's window still starts at its own post hidden
   const a = await w.draft("starter", `${D1}T07:00:00Z`);
   assert.equal(a.since, `${D0}T05:00:00.000Z`);
 });
+
+test("rig names that shorten or fold to the same words still get ids of their own", { skip }, () => {
+  const long = "r".repeat(31);
+  for (const [a, b] of [[`${long}-east`, `${long}-west`], ["my_rig", "my-rig"], ["Build", "build"], ["x".repeat(80) + "-east", "x".repeat(80) + "-west"]]) {
+    const teams = [{ pod: "dev", readRig: a }, { pod: "dev", readRig: b }];
+    const ids = [a, b].map((rig) => filedAs({ pod: "dev" }, { rig, teams }).id);
+    assert.notEqual(ids[0], ids[1], `${a} and ${b}`);
+    for (const id of ids) assert.match(id, press.SLUG);
+  }
+});
