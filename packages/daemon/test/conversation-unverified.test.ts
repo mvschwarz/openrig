@@ -305,6 +305,21 @@ describe("an explicitly unproven resume, and its later proof", () => {
     expect(cleared).toHaveLength(1);
   }));
 
+  // A single-seat or keep-alive launch records its attempt as the subset completion itself: a later proof of that attempt
+  // clears "conversation unverified" as a full restore's does, not only the outcome and startup.
+  it("a later proof of a subset launch's attempt clears the label, as for a full restore", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    new EventBus(db).emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never);
+    const orchestrator = await settler(db);
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    const entry = read(db);
+    expect(entry.restoreOutcome).toBe("resumed");
+    expect(entry.startupStatus).toBe("ready");
+    expect(entry.conversationUnverified).toBeUndefined();
+  }));
+
   // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
   // unverified" at once, not only after a later-second stamp.
   // A marked unproven resume clears only by the proof bound to the launch's own process: a later `resumable` stamp alone (written

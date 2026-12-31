@@ -864,6 +864,24 @@ it('owed steps whose occupant relation can\'t be read are kept, not ended as rep
   expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
 });
 
+// After a same-occupant adoption, the relation can read "same" through a stage's write and become unreadable just after its
+// Enter. The delivered stage is still this attempt's and this occupant's: it advances, and is never sent again on the next
+// readable poll. Only a known replacement or a changed attempt stops it.
+it('a stage delivered while the relation read "same", then unreadable just after, advances and is sent once', async () => {
+  const f = fixture();
+  let enters = 0, seen = 0;
+  const tmux = (f.transport as any).tmuxAdapter;
+  const sendKeys = tmux.sendKeys;
+  tmux.sendKeys = async (target: string, keys: string[]) => { const r = await sendKeys(target, keys); if (keys.includes('Enter')) enters++; return r; };
+  // Unreadable on the first read after each Enter, readable otherwise.
+  const relation = () => { if (enters !== seen) { seen = enters; return null; } return true; };
+  const e = await compact(f, {sameOccupantByAdoption: relation});
+  f.generation('generation-two');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 12; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
 // An attempt whose occupant relation can't be read is kept (only a known replacement ends it), and its input still goes:
 // unknown is not evidence of another occupant. The delivery is reported, once per write.
 it('an attempt whose occupant relation can\'t be read still delivers its /compact once, and says so', async () => {
@@ -1418,6 +1436,29 @@ it('an operator\'s cancel after the /compact, with the adoption relation unread 
   await restarted.maybeAutoCompact(conv);
   expect(compacts(f)).toHaveLength(1);
   expect(restarted.getPreparationState(seat)?.status).toBe('stopped');
+});
+
+// The same cancel, with automatic admission reached while the relation still can't be read: the deferred cancelled record
+// holds it, so no fresh preparation starts. Once the relation reads, the cancel's own hold takes over, as above.
+it('a cancel deferred for an unread relation holds automatic admission before the relation reads', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(first);
+  first.cancelPreparation(seat);
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  f.advance(10 * POLL);
+  await restarted.maybeAutoCompact(conv);
+  const map = restarted.getPreparationState(seat);
+  if (map && map.status !== 'stopped') completeMap(restarted);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(f.writes.filter((w) => w.includes('Write a restore map'))).toHaveLength(1);
+  readable = true;
+  for (let i = 0; i < 2; i++) await tick(restarted);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
 });
 
 // A done record deferred for an unread relation keeps its uptake check and cooldown for a later read; a

@@ -2079,6 +2079,20 @@ export class ClaudeCompactionEnforcer {
         && this.pendingStageGeneration.get(input.sessionName) === stageGen
         && (stageGen == null || liveGen == null || this.sameOccupant(input.sessionName, stageGen, liveGen));
     };
+    // After a stage's send succeeded: the delivery is this attempt's, so only a known replacement or a changed attempt stops its
+    // bookkeeping. An occupant relation that turned unreadable since the write (it read "same" for the write) keeps the
+    // delivered stage, so the next readable poll doesn't send it again. Writes still need isCurrent/isWriteCurrent.
+    const isCurrentAfterSend = () => {
+      const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
+      const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
+        || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
+      return enabled
+        && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
+        && this.pendingPreCompactPrep.get(input.sessionName) === attempt
+        && this.records.get(input.sessionName)?.record.attemptId === attemptId
+        && this.pendingStageGeneration.get(input.sessionName) === stageGen
+        && (stageGen == null || liveGen == null || this.occupantRelation(input.sessionName, stageGen, liveGen) !== "replaced");
+    };
     // Check the complete observation before paste. Once pasted, a same-token provenance refresh does not
     // change who owns Enter; conversation, binding, attempt and occupant checks still apply.
     let pasted = false;
@@ -2155,7 +2169,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactTurnBoundaryPrompt(),
         { ...sendOpts, postCompactTurnBoundary: true },
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!boundary.ok || boundary.outcome === "retained") {
         // Busy/never-idle → no delivery, no advance; the SAME stage retries next tick.
         return { triggered: false, reason: "send_failed" };
@@ -2201,7 +2215,7 @@ export class ClaudeCompactionEnforcer {
         }),
         sendOpts,
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!restore.ok || restore.outcome === "retained") {
         // Restore is exact-once + operator-authorized: if the seat is still busy
         // (mid-compaction/boundary), do NOT advance to restore-sent on an
@@ -2229,7 +2243,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
         sendOpts,
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!compliance.ok || compliance.outcome === "retained") {
         // Audit cannot overtake restore: only advances once the restore turn is
         // idle and this send delivers; a busy tick retries the SAME stage.
@@ -2255,7 +2269,7 @@ export class ClaudeCompactionEnforcer {
             attemptId, errorClass: error instanceof Error ? error.name : typeof error });
         }
       }
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       this.pendingPostCompactRestore.delete(input.sessionName);
       this.pendingStageSince.delete(input.sessionName);
       this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
@@ -2398,6 +2412,11 @@ export class ClaudeCompactionEnforcer {
       this.endLiveConversationEpisode(input.sessionName);
       return { triggered: false, reason: "disabled" };
     }
+    // An operator's cancel read back at restart while the occupant relation couldn't be read is kept deferred, not yet
+    // installed as the cancel's stop (holdCancelledAttempt). Until the relation reads, it holds automatic preparation as that
+    // stop would; an explicit request still goes, and a known replacement releases it (reconcileDeferred).
+    const deferredCancel = this.deferredUnconfirmed.get(input.sessionName);
+    if (deferredCancel && cancelledAfterCompact(deferredCancel.record)) return { triggered: false, reason: "preparation_stopped" };
 
     const now = this.now();
     const postRestoreCooldownUntil = this.postCompactRestoreCooldownUntil.get(input.sessionName);
