@@ -819,7 +819,7 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   }
   const posting = new Set(teams.flatMap((t) => { const f = filedAs(t, { rig: rigOf(t), teams, records }); return [f.id, f.own?.slug]; }));
   const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(slugOf(pod))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(slugOf(pod)) || (!!myRig && stopped.has(slugOf(`${myRig}-${pod}`))))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
   // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
   return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }

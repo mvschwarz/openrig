@@ -130,3 +130,11 @@ test("the front page tells each same-named team's later work under its own name,
   assert.match(fp.sinceLastPost[0].label, /starter/);
   assert.doesNotMatch(JSON.stringify(fp), /next daily post/, "neither team's reminder is missing");
 });
+
+test("a rig-named team whose reminder stops is still named as not posting", { skip }, async (t) => {
+  const w = world(t);
+  await w.post("starter", `${D0}T05:00:00Z`);
+  w.fx.jobs = [reminder("build")]; w.save();
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.match(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
