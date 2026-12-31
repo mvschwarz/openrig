@@ -10,6 +10,7 @@ import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's):
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 import { kernelRole } from "../agents/names.mjs";
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 
 /** The lead as people know it: a kernel member by its name ("your Advisor", never its address advisor-lead@kernel); another team's
  *  lead by its session name's short form. The sidebar's New app and the empty state say it the same way. @param {string} lead */
