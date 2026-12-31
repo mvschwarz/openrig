@@ -21,6 +21,8 @@ on:
       - packages/cli/package.json
       - packages/cli/vitest.config.ts
       - packages/cli/test/hermetic-env.setup.ts
+      - test/hermetic-env.setup.ts
+      - packages/cli/test/windows-fixture-profile-native.test.ts
       - packages/cli/src/acp/**
       - packages/cli/src/commands/acp.ts
       - packages/cli/src/commands/exec.ts
@@ -135,6 +137,7 @@ jobs:
           sftp
           test/terminal-window-windows-terminal.test.ts
           test/ui.test.ts
+          test/windows-fixture-profile-native.test.ts
       # The runner tests and the runner preset need only Node; this file's sh launcher tests are left to Linux and macOS.
       - name: Test the agy example runner
         run: >
