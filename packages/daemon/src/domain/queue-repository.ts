@@ -613,6 +613,23 @@ const FIXED_ANSWER_RECEIPTS = new Set([
   "Direct answer recorded",
 ]);
 
+/** Where the JSON array `text` begins with ends (the index after its closing bracket), read in one pass that skips the brackets
+ *  inside its strings; -1 when it doesn't begin with one or never closes. */
+function jsonArrayEnd(text: string): number {
+  if (!text.startsWith("[")) return -1;
+  let depth = 0, inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === "[") depth++;
+    else if (c === "]" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
 /** Older transitions store supplied text and generated receipts in the same column. */
 function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
   if (transitionNote === "summary updated" || FIXED_ANSWER_RECEIPTS.has(transitionNote)
@@ -622,6 +639,23 @@ function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): b
     || /^relinquished: ownership moved to .+ for transfer .+ \(archive [a-f0-9]{12}\); fenced: awaiting reconciliation$/.test(transitionNote)
     || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
 
+  // A filing correction's own record (addTags with remove): its two lists exactly as that write prints them. A tag's text can itself
+  // hold "; added [", so the removed list ends where its JSON array closes (jsonArrayEnd, one pass with its strings), and each list is
+  // parsed once: trying each "; added [" in turn parsed a growing prefix at every one.
+  const changedPrefix = "tags changed: removed ";
+  if (transitionNote.startsWith(changedPrefix)) {
+    const rest = transitionNote.slice(changedPrefix.length);
+    const end = jsonArrayEnd(rest);
+    if (end === -1 || !rest.startsWith("; added ", end)) return false;
+    const tagList = (v: unknown): v is string[] => Array.isArray(v) && v.every(tag => typeof tag === "string");
+    try {
+      const removed: unknown = JSON.parse(rest.slice(0, end)), added: unknown = JSON.parse(rest.slice(end + "; added ".length));
+      return tagList(removed) && removed.length > 0 && tagList(added)
+        && transitionNote === `${changedPrefix}${JSON.stringify(removed)}; added ${JSON.stringify(added)}`;
+    } catch {
+      return false;
+    }
+  }
   const tagsPrefix = "tags added: ";
   const answerPrefix = "human-answer-recorded: ";
   if (transitionNote.startsWith(tagsPrefix) || transitionNote.startsWith(answerPrefix)) {
@@ -1041,6 +1075,12 @@ export interface QueueTagAddInput {
   actorSession: string;
   /** Exact tags to add; one the row already has adds nothing. */
   tags: readonly string[];
+  /** Filing tags to remove in the same write (project:, mission:, slice: only; see changeTags). */
+  remove?: readonly string[];
+  /** The caller's earlier view of the row's filing: the filingTransitionId it read (null when no correction had been made). When
+   *  given and the row's filing changed since (even back to the same tags), a correction (one that removes a filing tag) fails with
+   *  `tags_changed`; an addition isn't checked. Absent, only a removed tag that's already gone is caught. */
+  expectFilingTransitionId?: number | null;
   identityProvenance?: string | null;
   identityPrincipal?: string | null;
   writerRuntime?: string;
@@ -1827,6 +1867,9 @@ export interface QueueDestinationAdvisoryContext { fromAnotherHost?: boolean }
 
 export { buildQueueTransfer } from "./queue-transfer-export.js";
 
+/** The tags that say where a row is filed, the only ones a correction can remove (addTags with remove). */
+const FILING_TAG = /^(project|mission|slice):/;
+
 /** Live: a created request's project, mission and slice, from its place tags, so the board places it without a read per event. A
  *  service is a mission whose records say so (workshape: service), never a tag. Each is null when untagged. */
 export function workOfTags(tags: string | null | undefined): { project: string | null; mission: string | null; slice: string | null } {
@@ -1926,6 +1969,8 @@ export class QueueRepository {
   private readonly hasEvidenceRefColumn: boolean;
   private readonly hasEvidenceRefRootsColumn: boolean;
   private readonly hasCloseEvidenceColumns: boolean;
+  /** Migration 241: the transition that last changed the row's filing (filingTransitionId). */
+  private readonly hasFilingTransitionColumn: boolean;
   private readonly hasMintingGenColumn: boolean;
   private readonly hasClaimedGenColumn: boolean;
   private readonly hasQueueTransitionsTable: boolean;
@@ -2053,6 +2098,7 @@ export class QueueRepository {
     this.hasEvidenceRefColumn = detectQueueColumn(db, "evidence_ref");
     this.hasEvidenceRefRootsColumn = detectQueueColumn(db, "evidence_ref_roots");
     this.hasCloseEvidenceColumns = detectQueueColumn(db, "close_evidence_ref") && detectQueueColumn(db, "close_evidence_ref_roots");
+    this.hasFilingTransitionColumn = detectQueueColumn(db, "filing_transition_id");
     this.hasQueueTransitionsTable = detectTable(db, "queue_transitions");
     this.hasErasedIdsTable = detectTable(db, "queue_erased_ids");
     const transitionColumns = this.hasQueueTransitionsTable
@@ -6551,37 +6597,86 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   /**
    * Add tags to a row in any state, and change nothing else: its existing tags stay, its state, claim and closure are
    * untouched, and a closed row isn't reopened. A tag the row already has adds nothing. The tags added are recorded as a
-   * transition naming the actor, like a note; when every tag is already there, nothing is written. Tags are never
-   * removed or rewritten here.
+   * transition naming the actor, like a note; when every tag is already there, nothing is written.
+   * With `remove`, the same write corrects where the row is filed: the named project:, mission: or slice: tags go and the
+   * added ones come, together, on this same row (no other tag can be removed: system and routing tags stay add-only). A
+   * removed tag the row doesn't have means the caller read an older filing: unless the whole change is already in place
+   * (a retry), nothing is written and `tags_changed` says what the row has now, so a correction never overwrites a newer one.
    */
-  addTags(input: QueueTagAddInput): { item: QueueItem; added: string[] } {
+  /** The transition that last changed this row's filing (a project:, mission: or slice: tag added or removed through tag), or null
+   *  when none has since it was created. The tag write records it on the row in the same transaction (migration 241), so it moves
+   *  with every filing change, one back to the same tags included, and never with a note's text, a state change or another tag: the
+   *  version a correction from an earlier view is checked against. A store without the column reads null. */
+  filingTransitionId(qitemId: string): number | null {
+    if (!this.hasFilingTransitionColumn) return null;
+    const row = this.db.prepare("SELECT filing_transition_id FROM queue_items WHERE qitem_id = ?").get(qitemId) as { filing_transition_id: number | null } | undefined;
+    return typeof row?.filing_transition_id === "number" ? row.filing_transition_id : null;
+  }
+
+  addTags(input: QueueTagAddInput): { item: QueueItem; added: string[]; removed: string[]; changed: boolean } {
     const result = this.db.transaction(() => this.addTagsWithinTransaction(input))();
     for (const event of result.persistedEvents) this.eventBus.notifySubscribers(event);
-    return { item: this.getByIdOrThrow(input.qitemId), added: result.added };
+    return { item: this.getByIdOrThrow(input.qitemId), added: result.added, removed: result.removed, changed: result.added.length + result.removed.length > 0 };
   }
 
   /** addTags inside the caller's own `db.transaction`, as updateWithinTransaction is: the caller notifies the returned
    *  events (notifyCommitted) after its transaction commits. */
-  addTagsWithinTransaction(input: QueueTagAddInput): { added: string[]; persistedEvents: PersistedEvent[] } {
+  addTagsWithinTransaction(input: QueueTagAddInput): { added: string[]; removed: string[]; persistedEvents: PersistedEvent[] } {
     this.assertNotFenced(input.qitemId);
     const qitem = this.getById(input.qitemId);
     if (!qitem) throw new QueueRepositoryError("qitem_not_found", `qitem ${input.qitemId} not found`);
     const existing = qitem.tags ?? [];
+    const toRemove = [...new Set(input.remove ?? [])];
+    const notFiling = toRemove.filter((tag) => !FILING_TAG.test(tag));
+    if (notFiling.length > 0) {
+      throw new QueueRepositoryError("tag_not_removable",
+        `Only a filing tag (project:, mission:, slice:) can be removed; ${notFiling.join(", ")} can't. Nothing was written.`, { tags: notFiling });
+    }
+    const both = toRemove.filter((tag) => input.tags.includes(tag));
+    if (both.length > 0) {
+      throw new QueueRepositoryError("tag_add_and_remove", `${both.join(", ")} is named to add and to remove; nothing was written.`, { tags: both });
+    }
+    const missing = toRemove.filter((tag) => !existing.includes(tag));
     const added = [...new Set(input.tags)].filter((tag) => !existing.includes(tag));
-    if (added.length === 0) return { added, persistedEvents: [] };
-    this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify([...existing, ...added]), input.qitemId);
-    this.transitionLog.append({
+    if (missing.length > 0) {
+      // Every removed tag already gone and every added one there: this correction is in place already (a retry of it).
+      if (missing.length === toRemove.length && added.length === 0) return { added: [], removed: [], persistedEvents: [] };
+      throw new QueueRepositoryError("tags_changed",
+        `${input.qitemId} doesn't have ${missing.join(", ")} now, so its filing changed since you read it; nothing was written. Its tags now: ${JSON.stringify(existing)}.`,
+        { tags: existing, missing, filingTransitionId: this.filingTransitionId(input.qitemId) });
+    }
+    const removed = toRemove;
+    if (added.length === 0 && removed.length === 0) return { added, removed, persistedEvents: [] };
+    // From an earlier view: a correction (it removes a filing tag) after any filing change since that view, one back to the same
+    // tags included, is stale. An addition removes nothing, so it isn't checked; it still moves the version.
+    const filingChange = removed.length > 0 || added.some((tag) => FILING_TAG.test(tag));
+    if (input.expectFilingTransitionId !== undefined && removed.length > 0) {
+      const now = this.filingTransitionId(input.qitemId);
+      if (now !== input.expectFilingTransitionId) {
+        throw new QueueRepositoryError("tags_changed",
+          `${input.qitemId}'s filing changed since the view you read (filingTransitionId ${input.expectFilingTransitionId ?? "none"}, now ${now ?? "none"}); nothing was written. Its tags now: ${JSON.stringify(existing)}.`,
+          { tags: existing, filingTransitionId: now });
+      }
+    }
+    const after = [...existing.filter((tag) => !removed.includes(tag)), ...added];
+    this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(after), input.qitemId);
+    const transition = this.transitionLog.append({
       qitemId: input.qitemId,
       state: qitem.state,
       actorSession: input.actorSession,
       // The values as a JSON array, so a tag holding a comma reads apart from two tags.
-      transitionNote: `tags added: ${JSON.stringify(added)}`,
+      transitionNote: removed.length === 0 ? `tags added: ${JSON.stringify(added)}`
+        : `tags changed: removed ${JSON.stringify(removed)}; added ${JSON.stringify(added)}`,
       // Like a note append, this keeps a claim's retained park gate for a later state write to end.
       closureTarget: qitem.state === "in-progress" ? this.retainedClaimBlocker(input.qitemId) : undefined,
       identityProvenance: input.identityProvenance ?? null,
       identityPrincipal: input.identityPrincipal ?? null,
       writerRuntime: input.writerRuntime,
     });
+    // The filing version moves with this write itself, in its transaction (filingTransitionId).
+    if (filingChange && this.hasFilingTransitionColumn) {
+      this.db.prepare("UPDATE queue_items SET filing_transition_id = ? WHERE qitem_id = ?").run(transition.transitionId, input.qitemId);
+    }
     const persistedEvent = this.eventBus.persistWithinTransaction({
       type: "queue.updated",
       qitemId: input.qitemId,
@@ -6591,13 +6686,15 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       closureTarget: null,
       actorSession: input.actorSession,
       summary: qitem.summary ?? null,
-      // Filed (Live): when added tags place it in a project, mission or slice, where it is after the add and where it was before
+      // Filed (Live): when the change places it in a project, mission or slice, where it is after it and where it was before
       // (filedFrom: all three null when it was unfiled), so a board moves it. Who and when are the event's actorSession and time.
-      ...(added.some((t) => t.startsWith("project:") || t.startsWith("mission:") || t.startsWith("slice:")) ? { ...workOfTags(JSON.stringify([...existing, ...added])), ...missionsOfTags(JSON.stringify([...existing, ...added])), filedFrom: workOfTags(JSON.stringify(existing)) } : {}),
+      ...([...added, ...removed].some((t) => FILING_TAG.test(t)) ? { ...workOfTags(JSON.stringify(after)), ...missionsOfTags(JSON.stringify(after)), filedFrom: workOfTags(JSON.stringify(existing)) } : {}),
+      // A correction names what it took away and added, so a reader replaying the log rebuilds the tags (adds alone never remove).
+      ...(removed.length > 0 ? { tagsRemoved: removed, tagsAdded: added } : {}),
       // A gate added after creation: the row's gate roles after the add, so a log reader dates the review or QA from here.
-      ...(added.some((t) => isGateTag(t)) ? gatesOfTags(JSON.stringify([...existing, ...added])) : {}),
+      ...(added.some((t) => isGateTag(t)) ? gatesOfTags(JSON.stringify(after)) : {}),
     });
-    return { added, persistedEvents: [persistedEvent] };
+    return { added, removed, persistedEvents: [persistedEvent] };
   }
 
   /**
