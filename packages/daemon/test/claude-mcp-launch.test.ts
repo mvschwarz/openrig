@@ -33,7 +33,7 @@ function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
   const cwd = path.join(root, "seat's workspace"), bin = path.join(root, "bin"), home = path.join(root, "home");
   for (const dir of [cwd, bin, home]) mkdirSync(dir);
   const executable = path.join(bin, "claude");
-  writeFileSync(executable, `#!${process.execPath}\nif (process.argv.includes('--help')) console.log('--permission-mode <mode> (choices: "auto", "acceptEdits", "default")'); else import('node:fs').then(fs => { fs.writeFileSync(process.argv[1] + '.mcp-optout', process.env.OPENRIG_CLAUDE_MCP_OPTOUT ?? ''); console.log(JSON.stringify(process.argv.slice(2))); });\n`);
+  writeFileSync(executable, `#!${process.execPath}\nif (process.argv.includes('--help')) console.log('--permission-mode <mode> (choices: "auto", "acceptEdits", "default")'); else import('node:fs').then(fs => { fs.writeFileSync(process.argv[1] + '.mcp-optout', process.env.OPENRIG_CLAUDE_MCP_OPTOUT ?? ''); fs.writeFileSync(process.argv[1] + '.packet-root', process.env.OPENRIG_COMPACTION_PACKET_ROOT ?? ''); console.log(JSON.stringify(process.argv.slice(2))); });\n`);
   chmodSync(executable, 0o700);
   const db = new Database(":memory:"); cleanups.push(() => db.close());
   db.exec(`CREATE TABLE nodes(id TEXT, runtime TEXT, cwd TEXT);
@@ -58,10 +58,41 @@ function fixture(managed: boolean, roleMcp?: RoleMcpReader) {
   const binding: NodeBinding = { id: "binding", nodeId: "node", cwd, tmuxSession: "seat", tmuxPane: "%1", tmuxWindow: null,
     cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", ...(managed ? { permissionMode: "auto" } : {}) };
   return { adapter, resume, binding, args: () => args, tmux, db,
-    optOutMarker: () => readFileSync(executable + ".mcp-optout", "utf8") };
+    optOutMarker: () => readFileSync(executable + ".mcp-optout", "utf8"),
+    packetRoot: () => readFileSync(executable + ".packet-root", "utf8") };
 }
 
 describe("Claude MCP launch and identity", () => {
+  for (const managed of [false, true]) {
+    it.skipIf(process.platform === "win32").each(["fresh", "fork", "resume", "continuation", "restart", "legacy", "legacy-continuation"])(
+      `delivers the daemon packet root together with role MCP servers on %s (managed=${managed})`, async mode => {
+        const root = path.resolve("daemon packet folder");
+        vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", root);
+        const role = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "combined-fixture" } } }),
+          resourceId: "role:lead", runtime: "claude-code" });
+        const f = fixture(managed, () => role), executable = path.join(path.dirname(f.binding.cwd), "bin", "claude");
+        const continuation = { args: ["--model", "kept-model"], warnings: [], openrigMcpOptOut: true as const };
+        const captured = mode === "continuation" || mode === "legacy-continuation";
+        const result = mode.startsWith("legacy")
+          ? await f.resume.resume("seat", "claude_id", "history-id", f.binding.cwd, undefined, undefined, f.binding.permissionMode, "node",
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, executable, undefined, undefined,
+            captured ? continuation : undefined)
+          : mode === "restart"
+            ? await f.adapter.buildRestartCommand(f.binding, { resumeToken: "history-id", executable,
+              args: reconcileClaudeRoleMcp(continuation.args, role.args, undefined, true), mcpEnv: claudeMcpLaunchEnv(undefined, true), configDir: null })
+            : await f.adapter.launchHarness({ ...f.binding, ...(captured ? { claudeLaunch: continuation, claudeExecutable: executable } : {}) }, {
+              name: "seat", ...(mode === "resume" || captured ? { resumeToken: "history-id" } : {}),
+              ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id" } } : {}),
+            });
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        if ("command" in result) await f.tmux.sendShellCommand("seat", result.command);
+        expect(f.packetRoot()).toBe(root);
+        expect(f.args()).toContain(role.args[1]);
+        expect(f.optOutMarker()).toBe(captured || mode === "restart" ? "0" : "");
+      },
+    );
+  }
+
   it.skipIf(process.platform === "win32").each(["aggregate", "unicode", "quoting"])("counts %s expansion in the role launch budget", async kind => {
     const command = kind === "unicode" ? "🙂".repeat(20000) : kind === "quoting" ? "'".repeat(14000) : "x".repeat(35000);
     const f = fixture(false, (_node, runtime) => {
@@ -103,6 +134,8 @@ describe("Claude MCP launch and identity", () => {
 
   for (const managed of [false, true]) {
     it.skipIf(process.platform === "win32").each(["fresh", "resume", "legacy", "fork", "restart"])(`marks only OpenRig's opt-out in the %s process (managed=${managed})`, async mode => {
+      const packetRoot = path.resolve("daemon opt-out packet folder");
+      vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", packetRoot);
       const f = fixture(managed), executable = path.join(path.dirname(f.binding.cwd), "bin", "claude");
       const continuation = { args: ["--strict-mcp-config", "--mcp-config", EMPTY], warnings: [], openrigMcpOptOut: true as const };
       for (const choice of ["none", undefined] as const) {
@@ -119,6 +152,7 @@ describe("Claude MCP launch and identity", () => {
         expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
         if ("command" in result) await f.tmux.sendShellCommand("seat", result.command);
         expect(f.optOutMarker()).toBe(choice ? "1" : prior ? "0" : "");
+        expect(f.packetRoot()).toBe(packetRoot);
         expect(f.args().includes("--strict-mcp-config")).toBe(choice === "none");
       }
     });

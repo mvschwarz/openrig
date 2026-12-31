@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -19,6 +19,11 @@ import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
+
+// Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.
+beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
@@ -223,8 +228,9 @@ describe("automatic new-team Auto availability", () => {
       expect(sent.args.slice(-2)).toEqual(["--resume", token]);
       const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
       expect(settings.custom).toBe("kept");
-      expect(sent.packetRoot).toEqual(expect.any(String));
-      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(sent.packetRoot).toBeUndefined();
+      // Both an explicit runner root and the ordinary home default keep their grant without a launch override.
+      expect(settings.permissions.allow).toContain(`Read(/${compactionPacketRoot(stateDir)}/${token}-*/restore-instructions.md)`);
       expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
       expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
       expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });

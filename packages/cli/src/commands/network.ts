@@ -569,7 +569,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
-    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MiB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -620,7 +620,7 @@ rig whoami names your connection.
 To send a file with the request:
   rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
 One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
-MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this
 OpenRig's shared roots (rig config get files.allowlist). A file that can't go
 stops the request, and nothing is sent. Files that come back with the answer are
 saved on this machine, and the request's resolution names each by its path.`)

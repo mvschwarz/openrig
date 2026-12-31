@@ -194,8 +194,13 @@ That resumes a row blocked on the ask. For a row parked on the person itself,
 
 A **decision** with a few clear choices can carry `--human-questions-file <path>`:
 a JSON array of 1–4 questions, each
-`{"id", "question", "options": [{"id", "label", "recommended"?}]}` with 2–4
-options (labels up to 75 characters, at most one recommended). Add `"irreversible": true` to a question, or to the one option, whose
+`{"id", "question", "options": [{"id", "label", "recommended"?, "then"?}]}` with 2–4
+options (labels up to 75 characters, at most one recommended). Under each option,
+write one line on what happens next if the person picks it, in their terms (who
+does what, and when). Don't repeat the label. That line is the option's `then`
+(up to 160 characters): Slack lists it beside the option, and leaves it out when
+the message would be too long with it; an option without one shows only its label.
+Add `"irreversible": true` to a question, or to the one option, whose
 answer can't be undone once acted on: signing a lease or contract, granting bank or account access, paying, a notice to a landlord or
 a customer. Leave it off for choices that can be changed later, like a photo, a draft's wording or one of two dates. Surfaces may ask the
 person to confirm a marked answer; leaving it off never blocks anything. The TUI lists
