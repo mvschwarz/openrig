@@ -76,10 +76,10 @@ test('Turn on refuses anything but one plain id, and a write from another page; 
 });
 
 test('Turn on: Core\'s refusal or failure in its own words; Core unreachable says so', async (t) => {
-  const words = "This Studio doesn't ship an app called herdr. It ships: files, observatory.";
+  const words = "This Studio doesn't ship an app called board. It ships: files, observatory.";
   const c = await core(t, { '/api/studio/apps/enable': { status: 404, body: { error: 'app_not_shipped', message: words } } });
   const w = await world(t, c.url);
-  const r = await w.post('/api/studio/apps/turn-on', { id: 'herdr' });
+  const r = await w.post('/api/studio/apps/turn-on', { id: 'board' });
   assert.equal(r.status, 404);
   assert.deepEqual(await r.json(), { ok: false, why: words });
   // No answer from Core: it may have taken the ask before the answer was lost, so the outcome is unknown (the page then checks Apps), not "nothing".
