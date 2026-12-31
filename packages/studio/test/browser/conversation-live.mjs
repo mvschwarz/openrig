@@ -212,7 +212,8 @@ window.harness.run = async () => {
   H.hangResolve = false;
   // 6. Another machine's agent (opts.request). Where this Studio can't type into it, the box still takes words and they
   // can only go as a request (ticked, locked); where it can, the request is unticked and a plain Send goes to the conversation.
-  const request = { hint: "lead gets this as a request.", send: async (text) => { H.requests.push(text); return { ok: true }; } };
+  // reqHold: the request hasn't answered yet (resolve it with the answer).
+  const request = { hint: "lead gets this as a request.", send: async (text) => { H.requests.push(text); const hold = H.reqHold; H.reqHold = null; return hold ? await hold : { ok: true }; } };
   const req = () => document.querySelector("#send [data-as-request]"), sendBtn = () => document.querySelector("#send button[type=submit]");
   H.messages = [msg(1)]; H.canSend = false; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing off: the box and Send are usable", !h.ta().disabled && !sendBtn().disabled, `${h.ta().disabled} ${sendBtn().disabled}`);
@@ -256,6 +257,23 @@ window.harness.run = async () => {
     const sentB = H.sent.length, reqB = H.requests.length; btn?.click(); await h.wait(80);
     check("it goes as exactly one request, no message, and the newer draft stays", H.requests.length === reqB + 1 && H.requests.at(-1) === "refused early 5767" && H.sent.length === sentB && h.ta().value === "newer draft"
       && ![...h.cv().querySelectorAll("[data-pending]")].some((n) => n.textContent.includes("refused early 5767")), `${H.requests.slice(reqB)} ${H.sent.length - sentB} ${h.ta().value}`); }
+  // The same, but the person leaves while the request is on its way, and it's accepted: back on the page, the failed bubble is gone, and
+  // nothing offers those words again. A refused one keeps them.
+  for (const [answer, gone] of [[{ ok: true }, true], [{ ok: false, why: "No." }, false]]) {
+    let release = () => {}, reply = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
+    const words = `left early 5767 ${answer.ok}`;
+    const opening = h.open({ request, canSend: undefined }); await h.wait(60);
+    H.sendFail = true; h.ta().value = words; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60); H.sendFail = false;
+    H.holdAll = null; release(); await opening; await h.wait(80);
+    const sentB = H.sent.length, reqB = H.requests.length;
+    H.reqHold = new Promise((r) => { reply = r; }); h.cv().querySelector("[data-pending-failed] [data-resend]")?.click(); await h.wait(40);
+    h.leave(); reply(answer); await h.wait(80);
+    await h.open({ request }); await h.wait(120);
+    const still = [...h.cv().querySelectorAll("[data-pending]")].some((n) => n.textContent.includes(words));
+    check(`left while its request was on its way, ${answer.ok ? "accepted: the bubble is gone" : "refused: the words stay"}; one request, no message`,
+      still === !gone && H.requests.length === reqB + 1 && H.sent.length === sentB, `still ${still} requests +${H.requests.length - reqB} sent +${H.sent.length - sentB}`);
+  }
+  h.leave(); store.clear(); localStorage.clear(); _forgetConversations();   // the refused one's kept words go, so later cases start clean
   { H.canSend = true; H.fail = true; h.leave(); _forgetConversations(); await h.open({ request, canSend: undefined }); await h.wait(60);
     const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "still goes"; h.ta().dispatchEvent(new Event("input"));
     check("a read that fails: Send stays on", sendBtn()?.disabled === false && !h.ta().disabled, `${sendBtn()?.disabled} ${h.ta().disabled}`);
