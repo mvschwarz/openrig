@@ -199,7 +199,10 @@ At most 12 stories and 30 briefs.
     so it opens in Studio; only a preview Studio doesn't serve is an `https://` link;
   - a change: `/work/change/<repo>@<base>..<revision>`, the same repo and commits as its code result (add `#tests` for its tests). It opens
     in Studio, read from the checkout here;
-  - a file or folder in Files: `/files/<root>/<path>`, where `<root>` is the Files root's name (usually `work`) and the path is relative to it;
+  - a file or folder in Files: its own absolute path, as `realpath` prints it (`/home/…/work-notes/handoff.md`). `write` makes it
+    Studio's Files link by this Studio's Files roots. Never write `/files/…` yourself: which root holds a file differs from one computer
+    to the next (where the `work` root is the home's work folder, the library is below it), and a `/files/…`
+    link that names no file there is written as its plain words, and `write` says so. In a conversation reply or a closing note, too, a file's absolute path is the link: Studio finds its root;
   - an agent: `/agents/<seat>`, which opens its conversation;
   - anything outside Studio: a full `https://` address (it opens in a new tab).
 

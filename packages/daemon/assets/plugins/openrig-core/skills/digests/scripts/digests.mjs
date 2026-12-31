@@ -336,6 +336,9 @@ export function changeLink(cr, { remote = false } = {}) {
   return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change", ...(remote ? { elsewhere: true } : {}) };
 }
 
+/** A path as its real path, or as resolved when it can't be read (a root that isn't there yet). */
+const realOr = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+
 /**
  * Studio's own deep links (press.mjs LINKS): a Work item, a decision, a file under one of Studio's Files roots.
  * A file outside every root, or a relative path, has no Studio link (null).
@@ -345,15 +348,105 @@ export const studioLink = {
   decision: (id, title) => ({ kind: "decision", target: `/work/decision/${encodeURIComponent(id)}`, text: `Decision: ${title}`.slice(0, 120) }),
   file(p, roots) {
     if (typeof p !== "string" || !path.isAbsolute(p.trim())) return null;
-    const abs = path.resolve(p.trim());
-    for (const [name, root] of Object.entries(roots ?? {})) {
-      const rel = path.relative(root, abs);
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel))
-        return { kind: "file", target: `/files/${encodeURIComponent(name)}/${rel.split(path.sep).map(encodeURIComponent).join("/")}`, text: "The file" };
-    }
-    return null;
+    // Real paths on both sides: a root reached through a symlink (a home on a linked volume, macOS's /tmp and /var) holds a file named
+    // by its real path, as the skill asks agents to give it.
+    const abs = realOr(p.trim());
+    // The most specific root that holds it, as Studio's own Files resolve picks (host.mjs seatFolder): with a root for the home's work folder
+    // and another inside it, the file is the inner root's.
+    const hit = Object.entries(roots ?? {}).map(([name, root]) => [name, realOr(root)]).map(([name, root]) => [name, root, path.relative(root, abs)])
+      // Outside the root is a parent component (.. itself, or ../…), not a name that starts with two dots (..notes).
+      .filter(([, , rel]) => rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)).sort((a, b) => b[1].length - a[1].length)[0];
+    return hit ? { kind: "file", target: `/files/${encodeURIComponent(hit[0])}/${hit[2].split(path.sep).map(encodeURIComponent).join("/")}`, text: "The file" } : null;
   },
 };
+
+/**
+ * A link to a file, as the writer gives it, made into Studio's: its own absolute path becomes /files/<root>/<path> by this Studio's Files
+ * roots (studioLink.file), since which root holds a file differs from one computer to the next (where the "work" root is the home's work folder,
+ * the library is below it). A /files/... link written by hand is kept only when that file is there.
+ * -> { target } (the link to write), { why } (it names nothing here), or null (not a file link: kept as it is).
+ */
+const STUDIO_HOME_ROUTE = /^\/home\/?(?:\d{4}-\d{2}-\d{2}(?:\/(?:front-page|journals\/[^/?#]+|posts\/[^/?#]+))?\/?)?(?:[?#].*)?$/;
+export function fileTarget(target, roots, { exists = (p) => fs.existsSync(p) } = {}) {
+  const t = String(target ?? "").trim();
+  if (!roots || !Object.keys(roots).length) return null;   // this Studio's roots unknown: nothing is checked or changed
+  const m = /^\/files\/([^/?#]+)\/([^?#]*)([?#].*)?$/.exec(t);
+  if (m) {
+    let name, rel; try { name = decodeURIComponent(m[1]); rel = decodeURIComponent(m[2]); } catch { return { why: `${t} isn't a file in Files` }; }
+    // Only a root of this Studio's own, named by a string: an inherited name (constructor) is none.
+    const root = Object.prototype.hasOwnProperty.call(roots, name) && typeof roots[name] === "string" ? roots[name] : undefined;
+    return root && !rel.split("/").includes("..") && exists(path.join(root, rel)) ? { target: t }
+      : { why: `${t} isn't a file in Files${root ? ` (nothing at ${rel} under the root ${name})` : ` (no Files root is called ${name})`}` };
+  }
+  // Studio's Home routes are routes, also where /home is a real folder (Linux); a file under someone's home still converts below.
+  if (STUDIO_HOME_ROUTE.test(t)) return null;
+  if (!path.isAbsolute(t) || !exists(t)) return null;   // a Studio route (/work/item/…, /home/<date>/…) or a web address: as it is
+  const link = studioLink.file(t, roots);
+  return link ? { target: link.target } : { why: `${t} is outside Studio's Files, so it can't be linked` };
+}
+const FILE_FIX = "give the file's own path (as realpath prints it) as the link, and write makes it Studio's Files link.";
+/** Every line's file links made into Studio's (fileTarget), in place. A link that names no file here isn't refused (fail
+ *  open: a morning post written unattended is never lost to one link): its words stay, as plain text, and it's said why.
+ *  -> { notes }: one per link left unlinked, or none. */
+export function fileLinks(draft, roots, opts) {
+  const notes = [];
+  (draft.lines ?? []).forEach((l, i) => (l.links ?? []).forEach((x, j) => {
+    const r = fileTarget(x?.target, roots, opts); if (!r) return;
+    if (r.why) { notes.push(`Not linked, line ${i + 1}'s link ${j + 1}: ${r.why}. Next time, ${FILE_FIX}`); x.target = null; } else x.target = r.target;
+  }));
+  return { notes };
+}
+/** A page's (a journal's, the front page's) file links made into Studio's, in its <a href="…"> and markdown (…) links. One that names no
+ *  file here stays as its words, plain text, and is said why (never a refusal). -> { text, notes }. */
+export function pageFileLinks(text, roots, opts) {
+  const notes = [];
+  const check = (t) => { const r = fileTarget(t, roots, opts); if (r?.why) notes.push(`Not linked: ${r.why}. Next time, ${FILE_FIX}`); return r; };
+  const out = markdownFileLinks(String(text)
+    .replace(/<a(\s[^>]*)?>([\s\S]*?)<\/a>/gi, (all, attrs = "", inner) => {
+      const href = hrefAttribute(attrs); if (!href) return all;
+      const r = check(href.value); if (!r) return all; if (r.why) return inner;
+      return `${all.slice(0, 2)}${attrs.slice(0, href.start)}${href.quote}${r.target}${href.quote}${attrs.slice(href.end)}>${inner}${all.slice(-4)}`;
+    }), (t) => check(t));
+  return { text: out, notes };
+}
+
+/** An <a> tag's own href (by its exact name, in any case, quoted either way or bare, spaces around =), never data-href or another
+ *  attribute ending in href. -> { value, start, end, quote } over the attribute string (start..end spans the value with its quotes). */
+function hrefAttribute(attrs) {
+  const re = /([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (let m; (m = re.exec(attrs));) {
+    if (m[1].toLowerCase() !== "href" || m[0].indexOf("=") < 0) continue;
+    const value = m[2] ?? m[3] ?? m[4] ?? "", quote = m[2] !== undefined ? '"' : m[3] !== undefined ? "'" : "";
+    const end = m.index + m[0].length;
+    return { value, quote, start: end - value.length - quote.length * 2, end };
+  }
+  return null;
+}
+
+/** Markdown links [words](/…) with the whole destination read: balanced parentheses and backslash-escaped ones belong to it. The link
+ *  written back escapes its parentheses (%28, %29), so the destination stays one Markdown link. */
+function markdownFileLinks(text, check) {
+  let out = "", at = 0;
+  const open = /\[([^\]]*)\]\(/g;
+  for (let m; (m = open.exec(text));) {
+    const start = m.index + m[0].length;
+    if (text[start] !== "/") continue;
+    let i = start, depth = 0, dest = "";
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (c === "\\" && (text[i + 1] === "(" || text[i + 1] === ")")) { dest += text[++i]; continue; }
+      if (/\s/.test(c)) { i = -1; break; }
+      if (c === "(") depth++;
+      else if (c === ")") { if (depth === 0) break; depth--; }
+      dest += c;
+    }
+    if (i < 0 || i >= text.length) continue;
+    const r = check(dest);
+    if (r) { out += text.slice(at, m.index) + (r.why ? m[1] : `[${m[1]}](${r.target.replace(/\(/g, "%28").replace(/\)/g, "%29")})`); at = i + 1; }
+    open.lastIndex = i + 1;
+  }
+  return out + text.slice(at);
+}
 
 const firstLine = (v, max) => { const t = String(v ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? ""; return t ? (t.length > max ? t.slice(0, max - 1) + "…" : t) : null; };
 
@@ -1177,6 +1270,8 @@ async function main(argv) {
         if (!slugOf(draft.id) && !slugOf(draft.team)) draft.id = slugOf(draft.title) ?? undefined;
       }
       const why = [...postGaps(draft), ...unmarked(draft)]; if (why.length) { console.error(`digests: not written:\n- ${why.join("\n- ")}`); process.exit(1); }
+      // File links: made into Studio's; one that names nothing here is written as plain words, and said below (fail open).
+      const linked = fileLinks(draft, cfg.roots);
       if (!press) {   // an older Studio version without the Press: the same day, as its team digest
         need(); console.error("digests: this Studio is from before the Press, so the post is filed as today's team digest.");
         const team = { schema: SCHEMA, kind: "team", date: draft.date, team: draft.team, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
@@ -1189,13 +1284,19 @@ async function main(argv) {
       const got = fileNext(pf.dir, { kind: "post", date: draft.date, slug: id }, renderPost(draft, { press, streams: registryOf(folders.data, rule).streams }), press);
       // A daily post's window is recorded in Studio's data folder, so the next window starts where this one ends. Never a stop.
       if (got.file && draft.daily) { try { recordDaily(records, got.rel, { team: id, ...draft.daily }); } catch { /* the next window starts at the edge recorded before */ } }
+      for (const n of linked.notes) console.error(`digests: ${n}`);
       return say1(got);
     }
     // No Studio chosen (several run and none was named) isn't an old Studio: that's said above, and nothing is claimed about the Press.
     if (!press && where.why) { console.error("digests: nothing was read or written."); process.exit(1); }
     if (!press) { console.error("digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
     if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
-    if (verb === "write") return say1(filePage(pf.dir, fs.readFileSync(arg, "utf8"), what, press));
+    if (verb === "write") {
+      const page = pageFileLinks(fs.readFileSync(arg, "utf8"), cfg.roots);
+      const got = filePage(pf.dir, page.text, what, press);
+      for (const n of page.notes) console.error(`digests: ${n}`);
+      return say1(got);
+    }
     if (what === "journal") {
       if (!arg) { console.error("draft journal <workstream>"); process.exit(2); }
       const tz = zoneOf(flags, cfg), author = me();
