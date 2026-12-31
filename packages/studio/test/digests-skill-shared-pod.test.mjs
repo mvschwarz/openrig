@@ -8,11 +8,12 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadPress, fileNext } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
+import { loadPress, fileNext, readDay, unpostedSince, recordDaily } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const press = await loadPress(STUDIO_DIR);
 const skip = press ? false : "needs OPENRIG_STUDIO_UI_DIR with server/places/lib/press.mjs";
+import { filedAs } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
 const run$ = promisify(execFile);
 const D0 = "2030-01-14", D1 = "2030-01-15";
@@ -80,8 +81,8 @@ console.log(JSON.stringify(out));
 test("two rigs' teams with the same pod name post side by side, each under its rig", { skip }, async (t) => {
   const w = world(t);
   const a = await w.post("starter", `${D0}T05:00:00Z`), b = await w.post("build", `${D0}T05:01:00Z`);
-  assert.deepEqual([a.id, b.id], ["starter-dev", "build-dev"]);
-  assert.deepEqual(w.posts(D0), ["build-dev.md", "starter-dev.md"]);
+  assert.deepEqual([a.id, b.id], ["starter--dev", "build--dev"]);
+  assert.deepEqual(w.posts(D0), ["build--dev.md", "starter--dev.md"]);
 });
 
 test("after posts under the bare pod name, each team's window starts at its own last post, and the old files stay as they are", { skip }, async (t) => {
@@ -92,7 +93,7 @@ test("after posts under the bare pod name, each team's window starts at its own 
   const a = await w.draft("starter", `${D1}T05:00:00Z`), b = await w.draft("build", `${D1}T05:01:00Z`);
   assert.equal(a.since, `${D0}T05:00:00.000Z`, "starter's own, though its post is hidden behind build's");
   assert.equal(b.since, `${D0}T05:02:00.000Z`);
-  assert.deepEqual([a.id, b.id], ["starter-dev", "build-dev"]);
+  assert.deepEqual([a.id, b.id], ["starter--dev", "build--dev"]);
   assert.ok(!(b.otherPosts ?? []).some((p) => p.author === "dev-lead@build"), "a team's own old post isn't another agent's");
   assert.deepEqual(w.posts(D0).map((n) => fs.readFileSync(path.join(w.pressDir, D0, "posts", n), "utf8")), before);
 });
@@ -103,7 +104,7 @@ test("a same-day correction stays in the team's visible post; a team hidden that
   w.oldPost("build", D0, "2030-01-13T05:02:00.000Z", `${D0}T05:02:00.000Z`);
   assert.equal((await w.draft("build", `${D0}T09:00:00Z`)).id, "dev", "build's is the one shown: correct it in place, never a second copy");
   const a = await w.draft("starter", `${D0}T09:00:00Z`);
-  assert.deepEqual([a.id, a.since], ["starter-dev", "2030-01-13T05:00:00.000Z"]);
+  assert.deepEqual([a.id, a.since], ["starter--dev", "2030-01-13T05:00:00.000Z"]);
 });
 
 test("a team keeps its rig-named post after the other rig stops posting", { skip }, async (t) => {
@@ -111,7 +112,7 @@ test("a team keeps its rig-named post after the other rig stops posting", { skip
   await w.post("starter", `${D0}T05:00:00Z`);
   w.fx.jobs = [reminder("starter")]; w.save();
   const a = await w.draft("starter", `${D1}T05:00:00Z`);
-  assert.deepEqual([a.id, a.since], ["starter-dev", `${D0}T05:00:00.000Z`]);
+  assert.deepEqual([a.id, a.since], ["starter--dev", `${D0}T05:00:00.000Z`]);
 });
 
 test("one rig's team keeps the bare pod name, even when another rig has a pod of that name that posts nothing", { skip }, async (t) => {
@@ -126,7 +127,7 @@ test("the front page tells each same-named team's later work under its own name,
   w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
   w.oldPost("build", D0, "2030-01-13T06:00:00.000Z", `${D0}T06:00:00.000Z`);   // after s1 and b1: it told build's, never starter's
   const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
-  assert.deepEqual((fp.sinceLastPost ?? []).map((x) => [x.team, x.since]), [["starter-dev", `${D0}T05:00:00.000Z`]]);
+  assert.deepEqual((fp.sinceLastPost ?? []).map((x) => [x.team, x.since]), [["starter--dev", `${D0}T05:00:00.000Z`]]);
   assert.match(fp.sinceLastPost[0].label, /starter/);
   assert.doesNotMatch(JSON.stringify(fp), /next daily post/, "neither team's reminder is missing");
 });
@@ -137,4 +138,34 @@ test("a rig-named team whose reminder stops is still named as not posting", { sk
   w.fx.jobs = [reminder("build")]; w.save();
   const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
   assert.match(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
+
+const posting = [{ pod: "dev", readRig: "starter" }, { pod: "dev", readRig: "build" }, { pod: "build-dev", readRig: "build" }];
+
+test("a rig-named id never lands on a pod whose own name reads the same", { skip }, (t) => {
+  const w = world(t);
+  const a = filedAs({ pod: "dev" }, { rig: "build", teams: posting }).id, b = filedAs({ pod: "build-dev" }, { rig: "build", teams: posting }).id;
+  for (const [slug, who] of [[a, "dev-lead"], [b, "build-dev-lead"]])
+    fileNext(w.pressDir, { kind: "post", date: D0, slug }, `---\nkind: post\ndate: ${D0}\nauthor: ${who}@build\ntitle: News\nsummary: Done.\n---\nWork.\n`, press);
+  assert.equal(readDay(w.pressDir, D0, "posts", press).pieces.length, 2, `${a} and ${b} are two posts`);
+});
+
+test("another rig's view of a same-named team uses the same id, and still counts what was filed for it before", { skip }, (t) => {
+  const w = world(t), records = path.join(w.dir, "data", "press-daily");
+  const own = filedAs({ pod: "dev" }, { rig: "build", teams: posting.slice(0, 2) });
+  const seen = filedAs({ pod: "dev", rig: "build" }, { rig: "build", teams: posting.slice(0, 2) });
+  assert.equal(seen.id, own.id);
+  const { rel } = fileNext(w.pressDir, { kind: "post", date: D0, slug: "build-dev" }, `---\nkind: post\ndate: ${D0}\nauthor: dev-lead@starter\ntitle: News\nsummary: Done.\n---\nWork.\n`, press);
+  recordDaily(records, rel, { team: "build-dev", since: "2030-01-13T05:00:00.000Z", until: `${D0}T05:00:00.000Z` });
+  const u = unpostedSince(w.pressDir, { team: seen.id, own: seen.own, now: Date.parse(`${D1}T05:00:00Z`), timeZone: "UTC", records }, press);
+  assert.equal(u.since, Date.parse(`${D0}T05:00:00Z`));
+});
+
+test("with no daily records, a team's window still starts at its own post hidden behind the other's", { skip }, async (t) => {
+  const w = world(t);
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  w.oldPost("build", D0, "2030-01-13T06:00:00.000Z", `${D0}T06:00:00.000Z`);
+  fs.rmSync(path.join(w.dir, "data", "press-daily"), { recursive: true });
+  const a = await w.draft("starter", `${D1}T07:00:00Z`);
+  assert.equal(a.since, `${D0}T05:00:00.000Z`);
 });

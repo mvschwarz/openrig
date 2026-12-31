@@ -357,7 +357,7 @@ export function filePage(pressDir, text, want, press) {
  * `until` (ms): only versions written by then count, so a window's reader gets the newest version inside it. A correction filed just after
  * the window would otherwise stand in for the version it corrects and then fall outside, and the piece would be missing altogether.
  */
-export function readDay(pressDir, date, sub, press, { until = undefined } = {}) {
+export function readDay(pressDir, date, sub, press, { until = undefined, all = false } = {}) {
   const dir = path.join(pressDir, date, sub), best = new Map(), broken = [];
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (name.startsWith(".")) continue;
@@ -367,7 +367,7 @@ export function readDay(pressDir, date, sub, press, { until = undefined } = {}) 
     const got = press.parsePiece(path.join(date, sub, name), fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
     if (!got.ok) { broken.push({ file: path.join(date, sub, name), reasons: got.reasons }); continue; }
     if (until !== undefined) { const t = Date.parse(got.piece.at ?? ""); if (Number.isFinite(t) && t > until) continue; }
-    const key = got.piece.slug ?? got.piece.kind;
+    const key = all ? name : got.piece.slug ?? got.piece.kind;
     if (!best.has(key) || best.get(key).rev < got.piece.rev) best.set(key, got.piece);
   }
   return { pieces: [...best.values()].sort((a, b) => String(a.slug).localeCompare(String(b.slug))), broken };
@@ -377,10 +377,10 @@ export function readDay(pressDir, date, sub, press, { until = undefined } = {}) 
  * Posts written in (since, until] (ms), across the owner days that window touches, each the newest version of its slug: the 05:00 post's
  * window (its own day's posts, linked from the team's post).
  */
-export function postsInWindow(pressDir, { since, until, timeZone }, press) {
+export function postsInWindow(pressDir, { since, until, timeZone, all = false }, press) {
   const pieces = [], broken = [];
   for (const d of daysOf(since, until, timeZone)) {
-    const r = readDay(pressDir, d, "posts", press, { until });   // the newest version inside the window, never one written after it
+    const r = readDay(pressDir, d, "posts", press, { until, all });   // the newest version inside the window, never one written after it
     broken.push(...r.broken);
     for (const x of r.pieces) { const t = Date.parse(x.at ?? ""); if (Number.isFinite(t) && t > since && t <= until) pieces.push(x); }
   }
@@ -457,7 +457,8 @@ function rigOfPost(pressDir, rel, press) {
  * folder (`records`). Another post the team or anyone writes later (a story about one finished piece) doesn't move it. No record (none
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
  * Press path, or null), from: "daily" | "post" | "day" }. `own` ({ slug, rig }), for a team whose id names its rig: what was filed under
- * its bare pod name by a seat of that rig is this team's too, never the same-named pod's in another rig.
+ * its bare pod name by a seat of that rig is this team's too, never the same-named pod's in another rig
+ * (every revision is read, so one hidden behind the other rig's still counts); and what was filed under `own.also`.
  */
 export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, own = null }, press) {
   const week = now - 7 * DAY_MS;
@@ -466,12 +467,12 @@ export function unpostedSince(pressDir, { team, now, timeZone, records = null, d
   // where the team's last post from an EARLIER day ended, or, with none, where this day's own post started.
   const sameDay = (/** @type {string} */ rel) => !!date && String(rel ?? "").startsWith(`${date}/`);
   const all = dailyPosts(pressDir, { since: week, until: now, records })
-    .filter((r) => r.team === team || (!!own && r.team === own.slug && rigOfPost(pressDir, r.post, press) === own.rig));
+    .filter((r) => r.team === team || (!!own && (r.team === own.also || (r.team === own.slug && rigOfPost(pressDir, r.post, press) === own.rig))));
   const daily = all.filter((r) => !sameDay(r.post)).at(-1);
   if (daily) return { since: daily.until, post: daily.post, from: "daily" };
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
-  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => (x.slug === team || (!!own && x.slug === own.slug && rigOf(x.author) === own.rig)) && !sameDay(x.rel)).at(-1);
+  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone, all: !!own }, press).pieces.filter((x) => (x.slug === team || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOf(x.author) === own.rig)))) && !sameDay(x.rel)).at(-1);
   return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 

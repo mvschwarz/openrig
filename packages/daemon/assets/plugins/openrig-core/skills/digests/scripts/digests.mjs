@@ -603,17 +603,24 @@ export const sameTeam = (a, b) => !!a && !!b && a.pod === b.pod && (a.rig ?? nul
 /** A team's post id, which keys its posts and its daily window: its pod, else <host>-<rig>-<pod> for another rig's team, and
  * <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). */
 export const teamIdOf = (t) => slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : t.rig ? [t.host, t.rig, t.pod].filter(Boolean).join("-") : t.pod) ?? "team";
-/** The id a team's post is filed under, and what else counts as its own: { id, own: { slug, rig } | null }. Teams in two rigs on this
- *  machine can share a pod name, so each then names its rig (<rig>-<pod>, as a post for another rig's team does), and one that has keeps
- *  it. `rig`: the team's rig; `teams`: postingTeams' answer (null when unreadable); `own`: posts under the bare pod name by that rig. */
+/** A team's rig-named id, <rig>--<pod>, each part cut so both fit in 64. */
+const namedId = (rig, pod) => [rig, pod].map((x) => slugOf(x)?.slice(0, 31).replace(/-+$/, "")).join("--");
+/** The id a team's post is filed under, and what else counts as its own: { id, own: { slug, rig, also } | null }. Teams in two rigs on
+ *  this machine can share a pod name, so each then names its rig as <rig>--<pod>, and one that has keeps it. "--" is in no pod's own id
+ *  (slugOf collapses it), so that never lands on another pod. `rig`: the team's rig; `teams`: postingTeams' answer (null when
+ *  unreadable). `own`: posts under the bare pod name by that rig; `also`: the <rig>-<pod> id another rig's team filed under before. */
 export function filedAs(t, { rig, teams = null, records = null }) {
   const id = teamIdOf(t);
   if (t.host || t.pod === WHOLE_RIG || !rig) return { id, own: null };
-  const bare = slugOf(t.pod), named = slugOf(`${rig}-${t.pod}`), own = { slug: bare, rig };
-  if (t.rig) return { id, own };
-  const shared = (teams ?? []).some((x) => !x.host && x.pod === t.pod && (x.rig ?? x.readRig) && (x.rig ?? x.readRig) !== rig);
+  const bare = slugOf(t.pod), named = namedId(rig, t.pod);
+  const local = (teams ?? []).filter((x) => !x.host).map((x) => ({ pod: x.pod, rig: x.rig ?? x.readRig }));
+  const shared = local.some((x) => x.pod === t.pod && x.rig && x.rig !== rig);
   const kept = !!records && fs.existsSync(path.join(records, `${named}.json`));
-  return shared || kept ? { id: named, own } : { id: bare, own: null };
+  // A pod of this rig literally named <rig>-<pod> owns that id: its posts are never this team's.
+  const also = t.rig && !local.some((x) => x.rig === rig && slugOf(x.pod) === id) ? id : null;
+  const own = { slug: bare, rig, also };
+  if (shared || kept) return { id: named, own };
+  return { id: t.rig ? id : bare, own: t.rig ? own : null };
 }
 /** A team's name on a page when its rig's graph isn't on this machine: its pod and rig. */
 export const teamWords = (t) => (t.pod === WHOLE_RIG ? String(t.rig ?? "this rig") : t.rig ? `${t.pod} (${t.rig})` : t.pod);
@@ -817,9 +824,9 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
       if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig }), label: (await label(p.rigId ?? null, pod)) ?? name, since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
     }
   }
-  const posting = new Set(teams.flatMap((t) => { const f = filedAs(t, { rig: rigOf(t), teams, records }); return [f.id, f.own?.slug]; }));
+  const posting = new Set(teams.flatMap((t) => { const f = filedAs(t, { rig: rigOf(t), teams, records }); return [f.id, f.own?.slug, f.own?.also]; }));
   const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(slugOf(pod)) || (!!myRig && stopped.has(slugOf(`${myRig}-${pod}`))))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(slugOf(pod)) || (!!myRig && stopped.has(namedId(myRig, pod))))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
   // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
   return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }
@@ -1142,7 +1149,7 @@ async function main(argv) {
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
       const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamRig = other ? rig : p.myRig ?? rigOfSession(p.me);
       const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: postingTeams(rigRun), records });
-      const own = filed.own, mine = (x) => x.slug === filed.id || (!!own && x.slug === own.slug && rigOfAuthor(x.author) === own.rig);
+      const own = filed.own, mine = (x) => x.slug === filed.id || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOfAuthor(x.author) === own.rig)));
       // A correction on the day of the switch: while this team's post under the bare pod name is the one that day shows, correct that
       // one, never a second copy beside it.
       const shown = own && !other && press && pf.dir ? readDay(pf.dir, date, "posts", press).pieces.filter(mine) : [];
@@ -1205,7 +1212,8 @@ async function main(argv) {
         return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
-      const id = slugOf(draft.id) ?? slugOf(draft.team) ?? "team";
+      // A draft's id that's already a valid name stays as it is: slugOf would fold a rig-named team's "--".
+      const id = (draft.daily && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id)) ?? slugOf(draft.team) ?? "team";
       const got = fileNext(pf.dir, { kind: "post", date: draft.date, slug: id }, renderPost(draft, { press, streams: registryOf(folders.data, rule).streams }), press);
       // A daily post's window is recorded in Studio's data folder, so the next window starts where this one ends. Never a stop.
       if (got.file && draft.daily) { try { recordDaily(records, got.rel, { team: id, ...draft.daily }); } catch { /* the next window starts at the edge recorded before */ } }

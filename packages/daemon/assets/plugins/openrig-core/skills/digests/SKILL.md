@@ -45,7 +45,7 @@ line, "A quiet day: nothing new since yesterday.", titled the same. Then, only i
 waiting on you:", linking each one's Needs you card. Then, only when you know it, when work picks up ("Work picks up again when you answer
 the beta question."). Never a new question or reminder: the questions stay in Needs you. A missing post reads as broken.
 
-**Two rigs with a team of the same name** on this machine each file under their rig and pod (`<rig>-<pod>`), so neither post hides the
+**Two rigs with a team of the same name** on this machine each file under their rig and pod (`<rig>--<pod>`), so neither post hides the
 other and each window starts at that team's own last post. The draft's `id` is that name: keep it.
 
 `otherPosts` lists what other agents posted in that time: link each one that matters in a line, by its `link`.
