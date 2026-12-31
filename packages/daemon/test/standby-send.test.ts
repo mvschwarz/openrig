@@ -10,7 +10,10 @@ import { DRAFT_HELD_ELIGIBLE_TAG, HELD_QUOTA_COUNT, OutboxHandler, PASTE_REFUSED
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
 import { readStandbyStop } from "../src/domain/seat-standby.js";
-import { STANDBY_WAKE_HELD_TAG, StandbySends, readSeatWake } from "../src/domain/standby-send.js";
+import { STANDBY_WAKE_HELD_TAG, StandbySends, keptMessageWake, readSeatWake } from "../src/domain/standby-send.js";
+import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "../src/domain/wake-records.js";
+import { WakeGate } from "../src/domain/wake-gate.js";
+import { wakeAttemptKey } from "../src/domain/wake-decision.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -221,6 +224,53 @@ describe("a send to a standby seat wakes it and keeps the message", () => {
     expect(body).toMatchObject({ outcome: "retained", reason: "seat_wake_failed", wakeReason: refusal });
     expect(wake).not.toHaveBeenCalled();
     expect(kept()).toHaveLength(1);
+  });
+
+  /** The keeper as startup wires it, with the wake record; and the record a kept message should leave. */
+  function recordingKeeper() {
+    const attempts = new WakeAttemptsStore(db);
+    const gate = new WakeGate({ attempts, reader: wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false }),
+      seatOf: (name) => ({ nodeId: "worker", generation: null, sessionName: name }) });
+    keeper = new StandbySends({ db, wakeStandby: (d, owed) => wake(d, owed), wakeRefusal: () => refusal,
+      deliverKept: session => queue.deliverStandbyKeptMessages(session), wakeGate: gate, log: () => {} });
+    return {
+      records: () => db.prepare("SELECT decider, kind, subject, attempt_key, verdict, fact, outbox_id FROM wake_attempts ORDER BY rowid").all(),
+      recordOf: (id: string) => ({ decider: "rig-send", kind: "message", subject: SENDER, verdict: "deliver", fact: "held", outbox_id: id,
+        attempt_key: wakeAttemptKey("rig-send", "worker", SENDER, keptMessageWake(SENDER, id).evidenceKey) }),
+    };
+  }
+
+  it("records a kept message as its sender's explicit message, held, and types it after the wake under the same identity and entry", async () => {
+    const { records, recordOf } = recordingKeeper();
+    let finish!: (woke: boolean) => void;
+    wake.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await send("Please review the draft.");
+    const id = kept()[0]!.outbox_id!;
+    expect(records()).toEqual([recordOf(id)]);
+    wakeUp();
+    finish(true);
+    await vi.waitFor(() => expect(typed).toHaveLength(1));
+    // The transport records this attempt (SessionTransport.send's wake), joined by the committed entry.
+    expect(typed[0]!.opts).toMatchObject({ committedOutboxIds: [id], wake: keptMessageWake(SENDER, id) });
+    expect(transportSend).not.toHaveBeenCalled();
+  });
+
+  it("an awake seat's next message, kept behind an earlier kept one, is recorded the same way, and each is typed once under its own", async () => {
+    const { records, recordOf } = recordingKeeper();
+    await send("first, kept while asleep");
+    wakeUp();
+    // A queue notification from before is still being sent, so the kept message hasn't gone yet when the next send arrives.
+    outbox.record({ outboxId: `${WAKE_INTENT_PREFIX}inflight`, senderSession: "openrig@system", destinationSession: SEAT, body: "n" });
+    db.prepare("UPDATE outbox_entries SET ts_dispatched = '2000-01-01T00:00:00.000Z' WHERE outbox_id = ?").run(`${WAKE_INTENT_PREFIX}inflight`);
+    expect(await (await send("second, after it woke")).json()).toMatchObject({ outcome: "retained", reason: "kept_in_order" });
+    const [first, second] = kept().map(r => r.outbox_id!);
+    expect(records()).toEqual([recordOf(first!), recordOf(second!)]);
+    outbox.claimForDelivery(`${WAKE_INTENT_PREFIX}inflight`);
+    outbox.finalizeDelivery(`${WAKE_INTENT_PREFIX}inflight`, "delivered");
+    await keeper.deliverHeld(SEAT);
+    expect(typed.map(t => [t.text, t.opts.wake])).toEqual([["first, kept while asleep", keptMessageWake(SENDER, first!)],
+      ["second, after it woke", keptMessageWake(SENDER, second!)]]);
+    expect(transportSend).not.toHaveBeenCalled();
   });
 
   it("a send to the awake seat while kept messages remain goes behind them, so they arrive in order", async () => {

@@ -340,6 +340,9 @@ export type StartupResult = {
   // not persisted on the failure event.
   | { ok: false; startupStatus: "attention_required" | "failed"; errors: string[]; evidence?: string; recovery?: string; missingConversation?: true;
     claudeForkUnavailable?: true;
+    /** The harness launch kept a resume it couldn't prove (the adapter's `resumeUnproven`): no gate, no proof of another
+     *  conversation. Not a failed resume: the conversation is unverified. */
+    resumeUnproven?: true;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence });
 
 interface StartupOrchestratorDeps {
@@ -420,6 +423,13 @@ export class StartupOrchestrator {
   }
 
   private readFile: (path: string) => string;
+  private wakeGate?: import("./wake-gate.js").WakeGate;
+
+  /** The one wake decision, for this orchestrator's own notices (its private transport included). */
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+    this.sessionTransport.attachWakeGate(gate);
+  }
 
   /** The process this Claude resume launch started, as the launch itself observes it (#1077): the one
    *  the adapter's readiness check pinned first, else one observed now. A rotation its hook later
@@ -1114,9 +1124,12 @@ export class StartupOrchestrator {
             // The launch is kept, so its notes (such as rules not applied) still describe the process that runs. They join
             // this start's other notes, which startNode returns with every result, as on a verified launch.
             for (const note of launchResult.warnings ?? []) warnings.push(`${input.sessionName ?? input.nodeId}: ${note}`);
+            // A resume's attention says whether it is only unproven, so status can call it unverified and a later proof can
+            // settle it; a proven mismatch or a gate says false.
             return this.fail(input, "attention_required", errors, launchResult.evidence,
               launchResult.forkIdentityPending ? forkContext ?? false : continuityOutcome === "fresh",
-              undefined, false, "harness_launch", true, launchResult.probe);
+              undefined, false, "harness_launch", true, launchResult.probe, undefined,
+              normalizedResumeToken ? launchResult.resumeUnproven === true : undefined);
           }
 
           if (fork && launchResult.missingConversation) {
@@ -1459,10 +1472,17 @@ export class StartupOrchestrator {
       if (!fork) {
         noticeTyped = true;
         if (input.adapter.runtime === "omp-tui") {
+          const held = !!deliveryInput.continuationDeferred;
+          const asked = this.wakeGate?.consider({ sessionName: input.binding.tmuxSession!, decider: "startup-held-notice", kind: "notice",
+            subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}`, route: "terminal" });
           const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
+          // Submission is confirmed when it returns nothing, unless the input was held for a deferred continuation.
+          this.wakeGate?.complete(asked?.attemptId ?? null, { reporter: "openrig-observed", route: "terminal",
+            fact: held ? "held" : failure ? "unknown" : "accepted" });
           if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
         } else {
-          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true }).catch(() => undefined);
+          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true,
+            wake: { decider: "startup-held-notice", kind: "notice", subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}` } }).catch(() => undefined);
         }
       }
     }
@@ -1594,6 +1614,7 @@ export class StartupOrchestrator {
     hasPendingWork?: boolean,
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence,
     readinessCode?: string,
+    resumeUnproven?: boolean,
   ): Extract<StartupResult, { ok: false }> {
     let automaticCancelled = false;
     let cancellationReadError: string | undefined;
@@ -1686,9 +1707,11 @@ export class StartupOrchestrator {
       ...(probe ? { probe } : {}),
       ...(readinessCode ? { readinessCode } : {}),
       ...(signinContinuation ? { signinContinuation } : {}),
+      // Recorded on a resume's harness-launch attention, true or false; an older event without it is read as before.
+      ...(resumeUnproven !== undefined ? { resumeUnproven } : {}),
     });
     return { ok: false, startupStatus: status, errors, evidence, ...(recovery ? { recovery } : {}),
-      ...(probe ? { probe } : {}),
+      ...(probe ? { probe } : {}), ...(resumeUnproven === true && status === "attention_required" ? { resumeUnproven: true as const } : {}),
       ...(missingConversation ? { missingConversation: true as const } : {}) };
   }
 

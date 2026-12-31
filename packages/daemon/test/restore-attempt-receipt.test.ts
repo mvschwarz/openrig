@@ -74,6 +74,30 @@ describe("deriveRestoreAttemptReceipt", () => {
     expect(receipt.excludedNodes).toEqual([expect.objectContaining({ logicalId: "historical" })]);
   });
 
+  // A later proof of an unproven resume settles to `resumed` (evidence source later_proof), never an operator recovery,
+  // and the receipt says what each reconciliation recorded, beside an operator recovery on another node.
+  it("names a later proof's settle as resumed, beside an operator recovery", () => {
+    const started = events.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1",
+      intendedRoster: [{ nodeId: "n1", logicalId: "lead" }, { nodeId: "n2", logicalId: "worker" }] });
+    events.emit({ type: "restore.completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: null,
+      rigResult: "partially_restored", warnings: [], nodes: [
+        { nodeId: "n1", logicalId: "lead", status: "attention_required", resumeUnproven: true },
+        { nodeId: "n2", logicalId: "worker", status: "attention_required" },
+      ] } });
+    events.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n1", attemptId: started.seq,
+      from: "attention_required", to: "resumed", evidence: { source: "later_proof", kind: "resumable_stamp" } });
+    events.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n2", attemptId: started.seq,
+      from: "attention_required", to: "operator_recovered", evidence: { tmux: true, fgProcess: "codex", resumeTokenUsed: true, paneState: "usable" } });
+
+    const receipt = deriveRestoreAttemptReceipt(db, "rig-1", started.seq);
+
+    expect(receipt.ok).toBe(true);
+    if (!receipt.ok) return;
+    expect(receipt.reconciliations.map((r) => [r.nodeId, r.to])).toEqual([["n1", "resumed"], ["n2", "operator_recovered"]]);
+    expect(receipt.currentNodes.map((n) => [n.nodeId, n.status])).toEqual([["n1", "resumed"], ["n2", "operator_recovered"]]);
+    expect(receipt.unresolvedIntendedSeats).toEqual([]);
+  });
+
   it("does not let a later attempt supply this attempt's completion", () => {
     const first = events.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1" });
     events.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s2" });
