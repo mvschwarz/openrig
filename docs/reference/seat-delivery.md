@@ -282,8 +282,9 @@ and effective modes and retains the text `Typing guard: on (hold)` for hold.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below) and a message kept while its seat wakes, which OpenRig tries to
-deliver once the seat runs again: check `rig seat held-messages <seat>` before resending. A held message isn't delivered, so `rig send` exits 1 for it,
+for a draft" below) and a message kept for a seat's wake: kept while its seat wakes, or,
+once the seat is awake, kept behind messages kept earlier (`kept_in_order`). OpenRig tries
+to deliver those in order once the seat runs: check `rig seat held-messages <seat>` before resending. A held message isn't delivered, so `rig send` exits 1 for it,
 as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
 changes: the saved message, its reason and outbox ids stay as they are, and it isn't
 retried, retired or marked failed because of it. `rig send` to several seats and
@@ -343,7 +344,7 @@ refusal nor retries an attempt; missing metadata cannot establish which check
 caused a historical refusal.
 
 Clearing a draft, changing modes or restarting does not flush saved messages or
-callbacks, except a message held only for a draft (below) and a message kept while its seat wakes, which OpenRig tries to deliver once the seat runs again (check `rig seat held-messages <seat>` before resending). To try again, send a current request: it rechecks the recipient and input.
+callbacks, except a message held only for a draft (below) and a message kept for a seat's wake (kept while it wakes, or behind messages kept earlier once it's awake), which OpenRig tries to deliver in order once the seat runs (check `rig seat held-messages <seat>` before resending). To try again, send a current request: it rechecks the recipient and input.
 A caller abort before paste cancels input; after a write may have started, the
 result preserves that uncertainty rather than claiming nothing was sent.
 
@@ -363,7 +364,7 @@ ones at that seat into itself (`retired_by: outbox@system`, reason `coalesced in
 draft, which keeps its own outcome (below). The newest names them: `rig seat
 held-messages` shows `coalesced: { count, outboxIds }` on it, and each coalesced
 record stays readable with `--id`. Held messages are never replayed, except a message
-held only for a draft (below), and a `draft-aware` queue wake's bounded retry, below,
+held only for a draft (below) and a message kept for a seat's wake (above), and a `draft-aware` queue wake's bounded retry, below,
 delivers only an entry still held, so this changes
 no delivery. A `draft-aware` attempt takes its sender's place only once it settles
 as held; one that is then delivered leaves the held messages as they are. A queue
