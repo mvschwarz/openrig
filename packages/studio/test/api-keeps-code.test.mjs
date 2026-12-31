@@ -32,7 +32,7 @@ test("only a short lowercase code passes; anything else is dropped, and the agen
 });
 
 test("a notes save's unconfirmed and stale flags pass through the real api(), so the notes page can tell a landed save from a conflict", async () => {
-  const notes = () => api("/api/places/settings/notes/save", { method: "POST", body: { person: "maya", text: "- x\n", expect: "abc" } });
+  const notes = () => api("/api/places/people/notes/save", { method: "POST", body: { person: "maya", text: "- x\n", expect: "abc" } });
   answer(502, { ok: false, unconfirmed: true, why: "Studio couldn't tell whether that was saved." });
   const u = await notes(); assert.equal(u.unconfirmed, true); assert.equal(u.stale, undefined);
   answer(409, { ok: false, stale: true, why: "Your notes changed since you opened them." });

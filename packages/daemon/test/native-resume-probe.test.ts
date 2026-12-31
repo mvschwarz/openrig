@@ -16,6 +16,42 @@ const currentUpdatePrompt = fs.readFileSync(new URL("./fixtures/codex-update-0.1
 // https://github.com/openai/codex/blob/b412ff32c417f855c2b2d1581b77058eed87c84b/codex-rs/tui/src/onboarding/snapshots/codex_tui__onboarding__trust_directory__tests__renders_snapshot_for_git_repo.snap
 const currentTrustPrompt = fs.readFileSync(new URL("./fixtures/codex-trust-0.156.1.txt", import.meta.url), "utf8");
 const firstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login.txt", import.meta.url), "utf8");
+const additionalDirectoryPrompt = fs.readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+  .split("\n").filter(row => !row.startsWith("# ")).join("\n").trimEnd();
+
+describe("Claude additional-directory trust", () => {
+  const probe = (paneContent: string) => assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent,
+    claudeAutoIdentityVerified: true, claudeResumeIdentityVerified: true });
+  const composer = `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)`;
+
+  it.each([additionalDirectoryPrompt, "Claude Code v2.1.357\n" + additionalDirectoryPrompt,
+    additionalDirectoryPrompt.replace("❯ No, start without it", "  No, start without it").replace("  Yes, add it", "❯ Yes, add it"),
+    additionalDirectoryPrompt.slice(additionalDirectoryPrompt.indexOf("❯ No, start without it"))])(
+    "needs an operator even with a native process/header and either choice focused", screen => {
+      expect(probe(screen)).toMatchObject({ status: "attention_required", code: "claude_additional_directory_gate",
+        detail: expect.stringContaining("OpenRig does not answer") });
+    });
+
+  it.each([" Adding a new directory:", additionalDirectoryPrompt.split("\n").slice(0, -3).join("\n"),
+    additionalDirectoryPrompt.split("\n").slice(0, -1).join("\n")])("waits for a partially drawn directory dialog", screen => {
+    expect(probe(screen)).toMatchObject({ status: "inconclusive", code: "awaiting_runtime" });
+  });
+
+  it("keeps a header-like path inside the dialog from hiding the gate", () => {
+    const screen = additionalDirectoryPrompt.replace("/fixture/topology/rigs/demo/seats/dev-builder", " /fixture/path\nClaude Code v2.1.357\nmore-path");
+    expect(probe(screen)).toMatchObject({ status: "attention_required", code: "claude_additional_directory_gate" });
+    expect(probe(screen + "\n" + composer).status).toBe("resumed");
+  });
+
+  it.each([
+    additionalDirectoryPrompt + "\n" + composer,
+    "Claude Code v2.1.357\n● Earlier prompt:\n" + additionalDirectoryPrompt.split("\n").map(row => "> " + row).join("\n"),
+    "Claude Code v2.1.357\n● Earlier prompt:\n" + additionalDirectoryPrompt.split("\n").map(row => "  " + row).join("\n"),
+    `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ ${additionalDirectoryPrompt}\n${"─".repeat(60)}`,
+  ])("does not gate a dismissed dialog, quoted text or a draft", screen => {
+    expect(probe(screen).status).toBe("resumed");
+  });
+});
 const legacyFirstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login-0.162.1.txt", import.meta.url), "utf8");
 const apiKeyLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-api-key-login.txt", import.meta.url), "utf8");
 const narrowFirstLoginPrompt = fs.readFileSync(new URL("./fixtures/codex-first-login-80x24.txt", import.meta.url), "utf8");
