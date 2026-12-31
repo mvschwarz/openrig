@@ -1,3 +1,4 @@
+import { readSeatWake } from "./standby-send.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -22,7 +23,7 @@ import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startu
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
-import type { AgentActivityStore } from "./agent-activity-store.js";
+import { isRunnerExit, type AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
@@ -53,7 +54,7 @@ import {
 import { readFreshOccupantRelations, readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
-import { communityHarnessOf } from "./built-in-runtimes.js";
+import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
@@ -63,6 +64,8 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { powershellQuote } from "../adapters/windows-launch.js";
 import { providerRecoveryCommand } from "./provider-recovery-command.js";
+import { parseClaudeLaunchRecord } from "./claude-launch-record.js";
+import { daemonRigCli, SEAT_RIG_NOT_RECORDED, seatRigCliState, type DaemonRigCli, type OpenrigCliPackage, type SeatRigCliState } from "./seat-rig-cli.js";
 
 // -- Row types for SQL results --
 
@@ -123,6 +126,8 @@ interface InventoryRow {
   session_community_harness?: string | null;
   session_community_runner?: number | null;
   session_community_hooks?: string | null;
+  /** The newest session's Claude launch record (JSON), read for the rig command its launch gave it. */
+  session_claude_launch?: string | null;
   intentionally_stopped: number | null;
   stop_attempt: string | null;
   startup_status: string | null;
@@ -983,6 +988,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatRig: SeatRigBuildContext = { packages: new Map() };
 
   const rows = nodeId === undefined
     ? queryInventoryRows(db, rigId)
@@ -1000,6 +1006,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatRig,
     }),
   );
 }
@@ -1035,6 +1042,7 @@ interface InventorySchemaCacheEntry {
   rigColumns: Set<string>;
   keepAliveBudget: boolean;
   hasSessionStopAttempt: boolean;
+  hasSessionClaudeLaunch: boolean;
 }
 
 const inventorySchemaCache = new WeakMap<Database.Database, InventorySchemaCacheEntry>();
@@ -1050,9 +1058,10 @@ function getInventorySchemaFlags(db: Database.Database): InventorySchemaCacheEnt
     .map((row) => (row as { name?: string }).name)
     .filter((name): name is string => typeof name === "string"));
   const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
-  const hasSessionStopAttempt = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
-    .some((column) => column.name === "stop_attempt");
-  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt };
+  const sessionColumns = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const hasSessionStopAttempt = sessionColumns.some((column) => column.name === "stop_attempt");
+  const hasSessionClaudeLaunch = sessionColumns.some((column) => column.name === "claude_launch");
+  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt, hasSessionClaudeLaunch };
   inventorySchemaCache.set(db, entry);
   return entry;
 }
@@ -1062,7 +1071,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
   // and the rig name
   // Older databases predate some node columns. Select NULL for a missing one so
   // the projection keeps its pre-column behaviour instead of failing the read.
-  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt } = getInventorySchemaFlags(db);
+  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt, hasSessionClaudeLaunch } = getInventorySchemaFlags(db);
   const nodeColumnOrNull = (name: string) => nodeColumns.has(name) ? `n.${name}` : "NULL";
   const rigColumnOrNull = (name: string) => rigColumns.has(name) ? `r.${name}` : "NULL";
   const codexConfigProfileSelect = nodeColumnOrNull("codex_config_profile");
@@ -1125,6 +1134,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       ${sessionCommunityHarnessSelect(db)} as session_community_harness,
       ${sessionCommunityRunnerSelect(db)} as session_community_runner,
       ${sessionActivityHooksSelect(db)} as session_community_hooks,
+      ${hasSessionClaudeLaunch ? "s.claude_launch" : "NULL"} as session_claude_launch,
       s.intentionally_stopped,
       ${sessionStopAttemptSelect} as stop_attempt,
       s.startup_status,
@@ -1197,6 +1207,33 @@ interface InventoryBuildContext {
   /** Per-inventory-build cache of each rig's fresh-occupant relation (`readFreshOccupantRelations`), so a rig's stopped
    *  seats share one read per build instead of each reading and parsing the rig's whole fresh-launch history. */
   freshOccupantRelationsByRig: Map<string, Record<string, string | null>>;
+  /** Per-inventory-build: the daemon's own rig command, read once when the first running agent seat needs it, and each
+   *  CLI's package, read once per build. */
+  seatRig: SeatRigBuildContext;
+}
+
+interface SeatRigBuildContext {
+  daemon?: DaemonRigCli;
+  packages: Map<string, OpenrigCliPackage | null>;
+}
+
+/** A running agent seat's rig command against the daemon's (seat-rig-cli.ts), from the `rig` its newest session's Claude
+ *  launch recorded: a seat link, or the first `rig` on a managed launch's PATH. Only the database and file metadata are
+ *  read here, never a process: a seat with no such record (a Codex or Pi seat, or one launched before this was recorded)
+ *  reads unknown, and `rig doctor` reads it live. */
+function seatRigOf(row: InventoryRow, ctx: SeatRigBuildContext): SeatRigCliState {
+  const record = parseClaudeLaunchRecord(row.session_claude_launch);
+  const rigCli = record?.rigCli;
+  // Nothing to compare: the daemon's own rig isn't read for it.
+  if (!record || !rigCli) return { state: "unknown", cause: "not_recorded", why: SEAT_RIG_NOT_RECORDED };
+  const daemon = (ctx.daemon ??= daemonRigCli());
+  return seatRigCliState({
+    seat: { logicalId: row.logical_id, rigName: row.rig_name, runtime: row.runtime },
+    launchRig: { rigCli, ...(record.rigVia ? { rigVia: record.rigVia } : {}), ...(record.rigPath ? { rigPath: record.rigPath } : {}) },
+    daemonCli: daemon.cli,
+    openrigHome: daemon.openrigHome,
+    packages: ctx.packages,
+  });
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1226,6 +1263,7 @@ function buildInventoryItem(
     customPolicyCache,
     launchSnapshotByRig,
     freshOccupantRelationsByRig,
+    seatRig: seatRigContext,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1294,7 +1332,10 @@ function buildInventoryItem(
   // a row recorded before attempts were kept has none), the session reads exited or superseded, and no binding is left.
   const stopConfirmed = row.intentionally_stopped === 1 && row.stop_attempt === null
     && (row.session_status === "exited" || row.session_status === "superseded") && row.binding_id === null;
-  const standbyStopped = row.intentionally_stopped === 1 && row.session_status === "exited" && readStandbyStop(db, row.node_id) !== null;
+  // Read only for a seat stopped and exited (as before), and once: the wake below uses the same reading. A schema without
+  // the columns it needs never reaches it for a running seat.
+  const standby = row.intentionally_stopped === 1 && row.session_status === "exited" ? readStandbyStop(db, row.node_id) : null;
+  const standbyStopped = standby !== null;
   // A stop recorded before the seat ever started. A shell still running from a failed start reads running.
   const stoppedBeforeStart = sessionStatus !== "running" ? stopBeforeStart(db, row.node_id) : null;
   const lifecycleState = keepAliveIncident?.exhausted && sessionStatus !== "running" ? "attention_required"
@@ -1311,6 +1352,7 @@ function buildInventoryItem(
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict, row.session_origin === "claimed");
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
+  const seatRig = sessionStatus === "running" && deriveNodeKind(row.runtime) === "agent" ? seatRigOf(row, seatRigContext) : undefined;
   // This session's own startup failure, when it's the node's newest startup event: read once, for its stage and its error.
   const ownFailure = (row.startup_status === "attention_required" || row.startup_status === "failed") && row.session_id
     ? getLatestStartupFailedEvent(db, row.node_id, row.session_id) : null;
@@ -1341,6 +1383,8 @@ function buildInventoryItem(
     intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
     ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
+    // Wake on a send: a sleeping seat's wake (waking, or failed with its reason) and when it last woke (standby-send.ts).
+    ...(standby ? readSeatWake(db, row.node_id, standby) : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
     // recorded on a row already exited or superseded that no probe has proven absent: its attempt is still set).
     ...(row.intentionally_stopped === 1 && !stopConfirmed && !standbyStopped ? { stopRequested: true } : {}),
@@ -1417,6 +1461,7 @@ function buildInventoryItem(
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
     ...(conversationUnverified ? { conversationUnverified } : {}),
+    ...(seatRig ? { seatRig } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...inputHolds(db, row.node_id, row.session_name),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
@@ -1549,6 +1594,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatRig: SeatRigBuildContext = { packages: new Map() };
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1562,6 +1608,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }
@@ -2073,7 +2120,7 @@ export function attachTerminalActivityAndWork(
     const arbitratedNeedsInput = arbitratedNeedsInputSignal(arb);
     const latest = !sessionMissing && entry.agentActivity == null && entry.canonicalSessionName
       ? deps.agentActivity?.getLatestForNode({ nodeId: entry.nodeId, sessionName: entry.canonicalSessionName, now,
-        order: entry.runtime === "claude-code" ? "source" : "arrival" }) ?? null : null;
+        order: hookReadOrder(entry.runtime) }) ?? null : null;
     const hook = !sessionMissing && entry.agentActivity == null
       ? retainedProviderFailure(deps.agentActivity, { nodeId: entry.nodeId, sessionName: entry.canonicalSessionName,
         runtime: entry.runtime, now }, latest) ?? latest : latest;
@@ -2268,6 +2315,12 @@ export function hookOrPaneActivity(
   idleYieldsToFrame = false,
   runtime?: string | null,
 ): { source: "hook" | "limit" | "pane"; activity: AgentActivity } | null {
+  // A verified process exit outranks a pane sample taken before that exit. A later pane observation can still win.
+  if (hookActivity?.rawEvent === "Stop" && isRunnerExit(hookActivity.rawSubtype, runtime ?? null)
+    && hookActivity.generationProvenance === "resolved" && hookActivity.stale !== true
+    && !(Date.parse(structural?.captureStartedAt ?? "") > Date.parse(hookActivity.eventAt ?? ""))) {
+    return { source: "hook", activity: hookActivity };
+  }
   // A current hook-review menu can follow Stop without posting another lifecycle hook. Only a capture begun after
   // that idle hook replaces it; running/needs_input hooks keep their meaning. The structural cache owns freshness.
   const newerHookReview = runtime === "codex" && structural?.state === "attention" && structural.reason === "hook_trust_gate"
@@ -2327,6 +2380,11 @@ function withCodexApprovalCommand(hook: AgentActivity, structural: StructuralObs
   return { ...hook, evidence: structural.evidence };
 }
 
+function hookReadOrder(runtime: string | null | undefined): "source" | "arrival" {
+  // A community preset's own exit hook can arrive after a newer working post.
+  return runtime === "claude-code" || isCommunityHarnessRuntime(runtime) ? "source" : "arrival";
+}
+
 /** A seat's activity now from a live hook, else the cached pane reading (hookOrPaneActivity), without terminal motion.
  *  Capture-free. Prompt wakes read it; readSeatActivityAsRigPs adds the motion rig ps applies. */
 export function readCurrentSeatActivity(sources: {
@@ -2337,7 +2395,7 @@ export function readCurrentSeatActivity(sources: {
   const runtime = sources.runtimeOf(sessionName);
   const structural = sources.structural.getStructuralActivity(sessionName);
   const resolved = hookOrPaneActivity(sources.hooks.getLatestForNode({ sessionName,
-    order: runtime === "claude-code" ? "source" : "arrival" }), structural, false, runtime);
+    order: hookReadOrder(runtime) }), structural, false, runtime);
   return { activity: resolved?.activity ?? null, runtime, structural };
 }
 
@@ -2355,7 +2413,7 @@ export function readSeatActivityAsRigPs(sources: {
 }, sessionName: string): AgentActivity {
   const now = sources.now?.() ?? new Date();
   const runtime = sources.runtimeOf(sessionName);
-  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: runtime === "claude-code" ? "source" : "arrival" });
+  const hookActivity = sources.hooks.getLatestForNode({ sessionName, now, order: hookReadOrder(runtime) });
   const { activity, withMotion } = capturelessSeatActivity({ sessionName, runtime, hookActivity,
     structural: sources.structural.getStructuralActivity(sessionName), motion: sources.motion.getSeatActivity(sessionName), now,
     providerFailure: retainedProviderFailure(sources.hooks, { sessionName, runtime, now }, hookActivity) });
@@ -2447,6 +2505,11 @@ export function capturelessSeatActivity(input: {
   const withMotion = (activity: AgentActivity, currentIdleFrame = false): AgentActivity => {
     if (!motionRunning || activity.reason === "unrecognized_client_version" || (currentIdleFrame && activity.state === "idle")) return activity;
     if (activity.state !== "idle" && activity.state !== "unknown") return activity;
+    // A confirmed exit is newer than output from before it. window_activity has second precision,
+    // so output in the exit's second cannot establish that the seat ran after the exit either.
+    if (activity.rawEvent === "Stop" && isRunnerExit(activity.rawSubtype, runtime ?? null)
+      && activity.generationProvenance === "resolved" && activity.stale !== true
+      && !(Math.floor(Date.parse(motion?.lastActivityAt ?? "") / 1000) > Math.floor(Date.parse(activity.eventAt ?? "") / 1000))) return activity;
     return {
       state: "running",
       reason: "window_activity_motion",
@@ -2564,7 +2627,7 @@ export async function attachAgentActivity(
       nodeId: entry.nodeId,
       sessionName: entry.canonicalSessionName,
       now: sampledAt,
-      order: entry.runtime === "claude-code" ? "source" : "arrival",
+      order: hookReadOrder(entry.runtime),
     }) : null;
     const structural = entry.canonicalSessionName
       ? deps.structuralActivity?.getStructuralActivity(entry.canonicalSessionName) ?? null

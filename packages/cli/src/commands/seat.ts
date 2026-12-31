@@ -3,7 +3,7 @@ import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, terminalAuthHeaders } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, SEAT_LAUNCH_TIMEOUT_MS, terminalAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -1145,7 +1145,7 @@ identity remains unverified; a version number alone cannot clear it.
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 150_000 })
         // set-model waits for any operation already holding the seat, such as a restart (it's saved after it).
         : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify" || path === "set-model"
-        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
+        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: SEAT_LAUNCH_TIMEOUT_MS })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
         // A Codex profile change runs the native profile check (up to 10 s) before answering.
@@ -1158,7 +1158,7 @@ identity remains unverified; a version number alone cannot clear it.
             : await client.post<Record<string, unknown>>(route, body);
       const plan = res.data["plan"];
       if (onPlanRequired && res.status === 400 && res.data["code"] === "plan_required" && plan && typeof plan === "object") {
-        res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: 120_000 });
+        res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: SEAT_LAUNCH_TIMEOUT_MS });
       }
     } catch (err) {
       // #5036: a daemon older than compare-and-set has no /set-env-cas route and answers 404. Refuse loudly; never fall

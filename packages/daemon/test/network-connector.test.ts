@@ -20,8 +20,8 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { eraseQueue, clearOrphanedRequestChoices } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
-import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
-import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type NetworkBindingError } from "../src/domain/network/network-bindings.js";
+import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
@@ -667,7 +667,7 @@ describe("network connector", () => {
         ["hub-g3", (writeFileSync(join(root, "PROOF.docx"), "# proof"), join(root, "PROOF.docx")), "The answer went without PROOF.docx: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can go with an answer.",
           "PROOF.docx didn't go: only a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT, MD or JSON) or a sound (WAV, MP3 or M4A) can travel with an answer. The answer went without it."],
         ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
-          "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
+          "big.png didn't go: it's 2.1 MiB, and a file can travel with an answer up to 2 MiB. The answer went without it."],
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: it's missing or can't be read.",
           `missing.png didn't go: it couldn't be read on host-1a2b3c4d. The answer went without it.`],
         ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
@@ -3965,6 +3965,14 @@ describe("network connector", () => {
       expect(odd.status).toBe(400);
       expect(await odd.json()).toMatchObject({ error: "invalid_request_route" });
       expect(repo.getById("route-odd")).toBeNull();
+      // askPerson with a peer: refused in this route's own field names. Red before: it named an --ask-person flag no command has.
+      const both = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
+        headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
+        body: JSON.stringify({ askPerson: true, requestId: "route-both", body: "x", peer: PEER }) });
+      expect(both.status).toBe(400);
+      expect(await both.json()).toEqual({ error: "invalid_request_route",
+        message: "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson." });
+      expect(repo.getById("route-both")).toBeNull();
       expect(hub.creates).toBe(creates);
     });
 
@@ -5031,15 +5039,19 @@ describe("network connector", () => {
       const five = Array.from({ length: 5 }, (_, n) => ({ ...humanQuestions[0], id: `q${n}` }));
       await expect(ask("req-p7", { humanQuestions: five })).rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("Nothing was recorded.") });
       await expect(ask("req-p8", { askPerson: 1 })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route" });
-      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route" });
+      // askPerson comes only in the route's body, so the refusal names the body's fields, never a CLI flag that doesn't exist.
+      // Red before: it named --requester-of and an --ask-person flag.
+      const notBoth = "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.";
+      await expect(ask("req-p9", { peerConnection: "con_x" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p2", { peer: PEER })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
+      await expect(ask("req-p10", { requesterOf: "work-1" })).rejects.toMatchObject({ code: "invalid_request_route", message: notBoth });
       await expect(ask("req-p3", { tags: ["network-binding:x"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(ask("req-p4", { tags: ["openrig:asks-person"] })).rejects.toMatchObject({ code: "invalid_tags" });
       await expect(originateNetworkRequest(deps, bindings.get(b.id)!, { peer: PEER, requestId: "req-p5", body: "x", tags: ["piece:a"] }))
         .rejects.toMatchObject({ code: "invalid_request_route" });
       hub.askPersonOffered = false;
       await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "ask_person_unsupported" });
-      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9"]) expect(repo.getById(id)).toBeNull();
+      for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6", "req-p7", "req-p8", "req-p9", "req-p10"]) expect(repo.getById(id)).toBeNull();
       expect(hub.personAsks).toHaveLength(0);
       // Questions are optional: a plain askPerson goes with its words and tags, and no buttons.
       hub.askPersonOffered = true;
@@ -5639,8 +5651,11 @@ describe("network connector", () => {
       expect((await send(b.id, "req-before-refusal")).state).toBe("sent");
       hub.revoked = true;
       expect(await pass(b.id)).toMatchObject({ error: "revoked" });
-      const why = `The network refused this connection's key (The hub refused this participant's credential.). It takes no network work here, and its key isn't used. `
-        + `OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${session} (or restart this daemon) and it takes its new key.`;
+      // Red before: it said its owner reconnecting it was the way back, as if its owner had disconnected it, which nobody may have done.
+      const why = `The network refused this connection's key (The hub refused this participant's credential.). Its owner may have disconnected it on the account page, `
+        + `another copy of this OpenRig home may have taken its connection, or a new key was lost before it was stored (a stop during a carry). It takes no network work here, `
+        + `and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history. Run rig network connect ${session}: it asks the account `
+        + `for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${session} again.`;
       // Red before: revoked and dropped from the list, so the enrollment's next list told the account to drop the connection its owner held.
       expect(bindings.get(b.id)).toMatchObject({ state: "disconnected", stateReason: why, awaitingReconnectAt: expect.any(String), connectionId: CONNECTION });
       expect(bindings.listed().map((x) => x.id)).toEqual([b.id]);
@@ -6770,9 +6785,13 @@ describe("network connector", () => {
         readonly revoked = new Set<string>();
         /** Names the account refuses outright when a list sends them. */
         readonly refuses = new Set<string>();
+        /** Connections whose owner holds them disconnected on the account page: listed by name, with no key. */
+        readonly ownerHolds = new Set<string>();
         /** Runs while a list waits on the account, before it answers; the list waits for what it returns. */
         duringList: (() => Promise<void>) | null = null;
         down = false;
+        /** How many lists to answer unavailable (503), as the account does when a key it issued was replaced meanwhile. */
+        unavailable = 0;
         private minted = 0;
         readonly fetch: AccountFetch = async (url, init) => {
           if (this.down) throw new Error("connect ECONNREFUSED");
@@ -6784,6 +6803,7 @@ describe("network connector", () => {
           if (path !== "/api/connector/identities" || !body.participants) return reply(404, { error: "not_found" });
           this.lists.push(body.participants);
           await this.duringList?.();
+          if (this.unavailable > 0) { this.unavailable -= 1; return reply(503, { error: "unavailable", message: "The account can't answer right now. Try again in a minute." }); }
           const participants = body.participants.map((entry) => {
             if (entry.local && this.refuses.has(entry.local)) {
               return { local: entry.local, connection: entry.connection, refused: "address_taken", message: "Another participant holds this address." };
@@ -6794,7 +6814,22 @@ describe("network connector", () => {
               if (key) this.revoked.add(key);
               return { held: "name_rule", connection: entry.connection };
             }
+            // A seat connecting for the first time (no connection yet): the account makes its connection and gives it a key.
+            if (!entry.connection) {
+              const connection = `con_new_${++this.minted}`, bearer = `tok-new-${this.minted}`;
+              this.keys.set(connection, bearer);
+              return { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection, state: "connected", bearer };
+            }
             const listed = { local: entry.local, hubSeat: `${entry.local}@${body.host}`, connection: entry.connection, state: "connected" };
+            if (this.ownerHolds.has(entry.connection)) return { ...listed, state: "disconnected" };
+            // rekey: a fresh key for a connection Core holds without its current key; never for one held there.
+            if (entry.rekey && !this.held.has(entry.connection)) {
+              const old = this.keys.get(entry.connection);
+              if (old) this.revoked.add(old);
+              const bearer = `tok-rekey-${++this.minted}`;
+              this.keys.set(entry.connection, bearer);
+              return { ...listed, bearer };
+            }
             if (!this.held.delete(entry.connection)) return listed;
             const bearer = `tok-renamed-${++this.minted}`;
             this.keys.set(entry.connection, bearer);
@@ -6910,7 +6945,8 @@ describe("network connector", () => {
         // One whole list: the enrollment's other seat as it was, and the carried seat by its new name with the held connection.
         expect(account.lists.slice(lists)).toHaveLength(1);
         expect(account.lists.at(-1)).toHaveLength(2);
-        expect(account.lists.at(-1)).toEqual(expect.arrayContaining([{ local: NEW, connection: HELD }, { local: "dev-alex@crew", connection: OTHER }]));
+        // The carried binding waits for its new key, so it's listed asking for one (rekey); the account gives it by the move anyway.
+        expect(account.lists.at(-1)).toEqual(expect.arrayContaining([{ local: NEW, connection: HELD, rekey: true }, { local: "dev-alex@crew", connection: OTHER }]));
         // The held work is handed to the new seat, with a note naming the carry, and the new seat is woken for it.
         const successor = carried.body.carried.moved[0]!.to;
         expect(carried.body.carried).toEqual({ from: OLD, moved: [{ from: local, to: successor }], listed: true, problem: null });
@@ -6966,6 +7002,187 @@ describe("network connector", () => {
         expect(repo.getById(waitId)).toMatchObject({ state: "pending", destinationSession: NEW });
       });
 
+      // Red before: nothing asked the account for a new key, so a key lost before it was stored waited for a Reconnect the
+      // account refused (it held the connection as connected), until the owner disconnected and reconnected it.
+      it("a binding whose new key was lost asks the account for a fresh one on its next list (rekey), and a list answered unavailable is sent once more", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        // The account issued a new key for its connection, which never reached this daemon (a stop during a carry): the
+        // network refuses the one it holds.
+        account.revoked.add("tok-other");
+        account.keys.set(OTHER, "tok-lost");
+        expect(await pass(other.id)).toMatchObject({ error: "revoked" });
+        expect(bindings.get(other.id)).toMatchObject({ state: "disconnected", awaitingReconnectAt: expect.any(String) });
+        account.unavailable = 1;
+        const lists = account.lists.length;
+        const back = await store.connect(bindings, { session: "dev-alex@crew" });
+        expect(back).toMatchObject({ id: other.id, state: "active", connectionId: OTHER, credentialRevision: other.credentialRevision + 1 });
+        expect(readNetworkCredential(home, other.id, other.credentialRevision + 1)).toBe("tok-rekey-1");
+        // Two lists: the one answered unavailable, then the same list again, each asking for the waiting binding's new key.
+        expect(account.lists.slice(lists)).toHaveLength(2);
+        for (const list of account.lists.slice(lists)) expect(list).toContainEqual({ local: "dev-alex@crew", connection: OTHER, rekey: true });
+        // Active again, it asks for nothing more.
+        await store.resync(bindings);
+        expect(account.lists.at(-1)).toContainEqual({ local: "dev-alex@crew", connection: OTHER });
+      });
+
+      // Red before: its words still named the seat it left, and following them connected that gone seat as a new participant.
+      it("a binding waiting for a new key, carried to a renamed seat, names that seat and the account page's name for the way back", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        bindings.awaitReconnect(other.id, "The account has dev-alex@crew disconnected: its owner holds it there.");
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        const renamed = seatIn(rigs.createRig("crew").id, "ash", "crew");
+        account.down = true;
+        const carried = await carry(renamed.session, other.id);
+        expect(carried.status).toBe(200);
+        expect(carried.body).toMatchObject({ id: other.id, localSession: renamed.session, state: "disconnected",
+          stateReason: `Carried to ${renamed.session} while it waited for a new key, so it takes no network work yet. The account page shows it as dev-alex@crew. If its owner disconnected it there, they reconnect dev-alex@crew on the account page; then run rig network connect ${renamed.session}, and it takes its new key.` });
+        expect(carried.body.carried.listed).toBe(false);
+      });
+
+      // Red before: the words took the page name from before the carry's list, so with the account listing it under the new seat
+      // they still sent the owner to reconnect the old name, an entry the account no longer lists.
+      it("a waiting binding carried while the account answers is named in its words by the entry the account lists after the carry", async () => {
+        await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        bindings.awaitReconnect(other.id, "The account has dev-alex@crew disconnected: its owner holds it there.");
+        account.ownerHolds.add(other.connectionId!);
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        const renamed = seatIn(rigs.createRig("crew").id, "ash", "crew");
+        const carried = await carry(renamed.session, other.id);
+        expect(carried.status).toBe(200);
+        // The account answered under the new seat, its owner still holding it: the words name that entry, not the old one.
+        expect(bindings.get(other.id)).toMatchObject({ localSession: renamed.session, state: "disconnected", participantName: renamed.session,
+          stateReason: `Carried to ${renamed.session} while it waited for a new key, so it takes no network work yet. The account page shows it as ${renamed.session}. If its owner disconnected it there, they reconnect ${renamed.session} on the account page; then run rig network connect ${renamed.session}, and it takes its new key.` });
+        expect(carried.body).toMatchObject({ stateReason: expect.stringContaining(`The account page shows it as ${renamed.session}.`) });
+        expect(account.lists.at(-1)).toContainEqual(expect.objectContaining({ local: renamed.session, connection: other.connectionId }));
+      });
+
+      // Controlled: the seat's rig is archived while the account answers its connect. Red before: seatGone ran only before the
+      // turn, so the binding was saved active for a seat nobody serves.
+      it("controlled: a seat archived while the account answers its connect is refused seat_not_current, nothing is saved, and the account is asked to drop it", async () => {
+        await heldSeat();
+        const rigs = new RigRepository(db);
+        const fresh = rigs.createRig("fresh");
+        const seat = seatIn(fresh.id, "kim", "fresh");
+        account.duringList = async () => {
+          account.duringList = null;
+          rigs.archiveRig(fresh.id);
+        };
+        await expect(store.connect(bindings, { session: seat.session })).rejects.toMatchObject({ code: "seat_not_current", message: goneSeatWords(seat.session, "archived") });
+        expect(bindings.list().filter((b) => b.localSession === seat.session)).toEqual([]);
+        expect(account.lists.at(-2)).toContainEqual(expect.objectContaining({ local: seat.session }));
+        expect(account.lists.at(-1)!.some((p) => p.local === seat.session)).toBe(false);
+      });
+
+      // Controlled: a second connect waits for the enrollment's turn while the first's list is with the account, and its rig is
+      // archived meanwhile. Red before: it wasn't checked again in its turn, so its seat was sent to the account and bound.
+      it("controlled: a connect whose seat is archived while it waits for its turn is refused seat_not_current there, and its seat is never sent", async () => {
+        await heldSeat();
+        const rigs = new RigRepository(db);
+        const first = seatIn(rigs.createRig("one").id, "lee", "one");
+        const second = rigs.createRig("two");
+        const waiting = seatIn(second.id, "kai", "two");
+        let late: Promise<unknown> | null = null;
+        account.duringList = async () => {
+          account.duringList = null;
+          late = store.connect(bindings, { session: waiting.session }).catch((error: unknown) => error);
+          for (let tick = 0; tick < 20; tick++) await new Promise((resolve) => setImmediate(resolve));
+          rigs.archiveRig(second.id);
+        };
+        await store.connect(bindings, { session: first.session });
+        expect(await late).toMatchObject({ code: "seat_not_current", message: goneSeatWords(waiting.session, "archived") });
+        expect(account.lists.some((list) => list.some((p) => p.local === waiting.session))).toBe(false);
+        expect(bindings.list().filter((b) => b.localSession === waiting.session)).toEqual([]);
+      });
+
+      // Red before: status read such a binding as active under the old seat, with nothing saying its requests went unworked.
+      it("status says a binding whose seat was removed or archived works none of its requests until it's carried, naming the carry and the disconnect", async () => {
+        const { held, oldNode, lab } = await heldSeat();
+        const other = bindings.list().find((b) => b.localSession === "dev-alex@crew")!;
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => HOST, accountTimeoutMs: 2000, hubConnect: connect }));
+        const retired = async (id: string) => ((await (await app.request("/api/network/bindings")).json()) as { bindings: Array<{ id: string; retired: string | null }> })
+          .bindings.find((b) => b.id === id)!.retired;
+        expect(await retired(held.id)).toBeNull();
+        expect(await retired(other.id)).toBeNull();
+        relaunchRenamed(lab, oldNode);
+        const words = (seat: string, id: string) => `${seat} was removed or archived here, so nobody works this binding's network requests: they wait until the binding is carried. If you renamed it, carry the binding: rig network connect <new seat> --binding ${id}. To end it instead: rig network disconnect ${id}.`;
+        expect(await retired(held.id)).toBe(words(OLD, held.id));
+        // Removed outright (rig shrink deletes the node, its sessions with it): the same words.
+        db.prepare("DELETE FROM sessions WHERE node_id = ?").run(oldNode);
+        db.prepare("DELETE FROM nodes WHERE id = ?").run(oldNode);
+        expect(await retired(held.id)).toBe(words(OLD, held.id));
+        // A seat that keeps the name rule, its rig taken down: the same words.
+        const rigs = new RigRepository(db);
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "crew")!.id);
+        expect(await retired(other.id)).toBe(words("dev-alex@crew", other.id));
+        // Red before (review): rig up with nothing renamed launches the same name again, which takes the binding's requests by
+        // that name, so nothing is said; saying nobody works them would send a person to disconnect a binding that works.
+        seatIn(rigs.createRig("crew").id, "alex", "crew");
+        expect(await retired(other.id)).toBeNull();
+        // Carried to the renamed seat: nothing more to say.
+        expect((await carry(NEW, held.id)).status).toBe(200);
+        expect(await retired(held.id)).toBeNull();
+      });
+
+      // Red before: connect under a seat's old name made a network
+      // agent in the archived rig that took requests nobody worked on; a removed seat's leftover session did the same.
+      it("connect refuses only a seat confirmed removed or archived: the old name, a same-name relaunch, stopped, removed, archived and unknown", async () => {
+        await store.enroll(bindings, { code: "code-1", site: "https://account.example" });
+        const rigs = new RigRepository(db);
+        const lab = rigs.listRigs().find((r) => r.name === "lab")!;
+        const attempt = async (session: string) => {
+          try { const b = await store.connect(bindings, { session }); return { ok: true, session: b.localSession, nodeId: b.nodeId }; }
+          catch (e) { const err = e as NetworkBindingError; return { ok: false, code: err.code, status: err.status, message: err.message }; }
+        };
+        const refused = (session: string, gone: "removed" | "archived") => ({ ok: false, code: "seat_not_current", status: 409, message: goneSeatWords(session, gone) });
+        // 1. The old name after a rename (rig down, rig up the renamed spec): its node is in the archived rig.
+        const old = seatIn(lab.id, "writer");
+        relaunchRenamed(lab, old.nodeId);
+        expect(await attempt(old.session)).toEqual(refused(old.session, "archived"));
+        // 2. The same name launched again (rig down and up, nothing renamed): the name is the new rig's seat, which connects.
+        const crew = rigs.createRig("crew");
+        const before = seatIn(crew.id, "alex", "crew");
+        rigs.archiveRig(crew.id);
+        db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?)").run(crew.id);
+        const again = seatIn(rigs.createRig("crew").id, "alex", "crew");
+        expect(again.session).toBe(before.session);
+        // The binding follows the new rig's node, never the archived one that shares its name.
+        expect(await attempt(again.session)).toEqual({ ok: true, session: again.session, nodeId: again.nodeId });
+        expect(again.nodeId).not.toBe(before.nodeId);
+        // 3. Stopped (rig down, not launched again): its rig isn't archived, so it connects as before.
+        const ops = rigs.createRig("ops");
+        const stopped = seatIn(ops.id, "sam", "ops");
+        db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(stopped.nodeId);
+        expect(await attempt(stopped.session)).toEqual({ ok: true, session: stopped.session, nodeId: stopped.nodeId });
+        // 4. Removed: its node is gone and only a session row is left.
+        const shrink = rigs.createRig("shrink");
+        const removed = seatIn(shrink.id, "kim", "shrink");
+        db.pragma("foreign_keys = OFF");
+        db.prepare("DELETE FROM nodes WHERE id = ?").run(removed.nodeId);
+        db.pragma("foreign_keys = ON");
+        expect(await attempt(removed.session)).toEqual(refused(removed.session, "removed"));
+        // 5. Archived without a relaunch.
+        const arch = rigs.createRig("arch");
+        const archived = seatIn(arch.id, "lee", "arch");
+        rigs.archiveRig(arch.id);
+        expect(await attempt(archived.session)).toEqual(refused(archived.session, "archived"));
+        // 6. Unknown: the read of whether its rig is archived fails, so it isn't refused for it.
+        const unknown = seatIn(rigs.createRig("lost").id, "ray", "lost");
+        const prepare = db.prepare.bind(db);
+        const failing = (sql: string) => { if (sql.includes("SELECT archived_at AS archivedAt FROM rigs")) throw new Error("disk I/O error"); return prepare(sql); };
+        (db as unknown as { prepare: typeof failing }).prepare = failing;
+        try { expect(await attempt(unknown.session)).toEqual({ ok: true, session: unknown.session, nodeId: unknown.nodeId }); }
+        finally { (db as unknown as { prepare: typeof prepare }).prepare = prepare; }
+        // A refusal changes nothing: no binding for the refused seats.
+        for (const s2 of [old.session, removed.session, archived.session]) expect(bindings.list().some((b) => b.localSession === s2)).toBe(false);
+      });
+
       it("refuses, changing nothing, a binding that isn't held, a seat whose name breaks the rule, the held seat itself, and a seat already connected", async () => {
         const { held, oldNode, lab, local } = await heldSeat();
         relaunchRenamed(lab, oldNode);
@@ -6974,7 +7191,7 @@ describe("network connector", () => {
         const direct = bindings.create({ session: NEW, hubUrl: "https://hub.example/mcp", hubSeat: NEW_ADDRESS, token: "tok-direct" });
         const lists = account.lists.length;
         const refusals = [
-          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is current here, so its work stays with it. Only a binding the network holds by its seat's name, or one whose seat is gone or archived, is carried.`],
+          [other.id, NEW, 409, "binding_not_held", `${other.id} isn't held: its seat dev-alex@crew keeps the network's name rule and is still current here, so its work stays with it. If ${NEW} is its rename, take dev-alex@crew away first (rig shrink, or rig down and rig up the renamed spec), then run this again.`],
           [held.id, dashed.session, 400, "seat_name_not_allowed", expect.stringMatching(/^dev-code-reviewer@lab can't join the network: its member 'code-reviewer' has a dash\. /)],
           [held.id, OLD, 409, "same_seat", `${held.id} is on ${OLD} already. Name the new seat the rename in its rig spec made.`],
           [held.id, NEW, 409, "seat_already_connected", `${NEW} is already connected (${direct.id}). Disconnect it first.`],
@@ -7993,7 +8210,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).not.toMatch(/nothing wakes you/i);
     // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
     // resolution. Red before: it said the seat's notes stay on this computer.
-    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MiB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);

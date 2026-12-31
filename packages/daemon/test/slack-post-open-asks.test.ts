@@ -685,6 +685,7 @@ describe("POST /slack/post-open-asks", () => {
       return `${id}:${result.lastInsertRowid}`;
     };
     const dispatched: Array<{ decisionId?: string }> = [];
+    let dispatchHook = () => {};
     const buffer = new DispatchBuffer(home);
     const subsystem = {
       restart: () => {},
@@ -692,6 +693,7 @@ describe("POST /slack/post-open-asks", () => {
       // Accepted into the buffer, never delivered here: the route reports it queued, awaiting its receipt.
       dispatch: (op: string, ref: string, payload: unknown, opts?: { decisionId?: string }) => {
         dispatched.push({ decisionId: opts?.decisionId });
+        dispatchHook();
         buffer.enqueue({ kind: "outbound_decision", decisionId: opts!.decisionId!, op, entityBindingRef: ref, payload });
         return { ok: true as const, decisionId: opts!.decisionId! };
       },
@@ -706,7 +708,7 @@ describe("POST /slack/post-open-asks", () => {
     const post = (body: object = {}) => app.request("/slack/post-open-asks", {
       method: "POST", headers: { "content-type": "application/json", "x-openrig-session": "operator@rig" }, body: JSON.stringify(body),
     });
-    return { home, ask, dispatched, post };
+    return { home, ask, dispatched, post, onDispatch: (hook: () => void) => { dispatchHook = hook; } };
   }
 
   it("says nothing was shown when Slack isn't posting here, and changes nothing", async () => {
@@ -715,6 +717,30 @@ describe("POST /slack/post-open-asks", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ error: "slack_not_posting", message: expect.stringMatching(/rig slack enable first/) });
     expect(dispatched).toHaveLength(0);
+  });
+
+  it("names a config file that isn't valid JSON instead of saying Slack isn't enabled", async () => {
+    const { home, post, dispatched } = fixture(true);
+    const file = join(home, "slack-connector.json");
+    writeFileSync(file, "{ broken");
+    const res = await post();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "slack_not_posting", message: expect.stringContaining(`Slack config file at ${file} is malformed: `) });
+    expect(dispatched).toHaveLength(0);
+  });
+
+  it("keeps the result when the config file breaks after the ask was offered", async () => {
+    const { home, ask, dispatched, post, onDispatch } = fixture(true);
+    const key = ask("q-open-1");
+    new SeenStore(join(home, "state", "slack-outbound-seen.jsonl")).seed([key], "seeded-at-enable");
+    onDispatch(() => writeFileSync(join(home, "slack-connector.json"), "{ broken"));
+
+    const res = await post({ waitSeconds: 0 });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { counts: Record<string, number>; receipt: Record<string, unknown> };
+    expect(dispatched).toEqual([{ decisionId: `re-present:${key}` }]);
+    expect(body.counts).toEqual({ queued: 1 });
+    expect(body.receipt).toMatchObject({ effect: "applied", after: { active: true } });
   });
 
   it("offers a seeded ask under its fixed id, records the action with its actor and reason, and reports it queued", async () => {

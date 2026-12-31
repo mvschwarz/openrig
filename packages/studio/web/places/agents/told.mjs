@@ -27,12 +27,24 @@ export const TWORDS = Object.freeze({
   truncated: "Shortened here; the agent gets it whole.",
   /** What Check it is for, beside the button until it has run. */
   checkWhy: (/** @type {string} */ name) => `Finds anything ${name} is told to read or use that isn't there.`,
-  /** The check's answer in a sentence. */
-  found: (/** @type {string} */ name, /** @type {number} */ n) => (n === 1 ? `1 thing ${name} is told leads nowhere` : `${n} things ${name} is told lead nowhere`),
+  /** The check's answer in a sentence, from its gaps: what isn't there, a reference that names more than one pack (it needs
+   *  qualifying, nothing is missing), and the routing checks that fail (a sample task that wouldn't reach its skill, though the
+   *  skill is there), each said as what it is. */
+  found: (/** @type {string} */ name, /** @type {Array<{ kind?: string, ambiguous?: boolean }>} */ gaps) => {
+    const routing = gaps.filter((g) => g.kind === "routing").length, ambiguous = gaps.filter((g) => g.kind !== "routing" && g.ambiguous).length;
+    const missing = gaps.length - routing - ambiguous;
+    const parts = [
+      missing ? (missing === 1 ? `1 thing ${name} is told to read isn't there` : `${missing} things ${name} is told to read aren't there`) : "",
+      ambiguous ? (ambiguous === 1 ? `1 thing ${name} is told to read names more than one pack` : `${ambiguous} things ${name} is told to read each name more than one pack`) : "",
+      routing ? (routing === 1 ? "1 routing check fails" : `${routing} routing checks fail`) : "",
+    ].filter(Boolean);
+    if (parts.length === 1 && routing) return `${parts[0]} for ${name}`;
+    return parts.length <= 1 ? parts.join("") : `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
+  },
   fixable: (/** @type {number} */ n) => (n === 1 ? "1 has a one-line fix" : `${n} have a one-line fix`),
   readNotes: (/** @type {number} */ n) => (n === 1 ? "1 thing to know about this list" : `${n} things to know about this list`),
   check: "Check it", checking: "Checking…", recheck: "Check again",
-  clean: (/** @type {string} */ name) => `Nothing ${name} is told leads nowhere.`,
+  clean: (/** @type {string} */ name) => `Everything ${name} is told to read is there.`,
   notes: (/** @type {number} */ n) => (n === 1 ? "1 note" : `${n} notes`),
   showNotes: (/** @type {number} */ n) => (n === 1 ? "Show the note" : `Show ${n} notes`), hideNotes: "Hide notes",
   notesWhy: "Notes look wrong from this machine but may be right where they're meant (another machine's path).",
@@ -154,7 +166,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
     if (!st.chk) return html`<section class="v2a-tcheck v2a-tstart">${button}<span class="v2a-muted" role="status">${st.chkWhy || TWORDS.checkWhy(a.name)}</span></section>`;
     const { gaps, notes } = findingsOf(st.chk);
     const fixes = gaps.filter((/** @type {any} */ f) => f.repair).length;
-    return html`<section class="v2a-tcheck" data-check-result aria-live="polite"><div class="v2a-khead"><h3 class="v2a-tfound">${gaps.length ? TWORDS.found(a.name, gaps.length) : TWORDS.clean(a.name)}</h3>${
+    return html`<section class="v2a-tcheck" data-check-result aria-live="polite"><div class="v2a-khead"><h3 class="v2a-tfound">${gaps.length ? TWORDS.found(a.name, gaps) : TWORDS.clean(a.name)}</h3>${
       fixes ? html`<span class="v2a-muted">${TWORDS.fixable(fixes)}</span>` : nothing}${notes.length ? html`<span class="v2a-muted"> · ${TWORDS.notes(notes.length)}</span>` : nothing}${button}</div>
       ${gaps.map(findingTpl)}
       ${notes.length ? html`<button type="button" class="or-link" data-show-notes @click=${() => { st.showNotes = !st.showNotes; draw(); }}>${st.showNotes ? TWORDS.hideNotes : TWORDS.showNotes(notes.length)}</button>${

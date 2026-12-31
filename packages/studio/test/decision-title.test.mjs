@@ -32,7 +32,7 @@ const notesOf = (o = {}) => new Map(Object.entries(o));
 test("decisionOf: the line follows what Decide sends: the picked option when there is one, else the typed answer; nothing chosen shows no dangling ': '", () => {
   const k = "qitem-20261123000009-cccccccc";
   assert.equal(decisionOf(item(), notesOf(), { q1: "a" })?.shown, "Importer test DB: SQLite or Postgres: SQLite");
-  assert.equal(decisionOf(item(), notesOf({ [`own:${k}`]: "Neither, use the fixture" }), { q1: "a" })?.shown, "Importer test DB: SQLite or Postgres: SQLite", "a pick is sent, so it's what's saved");
+  assert.equal(decisionOf(item(), notesOf({ [`own:${k}`]: "Neither, use the fixture" }), { q1: "a" })?.shown, "Importer test DB: SQLite or Postgres: SQLite: Neither, use the fixture", "a pick and words both go, saved at their question as Core holds them");
   assert.equal(decisionOf(item(), notesOf({ [`own:${k}`]: "Neither, use the fixture" }), {})?.shown, "Importer test DB: SQLite or Postgres: Neither, use the fixture", "nothing picked: the words");
   assert.equal(decisionOf(item(), notesOf(), {})?.shown, "Importer test DB: SQLite or Postgres");
   const topic = item({ ask: { ...item().ask, proposal: { title: "Importer test DB", topicOnly: true, kind: "standing" } } });
