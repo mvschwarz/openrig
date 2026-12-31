@@ -257,6 +257,29 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     expect(isIdleLeadInformational(db, other.qitemId)).toBe(false);
   });
 
+  // A fallback reroute moves a row to another seat in place (its destination is rewritten). It was the original seat's work
+  // until then, and the reroute itself is a change to that seat's work: its history keeps that change, read from the
+  // reroute's own transition. A reroute whose origin can't be read counts as work, never dropped.
+  it("keeps a rerouted row in its original seat's work history, by the reroute's own record", async () => {
+    const work = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "work", nudge: false });
+    const before = idleLeadLastWorkChangeAt(db, ["dev-impl@team"]);
+    expect(before).not.toBeNull();
+    queue.routeToFallback(work.qitemId, "dev-other@team", "the seat can't take it");
+    expect(queue.getById(work.qitemId)!.destinationSession).toBe("dev-other@team");
+    const after = idleLeadLastWorkChangeAt(db, ["dev-impl@team"]);
+    expect(after).not.toBeNull();
+    expect(Date.parse(after!)).toBeGreaterThanOrEqual(Date.parse(before!));
+    // Bounded, as a later episode reads it: the reroute is after the earlier change.
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(before!) - 1).toISOString())).not.toBeNull();
+    // The new seat has it too, as its own.
+    expect(idleLeadLastWorkChangeAt(db, ["dev-other@team"])).not.toBeNull();
+    // A seat the reroute didn't move it from has no history from it.
+    expect(idleLeadLastWorkChangeAt(db, ["dev-third@team"])).toBeNull();
+    // A reroute whose origin can't be read counts as work for the seat: never dropped.
+    db.prepare("UPDATE queue_transitions SET transition_note = 'fallback-routed: (unreadable)' WHERE qitem_id = ? AND actor_session = 'system:queue-fallback'").run(work.qitemId);
+    expect(idleLeadLastWorkChangeAt(db, ["dev-third@team"])).not.toBeNull();
+  });
+
   it("reads the last recorded activity and the last notice from durable records", () => {
     const { node } = seat("team", "dev.impl", "dev-impl@team");
     const event = (state: string, createdAt: string) => db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'agent.activity', ?, ?)")

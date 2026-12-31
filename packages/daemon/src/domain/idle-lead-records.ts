@@ -63,6 +63,32 @@ export function isIdleLeadInformational(db: Database.Database, qitemId: string):
  *  only transitions later than it are read, through the transitions' time index. */
 export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: readonly string[], after: string | null = null): string | null {
   if (!addresses.length) return null;
+  const own = seatWorkChangeAt(db, addresses, after), moved = reroutedAwayAt(db, addresses, after);
+  return own === null ? moved : moved === null ? own : Date.parse(moved) > Date.parse(own) ? moved : own;
+}
+
+const FALLBACK_ACTOR = "system:queue-fallback";
+const FALLBACK_NOTE = "fallback-routed: ";
+const FALLBACK_ORIGIN = /^fallback-routed: (\S+) → /;
+
+/** When a fallback reroute last moved one of the seat's rows to another seat (#5842): the reroute rewrites the row's
+ *  destination in place, so the row's own reads no longer find it under this seat, but the move was a change to this seat's
+ *  work. Read from the reroute's own transition (its actor, through the actor index, and its note's `<from> → <to>`). A
+ *  note whose origin can't be read counts as work for the seat: never dropped. */
+function reroutedAwayAt(db: Database.Database, addresses: readonly string[], after: string | null): string | null {
+  const moves = db.prepare(`SELECT qitem_id, ts, transition_note FROM queue_transitions
+     WHERE actor_session = ? AND substr(transition_note, 1, ?) = ?${after ? " AND ts > ?" : ""} ORDER BY ts DESC`)
+    .iterate(FALLBACK_ACTOR, FALLBACK_NOTE.length, FALLBACK_NOTE, ...(after ? [after] : [])) as IterableIterator<{ qitem_id: string; ts: string; transition_note: string }>;
+  for (const move of moves) {
+    const origin = FALLBACK_ORIGIN.exec(move.transition_note)?.[1];
+    if (origin !== undefined && !addresses.includes(origin)) continue;
+    if (!isIdleLeadInformational(db, move.qitem_id)) return move.ts;
+  }
+  return null;
+}
+
+/** The latest change on a row addressed to the seat now (see idleLeadLastWorkChangeAt). */
+function seatWorkChangeAt(db: Database.Database, addresses: readonly string[], after: string | null): string | null {
   const seat = `q.destination_session IN (${addresses.map(() => "?").join(",")})`;
   if (after) {
     // Bounded, the read walks the transitions since the bound newest first, through their (ts, transition_id, qitem_id) index
