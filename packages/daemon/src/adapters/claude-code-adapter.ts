@@ -2328,6 +2328,8 @@ export interface ClaudeSelfReportRead {
   readFile(path: string): string;
   /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
+  /** Set on a shared reader: the reader it shares, for what a seat must read as it is observed. */
+  unshared?: ClaudeSelfReportRead;
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
@@ -2335,6 +2337,20 @@ const defaultSelfReportRead: ClaudeSelfReportRead = {
   readFile: (p) => fs.readFileSync(p, "utf8"),
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
 };
+
+/** A reader that lists a folder, reads a file and checks a PID once, however many seats ask: make one per sweep, never
+ *  keep it. A read that throws isn't kept. The name match uses the shared copies only to find a seat's files: the seat
+ *  reads those, and its verified PID's own file, again through `unshared`, since its Claude may have written since. */
+export function sharedClaudeSelfReportRead(read: ClaudeSelfReportRead = defaultSelfReportRead): ClaudeSelfReportRead {
+  const once = <K, V>(get: (key: K) => V): ((key: K) => V) => {
+    const seen = new Map<K, V>();
+    return (key) => {
+      if (!seen.has(key)) seen.set(key, get(key));
+      return seen.get(key)!;
+    };
+  };
+  return { listFiles: once(read.listFiles), readFile: once(read.readFile), isAlive: once(read.isAlive ?? defaultSelfReportRead.isAlive!), unshared: read };
+}
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
@@ -2362,11 +2378,13 @@ export function readClaudeSelfReportEvidence(input: {
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
+  const isAlive = read.isAlive ?? defaultSelfReportRead.isAlive!;
   try {
     let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
-    if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
+    const own = read.unshared ?? read;
+    if (input.pid !== undefined && (own.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
-        const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
+        const record = JSON.parse(own.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
           best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json` };
@@ -2375,9 +2393,14 @@ export function readClaudeSelfReportEvidence(input: {
     }
     for (const file of best ? [] : read.listFiles(input.sessionsDir)) {
       if (!file.endsWith(".json")) continue;
+      // Ended processes' files pile up: don't open theirs.
+      const filePid = /^(\d+)\.json$/.exec(file)?.[1];
+      if (filePid && !isAlive(Number(filePid))) continue;
       let record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown };
       try {
-        record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, file))) as typeof record;
+        const path = nodePath.join(input.sessionsDir, file);
+        record = JSON.parse(read.readFile(path)) as typeof record;
+        if (read.unshared && record.name === input.sessionName) record = JSON.parse(own.readFile(path)) as typeof record;
       } catch {
         continue; // one malformed file never breaks the rung
       }

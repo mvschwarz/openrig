@@ -86,6 +86,8 @@ export function startSeatPollers(
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
 
+type SelfReportReader = (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
+
 /**
  * Slice 15 — daemon owner of the `terminal-active` primitive.
  *
@@ -114,7 +116,9 @@ export interface SeatActivityServiceDeps {
    *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
   permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
-  selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
+  selfReportReader?: SelfReportReader;
+  /** A reader for one sweep, which its seats share so the sweep reads each thing once; without it each uses selfReportReader. */
+  selfReportSweepReader?: () => SelfReportReader;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
   structuralActivity?: Pick<SeatStructuralActivityService, "getStructuralActivity">;
   /** A runner seat's last recorded hook, restored when its inventory is declared with no hook evidence yet (after a
@@ -146,7 +150,8 @@ export class SeatActivityService {
   private readonly permissionPromptChanged?: SeatActivityServiceDeps["permissionPromptChanged"];
   private readonly structuralActivity?: SeatActivityServiceDeps["structuralActivity"];
 
-  private readonly selfReportReader: ((sessionName: string, seatNodeId: string) => ActivityEvidence | null) | null;
+  private readonly selfReportReader: SelfReportReader | null;
+  private readonly selfReportSweepReader: SeatActivityServiceDeps["selfReportSweepReader"];
 
   private readonly restoreHookEvidence: SeatActivityServiceDeps["restoreHookEvidence"] | null;
 
@@ -161,6 +166,7 @@ export class SeatActivityService {
     this.eventBus = deps.eventBus ?? null;
     this.now = deps.now ?? (() => new Date());
     this.selfReportReader = deps.selfReportReader ?? null;
+    this.selfReportSweepReader = deps.selfReportSweepReader;
     this.restoreHookEvidence = deps.restoreHookEvidence ?? null;
     this.restoreUsageLimitEvidence = deps.restoreUsageLimitEvidence ?? null;
   }
@@ -187,7 +193,8 @@ export class SeatActivityService {
    *  one tmux spawn instead of one per seat. A seat missing from a batch that was read is not asked about by target:
    *  its session is gone, or its value is the same malformed one a per-target read returns, and tmux 3.2a (Ubuntu
    *  22.04's) exits its whole server when asked about a vanished target. Only with no batch is each seat read per target. */
-  private async observeSeat(paneId: string, opts: PollSeatOptions | undefined, batch: Map<string, number> | null): Promise<SeatActivity | null> {
+  private async observeSeat(paneId: string, opts: PollSeatOptions | undefined, batch: Map<string, number> | null,
+    selfReport = this.selfReportReader): Promise<SeatActivity | null> {
     const silenceWindowSeconds = opts?.silenceWindowSeconds ?? this.defaultWindowSeconds;
     let lastActivityEpochSeconds: number | null = batch?.get(paneId) ?? null;
     if (lastActivityEpochSeconds === null && batch === null) {
@@ -202,7 +209,7 @@ export class SeatActivityService {
       const seatNodeId = this.sessionToSeat.get(paneId);
       const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
       // The self-report is read, and retired, on every sweep, including one whose pane activity couldn't be read.
-      if (seat) this.consultSelfReport(paneId, seatNodeId!, seat);
+      if (seat) this.consultSelfReport(paneId, seatNodeId!, seat, selfReport);
       if (seat) this.arbitrate(seat);
       return null;
     }
@@ -313,7 +320,7 @@ export class SeatActivityService {
           this.arbitrate(seat);
         }
       }
-      if (seat) this.consultSelfReport(paneId, seatNodeId, seat);
+      if (seat) this.consultSelfReport(paneId, seatNodeId, seat, selfReport);
     }
     return record;
   }
@@ -321,9 +328,9 @@ export class SeatActivityService {
   /** The self-report rung, for a seat whose inventory staffs it. Unread on two sweeps running (no file for this seat,
    *  unknown status), its last report retires, so the rungs below decide. One unread sweep, such as a file read
    *  mid-write, keeps it. */
-  private consultSelfReport(paneId: string, seatNodeId: string, seat: SeatLadderState): void {
-    if (!this.selfReportReader || !seat.inventory?.rungs.some((r) => r.rung === "self-report")) return;
-    const evd = this.selfReportReader(paneId, seatNodeId);
+  private consultSelfReport(paneId: string, seatNodeId: string, seat: SeatLadderState, read: SelfReportReader | null): void {
+    if (!read || !seat.inventory?.rungs.some((r) => r.rung === "self-report")) return;
+    const evd = read(paneId, seatNodeId);
     seat.selfReportUnread = evd ? 0 : (seat.selfReportUnread ?? 0) + 1;
     // A report read from another file (the verified PID's own file after a name match, say) replaces the earlier file's:
     // its timestamps don't continue that file's, so an older one must still be admitted. One file's own order still holds.
@@ -551,10 +558,11 @@ export class SeatActivityService {
       if (tmuxRows.length > 0 && this.tmux.readAllSessionWindowActivity) {
         try { batch = await this.tmux.readAllSessionWindowActivity(); } catch { batch = null; }
       }
+      const selfReport = this.selfReportSweepReader?.() ?? this.selfReportReader;
       // Best-effort: a single seat's failure does not crash the loop.
       await Promise.all(rows.map(async (r) => {
         try {
-          if (r.attachment_type === "tmux") await this.observeSeat(r.session_name, undefined, batch);
+          if (r.attachment_type === "tmux") await this.observeSeat(r.session_name, undefined, batch, selfReport);
           else await this.pollPermissionPrompt(r.session_name, false);
         } catch { /* swallow */ }
       }));

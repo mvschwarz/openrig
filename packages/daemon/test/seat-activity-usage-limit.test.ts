@@ -43,7 +43,7 @@ const idlePrompt = (at: number) => hook(at, { state: "idle", reason: "idle_promp
 function claudeStatus(status: "busy" | "idle" | "waiting", at: number): void {
   const file = JSON.stringify({ name: SESSION, status, statusUpdatedAt: at });
   const evidence = readClaudeSelfReportEvidence({ sessionsDir: "/sessions", sessionName: SESSION, seatNodeId: SEAT,
-    read: { listFiles: () => ["1.json"], readFile: () => file } });
+    read: { listFiles: () => ["1.json"], readFile: () => file, isAlive: () => true } });
   if (evidence) svc.reportEvidence(evidence);
 }
 function idleSample(at: number): void {
