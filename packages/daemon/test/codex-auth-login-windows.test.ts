@@ -89,7 +89,8 @@ describe("authLogin on Windows", () => {
 // the native helper (windows-owned-text-temp.test.ts runs that on Windows); here, what a person is told when it refuses.
 describe("a login that belongs to somebody else, on Windows", () => {
   const refusal = (code: string, message: string) => Object.assign(new Error("exit 1"), { status: 1, stderr: `${code}\n${Buffer.from(message).toString("base64")}` });
-  const notOwned = () => refusal("EOWNER", "BUILTIN\\Administrators\nPC\\Zoë");
+  // A German Windows: the group is told by the helper's third line, never by its name.
+  const notOwned = () => refusal("EOWNER", "VORDEFINIERT\\Administratoren\nPC\\Zoë\nadministrators");
   const onWindows = async <T>(run: () => T | Promise<T>): Promise<T> => {
     Object.defineProperty(process, "platform", { value: "win32" });
     try { return await run(); } finally { Object.defineProperty(process, "platform", platform); }
@@ -113,10 +114,19 @@ describe("a login that belongs to somebody else, on Windows", () => {
     const r = await onWindows(() => authSave(home(), "work"));
     expect(r).toMatchObject({ ok: false, reason: "not_owner" });
     const detail = (r as { detail: string }).detail;
-    expect(detail).toContain(`${auth} belongs to BUILTIN\\Administrators, not to this account (PC\\Zoë).`);
+    expect(detail).toContain(`${auth} belongs to VORDEFINIERT\\Administratoren, not to this account (PC\\Zoë).`);
     expect(detail).toContain("only from an administrator shell");
     expect(detail).toContain(`icacls "${auth}" /setowner "PC\\Zoë"`);
     expect(fs.existsSync(path.join(root, "auth-profiles", "work.json"))).toBe(false);
+  });
+
+  it("another person's login is to be left alone, not taken over from an administrator shell", async () => {
+    fs.writeFileSync(path.join(root, "auth.json"), "{}");
+    acl.copyError = refusal("EOWNER", "PC\\Sam\nS-1-5-21-7\nother");
+    const { detail } = await onWindows(() => authSave(home(), "work")) as { detail: string };
+    expect(detail).toContain("If it is PC\\Sam's login, leave it and sign in with rig auth login. Only if it is yours,");
+    expect(detail).toContain('/setowner "*S-1-5-21-7"'); // an account without a name: icacls wants * before its SID
+    expect(detail).not.toContain("administrator shell");
   });
 
   it("any other failed copy stays io_error, without words about an owner", async () => {
@@ -137,7 +147,7 @@ describe("a login that belongs to somebody else, on Windows", () => {
   it("rig auth login keeps the staged login and says whose it is; once that's fixed, the next run saves it", async () => {
     acl.copyError = notOwned();
     const first = await signIn();
-    expect(first).toMatchObject({ outcome: "unknown", reason: "not_owner", detail: expect.stringContaining("belongs to BUILTIN\\Administrators") });
+    expect(first).toMatchObject({ outcome: "unknown", reason: "not_owner", detail: expect.stringContaining("belongs to VORDEFINIERT\\Administratoren") });
     const staged = path.join(first.attemptDir!, "auth.json");
     expect(first.detail).toContain(`icacls "${staged}" /setowner`);
     expect(fs.readFileSync(staged, "utf8")).toBe('{"login":"new"}');

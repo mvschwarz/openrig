@@ -217,8 +217,9 @@ public static class OpenRigOwnedText {
     }
     return info;
   }
-  // The message is the owner's name and this account's, one per line.
-  sealed class LoginNotOwned : Exception { public LoginNotOwned(string owner,string user) : base(owner+"\n"+user) {} }
+  // The message is the owner's name, this account's, and whether the owner is the Administrators group (told by its SID,
+  // since Windows translates its name), one per line.
+  sealed class LoginNotOwned : Exception { public LoginNotOwned(string owner,string user,bool administrators) : base(owner+"\n"+user+"\n"+(administrators?"administrators":"other")) {} }
   static string AccountName(SecurityIdentifier sid) {
     try { return sid.Translate(typeof(NTAccount)).Value; } catch { return sid.Value; }
   }
@@ -232,12 +233,12 @@ public static class OpenRigOwnedText {
       using(var identity=WindowsIdentity.GetCurrent()) {
         var sid=new SecurityIdentifier(owner);
         if(sid.Value==identity.User.Value)return;
-        uint elevated,used;
+        uint elevated,used;bool administrators=sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
         // TOKEN_INFORMATION_CLASS.TokenElevation = 20.
-        if(sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+        if(administrators
           && GetTokenInformation(identity.Token,20,out elevated,4,out used) && elevated!=0
           && new WindowsPrincipal(identity).IsInRole(sid))return;
-        throw new LoginNotOwned(AccountName(sid),AccountName(identity.User));
+        throw new LoginNotOwned(AccountName(sid),AccountName(identity.User),administrators);
       }
     } finally { LocalFree(descriptor); }
   }
@@ -645,13 +646,14 @@ export function windowsAuthFile(operation: "auth-mode" | "auth-read" | "auth-cop
     { encoding: "utf8", windowsHide: true, timeout: 10_000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 }
 
-/** auth-copy-login refused the source for its owner: that owner's name and this account's. Null for any other error. */
-export function windowsLoginOwner(error: unknown): { owner: string; user: string } | null {
+/** auth-copy-login refused the source for its owner: that owner's name, this account's, and whether the
+ * owner is the Administrators group. Null for any other error. */
+export function windowsLoginOwner(error: unknown): { owner: string; user: string; administrators: boolean } | null {
   const result = error as { status?: number; stderr?: string | Buffer } | null;
   const [code, message] = String(result?.stderr ?? "").split("\n");
   if (result?.status !== 1 || code !== "EOWNER" || !message) return null;
-  const [owner, user] = Buffer.from(message, "base64").toString("utf8").split("\n");
-  return owner && user ? { owner, user } : null;
+  const [owner, user, kind] = Buffer.from(message, "base64").toString("utf8").split("\n");
+  return owner && user ? { owner, user, administrators: kind === "administrators" } : null;
 }
 
 /** Existing files keep their ACL; ownership and one-link checks precede

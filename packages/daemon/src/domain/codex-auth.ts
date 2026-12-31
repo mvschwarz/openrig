@@ -149,9 +149,12 @@ function copyLogin(source: string, dest: string, expectSrc: { dev: number | bigi
   try { windowsAuthFile("auth-copy-login", source, dest, expectSrc); return null; } catch (error) {
     const refused = windowsLoginOwner(error);
     if (refused === null) return { ok: false, reason: "io_error" };
-    return { ok: false, reason: "not_owner", detail: `${source} belongs to ${refused.owner}, not to this account (${refused.user}). `
-      + "A login that the Administrators group owns is saved only from an administrator shell. "
-      + `If the login is yours, make this account its owner and try again: icacls "${source}" /setowner "${refused.user}"` };
+    const { owner, user, administrators } = refused;
+    // icacls takes a SID, which is what an account without a name is shown as, only behind a *.
+    const command = `icacls "${source}" /setowner "${/^S-1-/.test(user) ? "*" : ""}${user}"`;
+    return { ok: false, reason: "not_owner", detail: `${source} belongs to ${owner}, not to this account (${user}). ` + (administrators
+      ? `A login that this group owns is saved only from an administrator shell. If the login is yours, run this again in one, or make this account the file's owner first: ${command}`
+      : `If it is ${owner}'s login, leave it and sign in with rig auth login. Only if it is yours, make this account the file's owner and try again: ${command}`) };
   }
 }
 
@@ -421,8 +424,8 @@ export type AuthSaveResult =
   /** `replaced`: a profile of that name was there before, and this save replaced it. `withoutLock`: it went ahead without
    *  the profile's lock, so another command saving the same profile may have been writing it too. */
   | { ok: true; name: string; path: string; mode: string; replaced: boolean; withoutLock?: true }
-  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
-  /** `detail`: for not_owner (Windows), who owns the login and how to fix it, in a sentence for the person. */
+  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file.
+   *  `detail`: for not_owner (Windows), who owns the login and how to fix it, in a sentence for the person. */
   | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "not_owner" | "io_error"; store?: string; detail?: string };
 
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy

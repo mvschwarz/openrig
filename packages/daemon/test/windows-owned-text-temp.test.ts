@@ -82,6 +82,7 @@ it.runIf(process.platform === "win32")("rig auth save takes a login that Adminis
   const refused = authSave(paths, "theirs");
   expect(refused).toMatchObject({ ok: false, reason: "not_owner" });
   expect((refused as { detail: string }).detail).toContain(`icacls "${auth}" /setowner "`);
+  expect((refused as { detail: string }).detail).toContain("leave it and sign in with rig auth login");
   expect(existsSync(join(paths.profileDir, "theirs.json"))).toBe(false);
 
   setOwner(me);
