@@ -47,6 +47,13 @@ describe("decideWake", () => {
     expect(decideWake(request(), reader({ drain: true, hold })).verdict).toEqual({ verdict: "defer", reason: "rig-delivery-drain" });
   });
 
+  it("passes a drain for an explicit send, as the routes' drain exemption does (S4)", () => {
+    expect(decideWake(request({ explicit: true }), reader({ drain: true })).verdict)
+      .toEqual({ verdict: "deliver", reason: "ordinary" });
+    expect(decideWake(request({ explicit: true }), reader({ drain: true, hold })).verdict)
+      .toEqual({ verdict: "deliver", reason: "explicit-while-held", holdId: "hold-1" });
+  });
+
   it("holds a wake until a dated provider hold ends", () => {
     expect(decideWake(request(), reader({ hold })).verdict)
       .toEqual({ verdict: "hold", reason: "usage_limit", holdId: "hold-1", until: "2026-05-16T15:00:30.000Z" });
