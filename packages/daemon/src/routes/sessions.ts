@@ -448,11 +448,18 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const guard = getDeps(c).tmuxAdapter?.deliveryGuard;
+    const tmux = getDeps(c).tmuxAdapter;
+    const guard = tmux?.deliveryGuard;
     const launchOpts = { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) };
-    const result = standby && guard
-      ? await guard.lifecycle([node.id], () => restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby }))
-      : await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
+    // Under the seat's lifecycle lease, its kept session is read: a session tmux says is gone (the server answered) can't
+    // be resumed in place, so the seat takes the ordinary launch, as before standby, from its snapshot. A session that's
+    // there, or one tmux couldn't be asked about, keeps the resume in its own pane (an unknown isn't taken for gone).
+    const resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
+      const kept = await tmux.probeSession(standby.session).catch(() => null);
+      if (kept?.state === "absent") return null;
+      return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
+    }) : null;
+    const result = resumed ?? await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
