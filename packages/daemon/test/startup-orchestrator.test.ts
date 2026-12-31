@@ -3189,6 +3189,28 @@ describe("StartupOrchestrator", () => {
         expect(lastReady(seed.nodeId).inputSent).toBe(false);
       } finally { send.mockRestore(); }
     });
+
+    it.each([
+      ["written, Enter not sent", { sent: true, inputPhase: "written", reason: "submit_refused",
+        error: "Text was written to 'r01-impl' but Enter was not sent: a prompt opened" }, true],
+      ["attempted, its result lost", { inputPhase: "attempted", reason: "delivery_indeterminate",
+        error: "A text write to 'r01-impl' was issued, but its result was lost: the server stopped answering" }, true],
+      ["not reached", { sent: false, inputPhase: "not_reached", reason: "tmux_unavailable", error: "tmux is unavailable" }, false],
+    ] as const)("a resume notice whose send failed after its paste was %s counts as input sent, untold and not sent again", async (_case, failure, sentInput) => {
+      const seed = seedSession();
+      const send = vi.spyOn(SessionTransport.prototype, "send")
+        .mockResolvedValue({ ok: false, sessionName: "r01-impl", outcome: "failed", ...failure } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(result.warnings).toEqual(expect.arrayContaining([`Resume notice not delivered: ${failure.error}.`]));
+        // Not told: the notice's own record stays unwritten, so nothing claims the seat read it.
+        expect(notices(seed.nodeId)).toEqual([]);
+        // The paste may be in the pane, so the hook bridge waits for the turn it may have begun.
+        expect(lastReady(seed.nodeId).inputSent).toBe(sentInput);
+      } finally { send.mockRestore(); }
+    });
   });
 
   it("sends the identity prompt first when restore falls back to a fresh launch", async () => {

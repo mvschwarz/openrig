@@ -1487,6 +1487,9 @@ export class StartupOrchestrator {
         const sent = await this.sessionTransport.send(input.binding.tmuxSession!, typedNotice, { openrigNotice: true }).catch(() => undefined);
         // Retained input (the seat's input protection kept it as a held message) was accepted, not typed.
         typed = sent?.ok === true && sent.sent !== false;
+        // A failed send whose paste reached the pane, or may have, is input this startup issued: not the notice told, and
+        // never typed again, but a turn may have begun from it.
+        if (!typed && (sent?.inputPhase === "written" || sent?.inputPhase === "attempted")) deliveryInput.inputIssued = true;
         if (resumeLine && !typed) warnings.push(sent?.ok ? `Resume notice kept, not typed${sent.warning ? `: ${sent.warning}` : "."}`
           : `Resume notice not delivered${sent?.error ? `: ${sent.error}` : ""}.`);
       }
