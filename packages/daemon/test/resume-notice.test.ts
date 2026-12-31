@@ -58,6 +58,26 @@ describe("resumeNotice", () => {
       .toContain("OpenRig last received activity from this seat at 2026-12-23 10:00 UTC, 7 days before this resume; when it stopped isn't recorded.");
   });
 
+  it("doesn't read this resume's own launch, or an earlier failed attempt's, as when the seat stopped", () => {
+    const pending = (msBeforeNow: number) => event("node.startup_pending", { rigId: "r1" }, at(msBeforeNow));
+    const activity = (msBeforeNow: number) => event("agent.activity", { activity: { state: "running" } }, at(msBeforeNow));
+    ready(9 * DAY);
+    activity(7 * DAY);
+    // An attempt that failed, its launch's hooks, a stop of that launch; then this start and its own launch's hooks.
+    pending(3_600_000);
+    activity(3_500_000);
+    stopped(3_400_000, "the failed attempt's session");
+    pending(60_000);
+    activity(30_000);
+    expect(resumeNotice(db, "n1", NOW)!.text)
+      .toContain("OpenRig last received activity from this seat at 2026-12-23 12:00 UTC, 7 days before this resume; when it stopped isn't recorded.");
+    // With nothing recorded before this resume began, it's unknown, never "seconds ago".
+    event("node.startup_ready", { rigId: "r1" }, at(9 * DAY), "n2");
+    event("node.startup_pending", { rigId: "r1" }, at(60_000), "n2");
+    event("agent.activity", { activity: { state: "running" } }, at(30_000), "n2");
+    expect(resumeNotice(db, "n2", NOW)!.text).toContain("OpenRig has no record of when it stopped, so how long it was stopped is unknown.");
+  });
+
   it("says the time is unknown when nothing after the last ready start is recorded, or the seat never reached ready", () => {
     ready(9 * DAY);
     const unknown = "OpenRig has no record of when it stopped, so how long it was stopped is unknown.";

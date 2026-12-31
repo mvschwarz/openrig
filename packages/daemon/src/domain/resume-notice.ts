@@ -38,9 +38,9 @@ const FOUND_GONE = "stop completed: the session was gone when the daemon reconci
  * picture. Null when this seat's resume after the same run has already been told (a retry of one resume), or when the
  * history can't be read.
  *
- * The time it gives is recorded, never estimated: the first stop recorded after the seat's last ready start (a deliberate
- * stop, or the reconciler finding the session gone, which is said as such), else the last activity OpenRig received from
- * it, else that the time is unknown. A recorded time later than `now` gives no span.
+ * The time it gives is recorded, never estimated, from between the seat's last ready start and this resume's first attempt:
+ * the first stop recorded (a deliberate stop, or the reconciler finding the session gone, which is said as such), else the
+ * last activity OpenRig received from it, else that the time is unknown. A recorded time later than `now` gives no span.
  */
 export function resumeNotice(db: Database.Database, nodeId: string, now: Date): ResumeNotice | null {
   try {
@@ -62,8 +62,13 @@ function noticeText(db: Database.Database, nodeId: string, afterSeq: number | nu
     : ", which is later than this machine's clock now, so how long it was stopped is unknown";
   let when = "OpenRig has no record of when it stopped, so how long it was stopped is unknown.";
   if (afterSeq !== null) {
+    // Only what was recorded before this resume began: its first start attempt (this one, or an earlier one that failed)
+    // launched the conversation again, and that launch's own reports aren't when it stopped.
+    const began = db.prepare(`SELECT seq FROM events WHERE node_id = ? AND type = 'node.startup_pending' AND seq > ?
+      ORDER BY seq ASC LIMIT 1`).get(nodeId, afterSeq) as { seq: number } | undefined;
+    const before = began?.seq ?? Number.MAX_SAFE_INTEGER;
     const stop = db.prepare(`SELECT created_at, payload FROM events WHERE node_id = ? AND type = 'session.stopped' AND seq > ?
-      ORDER BY seq ASC LIMIT 1`).get(nodeId, afterSeq) as { created_at: string; payload: string } | undefined;
+      AND seq < ? ORDER BY seq ASC LIMIT 1`).get(nodeId, afterSeq, before) as { created_at: string; payload: string } | undefined;
     const stoppedAt = eventTime(stop?.created_at);
     let reason: unknown;
     try { reason = stop ? (JSON.parse(stop.payload) as { reason?: unknown }).reason : undefined; } catch { reason = undefined; }
@@ -73,7 +78,7 @@ function noticeText(db: Database.Database, nodeId: string, afterSeq: number | nu
         : `OpenRig recorded this seat stopping at ${shown(stoppedAt)}${since(stoppedAt)}.`;
     } else {
       const activity = db.prepare(`SELECT created_at FROM events WHERE node_id = ? AND type = 'agent.activity' AND seq > ?
-        ORDER BY seq DESC LIMIT 1`).get(nodeId, afterSeq) as { created_at: string } | undefined;
+        AND seq < ? ORDER BY seq DESC LIMIT 1`).get(nodeId, afterSeq, before) as { created_at: string } | undefined;
       const lastHeard = eventTime(activity?.created_at);
       if (lastHeard) when = `OpenRig last received activity from this seat at ${shown(lastHeard)}${since(lastHeard)}; when it stopped isn't recorded.`;
     }

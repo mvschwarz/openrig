@@ -2890,6 +2890,79 @@ describe("StartupOrchestrator", () => {
       } finally { send.mockRestore(); }
     });
 
+    it("leads a startup text action when that is the first input the start types, as one input", async () => {
+      const seed = seedSession();
+      const ACTION = "Run the release checklist.";
+      const inputs: string[] = [];
+      const sendText = vi.fn(async (_session: string, text: string) => { inputs.push(text); return { ok: true as const }; });
+      const send = transportSend();
+      try {
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, {
+          startupActions: [makeAction({ type: "send_text", value: ACTION, phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true })],
+          isRestore: true, resumeToken: "native-1",
+        }));
+        expect(result.ok).toBe(true);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0]!.startsWith(NOTICE)).toBe(true);
+        expect(inputs[0]!.endsWith(`\n\n${ACTION}`)).toBe(true);
+        expect(send.mock.calls.filter(([, text]) => text.includes(NOTICE))).toEqual([]);
+        expect(notices(seed.nodeId)).toHaveLength(1);
+      } finally { send.mockRestore(); }
+    });
+
+    it.each([
+      ["an optional", false],
+      ["a required", true],
+    ] as const)("keeps %s startup file's send failure as it is without the notice", async (_name, required) => {
+      const seed = seedSession();
+      const ROLE = "# Role: QA";
+      const sendText = vi.fn(async () => ({ ok: false as const, message: "the paste was refused" }));
+      const send = transportSend();
+      try {
+        // As the Claude adapter delivers files: a failed required file fails the start; a failed optional one doesn't.
+        const deliverStartup = vi.fn(async (files: ResolvedStartupFile[], _binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>) => {
+          const failed: { path: string; error: string }[] = [];
+          for (const file of files) {
+            try { if (file.deliveryHint === "send_text") await sendInteractiveText?.(ROLE); } catch (error) {
+              if (file.required) failed.push({ path: file.path, error: (error as Error).message });
+            }
+          }
+          return { delivered: files.length - failed.length, failed };
+        });
+        const result = await createOrchestrator({ tmux: mockTmux({ sendText }), readFile: () => ROLE }).startNode(makeInput(seed, {
+          adapter: mockAdapter({ deliverStartup }),
+          resolvedStartupFiles: [{ path: "guidance/role.md", absolutePath: "/tmp/role.md", ownerRoot: "/tmp", deliveryHint: "send_text",
+            required, appliesOn: ["fresh_start", "restore"] }],
+          isRestore: true, resumeToken: "native-1",
+        }));
+        if (required) {
+          expect(result.ok).toBe(false);
+          expect(result.ok ? [] : result.errors.join(" ")).toContain("Post-launch file delivery failed");
+          expect(notices(seed.nodeId)).toEqual([]);
+        } else {
+          // The start goes on as it would have; the notice then goes at the end of it.
+          expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+          expect(send.mock.calls.filter(([, text]) => text.startsWith(NOTICE))).toHaveLength(1);
+          expect(notices(seed.nodeId)).toHaveLength(1);
+        }
+      } finally { send.mockRestore(); }
+    });
+
+    it("isn't recorded as told, or as a turn begun, when the seat's input protection keeps it", async () => {
+      const seed = seedSession();
+      const kept = "Retained, not delivered. Inspect with rig seat held-messages r01-impl; changing protection does not replay held messages.";
+      const send = vi.spyOn(SessionTransport.prototype, "send")
+        .mockResolvedValue({ ok: true, sessionName: "r01-impl", outcome: "retained", sent: false, verified: false, warning: kept } as never);
+      try {
+        const result = await createOrchestrator().startNode(exactResume(seed));
+        expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(result.warnings).toEqual(expect.arrayContaining([`Resume notice kept, not typed: ${kept}`]));
+        expect(notices(seed.nodeId)).toEqual([]);
+        expect(lastReady(seed.nodeId).inputSent).toBe(false);
+      } finally { send.mockRestore(); }
+    });
+
     it("isn't sent again for a retry of the same resume, and is for a later resume after the seat ran", async () => {
       const seed = seedSession();
       const run = event(seed.nodeId, "node.startup_ready", {}, "-2 days");
@@ -2931,6 +3004,8 @@ describe("StartupOrchestrator", () => {
         expect(result).toMatchObject({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
         expect(result.warnings).toEqual(expect.arrayContaining(["Resume notice not delivered: the pane refused input."]));
         expect(notices(seed.nodeId)).toEqual([]);
+        // Nothing was typed, so no turn began for the hook bridge to wait on.
+        expect(lastReady(seed.nodeId).inputSent).toBe(false);
       } finally { send.mockRestore(); }
     });
   });
