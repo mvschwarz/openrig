@@ -1079,3 +1079,24 @@ describe("each listed seat's runtime", () => {
     expect(account.calls).toBe(calls);
   });
 });
+
+// An old binding names its own network, never the one its enrollment was replaced with: disconnecting it reads its own network's id
+// (the CLI's "in <network id>"), not the replacement's name.
+it("an enrollment replaced with another network: the old binding's disconnect and status don't name the replacement", async () => {
+  seat("dev", "a");
+  await enroll();
+  const alpha = await connect("dev-a@lab");
+  const own = alpha.data.networkId as string;
+  // The enrollment now holds another network, as a replacement onto it leaves it.
+  db.prepare("UPDATE network_installations SET network_id = 'netbeta00000000000000000000000', network_handle = 'beta', network_label = 'Beta' WHERE id = ?")
+    .run(alpha.data.network.enrollment);
+  const status = await (await app.request("/api/network/bindings")).json() as { bindings: Array<{ id: string; network: { network: unknown } | null }> };
+  expect(status.bindings.find((b) => b.id === alpha.data.id)!.network?.network ?? null).toBeNull();
+  const ended = await post(`/bindings/${alpha.data.id}/disconnect`, {});
+  expect(ended.status).toBe(200);
+  expect(ended.data.networkId).toBe(own);
+  // Never the replacement: its own network (when the account's answer names it again), or none, so the CLI shows its id.
+  const named = ended.data.network?.network ?? null;
+  expect(named === null || named.id === own).toBe(true);
+  expect(JSON.stringify(ended.data)).not.toContain("Beta");
+});

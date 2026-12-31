@@ -658,6 +658,14 @@ describe("workflow routes — WF-2 structured error boundaries", () => {
     else process.env.OPENRIG_HOME = prevHome;
   });
 
+  async function validate(specPath: string): Promise<Response> {
+    return app.request("/api/workflow/validate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ specPath }),
+    });
+  }
+
   async function instantiate(specPath: string): Promise<Response> {
     return app.request("/api/workflow/instantiate", {
       method: "POST",
@@ -727,6 +735,82 @@ describe("workflow routes — WF-2 structured error boundaries", () => {
     const body = (await res.json()) as { error: string; issues?: Array<{ code: string }> };
     expect(body.error).toBe("spec_invalid");
     expect(body.issues?.some((i) => i.code === "gate_target_unresolved")).toBe(true);
+  });
+
+  it.each([
+    {
+      name: "legacy steps[].gates list",
+      code: "spec_gates_removed",
+      expectedPath: "workflow.steps[0].gates",
+      yaml: `workflow:
+  id: wf2-gates-removed
+  version: 1
+  roles:
+    a: { preferred_targets: [a@rig] }
+  steps:
+    - id: s1
+      actor_role: a
+      gates: [human-approval]
+`,
+    },
+    {
+      name: "removed next_hop.mode: prefer",
+      code: "spec_prefer_mode_removed",
+      expectedPath: "workflow.steps[0].next_hop.mode",
+      yaml: `workflow:
+  id: wf2-prefer-removed
+  version: 1
+  roles:
+    a: { preferred_targets: [a@rig] }
+  steps:
+    - id: s1
+      actor_role: a
+      next_hop:
+        mode: prefer
+`,
+    },
+    {
+      name: "invalid next_hop.on branch key",
+      code: "spec_branch_key_invalid",
+      expectedPath: "workflow.steps[0].next_hop.on.approved",
+      yaml: `workflow:
+  id: wf2-branch-key
+  version: 1
+  roles:
+    a: { preferred_targets: [a@rig] }
+  steps:
+    - id: s1
+      actor_role: a
+      next_hop:
+        on:
+          approved: s1
+`,
+    },
+    {
+      name: "invalid step harness value",
+      code: "spec_harness_invalid",
+      expectedPath: "workflow.steps[0].harness",
+      yaml: `workflow:
+  id: wf2-harness-invalid
+  version: 1
+  roles:
+    a: { preferred_targets: [a@rig] }
+  steps:
+    - id: s1
+      actor_role: a
+      harness: terminal
+`,
+    },
+  ])("WF-2 parse rejection ($name) maps to 400 $code on both /validate and /instantiate (never 500)", async ({ code, expectedPath, yaml }) => {
+    const specPath = join(tmp, `${code}.yaml`);
+    writeFileSync(specPath, yaml);
+    for (const run of [validate, instantiate]) {
+      const res = await run(specPath);
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.error).toBe(code);
+      expect(body.path).toBe(expectedPath);
+    }
   });
 });
 

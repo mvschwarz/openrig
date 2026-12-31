@@ -424,7 +424,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
   responses carry `viewDescriptor` (`kind`, `name`); membership grants no input authority.
   **`rig terminal open slice:<name-or-id> --follow --provider herdr`** follows owners of the
   slice's exact-tagged pending, in-progress and blocked rows, with every obligation listed.
-  Associate rows with `rig queue create --slice <name-or-id>`; handoffs inherit tags unless replaced.
+  Associate rows with `rig queue create --slice <name-or-id>`. A handoff keeps the row's project, mission and slice
+  tags unless its `--tags` name one of those levels, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; `--tags project:new` replaces both).
   New slice views default to four automatic tiles (`--max-tiles` overrides it). Known empty slices
   stay following; incomplete reads keep prior viewers, and draft/focus protection still applies.
   A join refused before a pane split can join on a later refresh. Hold notices keep the seat and phase.
