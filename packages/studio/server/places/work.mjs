@@ -121,9 +121,12 @@ function metadataId(text, schema) {
   // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
   if (schema === "openrig.project/v0alpha1") {
     const own = text.split(/\r?\n/).filter((l) => /^id:(\s|$)/.test(l));
-    if (own.length) {
-      const id = own[0].slice(3).replace(/\s+#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2");
-      return own.length === 1 && DIR.test(id) ? id : null;
+    if (own.length > 1) return null;
+    const value = own[0]?.slice(3).replace(/(^|\s)#.*$/, "").trim();
+    // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
+    if (value && !/^(null|Null|NULL|~)$/.test(value)) {
+      const id = value.replace(/^(["'])(.*)\1$/, "$2");
+      return DIR.test(id) ? id : null;
     }
   }
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second

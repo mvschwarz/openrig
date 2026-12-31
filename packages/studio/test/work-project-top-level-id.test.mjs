@@ -12,6 +12,12 @@ test('a top-level id finds the project folder, as metadata.id does',async()=>{
   assert.equal(await projectDirOf({work:root},'garden'),dir);
 });
 
+test('an empty or null top-level id falls back to metadata.id, as Core does',()=>{
+  for(const id of ['','null','Null','NULL','~','null # not yet'])
+    assert.equal(metadataId(`${head}id: ${id}\nmetadata:\n  id: garden\n`,PROJECT),'garden',JSON.stringify(id));
+  assert.equal(metadataId(`${head}id: "null"\nmetadata:\n  id: garden\n`,PROJECT),'null','a quoted "null" is a name');
+});
+
 test('the id is read the way Core reads it',()=>{
   assert.equal(metadataId(`${head}id: "garden" # the plot\n`,PROJECT),'garden');
   assert.equal(metadataId(`${head}id: garden\nmetadata:\n  name: Garden\n`,PROJECT),'garden');
