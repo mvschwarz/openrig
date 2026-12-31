@@ -114,8 +114,9 @@ test("behind a door, a viewer with no name of their own is never the owner, and 
   const got = oneYou([alsoRowan, owner], "Rowan", { named: true, mayOwn: false });
   assert.deepEqual(got.map((p) => [p.name, p.you, p.role]), [["Rowan", true, ""], ["Rowan", false, "Owner"]], "a collaborator by the owner's name stays a collaborator");
   const src = fs.readFileSync(new URL("../web/places/people/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /const youName = ctx\.behindDoor \? String\(v\?\.name \?\? ""\) : String\(v\?\.name \|\| me\?\.name \|\| ""\);/, "behind a door: the door's name only, never this Studio's own person");
-  assert.match(src, /oneYou\(persons, ownerName, \{ named: !!youName\.trim\(\), mayOwn: !ctx\.behindDoor \|\| ctx\.access === "owner" \}\)/);
+  assert.match(src, /const atDoor = !!ctx\.behindDoor \|\| !!ctx\.ownDoor;/, "any door: the sign-in one or the host's own");
+  assert.match(src, /const youName = atDoor \? String\(v\?\.name \?\? ""\) : String\(v\?\.name \|\| me\?\.name \|\| ""\);/, "behind a door: the door's name only, never this Studio's own person");
+  assert.match(src, /oneYou\(persons, ownerName, \{ named: !!youName\.trim\(\), mayOwn: !atDoor \|\| ctx\.access === "owner" \}\)/);
 });
 
 test("on the network itself, a failed agents read still lists the members and says the network couldn't be reached", () => {

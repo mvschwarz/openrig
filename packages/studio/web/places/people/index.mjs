@@ -488,12 +488,14 @@ function personsNow(ctx, roster, net, np = null) {
   const name = netNameOf(ctx, net);
   // Someone who doesn't own this machine and has no agents on the network gets no "(you)" card. The network's "the network owner" is
   // named as the owner, in words.
-  // Behind a door the viewer is the door's, by their own name only: this Studio's own person (me) is someone else there.
-  const youName = ctx.behindDoor ? String(v?.name ?? "") : String(v?.name || me?.name || "");
+  // Behind a door the viewer is the door's, by their own name only: this Studio's own person (me) is someone else there. Any door, the
+  // sign-in one or the host's own: either admits people other than this Studio's own person.
+  const atDoor = !!ctx.behindDoor || !!ctx.ownDoor;
+  const youName = atDoor ? String(v?.name ?? "") : String(v?.name || me?.name || "");
   const persons = peopleOf({ model, owns, hereKnown, networkKnown, you: { name: youName, email: v?.email ?? "" } })
     .filter((p) => !(p.you && !owns && !p.locations.length && !p.agents.length))
     .map((p) => (!p.you && /^the network owner$/i.test(p.name) ? { ...p, name: ownerName || PWORDS.networkOwner(name), role: ROLE.owner } : p));
-  return { network: name, persons: withNetworkPeople(oneYou(persons, ownerName, { named: !!youName.trim(), mayOwn: !ctx.behindDoor || ctx.access === "owner" }), listed),
+  return { network: name, persons: withNetworkPeople(oneYou(persons, ownerName, { named: !!youName.trim(), mayOwn: !atDoor || ctx.access === "owner" }), listed),
     notes: [...new Set([...model.notes.map((n) => (typeof n === "string" ? n : n.words)).filter((n) => n !== roster?.why), ...(!hereKnown && (owns || roster?.why) ? ["The agents on this machine can't be read right now."] : [])   /* never a server reason as page text: the roster's why is the host's, not the person's */, ...(!networkKnown && !onNetworkOf(ctx) ? [net?.notSetUp === true ? PWORDS.netElsewhere("") : PWORDS.netCant] : []), ...peopleNote])] };
 }
 
