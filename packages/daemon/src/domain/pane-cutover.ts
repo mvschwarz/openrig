@@ -62,7 +62,9 @@ export async function terminatePaneInPlace(
   standby?: { beforeEffect: () => Promise<void>; witness: StandbySignalWitness; processesGone: () => Promise<boolean>;
     /** Told when a signal is attempted: the adapter's own onAttempt, past its last check (a failure after it may still have
      *  reached the process). A signal the adapter refuses before that isn't an attempt. */
-    onSignal?: () => void },
+    onSignal?: () => void;
+    /** Told just before this stop sets the pane's remain-on-exit (a call that fails may still have set it). */
+    onHold?: () => void },
 ): Promise<PaneTerminationResult> {
   const failures: string[] = [];
   // The pane's terminal (null: unreadable), which the signals and typed input below are held to.
@@ -77,6 +79,7 @@ export async function terminatePaneInPlace(
   } : paneSignal(tmux, inputTarget, pin);
   const dead = standby ? { isPaneDead: async (pane: string) => await tmux.isPaneDead(pane) && await standby.processesGone() } : tmux;
   await standby?.beforeEffect();
+  standby?.onHold?.();
   const remain = await tmux.setRemainOnExit(paneId, true);
   if (standby && !remain.ok) return { ok: false, message: remain.message };
   if (!remain.ok) failures.push(`remain-on-exit: ${remain.message}`);

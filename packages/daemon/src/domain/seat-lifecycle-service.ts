@@ -3246,7 +3246,7 @@ export class SeatLifecycleService {
       && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
     if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
-      // Refused before any signal, but its pane option couldn't be put back: no stop, the seat running, said as such.
+      // Refused before any signal attempt, but its pane option couldn't be confirmed as put back: no stop, said as such.
       if (kill.code === "pane_option_unrestored" && !partialEffect) {
         const kept = !undoRequest();
         return { ok: false, code: "pane_option_unrestored", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
@@ -3341,6 +3341,9 @@ export class SeatLifecycleService {
     // Whether a signal was attempted (the adapter's onAttempt, past its own last check): only that makes this stop's effect
     // partial. Passing a check before it, a signal the adapter refused, or setting the pane's remain-on-exit isn't one.
     let signalled = false;
+    // Whether this stop attempted to set the pane's remain-on-exit (marked before the call: one that fails may still
+    // have applied it). Only then is there anything of its own to put back.
+    let held = false;
     // The pane's own remain-on-exit before this stop sets it. A stop that can't read it changes nothing: it couldn't put
     // it back. (An adapter with no such read, a test's stand-in, has nothing to put back.)
     const canRestore = typeof this.tmuxAdapter.getPaneLocalOption === "function";
@@ -3351,7 +3354,8 @@ export class SeatLifecycleService {
     // A stop refused before any signal attempt puts the pane's remain-on-exit back, only while the pane is still the one
     // this stop read, and checks it's back. Null: the pane is as it was; otherwise why it isn't.
     const undoBeforeSignal = async (): Promise<string | null> => {
-      if (signalled || !canRestore) return null;
+      // Only what this stop itself changed: an option changed by someone else before this stop set it is theirs.
+      if (signalled || !canRestore || !held) return null;
       try {
         if (await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") === priorRemain) return null;
         if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return "the pane changed, so it was left as this stop set it";
@@ -3362,9 +3366,10 @@ export class SeatLifecycleService {
         return `putting it back failed: ${(error as Error).message}`;
       }
     };
-    // Nothing was signalled, but the pane isn't as the stop found it: said as its own outcome, the seat left running.
+    // No signal was attempted, but the pane couldn't be confirmed as the stop found it: said as its own outcome (not a claim
+    // that the seat is running: its process may have ended on its own).
     const unrestored = (message: string, why: string): import("../adapters/tmux.js").TmuxResult => ({ ok: false, code: "pane_option_unrestored",
-      message: `${message} Nothing was signalled and the seat is still running, but the pane's remain-on-exit wasn't put back: ${why}.`, stopPhase: "none" });
+      message: `${message} This stop sent no signal, but the pane's remain-on-exit couldn't be confirmed as put back: ${why}.`, stopPhase: "none" });
     try {
       const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
       if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
@@ -3377,7 +3382,7 @@ export class SeatLifecycleService {
           processesGone: async () => {
             for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
             return true;
-          }, onSignal: () => { signalled = true; }, beforeEffect: async () => {
+          }, onSignal: () => { signalled = true; }, onHold: () => { held = true; }, beforeEffect: async () => {
           if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) {
             throw Object.assign(new Error("The standby pane changed before stop."), { code: "selection_changed" });
           }

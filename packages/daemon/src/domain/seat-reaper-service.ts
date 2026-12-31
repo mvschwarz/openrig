@@ -258,7 +258,7 @@ export class SeatReaperService {
         const result = await this.deps.lifecycle.stopSeat({ seatRef: current.canonicalSessionName, expected: precondition.expected,
           reason: "idle_reap", operator: "daemon:seat-reaper", recheck });
         // Refused before any signal (the seat waking, or the daemon going down), but the pane's remain-on-exit couldn't be
-        // put back: the seat is running and nothing was stopped, and that is said, not passed off as a clean refusal.
+        // confirmed as put back: this stop sent no signal, and that is said, not passed off as a clean refusal.
         if (!result.ok && result.code === "pane_option_unrestored") {
           this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, "pane-option-unrestored", { ...common, message: result.message }); return;
         }
