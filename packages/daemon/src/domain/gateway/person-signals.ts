@@ -180,8 +180,8 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     // relayed answer (an agent passing on what someone said in Slack) and a direct answer name who gave it. The answer is the person's
     // when a record says they gave it; one only someone else gave is set apart. With no record of who answered at all (a card from
     // before answers were recorded), it stays the person's.
-    const journal = parse<{ relays?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
-      directAnswers?: Array<{ by?: unknown; questionId?: unknown; text?: unknown }>; corrections?: Array<{ by?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }> }>(r.relayed_answers, {});
+    const journal = parse<{ relays?: Array<{ by?: unknown; at?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }>;
+      directAnswers?: Array<{ by?: unknown; at?: unknown; questionId?: unknown; text?: unknown }>; corrections?: Array<{ by?: unknown; at?: unknown; questionId?: unknown; optionId?: unknown; text?: unknown }> }>(r.relayed_answers, {});
     const said = [...(journal?.relays ?? []), ...(journal?.directAnswers ?? []), ...(journal?.corrections ?? [])].filter((e) => typeof e?.by === "string");
     const recorded = (answerBy.all(id, id, id) as Array<{ who: string | null }>).map((x) => x.who).filter((w): w is string => typeof w === "string");
     const saidByThem = said.some((e) => e.by === address) || recorded.includes(address);
@@ -190,16 +190,28 @@ export function personSignals(db: Database.Database, personId: string, opts: { s
     // direct correction to a relay replaces it (the relay stays in the journal's history): the latest one for that question is the answer.
     const corrected = new Map<unknown, NonNullable<typeof journal.corrections>[number]>();
     for (const c of journal?.corrections ?? []) corrected.set(c?.questionId ?? null, c);
+    // When the question's words came from the journal (a relay, or a correction to one), when they were given: a whole-card reply orders
+    // against it below. Words from the row alone carry no time.
+    let typedAt: string | undefined;
     for (const relay of journal?.relays ?? []) {
       const e = corrected.get(relay?.questionId ?? null) ?? relay;
       if (e?.by !== address) continue;
       const label = typeof e.optionId === "string" ? questions.find((q) => q.id === e.questionId)?.options?.find((o) => o.id === e.optionId)?.label ?? e.optionId : undefined;
       if (label && !choices.includes(label)) choices.push(label);
-      else if (!label) typed = words(e.text) ?? typed;
+      else if (!label && words(e.text)) { typed = words(e.text); typedAt = typeof e.at === "string" ? e.at : undefined; }
     }
     // A whole-card reply (Send and close on a card with a relay) is kept in the journal with no question, never on the row: the person's
-    // own is their words too, the latest in the journal's order.
-    for (const d of journal?.directAnswers ?? []) if (d?.by === address && (d.questionId ?? null) === null) typed = words(d.text) ?? typed;
+    // own is their words too, the latest in the journal's order. It never replaces a question's words, which a correction can still change
+    // after the card closed: both are kept, the whole-card words first unless they came strictly later than the question's journal words.
+    let whole: { text: string; at?: string } | undefined;
+    for (const d of journal?.directAnswers ?? []) {
+      const text = d?.by === address && (d.questionId ?? null) === null ? words(d.text) : undefined;
+      if (text) whole = { text, ...(typeof d.at === "string" ? { at: d.at } : {}) };
+    }
+    if (whole && typed && whole.text !== typed) {
+      const after = typedAt === undefined || (whole.at !== undefined && Date.parse(whole.at) > Date.parse(typedAt));
+      typed = words(after ? `${typed}\n${whole.text}` : `${whole.text}\n${typed}`);
+    } else if (whole) typed = whole.text;
     const byOther = !answering.length && !saidByThem && saidByOther;
     const answer = !byOther && (choices.length || typed) ? { ...(choices.length ? { choices } : {}), ...(typed ? { words: typed } : {}) } : undefined;
     const state = String(r.state);

@@ -289,6 +289,23 @@ describe("a person's signals", () => {
     expect(read.cards.find((x) => x.title === "Relayed, then closed by Maya")?.answer).toEqual({ choices: ["Merge it"], words: "Merge it, and hold the release" });
   });
 
+  it("a question corrected after a whole-card reply keeps the correction's words beside the earlier whole-card words", async () => {
+    const f = fixture();
+    const two = (title: string) => f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: title, humanIntent: "decision", evidenceRef: "/fixture",
+      humanQuestions: [questions[0]!, { id: "q2", question: "Ship it?", options: [{ id: "go", label: "Ship it" }, { id: "wait", label: "Not yet" }] }], nudge: false }).then((x) => x.qitemId);
+    const card = await two("Closed whole, then corrected");
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: ASKER, nudge: false, relay: { attributedTo: PERSON, channel: "slack", questionId: "q1", optionId: "yes", text: "Merge it" } });
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: PERSON, nudge: false, direct: { text: "Hold the release", closeAsk: true } });
+    // The card is closed by the relay; the person then corrects q1 in their own words (the writer allows it without a reopen).
+    f.repo.writeRelayedAnswer({ qitemId: card, actorSession: PERSON, nudge: false, direct: { text: "Ship Monday instead", questionId: "q1" } });
+    const read = personSignals(f.db, "maya", { since: "2026-01-01T00:00:00.000Z", now: f.now });
+    if (!read.ok) throw new Error(read.error);
+    const words = read.cards.find((x) => x.title === "Closed whole, then corrected")?.answer?.words ?? "";
+    expect(words).toContain("Ship Monday instead");
+    expect(words).toContain("Hold the release");
+    expect(words.indexOf("Hold the release")).toBeLessThan(words.indexOf("Ship Monday instead"));
+  });
+
   it("an answer to an ask with no questions keeps the person's words", async () => {
     const f = fixture();
     const plain = (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "b", summary: "When should we ship?", humanIntent: "decision",
