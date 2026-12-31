@@ -113,6 +113,10 @@ export function earlierView(messages, app) {
   const entries = lead ? [{ key: `started:${keys[0]}`, started: list.slice(0, lead) }, ...foldEntries(list.slice(lead), keys.slice(lead))] : foldEntries(list, keys);
   return { preSignin, entries };
 }
+/** Whether an earlier session folds whole as from before the agent was signed in: only when every agent turn read is the banner AND the
+ *  whole session has been read (no older page left, olderFrom undefined). A banner-only latest page may sit on older real answers.
+ *  @param {{ preSignin: boolean }} v earlierView's @param {number | undefined} olderFrom */
+export const beforeSigninWhole = (v, olderFrom) => v.preSignin && olderFrom === undefined;
 export const EARLIER_WORDS = Object.freeze({ beforeSignin: (/** @type {string} */ app) => `Before ${app === "codex" ? "ChatGPT" : "Claude"} was signed in` });
 export const STARTED_WORDS = Object.freeze({ started: (/** @type {string} */ t) => (t ? `Started ${t}` : "Started") });
 
@@ -1660,7 +1664,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const one = (/** @type {any} */ e) => (e.m ? row(e.m) : e.started ? quiet(STARTED_WORDS.started(e.started[0]?.at ? when(e.started[0].at) : ""), e.started, "started")
         : e.stuck ? quiet(stuckWorkWords(e.stuck.length), e.stuck, "stuck") : e.guidance ? quiet(guidanceWords(e.by, a.name), e.order ?? [...e.guidance, ...(e.replies ?? [])], "guidance")
         : e.run ? quiet(`${e.run.length} ${e.run.length === 1 ? "notice" : "notices"} from OpenRig`, [...e.run, ...(e.replies ?? [])], "notices") : nothing);
-      return v.preSignin ? quiet(EARLIER_WORDS.beforeSignin(a.app), list, "before-signin") : html`${v.entries.map(one)}`;
+      return beforeSigninWhole(v, olderFrom) ? quiet(EARLIER_WORDS.beforeSignin(a.app), list, "before-signin") : html`${v.entries.map(one)}`;
     };
     // Show earlier messages: the window ending where this one began goes above, and the reader stays where they were.
     const more = async () => {

@@ -51,6 +51,23 @@ test("an earlier session from before Claude was signed in folds whole behind one
   assert.ok(src.includes("${earlierTpl(got)}") && !src.includes("${got.map(row)}"), "the earlier session goes through the fold");
 });
 
+// Only a session read whole is called one from before the agent was signed in: a banner-only latest page may sit on older answers.
+test("an earlier session folds whole as before sign-in only once every page of it is read", async () => {
+  const { earlierView, beforeSigninWhole } = await import("../web/places/agents/index.mjs");
+  const banner = { from: "agent", text: "Not logged in · Please run /login", at: "2026-12-25T18:41:00Z" };
+  const page = [banner, { from: "other", sender: "OpenRig", handoff: true, text: "OpenRig: your standing instructions", at: "2026-12-25T18:43:00Z" }, banner];
+  const latest = earlierView(page, "claude-code");
+  assert.equal(latest.preSignin, true, "the page read so far is all banners");
+  assert.equal(beforeSigninWhole(latest, 4200), false, "older pages unread: shown as the thread shows them, with Show earlier messages");
+  assert.ok(latest.entries.length > 0, "its messages are there to read");
+  assert.equal(beforeSigninWhole(latest, undefined), true, "every page read and all banners: one line");
+  // The older page read in: a real answer, so the session is shown as it is.
+  const whole = earlierView([{ from: "me", text: "Build my site" }, { from: "agent", text: "On it." }, ...page], "claude-code");
+  assert.equal(beforeSigninWhole(whole, undefined), false);
+  const src = (await import("node:fs")).readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes('return beforeSigninWhole(v, olderFrom) ? quiet(EARLIER_WORDS.beforeSignin(a.app), list, "before-signin")'), "the earlier session asks with its own cursor");
+});
+
 test("the kernel's own members read by their names in a conversation (From Operator), never as OpenRig; daemon@kernel stays OpenRig", async () => {
   const { deliveredBlocks } = await import("../server/host.mjs");
   const env = (from, body) => `[from ${from}]\nFrom: ${from}\nTo: ada-lead@my-team\n---\n${body}\n---\n↩ Reply: rig send ${from} "..."`;
