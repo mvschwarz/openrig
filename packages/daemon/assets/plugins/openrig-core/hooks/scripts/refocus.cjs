@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { recordRefocusResult } = require("./refocus-health.cjs");
 const { openRefocusState, processExists } = require("./refocus-state.cjs");
-const { boundForClaude, saveFullText } = require("./context-output.cjs");
+const { boundForClaude, saveFullText, launchProject } = require("./context-output.cjs");
 
 // Keep the operator's command lookup order; env-node CLI scripts can also use this hook's Node.
 const childEnv = { ...process.env, PATH: [process.env.PATH, path.dirname(process.execPath)].filter(Boolean).join(path.delimiter) };
@@ -1023,6 +1023,7 @@ function runsForThisSeatsProject(env = process.env) {
     // whole field within its cap: the notice and the saved file's path first, then as much of the refocus as fits.
     const bounded = boundForClaude(payload, {
       base: stateFile,
+      projectDir: launchProject(),
       notice: ({ originalChars, location, saved }) => `[REFOCUS SHORTENED: this refocus (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location}${saved ? " Read that file before your next action: it holds the complete trace, role and standing instructions." : ""}]`,
     });
     additionalContext = bounded.text;

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,6 +50,10 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  // These exact command assertions describe the default launch; explicit daemon roots have their own launch matrix.
+  beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("resumes an automatic Auto seat with prior defaults when managed support is unavailable", async () => {
     const tmux = mockTmux();
     const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
@@ -155,6 +159,61 @@ describe("ClaudeResumeAdapter", () => {
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ continuationConfigDir: launch.configDir }), "auto");
     expect(nativeCommand).toHaveBeenCalledWith(["--settings", "/custom rules/settings.json", "--model", "opus", "--name", "seat@rig", "--effort", "high", "--permission-mode", "auto", "--resume", "same-conversation"], { OPENRIG_RESUME_LAUNCH: "same-conversation" });
     expect(tmux.sendShellCommand).toHaveBeenCalledTimes(1);
+  });
+
+  // The restore's resume of captured arguments carries the model the one continuation rule picks
+  // (resolveContinuationModel), and says which evidence decided it.
+  describe("a continuation from captured arguments carries the model the continuation rule picks", () => {
+    const resumeWith = async (running: string[], model: string | null, keepModel?: string) => {
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const nativeCommand = vi.fn((_args: string[]) => "retained-launch");
+      const prepare = vi.fn(async () => ({ command: nativeCommand, warnings: [], assertCurrent: () => {} }));
+      const adapter = new ClaudeResumeAdapter(tmux, { claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch });
+      vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+      const result = await adapter.resume("seat@rig", "claude_id", "same", "/repo", "auto", model, "auto", "node",
+        ...Array(8).fill(undefined), "/native/claude", undefined, undefined,
+        { args: running, configDir: null, warnings: [], ...(keepModel ? { keepModel } : {}) });
+      return { sent: nativeCommand.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+    };
+
+    it("keeps the running --model over a differing saved model", async () => {
+      const { sent, warnings } = await resumeWith(["--model", "opus", "--name", "seat@rig"], "sonnet");
+      expect(sent).toEqual(["--model", "opus", "--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+    });
+
+    it("carries the saved model when the running launch had no --model", async () => {
+      const { sent, warnings } = await resumeWith(["--name", "seat@rig"], "sonnet");
+      expect(sent).toEqual(["--name", "seat@rig", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+    });
+
+    it("carries no --model when the running launch had none and none is saved", async () => {
+      const { sent, warnings } = await resumeWith(["--name", "seat@rig"], null);
+      expect(sent).toEqual(["--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    });
+
+    it("a model kept for this launch replaces the running --model", async () => {
+      const { sent, warnings } = await resumeWith(["--model=opus", "--name", "seat@rig"], "fable", "fable");
+      expect(sent).toEqual(["--model", "fable", "--name", "seat@rig", "--permission-mode", "auto", "--resume", "same"]);
+      expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+    });
+  });
+
+  it("a classic resume that sends its ordinary command carries the saved model and no notes about the captured launch", async () => {
+    // Without the running Claude's executable, the captured arguments aren't what this resume sends.
+    const tmux = mockTmux();
+    const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 1, sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
+    const result = await adapter.resume("seat@rig", "claude_id", "same", "/repo", "floor", "sonnet", undefined, "node",
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
   });
 
   describe("a continuation from captured arguments sends and records the seat's current auto mode block", () => {

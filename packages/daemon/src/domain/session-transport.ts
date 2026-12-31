@@ -250,6 +250,9 @@ const PERMISSION_PROMPT_PATTERNS = [
 const CLAUDE_PERMISSION_FOOTER = /^(?:Esc to cancel · Tab to amend|Tab to amend · (?:[^·]+ · )*Esc to cancel)$/;
 // The divider OpenRig draws under a seat's pane, with the seat's name.
 const NAMED_SEAT_DIVIDER = /^─{3,} \S+ ─$/;
+/** Claude Code 2.1.358's key-hint row under its held-message choices ("ctrl+x a to always deliver › · esc to cancel"): a row
+ *  whose last item is exactly "esc to cancel". */
+const CLAUDE_HELD_MESSAGE_HINT = /^(?:\S.* · )?esc to cancel$/;
 
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
@@ -441,6 +444,21 @@ function findCurrentPiDialog(paneContent: string): string | null {
   return null;
 }
 
+// Claude's held message question has unnumbered answers and can keep its idle-looking mode bar (#5071).
+// Only the two final choices with one pointer count. A later input box makes a quoted menu history.
+function currentClaudeHeldMessage(lines: string[]): boolean {
+  let end = lines.length - 1;
+  if (NAMED_SEAT_DIVIDER.test(lines[end] ?? "")) end--;
+  // Below the choices: the mode bar, or (on 2.1.358, where the question replaces the input area) its key-hint row.
+  if (CLAUDE_MODE_FOOTER.test(lines[end] ?? "") || CLAUDE_HELD_MESSAGE_HINT.test(lines[end] ?? "")) end--;
+  const deny = lines[end - 1] ?? "";
+  const deliver = lines[end] ?? "";
+  return /^(?:❯ )?Deny(?: — drop it and tell the sender it was declined)?$/.test(deny)
+    && /^(?:❯ )?Deliver this message to Claude$/.test(deliver)
+    && deny.startsWith("❯") !== deliver.startsWith("❯")
+    && lines.includes("Held message from another session");
+}
+
 /** A current Claude permission dialog, as Claude Code 2.1.300, 2.1.330 and 2.1.339 draw it: its footer is the pane's last row
  *  (or the row above the named-seat divider), whole, at column 1, and its numbered answers adjoin it at that margin up to the
  *  pointer row. Text that mentions the footer (a reply, a quote, a draft in the input box) isn't one: it's elsewhere, at
@@ -510,6 +528,10 @@ export interface ClassifyPaneOptions {
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
   runtime?: string | null;
+  /** The seat's runtime when the caller knows it but classifies without one (structural polling reads most screens as an
+   *  unknown runtime's). Only Claude-only readings consult it, so a Codex, Pi or OMP seat never reads Claude's own held
+   *  message question; every other reading is as before. */
+  seatRuntime?: string | null;
   /** Only the managed compaction's post-compaction turn boundary: see SendOptions.postCompactTurnBoundary. */
   postCompactTurnBoundary?: boolean;
 }
@@ -825,13 +847,16 @@ export function inspectComposerInput(snapshot: ComposerSnapshot | null, runtime:
     const empty = atStart && rows.length === 1 && (rows[0] === "" || cursorBlank);
     const last = visible.length - 1;
     const cursorAtEnd = y === start + last && x === prefix + stringWidth(visible[last] ?? "");
+    // The cursor as an index into the text (Talk places what a frame types there): the rows before its row, then its offset in that row.
+    const before = visible.slice(0, cursorRow).reduce((n, row) => n + row.length + 1, 0);
+    const cursorIndex = cursorAtEnd ? visible.join("\n").length : cursorOffset >= 0 ? before + Math.min(cursorOffset, visible[cursorRow]!.length) : undefined;
     const label = visible.length === 1 && COMPOSER_COLLAPSED_PASTE_PATTERN.test(visible[0]!) ? visible[0]! : null;
     // Claude replaces its mode hint after our paste; that noninteractive hint is not a new composer.
     const stableFooter = prompt.glyph === "❯" && (CLAUDE_MODE_FOOTER.test(footer) || isClaudePasteHint(footer)) ? "claude-composer" : footer;
     const frame = JSON.stringify([prompt.glyph, prefix, width, stableFooter]);
     const nativeCodex = prompt.glyph !== "❯" && codexFooterSeparator(lines) === end;
     const input: ComposerInput = { state: empty ? "empty" : "text", cursor: { ...snapshot.cursor }, suggestionRows, rows: visible, columns: width - prefix - (nativeCodex ? 1 : 0), ...(prompt.glyph === "❯" ? { wrapSlack: CLAUDE_WRAP_SLACK } : {}), cursorAtEnd, collapsedPaste: label, frame,
-      ...(ghost ? { ghost } : {}) };
+      ...(cursorIndex !== undefined ? { cursorIndex } : {}), ...(ghost ? { ghost } : {}) };
     // A numbered body is allowed only as this operation's exact text in its
     // previously empty composer. A newly observed menu gains no such authority.
     if (numbered && !(owned?.frame === frame && composerContainsOwnedText(input, owned.text))) continue;
@@ -1113,6 +1138,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
     ? currentClaudeMcpMenu(paneContent) : null;
   const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
+  const heldRuntime = options.runtime ?? options.seatRuntime;
+  if (!programSelection && (heldRuntime == null || heldRuntime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
+    return { state: "attention", reason: "permission_prompt", evidence: "Held message from another session" };
+  }
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
   // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
   // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current
@@ -1570,6 +1599,48 @@ function countEnvelopeOccurrences(transcript: string, expected: string, promptCl
     }
   }
   finish();
+  return count;
+}
+
+// Codex draws a submitted envelope flush left, with indented continuation rows.
+const CODEX_DRAWN_HEADER = new RegExp(String.raw`^[${composerPromptClassForRuntime("codex")}] (## From: .+)$`);
+
+function drawnEnvelopeText(text: string, source: boolean): string {
+  const row = (line: string) => line.trim().replace(/^(?:## |> |———$)/, "");
+  let fence = "";
+  return text.split(/\r?\n/).map(line => {
+    // Only the sent Markdown has outer fences. A shorter fence inside one is literal text.
+    if (source) {
+      const marker = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+      if (fence && (!marker?.startsWith(fence) || line.trim() !== marker)) return row(line);
+      if (marker) {
+        fence = fence ? "" : marker;
+        return "";
+      }
+      // Code is drawn as written: set it aside while the markers around it are removed.
+      const code: string[] = [];
+      line = line.replace(/^---$/, "").replace(/^[-*+] /, "• ")
+        .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_span, _ticks, body: string) => `\0${code.push(body) - 1}\0`)
+        .replace(/\[([^\]]+)\]\(/g, "$1 (")
+        .replace(/(?<!\S)(\*\*?)(\S(?:.*?\S)?)\1/g, "$2")
+        .replace(/\0(\d+)\0/g, (_mark, at) => code[Number(at)]!);
+    }
+    return row(line);
+  }).join(" ").replace(/\s+/g, " ").trim();
+}
+
+/** Count each drawn header once when its rows, from the header to some row boundary, read as the expected text,
+ *  whatever is drawn below it. */
+function countDrawnEnvelopes(pane: string, expected: string): number {
+  const lines = pane.split(/\r?\n/);
+  let count = 0;
+  lines.forEach((line, at) => {
+    const header = CODEX_DRAWN_HEADER.exec(line)?.[1];
+    if (header === undefined) return;
+    for (let end = at + 1; end <= lines.length; end++) {
+      if (drawnEnvelopeText([header, ...lines.slice(at + 1, end)].join("\n"), false) === expected) { count++; return; }
+    }
+  });
   return count;
 }
 
@@ -2743,6 +2814,19 @@ interface SessionReconciliationSnapshot {
   startup_event_seq: number | null;
 }
 
+/** #14: OpenRig's own text left unsubmitted in a seat's input box: what was pasted, when, and for which occupant. */
+type OwnLeftover = { occupant: string | null; text: string; pastedAt: number;
+  /** Not settled: the paste's own write was unconfirmed (its tmux call didn't answer), or its Enter failed or was never
+   *  sent, so whether the text sits in the box unsubmitted is read by the next send before it types. */
+  unsettled?: true };
+const ownLeftoverStores = new WeakMap<Database.Database, Map<string, OwnLeftover>>();
+/** The #14 records for every transport on this database, by node. */
+function ownLeftoversOf(db: Database.Database): Map<string, OwnLeftover> {
+  let store = ownLeftoverStores.get(db);
+  if (!store) { store = new Map(); ownLeftoverStores.set(db, store); }
+  return store;
+}
+
 export class SessionTransport {
   private readonly runnerChannel?: RunnerChannel;
   private contextUsageStore?: ContextUsageStore;
@@ -2775,15 +2859,15 @@ export class SessionTransport {
   private deliverOverDraft?: () => boolean;
   /** #14: OpenRig's own typed message left in a Claude seat's input box after its Enter and the guarded retries were
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
-   *  draft. Process memory only: after a daemon restart, such text is unattributed. */
-  private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number;
-    /** Not settled: the paste's own write was unconfirmed (its tmux call didn't answer), or its Enter failed or was never
-     *  sent, so whether the text sits in the box unsubmitted is read by the next send before it types. */
-    unsettled?: true }>();
+   *  draft. One record per database, shared by every transport on it: a seat's startup sends through its own transport,
+   *  and what it leaves staged is submitted ahead of the next send on any other. Process memory only: after a daemon
+   *  restart, such text is unattributed. */
+  private readonly ownLeftovers: Map<string, OwnLeftover>;
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
   constructor(deps: SessionTransportDeps) {
+    this.ownLeftovers = ownLeftoversOf(deps.db);
     this.runnerChannel = deps.runnerChannel;
     this.contextUsageStore = deps.contextUsageStore;
     this.db = deps.db;
@@ -4208,7 +4292,10 @@ export class SessionTransport {
 
   private async sendUnguarded(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     sessionName = physicalSessionName(this.db, sessionName);
-    let preVerifyContent: string | null = null;
+    // Assigned in capturePreVerify (a closure), so its type is stated rather than narrowed from null.
+    let preVerifyContent = null as string | null;
+    // A recovery below that submits OpenRig's own earlier text puts it in the pane after the verify baseline was read.
+    let verifyBaselineStale = false;
     const sessionMeta = this.getSessionMeta(sessionName);
     let checkedIdentity: ExpectedConversation | undefined;
     let originalCheck: Awaited<ReturnType<typeof resolveExpectedConversation>> | undefined;
@@ -4421,6 +4508,7 @@ export class SessionTransport {
         }
         this.ownLeftovers.delete(nodeId);
         ownLeftoverSubmitted = true;
+        verifyBaselineStale = true;
         return true;
       } finally {
         watch?.stop();
@@ -4905,7 +4993,7 @@ export class SessionTransport {
     const inputBoxRuntime = opts?.verify && (runtime === "claude-code" || runtime === "codex") && this.inputBoxSettingOn()
       ? runtime : null;
 
-    if (opts?.verify) {
+    const capturePreVerify = async () => {
       const captureSeq = observed ? nextCaptureSeq++ : 0;
       try {
         preVerifyContent = await this.runStage(
@@ -4918,7 +5006,8 @@ export class SessionTransport {
         preVerifyContent = null;
         if (observed) observed.pre = { state: "unavailable", cause: "capture_error", capturedAt: this.now().toISOString(), captureSeq };
       }
-    }
+    };
+    if (opts?.verify) await capturePreVerify();
 
     // GHOST-STAGE (h): delivered-at latency. At the WRITE moment (after any idle-wait), stamp how long
     // the message waited since it was composed (opts.stampISO). appendDeliveredSegment flags ONLY a
@@ -4977,6 +5066,19 @@ export class SessionTransport {
         }
         sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined()].filter(Boolean).join(" ");
       }
+    }
+
+    // #14 whatever the reads above showed: OpenRig's own recorded text can sit in a box that neither the readiness check
+    // nor the input-box reader classified (a startup's staged input, read unknown). #14's own reader decides; anything else
+    // in the box is left alone.
+    if (!ownLeftoverSubmitted && !ownLeftoverStillStaged && !guardOwnLeftover && !promptOverride && !opts?.preserveInput && await submitOwnLeftover()
+      && boxRuntime) {
+      // The reads above describe the box before this submission. It's read again, as the recovery above does, so what this
+      // message leaves behind if its own paste or Enter fails is judged by the box as it is now (not assumed empty).
+      boxReadAt = this.now().getTime();
+      const after = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
+      boxReadClear = after.status === "empty" || (after.status === "likely-suggestion" && after.confidence === "high");
+      boxReadNotClear = !boxReadClear;
     }
 
     // A known owned message that survived its bounded submission attempts must not absorb this message, even when
@@ -5085,6 +5187,9 @@ export class SessionTransport {
       }
       throw error;
     };
+    // A recovery above submitted OpenRig's own earlier text: the baseline is read again now, so what that submission put in
+    // the pane isn't counted as this message's arrival.
+    if (opts?.verify && verifyBaselineStale) await capturePreVerify();
     let inputReceived: PreparedInput | undefined;
     if (runtime === "omp-tui" && !promptOverride) {
       try {
@@ -5163,6 +5268,8 @@ export class SessionTransport {
         ...(noInput || (waitMode && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) ? { sent: false } : {}),
       });
     }
+    // The adapter's note on a text it delivered (psmux: a Windows Codex pane whose reader it couldn't confirm).
+    if (textResult.warnings?.length) sendAdvisory = [sendAdvisory, ...textResult.warnings].filter(Boolean).join(" ");
     if (arrowKey) return observe({ ok: true, sessionName, sent: true, verified: false,
       outcome: "rendered-unconfirmed", promptInteraction: "unverified",
       warning: [sendAdvisory, `Sent the ${arrowKey} key once. Inspect the result in the OMP terminal. No Enter was sent.`].filter(Boolean).join(" ") });
@@ -5360,8 +5467,15 @@ export class SessionTransport {
           : (pane: string | null) => envelope ? verificationTranscript(pane, promptClass)
             : normalizeVerificationText(verificationTranscript(pane, promptClass));
         const count = envelope ? (pane: string, expected: string) => countEnvelopeOccurrences(pane, expected, promptClass) : countOccurrences;
-        const preCount = count(transcript(preVerifyContent), snippet);
-        const postCount = count(transcript(content), snippet);
+        const postTranscript = transcript(content);
+        let preCount = count(transcript(preVerifyContent), snippet);
+        let postCount = count(postTranscript, snippet);
+        if (runtime === "codex" && envelope && preVerifyContent?.trim()) {
+          // A redraw can hide the composer, making the last historical prompt look like input. Keep it in the baseline.
+          const drawn = drawnEnvelopeText(text, true);
+          preCount += countDrawnEnvelopes(preVerifyContent, drawn);
+          postCount += countDrawnEnvelopes(postTranscript, drawn);
+        }
         // An audited prompt answer reads no box (no extra read is added for it), so it reads unconfirmed; it never
         // falls back to the count below.
         const inputBox = boxBefore && inputBoxRuntime
@@ -5510,6 +5624,16 @@ export class SessionTransport {
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
     // A partial write can leave the old text visible, and recovery ignores whitespace. Neither proves old ownership.
     if (nodeId) { this.ownLeftovers.delete(nodeId); this.tmuxAdapter.deliveryGuard?.forgetLeftover(nodeId); }
+  }
+
+  /** #14 for a seat's startup: its own input that it left staged in the input box (its Enter and retries lost) is
+   *  OpenRig's text, so the next send to this occupant submits it first and is typed as its own input, never joined to it
+   *  as a person's draft. `staged` false forgets it (a new startup paste). Recovery keeps #14's checks: the box must show
+   *  exactly this text (or Claude's collapsed label for it), for the same occupant, with no terminal typing since the paste. */
+  noteStartupInput(nodeId: string, text: string, pastedAt: number, staged: boolean): void {
+    // Unsettled: no reading has shown whether its text is still in the box, so a box that can't be read keeps it OpenRig's.
+    if (staged) this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt, unsettled: true });
+    else this.ownLeftovers.delete(nodeId);
   }
 
   /** #14: retain an unconfirmed paste for the next send to this occupant. A Codex read that couldn't identify the box

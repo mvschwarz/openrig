@@ -18,7 +18,10 @@ import {
   QueueRepository,
   QueueRepositoryError,
   classifyNudgeFailure,
+  handoffSuccessorTags,
   hasLinkedSuccessor,
+  namesPlace,
+  placeTagOf,
 } from "../src/domain/queue-repository.js";
 import { DONE_CLOSURE_REASONS } from "@openrig/work-rules/hot-potato-enforcer";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
@@ -569,23 +572,159 @@ describe("QueueRepository", () => {
     expect(captured.filter((e) => e.type === "queue.created")).toHaveLength(2); // create + handoff-create
   });
 
-  // The queue-handoff skill teaches this: a handoff keeps the source row's scope tags unless it
-  // sends tags (--tags, or --gate, which sends gate:<role>), and tags it sends replace them.
-  it.each(["handoff", "handoffAndComplete"] as const)(
-    "%s keeps the source row's tags unless it sends tags, and sent tags replace them",
-    async (verb) => {
-      const scope = ["project:p", "mission:m", "slice:s"];
-      const fresh = async () => repo.create({
-        sourceSession: "alice@rig", destinationSession: "bob@rig", body: "x", tags: scope,
-      });
-      const keep = await repo[verb]({ qitemId: (await fresh()).qitemId, fromSession: "bob@rig", toSession: "carol@rig" });
-      expect(keep.created.tags).toEqual(scope);
-      const gated = await repo[verb]({
-        qitemId: (await fresh()).qitemId, fromSession: "bob@rig", toSession: "carol@rig", tags: ["gate:guard"],
-      });
-      expect(gated.created.tags).toEqual(["gate:guard"]);
-    },
-  );
+  // The queue-handoff skill teaches this: a handoff keeps the source row's tags; one that sends tags (--tags, or --gate,
+  // which sends gate:<role>) replaces the others but keeps the row's project, mission and slice, except that a level it
+  // names replaces that level and the ones under it.
+  describe.each([
+    { verb: "handoff" as const, closedState: "handed-off" },
+    { verb: "handoffAndComplete" as const, closedState: "done" },
+  ])("$verb successor tags", ({ verb, closedState }) => {
+    const place = ["project:p", "mission:m", "slice:s"];
+    const handOn = async (sourceTags: string[], tags?: string[]) => {
+      const source = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "x", tags: sourceTags });
+      return repo[verb]({ qitemId: source.qitemId, fromSession: "bob@rig", toSession: "carol@rig", ...(tags ? { tags } : {}) });
+    };
+
+    it("copies the source's tags whole when the caller gives none", async () => {
+      const sourceTags = ["needs:tests", ...place, "gate:qa"];
+      expect((await handOn(sourceTags)).created.tags).toEqual(sourceTags);
+    });
+
+    it("adds a gate tag and keeps the source's project, mission and slice", async () => {
+      expect((await handOn(place, ["gate:review"])).created.tags).toEqual([...place, "gate:review"]);
+    });
+
+    it("replaces the source's other tags with the caller's and keeps its project, mission and slice", async () => {
+      const { created } = await handOn(["needs:tests", ...place, "gate:qa"], ["review-round:2"]);
+      expect(created.tags).toEqual([...place, "review-round:2"]);
+    });
+
+    it("keeps only the place tags when the caller gives an empty list", async () => {
+      expect((await handOn(["needs:tests", ...place, "gate:qa"], [])).created.tags).toEqual(place);
+    });
+
+    it("lets a named project replace the source's project, mission and slice", async () => {
+      expect((await handOn(["needs:tests", ...place], ["gate:review", "project:q"])).created.tags).toEqual(["gate:review", "project:q"]);
+    });
+
+    it("lets a named mission replace the source's mission and slice and keeps its project", async () => {
+      expect((await handOn(["needs:tests", ...place], ["gate:review", "mission:b"])).created.tags)
+        .toEqual(["project:p", "gate:review", "mission:b"]);
+    });
+
+    it("lets a named slice replace the source's slice and keeps its project and mission", async () => {
+      expect((await handOn(["needs:tests", ...place], ["slice:s2"])).created.tags).toEqual(["project:p", "mission:m", "slice:s2"]);
+    });
+
+    it("lets a named mission and slice replace the source's mission and slice by the higher level, and keeps its project", async () => {
+      const tags = ["gate:review", "slice:b1", "mission:b"];
+      expect((await handOn(["needs:tests", ...place], tags)).created.tags).toEqual(["project:p", ...tags]);
+    });
+
+    it("replaces a source's one real mission with a named one, whatever blank or repeated mission tags it carries; two real ones stay", async () => {
+      expect((await handOn(["project:p", "mission:a", "mission:", "mission:a"], ["mission:c"])).created.tags).toEqual(["project:p", "mission:c"]);
+      expect((await handOn(["project:p", "mission:a", "mission:b"], ["mission:c"])).created.tags)
+        .toEqual(["project:p", "mission:a", "mission:b", "mission:c"]);
+    });
+
+    it("keeps both missions of a source filed under two, once each where each last appears, when the caller names no place", async () => {
+      const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
+      // The source's newest mission is build (its last mission tag), and so is the successor's.
+      const source = [...twoHomes, "mission:build"];
+      const { created } = await handOn(source, ["gate:review"]);
+      expect(created.tags).toEqual(["project:p", "mission:service", "slice:s", "mission:build", "gate:review"]);
+      expect(placeTagOf(created.tags!, "mission:")).toBe(placeTagOf(source, "mission:"));
+      expect(placeTagOf(created.tags!, "mission:")).toBe("build");
+    });
+
+    it("keeps the source's from-host tag with a kept place, never its cross-host tag, and neither when a project is named", async () => {
+      const arrived = ["cross-host", "from-host:h1", "mission:m"];
+      expect((await handOn(arrived, ["gate:review"])).created.tags).toEqual(["mission:m", "from-host:h1", "gate:review"]);
+      expect((await handOn(arrived, ["project:q"])).created.tags).toEqual(["project:q"]);
+    });
+
+    it("keeps both missions of a source filed under two when the caller names only a slice", async () => {
+      const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
+      const { created } = await handOn(twoHomes, ["slice:s2"]);
+      expect(created.tags).toEqual(["project:p", "mission:build", "mission:service", "slice:s2"]);
+      expect(placeTagOf(created.tags!, "mission:")).toBe("service");
+      expect(placeTagOf(created.tags!, "slice:")).toBe("s2");
+    });
+
+    it("keeps every mission of a source filed under two when the caller names a mission, and drops the slice", async () => {
+      const twoHomes = ["project:p", "mission:build", "mission:service", "slice:s"];
+      // A new mission: neither home is dropped, since the tag can't say which one it replaces.
+      // The named one comes last, so it's the row's mission now.
+      const next = (await handOn(twoHomes, ["gate:review", "mission:next"])).created;
+      expect(next.tags).toEqual(["project:p", "mission:build", "mission:service", "gate:review", "mission:next"]);
+      expect(placeTagOf(next.tags!, "mission:")).toBe("next");
+      // One of its own missions again: the other stays, it isn't doubled, and the named one is the row's mission.
+      const again = (await handOn(twoHomes, ["mission:build"])).created;
+      expect(again.tags).toEqual(["project:p", "mission:service", "mission:build"]);
+      expect(placeTagOf(again.tags!, "mission:")).toBe("build");
+    });
+
+    it("keeps the lineage, the source's close toward the destination and the return route when the caller gives tags", async () => {
+      // The return route needs the full schema.
+      const full = createAllMigrationsTestDb();
+      try {
+        const fullRepo = new QueueRepository(full, new EventBus(full));
+        fullRepo.attachOutbox(new OutboxHandler(full));
+        const root = await fullRepo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "goal",
+          tags: place, returnRoute: "alice@rig", returnRouteBasis: "caller", nudge: false });
+        const first = await fullRepo[verb]({ qitemId: root.qitemId, fromSession: "bob@rig", toSession: "carol@rig",
+          tags: ["gate:review"], nudge: false });
+        const second = await fullRepo[verb]({ qitemId: first.created.qitemId, fromSession: "carol@rig", toSession: "dave@rig",
+          tags: ["review-round:2"], nudge: false });
+
+        expect(first.closed).toMatchObject({ qitemId: root.qitemId, state: closedState, closureReason: "handed_off_to",
+          closureTarget: "carol@rig", handedOffTo: "carol@rig" });
+        expect(second.closed).toMatchObject({ qitemId: first.created.qitemId, state: closedState,
+          closureReason: "handed_off_to", closureTarget: "dave@rig", handedOffTo: "dave@rig" });
+        expect(first.created).toMatchObject({ handedOffFrom: root.qitemId, chainOfRecord: [root.qitemId],
+          returnRoute: "alice@rig", returnRouteBasis: "caller" });
+        expect(second.created).toMatchObject({ handedOffFrom: first.created.qitemId,
+          chainOfRecord: [root.qitemId, first.created.qitemId], returnRoute: "alice@rig", returnRouteBasis: "caller" });
+      } finally {
+        full.close();
+      }
+    });
+  });
+
+  it("composes a handoff successor's tags from the caller's and the source's place tags", () => {
+    expect(handoffSuccessorTags(undefined, null)).toBeNull();
+    expect(handoffSuccessorTags(null, ["x", "mission:m"])).toEqual(["x", "mission:m"]);
+    expect(handoffSuccessorTags([], ["x", "mission:m", "mission:m"])).toEqual(["mission:m"]);
+    expect(handoffSuccessorTags(["gate:review"], null)).toEqual(["gate:review"]);
+    expect(handoffSuccessorTags(["project:q"], ["project:p", "mission:m", "slice:s"])).toEqual(["project:q"]);
+    expect(handoffSuccessorTags(["mission:b", "slice:b1"], ["slice:s", "mission:m", "project:p", "project:p"]))
+      .toEqual(["project:p", "mission:b", "slice:b1"]);
+    expect(handoffSuccessorTags(["slice:s2"], ["mission:m"])).toEqual(["mission:m", "slice:s2"]);
+    // A row in two missions keeps both when a mission is named, and the named one is its mission; a named project still
+    // replaces everything.
+    const named = handoffSuccessorTags(["mission:n"], ["mission:m", "mission:svc", "slice:s"])!;
+    expect(named).toEqual(["mission:m", "mission:svc", "mission:n"]);
+    expect(placeTagOf(named, "mission:")).toBe("n");
+    expect(handoffSuccessorTags(["project:q"], ["mission:m", "mission:svc"])).toEqual(["project:q"]);
+    // A repeated place tag is kept where it last appears, so the source's newest mission stays its newest.
+    const repeated = handoffSuccessorTags(["gate:review"], ["mission:build", "mission:service", "mission:build"])!;
+    expect(repeated).toEqual(["mission:service", "mission:build", "gate:review"]);
+    expect(placeTagOf(repeated, "mission:")).toBe("build");
+    // Missions are counted as missionsOfTags counts them: a bare "mission:" isn't one, and a repeated one counts once. So a
+    // source in one real mission has it replaced by the named one, whatever else its mission tags say.
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:"])).toEqual(["mission:c"]);
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:a"])).toEqual(["mission:c"]);
+    expect(handoffSuccessorTags(["mission:c"], ["mission:a", "mission:", "mission:b"])).toEqual(["mission:a", "mission:", "mission:b", "mission:c"]);
+  });
+
+  it("reads a place in tags as the scope check does: comma-separated entries split, each trimmed", () => {
+    expect(namesPlace([" mission:missing "])).toBe(true);
+    expect(namesPlace(["gate:review,mission:missing"])).toBe(true);
+    expect(namesPlace(["gate:review, slice:s"])).toBe(true);
+    expect(namesPlace(["gate:review", "needs:tests, review-round:2"])).toBe(false);
+    expect(namesPlace([])).toBe(false);
+    expect(namesPlace(null)).toBe(false);
+  });
 
   it("handoff refuses on already-terminal qitem", async () => {
     const item = await repo.create({

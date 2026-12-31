@@ -27,6 +27,7 @@ import type {
   ComposedView,
   DegradedSeat,
 } from "./terminal-provider.js";
+import { packRigTabs } from "./herdr-rig-tabs.js";
 
 /**
  * Default panes per grid page (3×3), used when a provider declares no page size
@@ -48,6 +49,8 @@ export interface ViewMemberInput {
   runtime?: string | null;
   /** Pane label — `<agent> · <slice>` (AC-7). */
   label: string;
+  /** The seat's pod in its rig, when known: a provider that keeps pods together pages by it. */
+  pod?: string;
   /** The tmux session to attach to (may be null if the seat has no tmux binding). */
   tmuxSession: string | null;
   /** Structured host id when remote; null for a local seat. */
@@ -64,6 +67,8 @@ export interface ComposeContext {
   resolveHost(id: string): HostEntry | null;
   /** Panes per page for the target provider; defaults to PANES_PER_PAGE. */
   panesPerPage?: number;
+  /** Page by pod (packRigTabs): the fewest pages, each pod kept whole on one page where that costs no page. Else fixed-size chunks. */
+  podTabs?: boolean;
   /**
    * Absolute path of the tmux executable the daemon resolves. Used only for LOCAL panes, so a
    * provider started with a narrower PATH can still run the attach (#707). Absent → the bare
@@ -218,6 +223,7 @@ export function composeView(
       seat: m.seat,
       ...(m.runtime ? { runtime: m.runtime } : {}),
       label: m.label,
+      ...(m.pod ? { pod: m.pod } : {}),
       paneCommand: attachArgv.map(shellQuote).join(" "),
       recoveryCommand: `${localTmux} attach ${attachFlag}-t ${shellQuote(m.tmuxSession)}`,
       attachArgv,
@@ -225,6 +231,7 @@ export function composeView(
     });
   }
 
-  return { id, opened, absent, degraded, pages: chunkPanes(opened, ctx.panesPerPage ?? PANES_PER_PAGE),
+  const perPage = ctx.panesPerPage ?? PANES_PER_PAGE;
+  return { id, opened, absent, degraded, pages: ctx.podTabs ? packRigTabs(opened, perPage) : chunkPanes(opened, perPage),
     ...(ctx.localTmuxServer?.length ? { localTmuxServer: [...ctx.localTmuxServer] } : {}) };
 }
