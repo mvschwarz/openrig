@@ -50,12 +50,104 @@ it("skips all seats when any workspace repository is dirty", async () => {
   f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) SELECT 'a2','r','other','pi',cwd FROM nodes WHERE id='a';
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
     INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status) VALUES ('s2','a2','other@test','running','launched','ready');`);
-  f.deps.workspaceProbe = async () => probeReapWorkspace([first.root, second.root]);
+  f.deps.workspaceProbe = paths => probeReapWorkspace(paths);
   // When scanning the rig with the real git probe.
   await f.mature();
   // Then both seats get the rig-level refusal, not just the repo's apparent owner.
   expect(f.stops).toEqual([]);
   expect(new Set(f.events().filter(e => e.decision === "dirty-workspace").map(e => e.nodeId))).toEqual(new Set(["a", "a2"]));
+});
+
+it("judges each seat's own cwd independently while retaining shared workspace paths (#5092)", async () => {
+  const f = fixture(); f.settings.observe = true;
+  f.db.prepare("UPDATE rigs SET workspace_json=?").run(JSON.stringify({ workspaceRoot: "/shared", repos: [{ path: "/shared" }] }));
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/clean");
+  f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) VALUES ('a2','r','other','pi','/dirty');
+    INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
+    INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status) VALUES ('s2','a2','other@test','running','launched','ready');`);
+  const checked: string[][] = [];
+  f.deps.workspaceProbe = async paths => {
+    checked.push([...paths]);
+    return paths.includes("/dirty") ? "dirty-workspace" : "clean";
+  };
+
+  await f.mature();
+
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a", decision: "would-reap-observe" }));
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a2", decision: "dirty-workspace" }));
+  expect(f.events()).not.toContainEqual(expect.objectContaining({ nodeId: "a", decision: "dirty-workspace" }));
+  expect(checked.some(paths => paths.length === 1 && paths[0] === "/shared")).toBe(true);
+  expect(checked.some(paths => paths.length === 1 && paths[0] === "/clean")).toBe(true);
+  expect(f.stops).toEqual([]);
+});
+
+it("a failed seat cwd does not end reaping for other seats after three passes (#5092)", async () => {
+  const f = fixture(); f.settings.observe = true;
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/unreadable");
+  f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) VALUES ('a2','r','other','pi','/clean');
+    INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
+    INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('g2','a2',1,'g2','fresh');`);
+  f.db.prepare(`INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status,resume_token,resume_type)
+    VALUES ('s2','a2','other@test','running','launched','ready',?,'pi_session_file')`).run(f.sessionFile);
+  f.deps.workspaceProbe = async paths => paths.includes("/unreadable") ? "defer-probe-failed" : "clean";
+
+  await f.mature();
+
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a", decision: "defer-probe-failed" }));
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a2", decision: "would-reap-observe" }));
+  expect(f.events().filter(e => e.phase === "terminal")).toEqual([]);
+});
+
+it.each(["clean", "defer-probe-failed"] as const)("reads a shared undeclared seat cwd once per pass: %s (#5092)", async verdict => {
+  const f = fixture(); f.settings.observe = true;
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/same");
+  f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) VALUES ('a2','r','other','pi','/same');
+    INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
+    INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status) VALUES ('s2','a2','other@test','running','launched','ready');`);
+  const checked: string[][] = [];
+  f.deps.workspaceProbe = async paths => { checked.push([...paths]); return verdict; };
+
+  await f.tick();
+
+  expect(checked).toEqual([["/same"]]);
+  if (verdict === "defer-probe-failed") {
+    expect(new Set(f.events().filter(e => e.decision === verdict).map(e => e.nodeId))).toEqual(new Set(["a", "a2"]));
+  }
+});
+
+it("rechecks only the candidate seat's cwd inside its lease (#5092)", async () => {
+  const f = fixture();
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/clean");
+  f.db.exec(`INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd) VALUES ('a2','r','other','pi','/dirty');
+    INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('b2','a2','other@test','%2');
+    INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status) VALUES ('s2','a2','other@test','running','launched','ready');`);
+  const checked: string[][] = [];
+  f.deps.workspaceProbe = async paths => {
+    checked.push([...paths]);
+    return paths.includes("/dirty") ? "dirty-workspace" : "clean";
+  };
+
+  await f.mature();
+
+  expect(f.stops).toHaveLength(1);
+  expect(f.stops[0]).toMatchObject({ seatRef: "worker@test" });
+  expect(checked.filter(paths => paths.length === 1 && paths[0] === "/clean").length).toBeGreaterThan(1);
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a2", decision: "dirty-workspace" }));
+});
+
+it("a shared workspace turning dirty during capture still blocks the checked stop (#5092)", async () => {
+  const f = fixture();
+  f.db.prepare("UPDATE rigs SET workspace_json=?").run(JSON.stringify({ workspaceRoot: "/shared", repos: [{ path: "/shared" }] }));
+  f.db.prepare("UPDATE nodes SET cwd=? WHERE id='a'").run("/clean");
+  let sharedDirty = false;
+  f.deps.workspaceProbe = async paths => paths.includes("/shared") && sharedDirty ? "dirty-workspace" : "clean";
+  const capture = f.deps.capture;
+  f.deps.capture = async seat => { sharedDirty = true; return capture(seat); };
+
+  await f.mature();
+
+  expect(f.stops).toEqual([]);
+  expect(f.events()).toContainEqual(expect.objectContaining({ nodeId: "a", decision: "dirty-workspace" }));
 });
 
 it("includes every declared repository plus seat directories and rejects missing workspaces", async () => {

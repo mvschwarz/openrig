@@ -1,3 +1,4 @@
+import { isOpenRigSender } from "../lib/pane-envelope.js";
 import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
 import { readUsual, USUAL_DAYS } from "../domain/live-usual.js";
@@ -17,7 +18,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, handoffSuccessorTags, inheritedPlaceTags, namesPlace, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -35,11 +36,11 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
-import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds } from "../domain/queue-stuck-sweep.js";
+import { CUSTODY_VERIFIED_PREFIX, resolveStuckSweepIntervalSeconds, sinceLastReopen } from "../domain/queue-stuck-sweep.js";
 import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { NetworkBindingError, NetworkBindingStore, type NetworkBinding } from "../domain/network/network-bindings.js";
-import { networkRequestRecordedAs, originateNetworkRequest, type NetworkRequestDeps } from "../domain/network/network-requests.js";
+import { networkRequestRecordedAs, originateNetworkRequest, retiredNetworkWords, type NetworkRequestDeps } from "../domain/network/network-requests.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -171,6 +172,14 @@ function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string |
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
 }
 
+/** Where a handoff successor's place tags came from, for its scope check: the source item's (no tags, or none naming a
+ *  place), the caller's, or the caller's with the source's place tags above the named level kept. */
+function handoffScopeSource(given: string[] | null | undefined, sourceTags: string[] | null): Pick<CreateScopeAdvisoryContext, "tagSource" | "keptFromSource"> {
+  if (given == null || !namesPlace(given)) return { tagSource: "inherited" };
+  const kept = inheritedPlaceTags(given, sourceTags);
+  return kept.length > 0 ? { tagSource: "mixed", keptFromSource: kept } : { tagSource: "explicit" };
+}
+
 /** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
  *  (slice 15): the openrig plugin's hooks take every address OpenRig issued beside it as that conversation's, and an `auto`
  *  create under it reuses that address (conversationIssuedAddress). Only OpenRig writes it, through the CLI's
@@ -193,6 +202,13 @@ export function crossHostProvenanceTags(existing: string[] | undefined): string[
   const fromHost = `from-host:${osHostname()}`;
   const additions = [CROSS_HOST_TAG, fromHost].filter((t) => !base.includes(t));
   return [...base, ...additions];
+}
+
+/** Whether a row was sent by OpenRig itself: its daemon here, or another host's daemon as `daemon@kernel@<host>` (pushed, or
+ *  pulled and attributed to its entry), such as a watchdog reminder for a seat on this host. Such a row is woken as OpenRig's,
+ *  as the same row created on its own host would be: the seat's guard treats it as an OpenRig notice, not an agent's input. */
+export function sentByOpenRig(sourceSession: string): boolean {
+  return isOpenRigSender(sourceSession.split("@").slice(0, 2).join("@"));
 }
 
 /**
@@ -537,12 +553,31 @@ export function queueRoutes(opts: {
         : `${item.blockedOn} is parked on, but its state is unknown: host '${blockerHost}' gave no answer about it (${failureClass}: ${detail}). This daemon checks ${blockerHost} again every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes; backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}.`,
     };
   }
-  /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
+  /** A closed row's note stays in history without notifying anyone; name the recorded close and successor without
+   *  resolving them or claiming current custody. On an open row, another seat's note doesn't wake its owner. When the
    *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
    *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
-   *  refusal: the note stands, and since it's already written, a read that fails here leaves the reply without the advice
-   *  rather than reporting the note as failed. */
+   *  refusal: the note stands. Unreadable closing history is explicit unknown; an unreadable open-owner check omits its
+   *  advice rather than reporting the already-written note as failed. */
   function noteWithoutWakeAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    if (!isBlockerLive(item.state)) {
+      let closing: ReturnType<QueueRepository["closingTransition"]>;
+      try { closing = repo.closingTransition(item.qitemId, item.state); } catch { closing = null; }
+      const successor = ["handed_off_to", "escalation", "superseded"].includes(item.closureReason ?? "")
+        ? item.closureTarget ?? item.handedOffTo : item.state === "handed-off" ? item.handedOffTo : null;
+      return {
+        code: "note_without_wake",
+        qitemId: item.qitemId,
+        closedState: item.state,
+        closedBy: closing?.actorSession ?? null,
+        closedAt: closing?.ts ?? null,
+        ...(successor ? { successor } : {}),
+        message: `${item.qitemId} is closed (${item.state}). ${closing ? `Closed by ${closing.actorSession} at ${closing.ts}.` : "Closing actor and time are unknown."} `
+          + `The note was recorded in its history only; this update notified no one. `
+          + (successor ? `Recorded successor: ${successor} (not checked for reachability or current ownership). ` : "")
+          + 'To reach the closer or successor, check their current address and host, then use rig send <session> "<message>", or rig queue create --destination <session> --summary "<what they need>" --body-file <file>.',
+      };
+    }
     let owner: string | null;
     try { owner = repo.noteLeavesOwnerUnwoken(item.qitemId, actorSession); } catch { return null; }
     if (!owner) return null;
@@ -701,8 +736,14 @@ export function queueRoutes(opts: {
         : err.code === "qitem_not_blocked" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
+        // A relay's expect no longer matches the ask (reworded after the caller read it); nothing was written.
+        : err.code === "subject_changed" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
+        // A filing correction: a tag that isn't a filing tag, or one named both ways, is the caller's to fix; a removed tag
+        // the row no longer has means its filing changed since the caller read it (the body carries its tags now).
+        : err.code === "tag_not_removable" || err.code === "tag_add_and_remove" ? 400
+        : err.code === "tags_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
         // caller id-reuse (a bug, not an idempotent retry) — surface as a
         // conflict, never overwrite.
@@ -717,6 +758,7 @@ export function queueRoutes(opts: {
         // the source meanwhile; surfaced, never overwritten.
         : err.code === "cross_host_close_conflict" ? 409
         : err.code === "unknown_destination_rig" ? 400
+        : ["return_route_seat_unavailable", "return_route_identity_unknown", "destination_seat_unavailable", "destination_identity_unknown"].includes(err.code) ? 409
         : err.code === "human_registry_unavailable" ? 400
         : err.code === "human_route_fields_required" ? 400
         : err.code === "invalid_human_notification" ? 400
@@ -971,7 +1013,8 @@ export function queueRoutes(opts: {
     if (networkId !== null) {
       if (!own) return refuse("not_connected", `${input.sender} isn't connected to a network, so it can't send to ${address}@${networkId}: rig network connect ${input.sender}.`);
       if (own.networkId !== networkId) {
-        return refuse("crossing_networks", `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
+        return refuse("crossing_networks", retiredNetworkWords(address, networkId, input.sender, own.networkId)
+          ?? `${address}@${networkId} names the network ${networkId}, but ${input.sender} is on ${own.networkId ?? "a network the hub hasn't named yet"}: crossing networks isn't supported yet. Nothing was sent.`);
       }
     }
     if (resolvesToLocalHost(input.hostId, getSelfHostId())) return { kind: "pass" };
@@ -1292,7 +1335,7 @@ export function queueRoutes(opts: {
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
     const carriedRoute = source.returnRoute ? hostQualifiedRoute(source.returnRoute) : null;
     const routeNotCarried = source.returnRoute && !carriedRoute ? routeNotCarriedMessage(source.returnRoute) : null;
-    const effectiveTags = withRouteNotCarriedTag(body.tags ?? source.tags ?? undefined, routeNotCarried);
+    const effectiveTags = withRouteNotCarriedTag(handoffSuccessorTags(body.tags, source.tags) ?? undefined, routeNotCarried);
     const forwardBody: Record<string, unknown> = {
       qitemId: successorId,
       // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon IS the origin,
@@ -1403,8 +1446,10 @@ export function queueRoutes(opts: {
         // A successor kept under the target's own id is confirmed by the target's answer: recorded with the close, in its
         // transaction (once), so the custody checks, which derive the successor id, don't call the close dangling.
         const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
-        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it.
-        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote);
+        // A legacy close toward the seat's address keeps that target, which no answer verifies: no note for it. Once per
+        // closure: a note from before the row was last reopened confirmed an earlier close, as the relay retirement reads it.
+        const needsCustodyNote = answeredTarget !== legacyClosureTarget && answeredId !== successorId
+          && !sinceLastReopen(repo.listTransitions(source.qitemId)).some((t) => t.transitionNote === custodyNote);
         closed = repo.closeCrossHostHandoffSource({
           ...(needsCustodyNote ? { preCloseNote: custodyNote } : {}),
           qitemId: source.qitemId,
@@ -1483,7 +1528,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      ...(hasAcceptedTags && acceptedTagsMatchRequest ? handoffScopeSource(body.tags, source.tags) : { tagSource: "unknown" as const }),
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -1530,10 +1575,10 @@ export function queueRoutes(opts: {
   }
   function createSuccessorInProcess(c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response }) {
     return async (forwardBody: Record<string, unknown>): Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> => {
-      // wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
+      // creatorQitemId, wakeTrigger, gatewayInbound and wakeWindow are internal (set in this process); a forwarded body never carries them.
       // This path only finishes a self-forward already begun on this host, so its successor wakes at once, as before
       // (#4490). A handoff forwarded to another host reaches that host's create route, which marks it there.
-      const { wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
+      const { creatorQitemId: _creator, wakeTrigger: _internal, gatewayInbound: _gateway, wakeWindow: _window, ...input } = forwardBody as unknown as QueueCreateInput;
       const refusal = createInputRefusal(c, input.sourceSession, input);
       if (refusal) return { ok: false, response: refusal };
       try {
@@ -2061,6 +2106,7 @@ export function queueRoutes(opts: {
         const decided = decision;
         // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
         if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
+        const openRigSent = sentByOpenRig(sourceSession);
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -2084,7 +2130,9 @@ export function queueRoutes(opts: {
           evidenceRef: body.evidenceRef,
           evidenceRefRoots: evidenceRefRootsFrom(c),
           nudge: (body as { nudge?: boolean }).nudge,
-          wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
+          // A row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(openRigSent ? { wakeTrigger: "openrig" as const } : {}),
+          wakeWindow: !openRigSent, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
           ...(answerConversation ? { answerConversation } : {}),
@@ -2494,6 +2542,8 @@ export function queueRoutes(opts: {
           destinationSession: destination!,
           body: text!,
           tags,
+          // Pulled as pushed: a row OpenRig itself sent is woken as OpenRig's (sentByOpenRig).
+          ...(sentByOpenRig(sourceSession) ? { wakeTrigger: "openrig" as const } : {}),
           replyTo: replyTo ?? undefined,
           chainOfRecord,
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
@@ -2900,24 +2950,33 @@ export function queueRoutes(opts: {
     }
   });
 
-  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }). Add-only: existing tags stay, a tag the
-  // row already has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender,
-  // as for update, and the tags added are recorded on a transition naming it.
+  // POST /:qitemId/tags — add tags to a row, in any state ({ add: [...] }), and correct where it's filed ({ remove: [...] },
+  // project:, mission: and slice: tags only, in the same write). Existing tags stay unless removed, a tag the row already
+  // has adds nothing, and nothing else about the row changes. The actor is the transport-derived sender, as for update,
+  // and the change is recorded on one transition naming it.
   app.post("/:qitemId/tags", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ add?: unknown; actorSession?: string }>().catch(() => ({} as never));
+    const body = await c.req.json<{ add?: unknown; remove?: unknown; expectFilingTransitionId?: unknown; actorSession?: string }>().catch(() => ({} as never));
     const identity = requireSenderIdentity(c, { verb: "queue tag", bodyClaim: body.actorSession });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
     { const held = switchCustody(c, actorSession); if (held) return held; }
-    const add = body.add;
-    if (!Array.isArray(add) || add.length === 0 || !add.every((tag) => typeof tag === "string" && tag.trim().length > 0)) {
-      return c.json({ error: "tags_required", message: "add takes one or more non-blank tags; nothing was written" }, 400);
+    const list = (v: unknown) => v === undefined ? [] : Array.isArray(v) && v.every((tag) => typeof tag === "string" && tag.trim().length > 0) ? v as string[] : null;
+    const add = list(body.add), remove = list(body.remove);
+    if (!add || !remove || add.length + remove.length === 0) {
+      return c.json({ error: "tags_required", message: "add or remove takes one or more non-blank tags; nothing was written" }, 400);
+    }
+    // The caller's earlier view of the filing (the filingTransitionId it read; null when the row had no correction), as clear-timer
+    // takes its read of the park: checked inside the write, so a correction since, even one back to the same tags, writes nothing.
+    const expected = body.expectFilingTransitionId;
+    if (!(expected === undefined || expected === null || (typeof expected === "number" && Number.isSafeInteger(expected) && expected > 0))) {
+      return c.json({ error: "invalid_expectation", message: "expectFilingTransitionId is the filingTransitionId you read (a positive whole number), or null for a row with no correction yet; nothing was written" }, 400);
     }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const { item, added, removed, changed } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add), remove,
+        ...(expected !== undefined ? { expectFilingTransitionId: expected as number | null } : {}), ...resolveQueueWriterIdentity(c, identity) });
+      return c.json({ ...item, added, ...(remove.length ? { removed, changed } : {}), filingTransitionId: getRepo(c).filingTransitionId(item.qitemId) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3065,7 +3124,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3181,7 +3240,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          ...handoffScopeSource(body.tags, result.closed.tags),
         })
         : null;
       const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3194,7 +3253,12 @@ export function queueRoutes(opts: {
 
   app.post("/:qitemId/relayed-answer", async (c) => {
     const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor } = body ?? {};
+    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor, expect } = body ?? {};
+    // Optional: what the caller saw when it read the ask (its summary and its questions). Given, it must be whole.
+    const seen = expect as { summary?: unknown; humanQuestions?: unknown } | undefined;
+    if (expect !== undefined && (typeof expect !== "object" || expect === null || typeof seen?.summary !== "string" || !Array.isArray(seen?.humanQuestions))) {
+      return c.json({ error: "invalid_relayed_answer", message: "expect, when given, names the ask's summary (a string) and its humanQuestions (a list) as you read them." }, 400);
+    }
     if (typeof attributedTo !== "string" || !attributedTo.trim() || typeof text !== "string" || !text.trim()
       || typeof channel !== "string" || !channel.trim() || (questionId !== undefined && typeof questionId !== "string")
       || (optionId !== undefined && typeof optionId !== "string")
@@ -3210,7 +3274,8 @@ export function queueRoutes(opts: {
       return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
         identityProvenance,
         writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance),
-        relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
+        relay: { attributedTo, text, channel, questionId, optionId, answeredAt },
+        ...(seen ? { expect: { summary: seen.summary as string, humanQuestions: seen.humanQuestions as never } } : {}) }));
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3889,7 +3954,7 @@ export function queueRoutes(opts: {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
     }
-    const { item, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
+    const { item, filingTransitionId, parked, waited } = await waitForQueueItem(repo, getEventBus(c), qitemId, seconds, c.req.raw.signal);
     // #3269: a caller that names its sender learns when its own item with this id is another row here. Read after the
     // wait, so the answer says where that item is now.
     const sender = c.req.query("sender")?.trim();
@@ -3919,6 +3984,10 @@ export function queueRoutes(opts: {
       // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
       // `rig queue clear-timer` expects to clear.
       ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
+      // The version of where it's filed (the transition that last changed its project, mission or slice; null for none since it was
+      // created): what `rig queue tag --expect-filing` and rig_queue_tag's expectFilingTransitionId take from this read. Read with the
+      // item itself, so it's the version of these tags.
+      filingTransitionId,
       // Unclaimed work: whether its seat is listening, and whether anything can hear it now. A failed read omits it.
       ...(item.state === "pending" ? (() => {
         try { const { code: _code, ...reachability } = destinationReachability(repo, item.destinationSession); return { reachability }; }

@@ -859,6 +859,29 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // A seat recorded running whose tmux server doesn't answer: "no answer" in the narrow cells, "not answering" as its
+  // reason, and a Terminal line in place of the liveness one.
+  it("shows a seat whose tmux server doesn't answer as not answering, not running and not merely unconfirmed", async () => {
+    const at = "2026-12-24T06:03:30.000Z";
+    const node = { ...makeFatNode("rig-a", "openrig-build", "ops.frozen", { lifecycleState: "not_answering", activityState: "unknown", activityReason: "tmux_unavailable" }), storedSessionStatus: "running",
+      identityVerdict: { verdict: "tmux_unavailable", reason: "tmux_not_answering", observedAt: at } };
+    RIG_A_NODES.push(node as unknown as typeof RIG_A_NODES[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const { logs } = await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        });
+        const out = logs.join("\n");
+        const row = out.split("\n").find((line) => line.includes("ops-frozen@"))!;
+        expect(row).toContain("no answer");
+        expect(row).toContain("not answering");
+        expect(row).not.toMatch(/\brunning\b|\brun\b|liveness unconfirmed/);
+        expect(out).toContain(`Terminal (ops-frozen@openrig-build): not answering: recorded running, but its tmux server gave no answer at the last check (${at}). Nothing can be typed into it until it answers.`);
+        expect(out).not.toContain("Liveness (ops-frozen@");
+      }
+    } finally { RIG_A_NODES.pop(); }
+  });
+
   // Slice 60: Hermes was killed and its pane's shell lived on; the seat read "run" before and after. The daemon's
   // agentLiveness shows it beside the unchanged lifecycle, and an ordinary seat's row stays as it was.
   it("shows a running seat's agent as not verified beside its lifecycle, and leaves an ordinary seat alone", async () => {
@@ -896,6 +919,79 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // A seat still needing attention whose only cause is a kept, unproven resume reads as unverified, not as its raw
+  // launch error, in both views; a seat with a real error keeps its error.
+  it("names an attention seat's unproven resume as conversation unverified, and keeps a real error", async () => {
+    const detail = "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.";
+    const unproven = { ...makeFatNode("rig-a", "openrig-build", "ops.unp"), runtime: "claude-code", storedSessionStatus: "running",
+      startupStatus: "attention_required", needsAttention: true, latestError: `Harness launch requires attention: ${detail}`,
+      conversationUnverified: { since: "2026-12-04T15:00:20Z", detail } };
+    const failed = { ...makeFatNode("rig-a", "openrig-build", "ops.err"), runtime: "codex", storedSessionStatus: "running",
+      startupStatus: "attention_required", needsAttention: true, latestError: "Harness launch requires attention: Codex needs a sign-in" };
+    RIG_A_NODES.push(...([unproven, failed] as unknown as typeof RIG_A_NODES));
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        const lines = out.split("\n");
+        const unprovenRow = lines.find((line) => line.includes("ops-unp@openrig-build") && !line.startsWith("Conversation ("))!;
+        expect(unprovenRow).toContain("conversation unverified");
+        expect(unprovenRow).not.toContain("Harness launch");
+        const failedRow = lines.find((line) => line.includes("ops-err@openrig-build"))!;
+        expect(failedRow).not.toContain("conversation unverified");
+        expect(failedRow).toContain("Harness launch");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
+    }
+  });
+
+  // An agent proven exited into its shell: the step is true for any seat (a Codex one here). rig launch --plan shows the
+  // snapshot it would use, and --snapshot-id brings it back on its conversation.
+  it("names the stop, the launch plan and the snapshot launch for a seat whose agent exited to its shell", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex"), runtime: "codex", storedSessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at } };
+    RIG_A_NODES.push(codex as unknown as (typeof RIG_A_NODES)[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
+          + `with nothing running in it (identity check at ${at}). `
+          + "To bring it back on its conversation: run rig snapshot openrig-build now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status ops-codex@openrig-build still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows, or says what it would do instead (a seat set to relaunch_fresh starts a new one).");
+        expect(out).not.toContain("rig seat restart");
+        expect(out).not.toContain("An adopted seat");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 1);
+    }
+  });
+
+  // An adopted seat (origin=claimed): rig seat stop refuses it, so rig ps gives it rig unclaim, as rig seat status does.
+  it("gives an adopted seat whose agent exited rig unclaim, not the stop and launch steps", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex"), runtime: "codex", storedSessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at, adopted: true } };
+    RIG_A_NODES.push(codex as unknown as (typeof RIG_A_NODES)[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
+          + `with nothing running in it (identity check at ${at}). `
+          + "It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ops-codex@openrig-build (it releases the session from OpenRig and leaves its process running), then end that process and its tmux session.");
+        expect(out).not.toContain("rig seat stop ops-codex@openrig-build");
+        expect(out).not.toContain("rig snapshot openrig-build");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 1);
+    }
+  });
+
   // #4443: a ready Codex pane is the runtime, not the conversation it was asked to resume. The daemon's
   // conversationUnverified shows beside the ready startup, and a proven seat's row stays as it was.
   it("shows a ready Codex seat's unproven conversation beside its startup, and leaves a proven seat alone", async () => {
@@ -918,8 +1014,8 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
         const lines = out.split("\n");
         const codexRow = lines.find((line) => line.includes("ops-cdx@openrig-build") && !line.startsWith("Conversation ("))!;
         expect(codexRow).toContain("conversation unverified");
-        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the runtime is ready, but the `
-          + "conversation it was asked to resume isn't proven. A later match in Codex's own records marks it verified. "
+        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the seat is running, but the `
+          + "conversation it was asked to resume isn't proven. A later proof of that conversation marks it verified. "
           + `Startup said: ${detail}`);
         const provenRow = lines.find((line) => line.includes("ops-cdxok@openrig-build"))!;
         expect(provenRow).not.toContain("conversation unverified");

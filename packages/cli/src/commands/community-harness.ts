@@ -6,6 +6,9 @@ import { getDaemonStatus, getDaemonUrl, statusGuardMessage } from "../daemon-lif
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 
 interface CommunityHarnessWire {
   name: string;
@@ -28,7 +31,7 @@ export function communityHarnessCommand(depsOverride?: StatusDeps): Command {
         const deps = getDeps();
         const status = await getDaemonStatus(deps.lifecycleDeps);
         if (!daemonMayAnswer(status)) {
-          const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+          throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
         }
         const res = await deps.clientFactory(getDaemonUrl(status)).get<{ dir: string; harnesses: CommunityHarnessWire[] }>("/api/community-harnesses");
         if (res.status !== 200 || !res.data) throw new Error(`Daemon returned HTTP ${res.status}`);
@@ -43,7 +46,7 @@ export function communityHarnessCommand(depsOverride?: StatusDeps): Command {
           console.log(`${app.name}: community harness, maintained by ${app.maintainer}, not tested by OpenRig.${limits}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });

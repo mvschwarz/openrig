@@ -370,7 +370,7 @@ export class PassiveCeremonySource implements HealthObservationSource {
         if (!fm || (parseYaml(fm) as { id?: string })?.id !== scope.sliceId) continue;
         ["SPEC.md", "slice.yaml", "PROGRESS.md", "PROOF.md"].forEach((name) => add(join(dir, name), "slice authority / selected SDLC / progress / proof"));
         try {
-          const proofs = readdirSync(join(workspace, dir, "proof"), { withFileTypes: true }).filter((f) => f.isFile() && f.name.endsWith(".md"));
+          const proofs = readdirSync(join(workspace, dir, "proof"), { withFileTypes: true }).filter((f) => f.isFile() && f.name.toLowerCase().endsWith(".md"));
           if (proofs.length > 100) throw new Error("health_passive_proof_directory_limit");
           proofs.sort((a, b) => a.name.localeCompare(b.name)).forEach((f) => add(join(dir, "proof", f.name), "proof artifact to inspect, not accepted-outcome count"));
         } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }

@@ -142,4 +142,40 @@ describe("execution view review registry", () => {
     hooks.onRead = null;
     expect(doc.project_readiness).toEqual(readProjectReadiness(missions));
   });
+
+  it("reads uppercase and mixed-case .md review drops from both local proof/ and the global registry while ignoring non-markdown files", async () => {
+    const mission = "case-md";
+    const sliceDir = path.join(tmp, "missions", mission, "slices", "S00");
+    const proof = path.join(sliceDir, "proof");
+    fs.mkdirSync(proof, { recursive: true });
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: S00\n---\n# S00\n");
+    db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session,
+      state, priority, tier, tags, body) VALUES (?, ?, ?, 'lead@fixture', 'builder@fixture', 'done', 'normal', 'light', ?, ?)`)
+      .run("qitem-case-md-S00", "2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z",
+        JSON.stringify([`mission:${mission}`, "slice:S00", `candidate:${SHA}`]), "worktree_path=/fixture/repo\n");
+
+    const localDrop = path.join(proof, "LOCAL-ADJ.MD");
+    const globalDrop = path.join(registryDir, "Global-Rev.Md");
+    fs.writeFileSync(localDrop, `---\nslice: S00\nartifact_type: adjudication\nverdict: CLEAR\ncandidate_sha: ${SHA}\n---\n`);
+    fs.writeFileSync(path.join(proof, "IGNORED.TXT"), `---\nslice: S00\nartifact_type: adjudication\nverdict: BLOCKING\ncandidate_sha: ${SHA}\n---\n`);
+    fs.writeFileSync(path.join(proof, "IGNORED.MDX"), `---\nslice: S00\nartifact_type: adjudication\nverdict: BLOCKING\ncandidate_sha: ${SHA}\n---\n`);
+    fs.writeFileSync(globalDrop, `---\nslice: S00\nartifact_type: rev1-r1\nverdict: CLEAR\ncandidate_sha: ${SHA}\n---\n`);
+    fs.writeFileSync(path.join(registryDir, "IGNORED.TXT"), `---\nslice: S00\nartifact_type: rev1-r2\nverdict: BLOCKING\ncandidate_sha: ${SHA}\n---\n`);
+
+    const doc = await buildExecutionView({
+      db,
+      slicesRoot: () => path.join(tmp, "missions"),
+      rigsRoot: () => path.join(tmp, "rigs"),
+      buildInfo: { semver: null, commit: null, dirty: null, builtAt: null },
+      now: () => new Date("2026-11-05T20:00:00.000Z"),
+      exec: async (_cmd: string, args: string[]) => (args.includes("--git-dir") ? ".git" : SHA),
+    }, { mission });
+
+    const ladder = doc["q4_ladder"] as Array<{ reviewed: { legs: Array<{ path: string; verdict: string }> } }>;
+    expect(ladder).toHaveLength(1);
+    expect(ladder[0]!.reviewed.legs.map((leg) => ({ path: leg.path, verdict: leg.verdict }))).toEqual([
+      { path: localDrop, verdict: "CLEAR" },
+      { path: globalDrop, verdict: "CLEAR" },
+    ]);
+  });
 });

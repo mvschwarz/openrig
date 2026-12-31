@@ -141,8 +141,26 @@ export class WatchdogHistoryLog {
 
   /** The job's last-recorded send to one target session that was typed and submitted (outcome `sent`, status `ok`, the
    *  send's own result `accepted`) to the given occupant generation, however many other rows came after it; null if none.
-   *  Ordered by the id, the time the row was recorded (after the send returned), not by when the send was decided. */
-  latestAcceptedSendTo(jobId: string, targetSession: string, occupantGeneration: string): WatchdogHistoryEntry | null {
+   *  Ordered by the id, the time the row was recorded (after the send returned), not by when the send was decided.
+   *  When `excludeReminderKind` is set, entries carrying that `evaluationNotes.reminderKind` are skipped. */
+  latestAcceptedSendTo(
+    jobId: string,
+    targetSession: string,
+    occupantGeneration: string,
+    opts?: { excludeReminderKind?: string },
+  ): WatchdogHistoryEntry | null {
+    if (opts?.excludeReminderKind) {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM watchdog_history WHERE job_id = ? AND delivery_target_session = ? AND outcome = 'sent'
+             AND delivery_status = 'ok' AND json_extract(evaluation_notes, '$.deliveryFact') = 'accepted'
+             AND json_extract(evaluation_notes, '$.occupantGeneration') = ?
+             AND COALESCE(json_extract(evaluation_notes, '$.reminderKind'), '') != ?
+           ORDER BY history_id DESC LIMIT 1`,
+        )
+        .get(jobId, targetSession, occupantGeneration, opts.excludeReminderKind) as HistoryRow | undefined;
+      return row ? rowToEntry(row) : null;
+    }
     const row = this.db
       .prepare(
         `SELECT * FROM watchdog_history WHERE job_id = ? AND delivery_target_session = ? AND outcome = 'sent'

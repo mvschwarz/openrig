@@ -175,11 +175,12 @@ export class SeatStructuralActivityService {
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
     // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
     // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
+    // Otherwise the seat's known runtime goes as seatRuntime, which only Claude-only readings (its held message) consult.
     const runtimeRead = communityHarness ? { runtime: communityHarness }
       : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
         || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
         ? { runtime } : null;
-    let read = classifyPaneActivity(content, runtimeRead ?? {});
+    let read = classifyPaneActivity(content, runtimeRead ?? { seatRuntime: runtime });
     // An empty Codex input box is read as `rig send` reads it too, so a tall footer can't hide it, unless the plain read
     // finds a question: Codex's read doesn't count a numbered menu drawn above the box as one.
     if (!runtimeRead && runtime === "codex" && read.state !== "attention" && codexEmptyBoxPromptRow(content) !== undefined) {

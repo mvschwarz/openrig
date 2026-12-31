@@ -6,6 +6,7 @@
 // fallback (Codex's sole prompt guard — exact render from qa-codex-approval-render-research-20260627).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -693,6 +694,56 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(r.reason).toBe("target_needs_input");
     expect(r.activity?.evidenceSource).toBe("runtime_hook");
     expect(sendText).not.toHaveBeenCalled();
+  });
+
+  // Reconstructed from #5071. These choices have no numbers and the mode bar can still be visible.
+  const heldMessage = "Held message from another session\nFrom: worker@demo-rig\nSynthetic greeting.\n\n❯ Deny\n  Deliver this message to Claude";
+  const modeBar = "⏵⏵ bypass permissions on (shift+tab to cycle)";
+  it.each([
+    ["after the permission hook ages out", true, heldMessage + "\n" + modeBar],
+    ["without a hook or mode bar", false, heldMessage],
+  ] as const)("refuses a send at Claude's held message question %s", async (_label, withHook, pane) => {
+    const seat = "dev-impl@my-rig";
+    if (withHook) {
+      agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    }
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 36_000) });
+    expect(await transport.send(seat, "Status update")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { state: "needs_input", reason: "permission_prompt" },
+    });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("recognizes either highlighted answer but not a quoted or incomplete held message menu", () => {
+    const deliver = heldMessage.replace("❯ Deny\n  Deliver", "  Deny — drop it and tell the sender it was declined\n❯ Deliver");
+    expect(classifyPaneActivity(deliver + "\n" + modeBar + "\n──── worker@demo-rig ─", { runtime: "claude-code" }))
+      .toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const idle = heldMessage + "\n──────────\n❯ \n──────────\n" + modeBar;
+    expect(classifyPaneActivity(idle, { runtime: "claude-code" }).state).toBe("agent_idle");
+    expect(classifyPaneActivity(heldMessage.replace("❯ ", "  "), { runtime: "claude-code" }).state).not.toBe("attention");
+    expect(classifyPaneActivity(heldMessage, { runtime: "codex" }).state).not.toBe("attention");
+  });
+
+  // A real held-message question from Claude Code 2.1.358 at 80 columns (socket path and pid replaced): the question replaces
+  // the input area, and a key-hint row ending "esc to cancel" sits under the choices. A send to it is refused, with nothing typed.
+  const realHeld = readFileSync(join(import.meta.dirname, "fixtures/held-message/claude-2.1.358-80col.txt"), "utf8");
+  it("refuses a send at a real held message question drawn by Claude Code 2.1.358, with its key-hint row", async () => {
+    expect(classifyPaneActivity(realHeld, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => realHeld, sendText, sendKeys }));
+    expect(await transport.send("dev-impl@my-rig", "Status update")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("allows only that hint row under the choices: a row that only mentions cancelling isn't it", () => {
+    const deliverFocused = realHeld.replace(" ❯ Deny", "   Deny").replace("   Deliver this message to Claude", " ❯ Deliver this message to Claude");
+    expect(classifyPaneActivity(deliverFocused, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const other = realHeld.replace("ctrl+x a to always deliver › · esc to cancel", "press esc to cancel the build");
+    expect(classifyPaneActivity(other, { runtime: "claude-code" }).reason).not.toBe("permission_prompt");
   });
 
   // K-3 (footgun separation): --force does NOT bypass the prompt guard.
@@ -1494,8 +1545,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       });
     }
     async function adviseWith(store: AgentActivityStore, ageMs: number, generation: string | null,
-      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>) {
-      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "UserPromptSubmit",
+      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>, hookEvent = "UserPromptSubmit") {
+      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent,
         occurredAt: new Date(now.getTime() - ageMs).toISOString(), generation });
       const { sendText } = spies();
       const base = mockTmux({ capturePaneContent: async () => "xyzzy no prompt here", sendText });
@@ -1551,6 +1602,27 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     it("an OLD hook with no generation gate is STALE, not 'producer link OK'", async () => {
       const w = await adviseWith(storeWith({ generation: null, live: null, resolver: false }), FOUR_DAYS, null);
       expect(w).toContain("producer link STALE — the last activity hook arrived 345600s ago (beyond the store window)");
+      expect(w).not.toContain("producer link OK");
+    });
+
+    // A recent hook of the live occupant with no generation verdict: the diagnosis gives that hook's state and the age of
+    // its event (the producer's time, never negative). No step compared identities, and the readiness may come from the
+    // hook itself, so it claims no mismatch and no pane result.
+    it.each([
+      { hookEvent: "UserPromptSubmit", ageMs: 20_000, reason: "no_activity_signal",
+        diagnosis: "hook received — the latest activity hook reports state running for an event 20s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: 5_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event 5s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: -10_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event ahead of this daemon's clock — activity" },
+    ])("a recent $hookEvent hook of the live occupant, event $ageMs ms old, is reported as seen, with no identity or pane claim", async ({ hookEvent, ageMs, reason, diagnosis }) => {
+      const w = await adviseWith(storeWith({ generation: "live-gen", live: "live-gen" }), ageMs, "live-gen", undefined, hookEvent);
+      expect(w).toContain(`producer-link: ${diagnosis}`);
+      expect(w).toContain(`activity could not be determined (${reason}); sent anyway (telemetry is advisory).`);
+      expect(w).not.toMatch(/-\d+s ago/);
+      expect(w).not.toContain("identity mismatch");
+      expect(w).not.toContain("pane probe");
+      expect(w).not.toContain("confirm idle");
       expect(w).not.toContain("producer link OK");
     });
   });

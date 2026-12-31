@@ -304,6 +304,52 @@ describe("rig gateway human lifecycle verbs (S12)", () => {
     }
   });
 
+  it("set permission-alert-delay (#5234) stores the minutes, show prints them, a bad value is refused, and unset posts at once again", async () => {
+    seedSecondHuman("dana");
+    const run = async (...args: string[]) => {
+      const p = program();
+      p.exitOverride();
+      try { await p.parseAsync(["node", "rig", "gateway", "human", ...args]); } catch { /* exitCode path */ }
+    };
+    const printed = () => logSpy.mock.calls.map((c) => String(c[0])).join("\n");
+    const delayOf = () => {
+      const loaded = loadHumanRegistry(home);
+      return loaded.ok ? loaded.entities.find((e) => e.entityId === "dana")!.prefs.permissionAlertDelayMinutes : loaded.error;
+    };
+    await run("set", "dana", "permission-alert-delay", "10");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBe(10);
+    logSpy.mockClear();
+    await run("show", "dana");
+    expect(printed()).toContain("permission-alert-delay: 10 minute(s) (authored)");
+    logSpy.mockClear();
+    await run("show", "dana", "--json");
+    const out = JSON.parse(logSpy.mock.calls.at(-1)![0] as string) as { record: { prefs: { permissionAlertDelayMinutes: unknown } } };
+    expect(out.record.prefs.permissionAlertDelayMinutes).toEqual({ value: 10, source: "authored" });
+    // No upper limit: 90 is stored; 0 and a fraction are refused and leave it in place.
+    await run("set", "dana", "permission-alert-delay", "90");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBe(90);
+    for (const bad of ["0", "1.5"]) {
+      errSpy.mockClear();
+      await run("set", "dana", "permission-alert-delay", bad);
+      expect(process.exitCode, bad).toBe(1);
+      expect(errSpy.mock.calls.map((c) => String(c[0])).join("\n"), bad).toContain("1 or more");
+      expect(delayOf(), bad).toBe(90);
+      process.exitCode = undefined;
+    }
+    await run("set", "dana", "permission-alert-delay", "unset");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBeUndefined();
+    logSpy.mockClear();
+    await run("show", "dana");
+    expect(printed()).toContain("permission-alert-delay: none, posts at once (default)");
+    // The set verb's help names the field and what it does.
+    const gw = program().commands.find((c) => c.name() === "gateway")!;
+    const set = gw.commands.find((c) => c.name() === "human")!.commands.find((c) => c.name() === "set")!;
+    expect(set.description()).toContain("permission-alert-delay (whole minutes, 1 or more");
+  });
+
   it("set with a bad enum exits 1 and names the allowed set", async () => {
     const p = program();
     p.exitOverride();

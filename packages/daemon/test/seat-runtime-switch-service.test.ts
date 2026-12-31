@@ -188,6 +188,17 @@ describe("live seat runtime switch", () => {
   });
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
 
+  it("refuses a pending rename before runtime-switch staging", async () => {
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-switch',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+      .run(nodeId, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+    const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "switch runtime" });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringMatching(/rename-switch.*rig seat rename/s) });
+    expect(sessionRegistry.getSessionsForRig(rigRepo.listRigs()[0]!.id)).toHaveLength(1);
+    expect(db.prepare("SELECT 1 FROM seat_runtime_switches").get()).toBeUndefined();
+    expect(typed).toEqual([]);
+  });
+
   // Only tmux and the external OMP process are simulated here. The adapter, launch state, switch journal,
   // projection and receipt verification all use their production code and actual files.
   it.each(["success", "missing-handover", "wrong-hash", "replaced-process", "missing-activation"])(
@@ -872,6 +883,22 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(await service().recover(nodeId)).toMatchObject({ ok: true });
     expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
     expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+  });
+
+  it("a recovery doesn't type the activation into a successor whose agent has since exited to its shell", async () => {
+    activationFailsOnce();
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/activation message couldn't be delivered/);
+    // Before the recovery, the successor's agent exits: tmux names its shell, and that shell holds the foreground alone.
+    Object.assign(fakeTmux, { getPanePid: vi.fn(async () => 77) });
+    const rows = [{ pid: 1, ppid: 0, pgid: 1, tpgid: -1, executableName: "systemd", command: "/sbin/init", startedAt: "Sat Oct 24 01:00:00 2026" },
+      { pid: 77, ppid: 1, pgid: 77, tpgid: 77, executableName: "zsh", command: "-zsh", startedAt: "Sat Oct 24 02:00:00 2026" }];
+    typed = [];
+    const recovered = await service({ listProcesses: async () => rows as never }).recover(nodeId);
+    expect(typed.filter((t) => /You now hold/.test(t.text))).toEqual([]);
+    expect(recovered).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+    expect(openSwitch()!.attention).toMatch(/the claude-code agent in dev-impl@seat-rig has exited to its shell, so nothing was typed/);
   });
 
   it("#3870: a session update that fails is a note on the switch's outcome, not a failed finish", async () => {

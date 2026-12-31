@@ -50,6 +50,7 @@ function clearEnv(): () => void {
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
     "OPENRIG_RETENTION_EVENTS_DAYS",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
     "OPENRIG_OUTPUT_REBUILD_RECAPS",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
@@ -113,6 +114,22 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(() => store.set("transport.retry_base_ms", "0")).toThrow(/1 and 120000/);
     expect(() => store.set("transport.retry_cap_ms", "-5")).toThrow(/1 and 120000/);
     expect(() => store.set("transport.retry_cap_ms", "120001")).toThrow(/1 and 120000/);
+  });
+
+  it("resolves the Codex pre-review window off by default, clamps out-of-range integers, and rejects fractional/junk input", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "default" });
+    store.set("runtime.codex.prereview_window_seconds", "45");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 45, source: "file" });
+    process.env.OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS = "30";
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 30, source: "env" });
+    delete process.env.OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS;
+    store.set("runtime.codex.prereview_window_seconds", "121");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 120, source: "file" });
+    store.set("runtime.codex.prereview_window_seconds", "-1");
+    expect(store.resolveOne("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "file" });
+    expect(() => store.set("runtime.codex.prereview_window_seconds", "1.5")).toThrow(/whole number/);
+    expect(() => store.set("runtime.codex.prereview_window_seconds", "45junk")).toThrow(/whole number/);
   });
 
   it("rejects fractional and suffixed transport retry values, keeping the existing file", () => {
@@ -199,6 +216,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      "press.enabled",
       // Require sign-in: the managed Studio's environment file.
       "studio.environment_file",
       "ui.topology_remote_seats",
@@ -220,6 +238,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "feed.subscriptions.audit_log",
       // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
       "runtime.codex.hooks_enabled",
+      "runtime.codex.prereview_window_seconds",
       "runtime.readiness_timeout_seconds",
       // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10.
       "policies.claude_compaction.preparation_root",
@@ -291,6 +310,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
@@ -392,6 +412,11 @@ describe("SettingsStore (User Settings v0)", () => {
       delete process.env.OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS;
     }
     for (const raw of ["-1", "2.5", "90days"]) expect(() => store.set("retention.send_log_text_days", raw)).toThrow(/retention\.send_log_text_days/);
+  });
+
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new SettingsStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new SettingsStore(configPath).resolveOne("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
   });
 
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {

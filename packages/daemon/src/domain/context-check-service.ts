@@ -89,7 +89,7 @@ export function libraryResolver(lib: CheckDeps["library"]): CheckEnv["resolveLib
       if (!ref.includes("/")) {
         const byName = lib.list().filter((e) => e.name === ref || e.relativePath === ref);
         if (byName.length === 1) return composable(byName[0]!);
-        if (byName.length > 1) return { ok: false, message: `more than one pack is named '${ref}'.`, candidates: byName.map((e) => e.relativePath) };
+        if (byName.length > 1) return { ok: false, message: `more than one pack is named '${ref}'.`, candidates: byName.map((e) => e.relativePath), ambiguous: true };
         return { ok: false, message: `no context pack is named '${ref}'.`, candidates: lib.list().map((e) => e.relativePath).filter((r) => r.split("/").pop() === ref) };
       }
     }

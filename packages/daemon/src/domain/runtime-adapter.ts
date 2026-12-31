@@ -39,6 +39,8 @@ export interface NodeBinding extends Binding {
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
+  roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
@@ -139,6 +141,8 @@ export const ATTENTION_REQUIRED_READINESS_CODES = new Set([
   "bypass_consent_gate",
   // Claude's gated-grants backstop (#2820 item 2): approving the folder's pre-approved tool permissions is the person's call.
   "claude_gated_grants_gate",
+  // An authored additional working directory needs its own trust decision; never auto-answer it.
+  "claude_additional_directory_gate",
   // Claude's resume chooser or picker waits for a person to choose a conversation; startup stops waiting and says so.
   "claude_resume_selection_prompt",
   // Codex auth refusal (stored OAuth token can no longer be refreshed).
@@ -233,7 +237,9 @@ export type HarnessLaunchResult = {
     screenBeforeInput?: true;
     /** Codex (#1524), reporting only: a managed resume of a known conversation ended without proof and without a gate
      *  on the newest screen (records unread or unknown, or the window ended, whatever the last frame showed). Not set
-     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation. */
+     *  for a disproved resume (see `resumeMismatch`). The resumed Codex may still be running the conversation.
+     *  Claude Code: its managed resume's wait ended with Claude possibly still starting (no gate, no other
+     *  occupant). Not set for a sign-in, trust or MCP gate. */
     resumeUnproven?: true;
     /** Codex (#1524), reporting only: the resumed process's own records name a different conversation (`opened`). */
     resumeMismatch?: { opened: string };
@@ -341,8 +347,10 @@ export interface RuntimeAdapter {
   refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
-   * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
-  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>): Promise<StartupDeliveryResult>;
+   * The adapter still owns file reads, ordering, provisioning and required/optional errors. An adapter that types a file
+   * itself awaits `beforeTyping` first, each time; it throws when that file is held, and nothing is typed then. */
+  deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult>;
 
   /**
    * Launch the harness (claude/codex/terminal) inside the tmux session.

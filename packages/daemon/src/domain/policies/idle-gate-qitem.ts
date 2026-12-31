@@ -111,7 +111,11 @@ export function makeIdleGateQitemPolicy(deps: IdleGateQitemDeps): Policy {
           },
         };
       }
-      if (activity.needsInput.count > 0) {
+      // A dialog known only from the seat's own report (Claude's status reads "waiting", and may still after the dialog closes,
+      // which fires no hook) goes on to the send: its fresh read of the input box holds the wake while a dialog covers it and
+      // delivers once the box is back. A prompt read on screen or reported by a hook skips here as before.
+      const selfReportedDialogOnly = activity.needsInput.count > 0 && activity.needsInputEvidence?.rung === "self-report";
+      if (activity.needsInput.count > 0 && !selfReportedDialogOnly) {
         // A live picker / approval prompt — never drive it with a wake.
         return {
           action: "skip",

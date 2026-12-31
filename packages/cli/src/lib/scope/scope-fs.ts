@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { selectRigProject, rigFromSession } from "@openrig/daemon/project-catalog";
+import { selectRigProject, rigFromSession, projectMissionsRoot } from "@openrig/daemon/project-catalog";
+export { projectMissionsRoot } from "@openrig/daemon/project-catalog";
 import { ConfigStore } from "../../config-store.js";
 
 import type {
@@ -271,33 +272,6 @@ export function configuredMissionsRoot(configPath?: string): string | null {
   const configured = new ConfigStore(configPath).get("workspace.slices_root") as string;
   if (configured && fs.existsSync(configured) && fs.statSync(configured).isDirectory()) return configured;
   return null;
-}
-
-/**
- * The project's missions root: project.yaml's optional `missions.root` when it is a relative path inside the
- * project, else the conventional `missions`. Null when it resolves outside the project. Work positions and
- * mission creation both use it, so they agree on where a project's missions live.
- */
-export function projectMissionsRoot(
-  projectRoot: string,
-  projectManifest: Record<string, unknown> | null,
-  warnings: string[],
-): string | null {
-  let missionsRel = "missions";
-  const missions = projectManifest?.["missions"];
-  const root = missions !== null && typeof missions === "object" && !Array.isArray(missions)
-    ? (missions as Record<string, unknown>)["root"]
-    : undefined;
-  if (root !== undefined) {
-    if (typeof root === "string" && !path.isAbsolute(root) && !root.split(/[\\/]/).includes("..")) {
-      missionsRel = root;
-    } else {
-      warnings.push("project.yaml: optional missions.root must be a relative path inside the project; kept the conventional missions root");
-    }
-  }
-  const missionsRoot = path.resolve(projectRoot, missionsRel);
-  const rel = path.relative(projectRoot, missionsRoot);
-  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? missionsRoot : null;
 }
 
 /** {@link projectMissionsRoot} for the project.yaml at `projectRoot`, when there is one. */
@@ -594,8 +568,11 @@ function buildMissionInfo(missionsRoot: string, absPath: string): MissionInfo {
 // Slice discovery
 // ---------------------------------------------------------------------
 
+/** What listing a mission's slices needs, so a folder can be listed before it has a node file. */
+type MissionLocation = Pick<MissionInfo, "name" | "absPath">;
+
 export function listSlices(
-  mission: MissionInfo,
+  mission: MissionLocation,
   state: SliceState,
 ): SliceInfo[] {
   return slicesWithStanding(mission)
@@ -615,7 +592,7 @@ export function sliceStanding(slice: SliceInfo, inClosedFolder: boolean): Exclud
 }
 
 /** Every slice in the mission (slices/ and closed/), in order, each with its standing. */
-function slicesWithStanding(mission: MissionInfo): Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> {
+function slicesWithStanding(mission: MissionLocation): Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> {
   const out: Array<{ slice: SliceInfo; standing: Exclude<SliceState, "all"> }> = [];
   for (const [folder, inClosedFolder] of [["slices", false], ["closed", true]] as const) {
     const root = path.join(mission.absPath, folder);
@@ -647,7 +624,7 @@ export function buildMissionDependencyGraph(mission: MissionInfo): MissionDepend
   });
 }
 
-function buildSliceInfo(mission: MissionInfo, sliceRoot: string, dirName: string): SliceInfo {
+function buildSliceInfo(mission: MissionLocation, sliceRoot: string, dirName: string): SliceInfo {
   const m = SLICE_DIRNAME_RE.exec(dirName);
   const nn = m ? Number(m[1]) : null;
   const slug = m ? m[2]! : null;
@@ -778,21 +755,62 @@ function walkToMission(root: string, slicePath: string): string | null {
 export { tryClaimSliceNN } from "./slice-claims.js";
 
 /** Find the next available NN for a mission's slices/ folder. Scans
- *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2). */
+ *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2).
+ *  A sibling's recorded ID need not end in its folder number, and the new slice's ID ends in
+ *  the number returned here, so the number at the end of each recorded ID counts too.
+ *  An ID ending in ten or more digits is not counted, as a long enough one cannot be incremented,
+ *  but the number returned is never one that a recorded ID already ends in. When there is no safe
+ *  integer left to return, it throws. */
 export function nextSliceNN(missionAbsPath: string): number {
+  const { recorded, folders, claims } = sliceNumbers(missionAbsPath);
   let max = 0;
+  for (const tail of recorded) {
+    if (tail.length <= 9) max = Math.max(max, Number(tail));
+  }
+  for (const n of [...folders, ...claims]) {
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  let next = max + 1;
+  // Past the safe integers next++ can stop advancing, so neither the loop nor the result may go there.
+  while (Number.isSafeInteger(next) && recorded.has(String(next))) next++;
+  if (!Number.isSafeInteger(next)) {
+    throw new ScopeCliError({
+      fact: `No safe slice number is left in mission "${path.basename(missionAbsPath)}".`,
+      consequence: "Nothing was changed.",
+      action: "Renumber the slice folder, claim or ID that ends in a very long number.",
+    });
+  }
+  return next;
+}
+
+/** Whether a slice folder or a recorded ID already has this number. A create asks while it holds
+ *  the claim, so a number taken since its count (by hand, or by a move) is not used. */
+export function isSliceNNTaken(missionAbsPath: string, nn: number): boolean {
+  const { recorded, folders } = sliceNumbers(missionAbsPath);
+  return folders.has(nn) || recorded.has(String(nn));
+}
+
+/** What a mission's slices hold now: the number ending each recorded ID, the number of each
+ *  folder under slices/ and closed/, and the number of each ordinal claim. */
+function sliceNumbers(missionAbsPath: string): { recorded: Set<string>; folders: Set<number>; claims: Set<number> } {
+  const recorded = new Set<string>();
+  const folders = new Set<number>();
+  const claims = new Set<number>();
+  for (const { id } of listSlices({ name: path.basename(missionAbsPath), absPath: missionAbsPath }, "all")) {
+    const tail = id === null ? null : /\.(\d+)$/.exec(id);
+    if (tail) recorded.add(tail[1]!);
+  }
   for (const subdir of ["slices", "closed"]) {
     const root = path.join(missionAbsPath, subdir);
     if (!fs.existsSync(root)) continue;
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       const marker = subdir === "slices" ? /^\.nn-(\d+)$/.exec(entry.name) : null;
-      const m = marker ?? (entry.isDirectory() ? SLICE_DIRNAME_RE.exec(entry.name) : null);
-      if (!m) continue;
-      const n = Number(m[1]);
-      if (Number.isFinite(n) && n > max) max = n;
+      if (marker) claims.add(Number(marker[1]));
+      const folder = !marker && entry.isDirectory() ? SLICE_DIRNAME_RE.exec(entry.name) : null;
+      if (folder) folders.add(Number(folder[1]));
     }
   }
-  return max + 1;
+  return { recorded, folders, claims };
 }
 
 /** Mint or read the dot-ID for a mission. If the mission's README has

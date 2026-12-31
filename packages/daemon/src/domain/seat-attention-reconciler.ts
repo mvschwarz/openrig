@@ -11,14 +11,15 @@ import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { windowsClaudePaneLabel, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { readWindowsConsoleProcesses } from "./windows-process-facts.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
 import type { HarnessLaunchResult } from "./runtime-adapter.js";
 
-type PaneIdentityTmux = Pick<TmuxAdapter, "listPanes" | "getPanePid" | "getPaneCommand">;
+type PaneIdentityTmux = Pick<TmuxAdapter, "listPanes" | "getPanePid" | "getPaneCommand"> & Partial<Pick<TmuxAdapter, "isNativeWindows">>;
 type ProcessRow = NativeProcessRow;
 type LaunchedExecutable = Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
 
@@ -52,6 +53,16 @@ function storedCodexRecord(db: Database.Database, nodeId: string): { token: stri
   } catch { return "unreadable"; }
 }
 
+/** A missing or unreadable token must fail the recheck even when there was no rotation. */
+function storedClaudeRecordMatches(db: Database.Database, nodeId: string, token: string, rotation: ClaudeResumeRotation | null): boolean {
+  try {
+    const row = db.prepare(
+      `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+    ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0];
+    return row?.resume_token === token && JSON.stringify(claudeResumeRotation(row)) === JSON.stringify(rotation);
+  } catch { return false; }
+}
+
 /** Data from a pane, a process or the seat's record is printed with control characters replaced, so it cannot move the
  *  cursor, overwrite earlier text or start a line of its own. */
 function printable(value: string): string {
@@ -68,7 +79,7 @@ function recordedConversation(token: string): string {
 /** Which process check ran, so the explanation can run the same one on its snapshot. */
 type LineageVariant = "codex" | "claude_conversation" | "claude_runtime" | "claude_exact_resume";
 
-/** Which part of the process check failed, for the message. The pane label only routes the check to the process
+/** Which part of the process check failed, for the message. Outside Windows, the pane label only routes the check to the process
  *  tree; it is never the reason the check failed. The seat's recorded conversation is shown by its first eight
  *  characters; a conversation the check read from a launch is described, never printed (the readers are heuristics).
  *  The check is re-run on one snapshot of the process table: if it passes there, the process, pane or pid may have
@@ -82,11 +93,13 @@ async function describeLineageFailure(input: {
   target: string;
   tmux: PaneIdentityTmux;
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   expectedToken: string | null;
   rotation: ClaudeResumeRotation | null;
   launchedExecutable?: LaunchedExecutable;
   /** The check required a resume (`requireExactResumeLineage`), not just a runtime. */
   exact: boolean;
+  labelRule?: "startup" | "exact";
 }): Promise<string | null> {
   const records = input.expectedToken ? `the seat records ${recordedConversation(input.expectedToken)}` : "the seat records no conversation";
   const agree = input.expectedToken ? ". Clearing needs the two to agree" : "";
@@ -101,8 +114,13 @@ async function describeLineageFailure(input: {
       frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
     const observation = { target: input.target, tmux: input.tmux, listProcesses: () => rows, ...nativeOptions };
+    let checkedConsole = false;
+    const consoleProcesses = (panePid: number) => {
+      checkedConsole = true;
+      return (input.consoleProcesses ?? readWindowsConsoleProcesses)(panePid);
+    };
     const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true, rotation: input.rotation })
-      : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation })
+      : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, labelRule: input.labelRule, consoleProcesses, expectedToken: input.expectedToken, rotation: input.rotation })
       : input.variant === "claude_runtime" ? !!await observeClaudePaneRuntime(observation)
       : !!(input.expectedToken && findExactNativeResumeProcess(rows, pid, "claude-code", input.expectedToken, input.rotation));
     if (passes) {
@@ -111,12 +129,13 @@ async function describeLineageFailure(input: {
       if (panes.length > 1) return `The session now has ${panes.length} panes, so the runtime could not be verified for the seat's pane`;
       return `A re-read now finds the ${runtimeName} process the check wanted, so the pane, pid or process may have changed during the check`;
     }
+    if (checkedConsole) return "The Claude process could not be verified on the pane's console";
     // The exact-resume Claude check searches the pane's whole process subtree for a Claude executable anywhere in
     // argv, and reads argv its own way, so the single-process rejection tests below do not mirror it. It is worded
     // specifically only when that same recognizer finds no Claude row at all.
     if (input.variant === "claude_exact_resume") {
       if (subtreeNamesClaudeExecutable(rows, pid)) return "A process in the pane's tree names a Claude executable and could not be verified against the stored conversation";
-      return await verifyPaneIdleShell(observation)
+      return await verifyPaneIdleShell({ ...observation, consoleProcesses: input.consoleProcesses })
         ? "The pane's foreground is an idle shell, and no process in its tree names a Claude executable"
         : "No process in the pane's process tree names a Claude executable";
     }
@@ -126,7 +145,8 @@ async function describeLineageFailure(input: {
     switch (rejection.kind) {
       case "no_single_process": {
         if (input.runtime === "claude-code") {
-          const delivery = await observeClaudeDelivery({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation }, { unknownKeepsIdle: false });
+          const delivery = await observeClaudeDelivery({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation },
+            { unknownKeepsIdle: false, consoleProcesses: input.consoleProcesses });
           if (delivery.state === "idle_shell") return "The pane's foreground is an idle shell";
           if (delivery.state === "conflict") return delivery.detail;
           return "The pane's foreground does not hold exactly one process the check recognises as Claude";
@@ -167,6 +187,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
    *  stored rotation instead. */
   resumeRotation?: ClaudeResumeRotation | null;
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   /** The executable frozen by this launch, including its script form; never rediscover the launch choice. */
   launchedExecutable?: LaunchedExecutable;
   /** On a failed process check, read the process table again to say which part failed (default true).
@@ -184,19 +205,31 @@ export async function rebindAndVerifyPaneIdentity(input: {
   // those. Otherwise the record, `null` (no stored conversation), or `"unreadable"`.
   const entryRecord = input.runtime === "codex" && !input.requireExactResumeLineage && input.expectedResumeToken
     ? storedCodexRecord(input.db, input.nodeId) : undefined;
+  const windowsClaude = input.runtime === "claude-code" && input.tmux.isNativeWindows === true;
+  const windowsRotation = windowsClaude && !input.requireExactResumeLineage && input.expectedResumeToken
+    ? storedRotation(input.db, input.nodeId, input.expectedResumeToken) : undefined;
   const now = () => (input.now ?? (() => new Date()))().toISOString();
   let observedAt: string;
   const identityStore = new SeatIdentityStore(input.db);
   let sessionObserved = false;
-  const unavailable = (error: unknown): PaneIdentityReconcileResult => {
+  /** `keepBlocking`: a stored verdict that keeps the pane in identity attention (keepsStoredVerdict, below) stays. */
+  const unavailable = (error: unknown, keepBlocking = false): PaneIdentityReconcileResult => {
     const sampledAt = now();
-    if (!input.assertCurrent || input.assertCurrent()) {
+    if ((!input.assertCurrent || input.assertCurrent()) && !(keepBlocking && keepsStoredVerdict())) {
       identityStore.upsert(tmuxUnavailableIdentity({ nodeId: input.nodeId, runtime: input.runtime,
         sessionName: input.sessionName, observedAt: sampledAt,
         registeredPane: input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null,
         db: input.db, retainStopped: !sessionObserved }));
     }
     return { ok: false, reason: "tmux_unavailable", detail: `tmux pane identity lookup failed: ${error instanceof Error ? error.message : String(error)}` };
+  };
+  // On native Windows, a Claude check that found no proof (`process_identity_ambiguous`) never replaces a stored verdict
+  // that keeps the seat's pane in identity attention whatever its startup state (getActiveIdentityVerdict), nor moves the binding.
+  const keepsStoredVerdict = () => {
+    const stored = windowsClaude ? identityStore.getForNode(input.nodeId) : null;
+    return !!stored && stored.sessionName === input.sessionName
+      && stored.evidence.registeredPane === (input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null)
+      && (stored.verdict === "mismatch" || stored.verdict === "pane_missing");
   };
   let panes: Awaited<ReturnType<PaneIdentityTmux["listPanes"]>>;
   try {
@@ -254,6 +287,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   const strictNativeLineage = input.requireExactResumeLineage === true
     && expectedResumeToken !== null
     && (input.runtime === "claude-code" || input.runtime === "codex");
+  const windowsLabel = windowsClaude ? windowsClaudePaneLabel(command) : null;
   const claudeWrapper = input.runtime === "claude-code"
     && runtimeMatch === "mismatch" && isShellForeground(normalizedCommand);
   // A native install may report its version as the pane label. This selects
@@ -267,7 +301,11 @@ export async function rebindAndVerifyPaneIdentity(input: {
     && input.requireExactResumeLineage !== true
     && !!input.launchedExecutable?.script
     && /^node(?:\.exe)?$/.test(normalizedCommand);
-  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript;
+  const claudeChildLabel = (windowsLabel === "child" || windowsLabel === "node") && !claudeNodeScript && !input.requireExactResumeLineage
+    && expectedResumeToken !== null;
+  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript || claudeChildLabel;
+  // As before, an exact resume is not proved behind a shell label: its caller can take the shell's prompt for Claude's.
+  const labelRule = input.requireExactResumeLineage ? "exact" as const : claudeChildLabel ? "startup" as const : undefined;
   let processReadFailure: string | undefined;
   const processSamples: NativeProcessRow[][] = [];
   let nativeIdentityChanged = false;
@@ -357,15 +395,26 @@ export async function rebindAndVerifyPaneIdentity(input: {
     runtimeMatch = "match";
     // A Windows pane's proof also reads the pane's foreground name (observeNativePaneProcess); without it, none passes.
     const observation = { target: pane.id, tmux: { ...observationTmux, getPaneCommand: (target: string) => input.tmux.getPaneCommand(target) },
+      consoleProcesses: input.consoleProcesses, labelRule,
       listProcesses, selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
       selectedScript: input.launchedExecutable?.script };
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
-        rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
+        rotation: windowsRotation !== undefined ? windowsRotation
+          : input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
       : !input.requireExactResumeLineage ? await verifyObservedNative(() => observeClaudePaneRuntime(observation)) : null;
-    if (processReadFailure) return unavailable(processReadFailure);
     const current = await recheckPane();
-    if (!current.ok) return unavailable(current.error);
+    // Before anything is written, a failed read included: a check of a conversation the seat no longer holds is dropped.
+    if (windowsRotation !== undefined && !storedClaudeRecordMatches(input.db, input.nodeId, expectedResumeToken!, windowsRotation)) {
+      return { ok: false, reason: "identity_unverified", detail: "The seat's recorded conversation changed or could not be read. Nothing was published." };
+    }
+    // A failed listing, or a pane PID that can't be read again, is unknown, as on main: startup takes "unavailable" as a
+    // warning. Under a child label it never replaces a stored mismatch or pane_missing.
+    if (processReadFailure) return unavailable(processReadFailure, claudeChildLabel);
+    if (!current.ok) return unavailable(current.error, claudeChildLabel);
+    if (claudeChildLabel && !current.sameProcess) {
+      return { ok: false, reason: "identity_unverified", detail: "The pane changed during the check. Nothing was published." };
+    }
     nativeIdentityChanged ||= !current.sameProcess;
     if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
   } else if (runtimeMatch === "match" && strictNativeLineage) {
@@ -387,7 +436,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
   }
   const runtimeAmbiguous = input.runtime === "codex" || claudeProcessProof ? lineageMatch === null : runtimeMatch === "match" && (strictNativeLineage
     ? lineageMatch === null
-    : input.runtime === "claude-code" && !normalizedCommand.includes("claude"));
+    : input.runtime === "claude-code" && (windowsClaude ? windowsLabel !== "claude" : !normalizedCommand.includes("claude")));
   // Reuse only the verifier's existing samples. An early null proof can leave
   // one sample: it can identify another runtime, but cannot prove an idle shell.
   const nativeRuntime = input.runtime === "codex" ? "codex" : "claude-code";
@@ -426,13 +475,15 @@ export async function rebindAndVerifyPaneIdentity(input: {
   };
 
   if (input.assertCurrent && !input.assertCurrent()) return { ok: false, reason: "identity_unverified", detail: "Selected seat changed during native proof" };
+  // A check that keeps the stored verdict publishes nothing, and still explains its refusal below.
+  const kept = verdict.reason === "process_identity_ambiguous" && keepsStoredVerdict();
   // A rejected sample must leave the newer verdict and its binding together.
-  const published = input.db.transaction(() => {
+  const published = !kept && input.db.transaction(() => {
     if (!identityStore.upsert(verdict)) return false;
     input.sessionRegistry.updateBinding(input.nodeId, { tmuxSession: input.sessionName, tmuxPane: pane.id });
     return true;
   })();
-  if (!published) {
+  if (!published && !kept) {
     const newer = identityStore.getForNode(input.nodeId);
     const binding = input.sessionRegistry.getBindingForNode(input.nodeId);
     // A label-only sweep records the pane process in observedPid.
@@ -453,7 +504,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
 
   if (verdict.verdict === "mismatch" || runtimeAmbiguous) {
     if (runtimeAmbiguous) {
-      // A process check ran for Codex, a Claude launch wrapper or version label, and an exact-resume Claude: name the part that failed.
+      // A process check ran for Codex, a Claude launch wrapper, version label or child label, and an exact-resume Claude: name the part that failed.
       const exact = input.requireExactResumeLineage === true;
       // The same variant, token and rotation the failed check used.
       const variant: LineageVariant | null = input.runtime === "codex" ? "codex"
@@ -464,6 +515,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
         : input.resumeRotation ?? null;
       const failedCheck = input.explainFailure !== false && variant !== null && (input.runtime === "codex" || input.runtime === "claude-code")
         ? await describeLineageFailure({ variant, runtime: input.runtime, sessionName: input.sessionName, target: pane.id, tmux: input.tmux, listProcesses: input.listProcesses,
+          consoleProcesses: input.consoleProcesses, labelRule,
           exact, expectedToken: expectedResumeToken, rotation, launchedExecutable: input.launchedExecutable })
         : null;
       return {
@@ -495,6 +547,10 @@ export interface ClearAttentionResult {
   detail?: string;
   previousError?: string | null;
   clearedClasses?: ("startup_status" | "restore_outcome" | "pane_identity" | "needs_input_hook")[];
+  /** A full restore's attention acknowledged on the person's word: recovery stays unproven, for the reason named. */
+  acknowledgment?: { attemptId: number; from: "failed" | "attention_required"; unproven: AcknowledgedUnproven;
+    /** The pane identity couldn't be proven either: that class stays, and only live evidence clears it. */
+    paneIdentity?: "unverified" };
   derivedEvidence?: {
     source: string;
     kind?: string;
@@ -517,13 +573,15 @@ export interface SendVerifyFn {
  *  hold it, it isn't sent: a held probe proves nothing and would only fill the seat's held messages. */
 export function attentionProbeSend(transport: () => {
   retentionTarget(session: string, input?: { source: "openrig" | "agent"; urgent: boolean }): unknown;
-  send(session: string, text: string, opts: { verify?: boolean; openrigNotice?: true }): Promise<{ ok: boolean; outcome?: string; verified?: boolean }>;
+  send(session: string, text: string, opts: { verify?: boolean; openrigNotice?: true;
+    wake?: { decider: string; kind: "notice"; subject: string; evidenceKey: string } }): Promise<{ ok: boolean; outcome?: string; verified?: boolean }>;
 } | undefined): SendVerifyFn {
   return async (session, text, opts) => {
     const t = transport();
     if (!t) return { ok: false, outcome: "failed" };
     if (t.retentionTarget(session, { source: "openrig", urgent: false })) return { ok: false, outcome: "failed" };
-    return t.send(session, text, { verify: opts?.verify, openrigNotice: true });
+    return t.send(session, text, { verify: opts?.verify, openrigNotice: true,
+      wake: { decider: "attention-probe", kind: "notice", subject: session, evidenceKey: text } });
   };
 }
 
@@ -555,13 +613,31 @@ interface ClearAttentionDeps {
   >;
 }
 
-const IDENTITY_RECOVERY_GUIDANCE = "--reason cannot bypass this attention class. If the recorded native token needs correction and you know the actual token, use rig seat set-resume-token <session> --token-stdin --reason <explanation>, then rerun rig seat clear-attention <session> to check the live evidence. Setting a token or stopping/relaunching the seat alone does not prove continuity.";
+const TOKEN_CORRECTION_GUIDANCE = "If the recorded native token needs correction and you know the actual token, use rig seat set-resume-token <session> --token-stdin --reason <explanation>, then rerun rig seat clear-attention <session> to check the live evidence. Setting a token or stopping/relaunching the seat alone does not prove continuity.";
+const IDENTITY_RECOVERY_GUIDANCE = `--reason cannot bypass this attention class. ${TOKEN_CORRECTION_GUIDANCE}`;
+const FULL_RESTORE_GUIDANCE = `If you've checked the seat yourself, --reason "<what you saw>" acknowledges this attention without claiming the conversation resumed, and reports what stays unproven. ${TOKEN_CORRECTION_GUIDANCE}`;
+
+/** A pane-identity verdict that positively shows another process or no pane, as opposed to one that couldn't prove which
+ *  (process_identity_ambiguous, recorded as `unconfirmed`, or as `mismatch` by an older daemon). */
+function positiveIdentityFailure(verdict: SeatIdentityVerdict | null): boolean {
+  return verdict !== null && verdict.reason !== "process_identity_ambiguous"
+    && (verdict.verdict === "mismatch" || verdict.verdict === "pane_missing");
+}
+
+/** What the strict reconciler couldn't show when a person acknowledged a full restore's attention: its code and detail,
+ *  and the native screen it read when it read one. */
+type AcknowledgedUnproven = { code: string; detail: string; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence };
 
 const POSITIVE_STATES = new Set(["running", "idle"]);
 type DerivedAttentionOutcome = {
   status: "failed" | "attention_required";
   source: "restore.completed" | "restore.subset_completed";
   assistedStartupAttemptId?: number;
+  /** The full restore's attempt (its restore.started seq), or the subset completion's own seq. */
+  attemptSeq: number;
+  /** A person acknowledged this full-restore attempt's attention for this session: it no longer asks for attention,
+   *  but its recovery is still unproven, so a later proof can still settle it. */
+  acknowledged?: true;
 };
 
 export class SeatAttentionReconciler {
@@ -636,9 +712,14 @@ export class SeatAttentionReconciler {
     }
 
     const startupClassActive = session.startupStatus === "attention_required" || session.startupStatus === "failed";
-    const derivedOutcome = this.getDerivedAttentionOutcome(session);
+    const derived = this.getDerivedAttentionOutcome(session);
+    // An acknowledged full-restore outcome no longer asks for attention; its recovery stays unproven.
+    const derivedOutcome = derived?.acknowledged ? null : derived;
+    // An acknowledged full restore's pane identity stays unproven until live evidence clears it (the acknowledgment said so),
+    // so it still needs that proof after its startup attention is cleared.
     const identityClassActive = this.getActiveIdentityVerdict(session, sessionName,
-      startupClassActive || derivedOutcome?.source === "restore.subset_completed");
+      startupClassActive || derivedOutcome?.source === "restore.subset_completed"
+      || (derived?.acknowledged === true && derived.source === "restore.completed"));
 
     // The latest runtime hook still says the seat waits on a person (an approval, a picker, an elicitation) and nothing
     // newer was recorded. A prompt declined or answered with no hook after it reads that way for good, and sends stay
@@ -672,8 +753,20 @@ export class SeatAttentionReconciler {
     // and appends the attempt-scoped reconciliation event. Subset restores do
     // not have a restore.started receipt and retain their established path.
     if (derivedOutcome?.source === "restore.completed" && assistedRestore === undefined) {
+      // With --reason, an outcome the reconciler can't settle is acknowledged for the subject the person addressed.
+      // The check below awaits native reads, so record that subject first and compare it after.
+      const subject = opts?.reason ? this.restoreAckSubject(sessionName) : null;
+      const acknowledge = (unproven: AcknowledgedUnproven) => opts?.reason
+        ? this.acknowledgeFullRestore({ session, sessionName, outcome: derivedOutcome, reason: opts.reason, subject, unproven,
+          startupClassActive, hook, hookClassActive, previousError })
+        : null;
+      const unacknowledged = (why: string | null) => why
+        ? `Not acknowledged: ${why}.`
+        : positiveIdentityFailure(identityClassActive) ? IDENTITY_RECOVERY_GUIDANCE : FULL_RESTORE_GUIDANCE;
       const reconcile = this.deps.reconcileRestoreOutcome;
       if (!reconcile) {
+        const acknowledged = acknowledge({ code: "strict_reconciler_unavailable", detail: "the strict restore reconciler is unavailable" });
+        if (acknowledged && typeof acknowledged !== "string") return acknowledged;
         eventBus.emit({
           type: "seat.attention_clear_refused",
           rigId: session.rigId,
@@ -686,11 +779,13 @@ export class SeatAttentionReconciler {
         return {
           ok: false,
           code: "not_demonstrably_responsive",
-          detail: `Uncleared attention class restore_outcome (full restore): strict restore reconciler is unavailable. ${IDENTITY_RECOVERY_GUIDANCE}`,
+          detail: `Uncleared attention class restore_outcome (full restore): strict restore reconciler is unavailable. ${unacknowledged(acknowledged)}`,
         };
       }
       const restored = await reconcile(session.rigId, session.nodeId);
       if (!restored.ok) {
+        const acknowledged = acknowledge({ code: restored.code, detail: restored.detail, ...(restored.probe ? { probe: restored.probe } : {}) });
+        if (acknowledged && typeof acknowledged !== "string") return acknowledged;
         eventBus.emit({
           type: "seat.attention_clear_refused",
           rigId: session.rigId,
@@ -705,7 +800,7 @@ export class SeatAttentionReconciler {
         return {
           ok: false,
           code: "not_demonstrably_responsive",
-          detail: `Uncleared attention class restore_outcome (full restore): ${restored.code}: ${restored.detail}. ${IDENTITY_RECOVERY_GUIDANCE}`,
+          detail: `Uncleared attention class restore_outcome (full restore): ${restored.code}: ${restored.detail}. ${unacknowledged(acknowledged)}`,
         };
       }
 
@@ -898,6 +993,94 @@ export class SeatAttentionReconciler {
         ? `Latest activity: state='${activity.state}', stale=${activity.stale ?? false}, reason='${activity.reason}' -- not positive evidence; send-verify also not confirmed`
         : "No recent agent activity found; send-verify also not confirmed"}. --reason can acknowledge this attention; acknowledgment does not prove resumed continuity.`,
     };
+  }
+
+  /** A fail-open acknowledgement: the person's --reason acknowledges a full restore's attention that the
+   *  strict reconciler couldn't settle, and never records a recovery. It covers only the subject the person addressed,
+   *  so a positive mismatch (the pane identity check, a binding that disagrees with the latest session) or a subject
+   *  that changed while the reconciler checked is not acknowledged. Returns the result, or why it wasn't acknowledged. */
+  private acknowledgeFullRestore(input: {
+    session: { id: string; nodeId: string; rigId: string; runtime: string | null; startupStatus: string; latestError: string | null };
+    sessionName: string;
+    outcome: DerivedAttentionOutcome;
+    reason: string;
+    subject: string | null;
+    unproven: AcknowledgedUnproven;
+    startupClassActive: boolean;
+    hook: AgentActivity | null;
+    hookClassActive: boolean;
+    previousError: string | null;
+  }): ClearAttentionResult | string {
+    const { session, sessionName, outcome, reason } = input;
+    // Read after the check, which records the identity evidence it reads. An identity it couldn't prove is inability to
+    // inspect, not a replacement: that class stays as it is, and the restore's attention is still acknowledged.
+    const current = this.findLatestSessionByName(sessionName);
+    // A full restore's attention needs identity proof, so an identity the check couldn't prove is read here too.
+    const identity = current ? this.getActiveIdentityVerdict(current, sessionName, true) : null;
+    if (positiveIdentityFailure(identity)) return `the pane identity is positively mismatched or missing. ${IDENTITY_RECOVERY_GUIDANCE}`;
+    if (input.unproven.code === "binding_mismatch") {
+      return "the seat's binding disagrees with its latest session, so OpenRig can't tell which occupant this acknowledges";
+    }
+    if (input.subject === null || this.restoreAckSubject(sessionName) !== input.subject) {
+      return "the seat changed while it was checked (a newer occupant, binding or token, or a restore that includes it); rerun clear-attention for its current attention";
+    }
+    // The binding itself, whatever code the strict check ended with (it may not have reached its binding step): one that
+    // already disagreed before the check didn't change during it, so the subject comparison above can't see it.
+    const bound = this.deps.db ? (this.deps.db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(session.nodeId) as
+      { tmux_session: string | null } | undefined)?.tmux_session ?? null : null;
+    if (bound !== null && bound !== sessionName) {
+      return "the seat's binding disagrees with its latest session, so OpenRig can't tell which occupant this acknowledges";
+    }
+    const { sessionRegistry, eventBus } = this.deps;
+    eventBus.emit({ type: "restore.outcome_acknowledged", rigId: session.rigId, nodeId: session.nodeId, attemptId: outcome.attemptSeq,
+      from: outcome.status, sessionId: session.id, reason, unproven: input.unproven });
+    const clearedClasses: NonNullable<ClearAttentionResult["clearedClasses"]> = ["restore_outcome"];
+    const evidence = { kind: "restore_outcome_acknowledged", state: outcome.status, reason };
+    // Only the hook the person saw: one recorded while the check ran (a new permission request) keeps its attention.
+    const hookNow = input.hookClassActive && input.hook ? this.deps.agentActivityStore.getLatestForNode({
+      nodeId: session.nodeId, sessionName, order: session.runtime === "claude-code" ? "source" : "arrival" }) : null;
+    if (input.hookClassActive && input.hook && hookNow?.eventSeq === input.hook.eventSeq) {
+      this.clearWaitingHook(session, sessionName, input.hook, reason);
+      clearedClasses.push("needs_input_hook");
+    }
+    if (input.startupClassActive) {
+      sessionRegistry.updateStartupStatus(session.id, "ready", new Date().toISOString());
+      eventBus.emit({ type: "seat.attention_cleared", rigId: session.rigId, nodeId: session.nodeId, sessionName,
+        from: session.startupStatus, to: "ready", clearedBy: "operator_attestation", evidence, reason, previousError: input.previousError });
+      clearedClasses.push("startup_status");
+    }
+    return { ok: true, code: "cleared", from: session.startupStatus, to: "ready", clearedBy: "operator_attestation", evidence, reason,
+      previousError: input.previousError, clearedClasses,
+      acknowledgment: { attemptId: outcome.attemptSeq, from: outcome.status, unproven: input.unproven,
+        ...(identity ? { paneIdentity: "unverified" as const } : {}) } };
+  }
+
+  /** What an acknowledgement addresses, read fresh: the latest session (a newer occupant is a new row), its token, the
+   *  node's bound session, its full-restore outcome and attempt, and the newest later restore start that may include
+   *  the node: the strict reconciler's own current-subject recheck, with the start narrowed to this node. A start whose
+   *  recorded roster leaves the node out doesn't change its subject; every current start records its roster, and one
+   *  that can't be read counts as including it. The pane isn't compared: the strict check's identity step can rebind
+   *  it, and a mismatched pane is the identity class's to judge. Null when there's no full-restore outcome. */
+  private restoreAckSubject(sessionName: string): string | null {
+    const session = this.findLatestSessionByName(sessionName);
+    if (!session || !this.deps.db) return null;
+    const outcome = this.getDerivedAttentionOutcome(session);
+    if (outcome?.source !== "restore.completed") return null;
+    const db = this.deps.db;
+    const binding = db.prepare("SELECT tmux_session FROM bindings WHERE node_id = ?").get(session.nodeId) as
+      { tmux_session: string | null } | undefined;
+    // Starts carry no node: read them as the outcome query does, through the node/type index.
+    const starts = db.prepare(
+      "SELECT seq, payload FROM events WHERE node_id IS NULL AND type = 'restore.started' AND +rig_id = ? AND seq > ? ORDER BY seq DESC",
+    ).all(session.rigId, outcome.attemptSeq) as { seq: number; payload: string }[];
+    const including = starts.find((start) => {
+      try {
+        const roster = JSON.parse(start.payload)?.intendedRoster;
+        return !Array.isArray(roster) || roster.some((node: { nodeId?: unknown } | null) => node?.nodeId === session.nodeId);
+      } catch { return true; }
+    });
+    return JSON.stringify([session.id, session.resumeToken, binding?.tmux_session ?? null, outcome.status, outcome.attemptSeq,
+      including?.seq ?? null]);
   }
 
   /** Records the operator's word that the prompt the latest hook named is gone, as the "prompt cleared" hook the activity
@@ -1101,13 +1284,32 @@ export class SeatAttentionReconciler {
           // Native identity failures and unrelated/stale community failures still require strict reconciliation.
           const assisted = source === "restore.completed" && communityHarnessOf(session.communityHarness, session.runtime)
             && this.assistedStartupInAttempt(session, attemptSeq, row.seq);
-          return { status: "attention_required", source, ...(assisted ? { assistedStartupAttemptId: attemptSeq } : {}) };
+          if (assisted) return { status: "attention_required", source, attemptSeq, assistedStartupAttemptId: attemptSeq };
+          return { status: "attention_required", source, attemptSeq,
+            ...(source === "restore.completed" && this.acknowledged(session, attemptSeq, "attention_required") ? { acknowledged: true as const } : {}) };
         }
-        if (n.status === "failed" && session.sessionStatus === "running") return { status: "failed", source };
+        if (n.status === "failed" && session.sessionStatus === "running") {
+          return { status: "failed", source, attemptSeq,
+            ...(source === "restore.completed" && this.acknowledged(session, attemptSeq, "failed") ? { acknowledged: true as const } : {}) };
+        }
         return null;
       } catch { continue; }
     }
     return null;
+  }
+
+  /** Whether this session's person acknowledged this full-restore attempt's outcome. The node's latest
+   *  acknowledgement, through the node/type index. */
+  private acknowledged(session: { id: string; nodeId: string; rigId: string }, attemptSeq: number,
+    status: "failed" | "attention_required"): boolean {
+    const row = this.deps.db!.prepare(
+      "SELECT payload FROM events WHERE node_id = ? AND type = 'restore.outcome_acknowledged' ORDER BY seq DESC LIMIT 1",
+    ).get(session.nodeId) as { payload: string } | undefined;
+    if (!row) return false;
+    try {
+      const ack = JSON.parse(row.payload);
+      return ack.rigId === session.rigId && ack.attemptId === attemptSeq && ack.from === status && ack.sessionId === session.id;
+    } catch { return false; }
   }
 
   private assistedStartupInAttempt(session: { id: string; nodeId: string }, attemptId: number, completedSeq: number): boolean {
