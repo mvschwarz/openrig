@@ -154,6 +154,20 @@ describe("SpecLibraryService", () => {
     expect(lib.get(entry.id)?.yaml).toContain("# local guidance");
   });
 
+  it("rename leaves other fields that reuse the name through a YAML alias", () => {
+    const folder = join(tmpDir, "impl");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML.replace("name: test-agent", "name: &label impl\ndescription: *label"));
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    expect(lib.rename(entry.id, "builder")).toMatchObject({ ok: true });
+    const renamed = lib.get(entry.id)!.yaml;
+    expect(renamed).toMatch(/^name: builder$/m);
+    expect(renamed).toMatch(/^description: impl$/m);
+  });
+
   it("scan discovers nested specs and preserves relative paths in IDs", () => {
     mkdirSync(join(tmpDir, "agents", "development", "implementer"), { recursive: true });
     writeFileSync(join(tmpDir, "agents", "development", "implementer", "agent.yaml"), VALID_AGENT_YAML);

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative, dirname, extname } from "node:path";
 import { createHash } from "node:crypto";
-import { isMap, parse as parseYaml, parseDocument } from "yaml";
+import { isMap, isScalar, parse as parseYaml, parseDocument, visit } from "yaml";
 import { SpecReviewService } from "./spec-review-service.js";
 
 export interface SpecLibraryEntry {
@@ -237,6 +237,12 @@ export class SpecLibraryService {
     const doc = parseDocument(yaml);
     if (doc.errors.length || !isMap(doc.contents)) {
       return { ok: false, code: "invalid_spec", error: `Spec '${entry.name}' could not be parsed for rename.` };
+    }
+    // Setting an anchored name changes its aliases too, so give each of them the old value first.
+    const oldName = doc.get("name", true);
+    if (isScalar(oldName) && oldName.anchor) {
+      visit(doc, { Alias: (_, alias) => (alias.resolve(doc) === oldName ? doc.createNode(oldName.value) : undefined) });
+      delete oldName.anchor;
     }
     doc.set("name", trimmedName);
 
