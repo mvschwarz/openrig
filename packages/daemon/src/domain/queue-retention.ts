@@ -708,7 +708,8 @@ export interface RetentionSweepSummary {
   eventsBatches: number;
   /** the events low-water seq persisted after the pass (null when none is stored) */
   eventsLowWater: number | null;
-  /** closed rows whose content was removed, rows deleted, and rows a workflow kept (queue-erasure, routine) */
+  /** closed rows whose content was removed, rows deleted, and rows kept (queue-erasure, routine): a workflow still references
+   *  them, a handoff chain's work is still open, or they changed during the run */
   closedScrubbed: number;
   closedDeleted: number;
   closedKept: number;

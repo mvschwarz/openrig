@@ -282,10 +282,22 @@ and effective modes and retains the text `Typing guard: on (hold)` for hold.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below). `rig send` to several seats and `rig broadcast` print a held
-recipient as `retained, not delivered; inspect with rig seat held-messages`, never
-as sent, and their summary adds the held count (`1/3 delivered, 1 held`). A held
-recipient alone doesn't make the command fail. The reasons are:
+for a draft" below). A held message isn't delivered, so `rig send` exits 1 for it,
+as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
+changes: the saved message, its reason and outbox ids stay as they are, and it isn't
+retried, retired or marked failed because of it. `rig send` to several seats and
+`rig broadcast` print a held recipient as `retained, not delivered; inspect with rig
+seat held-messages`, never as sent, and their summary adds the held count
+(`1/3 delivered, 1 held`). One held recipient makes the command exit 1, without
+counting as delivered or failed, and the other recipients' sends stand. Exit 0
+alone still doesn't prove the agent took a message: it covers `Typed into <seat>,
+unconfirmed` too. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do. The
+daemon's HTTP answer and MCP `rig_send` don't change: a held send is still a
+successful request whose `outcome` is `retained`, so read the outcome there. Over an
+ssh host the remote `rig send` decides the exit, so a remote running an older version
+still exits 0 for it. The reasons are:
 
 - `typing_guard_enabled`: the seat's mode holds this send (`hold`, or a level that
   holds this kind of message).
@@ -669,3 +681,20 @@ so a held input cannot starve another owner. Interactive prompts stay with the e
 Its own reminders wait while managed compaction owes the turn boundary, restore or audit, including a fresh check
 at the paste and Enter boundary. A stage that begins after paste leaves an honest partial-input result; OpenRig
 does not erase or replay that text. Peer messages and unrelated reminder policies keep their existing behavior.
+
+The same parked-owner reminder also covers a positively idle seat whose only work is healthy `blocked` rows waiting on
+another open agent task, using the existing waiting view and reminder cadence (idle grace, `owner_min_interval_s`,
+compaction/background-shell/sign-out/queue-only/terminal guards). It names the waiting task, its dependency and
+recorded continuation, the dependency's known state, and the activity of the agent assigned to it (keeping unknown
+activity as `unknown`), and asks whether anything can go ahead while the dependency remains. Judgment stays with the
+agent: the reminder makes no claim that the dependency is unnecessary, that the seat is unhealthy, or that work can
+proceed, and leaves both tasks, the dependency, and any required review unchanged. The dependency's assigned agent need
+not be idle. It sends at most one reminder per unchanged wait once delivery reaches the seat or writes/attempts input
+(`ok`, `written`, or `attempted`); if a soft attempt is held back or fails before input reaches the seat (`retained` or
+`not_reached`), it waits `owner_min_interval_s` before trying again (activity or open-state changes on the dependency
+alone, or re-blocking on the same dependency and continuation, do not re-trigger a sent reminder). When a cadence or
+delivery guard defers or excludes a healthy waiting seat (sign-out, compaction, terminal seat, unchanged retention
+quota, idle grace, a recorded background shell of any age, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
+rows. It uses its own dependency-wait row notes rather than parked-owner wake-failure notes, does not start the
+ordinary parked-owner minimum interval or feed unclaimed-row escalation once a waiting task unblocks, and skips waits
+on people, external events or other recorded gates, and seats waiting at an input prompt or with unknown activity.

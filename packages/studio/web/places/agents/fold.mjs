@@ -12,12 +12,17 @@ const OPENRIG_NOTICE = [/^\s*OpenRig: your [^\n]{1,80} skill has just changed\./
   // The installer's new-skill notice ("OpenRig: a skill, <name>, is now installed for you at <path>. Read it
   // now…"), from OpenRig (no seat), folds with OpenRig's other notices.
   /^\s*OpenRig: a skill, [^\n,]{1,80}, is now installed for you\b/,
-  // Core's watchdog nudge to a parked seat ("You are parked (arbitrated: …) while holding N open obligations…")
-  // and its wake notices (a resolved blocker, a fired wake timer), all from OpenRig as the host reads them (its NOTICES, CORE_WAKE), fold too.
+  // Core's watchdog nudge to a parked seat ("You are parked (arbitrated: …) while holding N open obligations…") folds too.
   /^\s*You are parked \(arbitrated: [^)\n]{1,80}\) while holding \d+ open obligations?\b/,
-  /^\s*(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation\b/, /^\s*OpenRig: this seat's skills\./, /^\s*OpenRig-generated identity context\b/,
+  /^\s*OpenRig: this seat's skills\./, /^\s*OpenRig-generated identity context\b/,
   /^\s*OpenRig post-compaction turn boundary\./, /^\s*OpenRig (?:automatic compaction preparation|manual compaction)\b/, /^\s*\d+ held messages? (?:was|were) kept for this seat\b/,
   /^\s*OpenRig: new session, with a recap of the earlier one$/];
+/** Core's wake notices (a resolved blocker, one or several rows; a fired wake timer), as the host's CORE_WAKE (server/host.mjs) reads
+ *  them: the WHOLE text, end to end, so words after Core's own ("… update the row. The deploy failed.") are the seat's and show. The host
+ *  already reads a delivered wake whole and sends an exact one as its quiet line (event); any other delivery reaches the page as its first
+ *  line with what was sent kept as its original, so a message with an original is never read as a wake here: its text isn't all of it. */
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,4} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,500}\nResume each row's recorded continuation and update the row\.)\s*$/;
+const isCoreWake = (/** @type {any} */ m) => m.original == null && CORE_WAKE.test(String(m.text ?? "").replace(/\r\n/g, "\n").trim());
 /** OpenRig's own checks on stuck work, handed to the agent: Core's stuck sweep and wake escalations.
  *  They're the agent's real input, so they stay in the conversation, folded: "OpenRig checked on the team's work · Show".
  *  Core's exact titles only (queue-stuck-sweep.ts findingTitle, backlogTitle and the custody headlines, through 0.7.21;
@@ -281,4 +286,4 @@ export function foldEntries(messages, keys) {
   }
   return entries;
 }
-export const isOpenRigNotice = (m) => isMarkedNotice(m) || isOpenRigMoved(m) || isOpenRigRoster(m) || (!!m && m.from === "other" && m.sender === "OpenRig" && !m.handoff && OPENRIG_NOTICE.some((r) => r.test(String(m.text ?? ""))));
+export const isOpenRigNotice = (m) => isMarkedNotice(m) || isOpenRigMoved(m) || isOpenRigRoster(m) || (!!m && m.from === "other" && m.sender === "OpenRig" && !m.handoff && (OPENRIG_NOTICE.some((r) => r.test(String(m.text ?? ""))) || isCoreWake(m)));
