@@ -54,7 +54,7 @@ describe("rig context profile with --mission and no --project", () => {
   const saved = { ws: process.env["OPENRIG_WORKSPACE_ROOT"], cat: process.env["OPENRIG_WORKSPACE_CATALOG_PATH"], session: process.env["OPENRIG_SESSION_NAME"] };
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "profile-project-")));
-    for (const id of ["openrig-ai", "other"]) mkdirSync(join(root, id, "missions", "studio-apps", "slices", "03-observatory"), { recursive: true });
+    for (const id of ["acme", "other"]) mkdirSync(join(root, id, "missions", "reports", "slices", "01-weekly"), { recursive: true });
     process.env["OPENRIG_WORKSPACE_ROOT"] = root;
     delete process.env["OPENRIG_WORKSPACE_CATALOG_PATH"];
     delete process.env["OPENRIG_SESSION_NAME"];
@@ -69,32 +69,32 @@ describe("rig context profile with --mission and no --project", () => {
     rmSync(root, { recursive: true, force: true });
   });
   const catalog = (rigs: string) => writeFileSync(join(root, "workspace.yaml"),
-    `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: openrig-ai\n    root: openrig-ai\n    rigs: [${rigs}]\n  - id: other\n    root: other\n`);
-  const scoped = ["--mission", "studio-apps", "--slice", "03-observatory"];
+    `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: acme\n    root: acme\n    rigs: [${rigs}]\n  - id: other\n    root: other\n`);
+  const scoped = ["--mission", "reports", "--slice", "01-weekly"];
 
   it("names the project the seat's rig selects when the workspace's own missions folder doesn't have the mission, and says so", async () => {
-    catalog("rigs-team");
-    process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
     const r = await profile(scoped);
-    expect(r.project).toBe("openrig-ai");
-    expect(r.errs.join("\n")).toMatch(/mission 'studio-apps' isn't under .*missions; using project 'openrig-ai' \(selected by rig/);
+    expect(r.project).toBe("acme");
+    expect(r.errs.join("\n")).toMatch(/mission 'reports' isn't under .*missions; using project 'acme' \(selected by rig/);
   });
 
   it("keeps the workspace when its own missions folder has the mission, as #5775 does", async () => {
-    catalog("rigs-team");
-    process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
-    mkdirSync(join(root, "missions", "studio-apps", "slices", "03-observatory"), { recursive: true });
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
+    mkdirSync(join(root, "missions", "reports", "slices", "01-weekly"), { recursive: true });
     const r = await profile(scoped);
     expect(r.project).toBeNull();
     expect(r.errs.join("\n")).not.toMatch(/using project|pass --project/);
   });
 
   it("names the fix when the selected project doesn't have the mission either", async () => {
-    catalog("rigs-team");
-    process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
     const r = await profile(["--mission", "elsewhere", "--slice", "01-x"]);
     expect(r.project).toBeNull();
-    expect(r.errs.join("\n")).toMatch(/mission 'elsewhere' isn't under .*; the selected project is 'openrig-ai', which doesn't have it either: pass --project/);
+    expect(r.errs.join("\n")).toMatch(/mission 'elsewhere' isn't under .*; the selected project is 'acme', which doesn't have it either: pass --project/);
   });
 
   it("names the project whose root holds the working directory", async () => {
@@ -104,23 +104,23 @@ describe("rig context profile with --mission and no --project", () => {
   });
 
   it("keeps an explicit --project, and sends no project for an unscoped profile", async () => {
-    catalog("rigs-team");
-    process.env["OPENRIG_SESSION_NAME"] = "dev@rigs-team";
+    catalog("team-a");
+    process.env["OPENRIG_SESSION_NAME"] = "dev@team-a";
     expect((await profile([...scoped, "--project", "other"])).project).toBe("other");
     expect((await profile([])).project).toBeNull();
   });
 
   it("an uncatalogued, top-level workspace sends no project, as before", async () => {
-    mkdirSync(join(root, "missions", "studio-apps", "slices", "03-observatory"), { recursive: true });
+    mkdirSync(join(root, "missions", "reports", "slices", "01-weekly"), { recursive: true });
     expect((await profile(scoped)).project).toBeNull();
   });
 
   it("when no single project can be chosen, it says so and sends what it did before", async () => {
     writeFileSync(join(root, "workspace.yaml"),
-      `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: openrig-ai\n    root: openrig-ai\n    rigs: [shared]\n  - id: other\n    root: other\n    rigs: [shared]\n`);
+      `schema: openrig.workspace/v0alpha1\nprojects:\n  - id: acme\n    root: acme\n    rigs: [shared]\n  - id: other\n    root: other\n    rigs: [shared]\n`);
     process.env["OPENRIG_SESSION_NAME"] = "dev@shared";
     const r = await profile(scoped);
     expect(r.project).toBeNull();
-    expect(r.errs.join("\n")).toMatch(/isn't under .*; pass --project, one of: openrig-ai, other/);
+    expect(r.errs.join("\n")).toMatch(/isn't under .*; pass --project, one of: acme, other/);
   });
 });
