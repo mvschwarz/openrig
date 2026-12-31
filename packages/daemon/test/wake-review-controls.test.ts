@@ -35,7 +35,7 @@ describe("wake records: regressions", () => {
   const report = (over: Record<string, unknown> = {}) => reconciler.onEvent({ type: "agent.activity", rigId: "rig-fixture", nodeId: seat.nodeId,
     sessionName: seat.sessionName, runtime: "claude-code", activity: { state: "idle", reason: "provider_error", sampledAt: at("10:02:00").toISOString(),
       eventAt: at("10:00:00").toISOString(), runtime: "claude-code", rawEvent: "StopFailure", rawSubtype: "server_error", generation: seat.generation, ...over } } as never);
-  const running = (over: Record<string, unknown> = {}) => report({ state: "running", reason: "user_prompt_submit", rawEvent: "UserPromptSubmit", ...over });
+  const running = (over: Record<string, unknown> = {}) => report({ state: "running", reason: "pre_tool_use", rawEvent: "PreToolUse", ...over });
   const rows = () => db.prepare("SELECT session_name, verdict, fact, route FROM wake_attempts ORDER BY rowid").all();
 
   beforeEach(() => {

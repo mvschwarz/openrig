@@ -325,6 +325,9 @@ export interface ProviderHoldEvidence {
   holdUntil: Date;
   /** The provider stated this time (a reset), rather than OpenRig choosing when to look again. */
   resetStated: boolean;
+  /** A new episode of the same stop (the reconciler's call: a report long after the last hold ended): re-dating the open
+   *  hold starts its checks again at 0, as a new hold does. */
+  restartChecks?: boolean;
 }
 
 export interface ProviderHoldRow {
@@ -412,12 +415,13 @@ export class ProviderHoldsStore {
         if (open.generation === incoming || open.generation === null) {
           // The checks count this occupant's reports: the first attribution starts at 0, as a new hold does, since the
           // unattributed checks before it weren't this occupant's (the reconciler's backoff reads only its own).
-          const firstAttribution = open.generation === null && incoming !== null;
+          // A new episode (restartChecks) starts at 0 too.
+          const checksFromZero = (open.generation === null && incoming !== null) || evidence.restartChecks === true;
           this.db.prepare(
             `UPDATE seat_provider_holds SET generation = ?, source = ?, evidence_ref = ?, observed_at = ?, hold_until = ?,
                reset_stated = ?, checks = CASE WHEN ? THEN 0 ELSE checks + 1 END WHERE hold_id = ?`,
           ).run(incoming, evidence.source, evidence.evidenceRef ?? null, observedAt, holdUntil, evidence.resetStated ? 1 : 0,
-            firstAttribution ? 1 : 0, open.hold_id);
+            checksFromZero ? 1 : 0, open.hold_id);
           return open.hold_id;
         }
         // Another known occupant replaces the hold only when the ledger confirms it is the seat's current one: while the

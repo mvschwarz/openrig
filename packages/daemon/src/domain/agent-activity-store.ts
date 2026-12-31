@@ -731,7 +731,7 @@ export class AgentActivityStore {
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      const clears = activity.state === "running" || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
+      const clears = providerRecovery(activity) !== null;
       const typed = input.runtime === "codex" ? activity.rawEvent === "at_limit"
         : isClaudeRateLimitHook(input.runtime, activity.rawEvent, activity.rawSubtype);
       if (!clears && !typed) continue;
@@ -885,8 +885,7 @@ export class AgentActivityStore {
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      if (activity.state === "running" || activity.state === "needs_input"
-        || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return null;
+      if (providerRecovery(activity) === "any") return null;
       if (activity.rawEvent !== "StopFailure") continue;
       const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
       if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) return null;
@@ -1085,6 +1084,19 @@ export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtyp
   runtime: string | null | undefined): "prompt" | "request" | null {
   if (hook?.rawSubtype === "permission_prompt" || hook?.rawEvent === "PermissionPromptConfirmed") return "prompt";
   if (hook?.rawEvent === "PermissionRequest") return runtime === "claude-code" ? "prompt" : "request";
+  return null;
+}
+
+/** What a hook record says about a seat's provider, the one rule every reader of a provider stop uses (the usage-limit
+ *  and sign-in reads here, and the provider holds a wake waits on): a record of a turn that went on (a tool call, a
+ *  question asked inside a turn, a finished turn) is recovery from any stop, and Codex's "limit cleared" ends a usage
+ *  limit. A submitted prompt only starts a turn: the turn a wake starts is the one that meets the stop again, so its
+ *  start ends nothing, or a provider error's backoff would never grow. */
+export function providerRecovery(activity: Pick<AgentActivity, "state" | "rawEvent" | "rawSubtype">): "any" | "usage_limit" | null {
+  if (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared") return "usage_limit";
+  if (activity.rawEvent === "UserPromptSubmit") return null;
+  if (activity.state === "running" || activity.state === "needs_input"
+    || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return "any";
   return null;
 }
 

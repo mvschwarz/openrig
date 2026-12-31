@@ -115,7 +115,8 @@ describe("issue #4060: history-bounded reads and bulk nodes endpoint", () => {
       runtime: "claude-code",
       nodeId: "node-1",
       sessionName: "rig-one--dev-one",
-      hookEvent: "UserPromptSubmit",
+      // A turn that went on ends the failure (a prompt alone doesn't: providerRecovery).
+      hookEvent: "PreToolUse",
       occurredAt: "2026-12-01T11:59:55.000Z",
       generation: "gen-1",
     });

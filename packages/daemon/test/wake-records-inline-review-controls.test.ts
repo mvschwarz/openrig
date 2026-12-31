@@ -187,7 +187,7 @@ describe("wake records: the later review's controls", () => {
     activity: { runtime: "claude-code", generation: "g1", ...activity } as AgentActivity } as RigEvent);
   const limitAt = (s: number) => report({ state: "idle", reason: "usage_limit", rawEvent: "StopFailure", rawSubtype: "rate_limit",
     resetsAt: at(3600).toISOString(), eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
-  const turnAt = (s: number) => report({ state: "running", rawEvent: "UserPromptSubmit", eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
+  const turnAt = (s: number) => report({ state: "running", rawEvent: "PreToolUse", eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
 
   it("a provider report never waits for a database writer held elsewhere, and is read into its hold once the writer is free", async () => {
     const other = fileDb(400);
@@ -286,7 +286,7 @@ describe("wake records: the later review's controls", () => {
     const ended = await upgraded();
     await ended.post("StopFailure", "rate_limit", { resetsAt: ended.reset });
     ended.clock.now += 1000;
-    await ended.post("UserPromptSubmit", null);
+    await ended.post("PreToolUse", null); // a turn that went on (a prompt alone ends nothing, S5)
     ended.startup();
     expect(ended.holds.open(ended.current())).toEqual([]);
 
