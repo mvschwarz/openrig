@@ -56,11 +56,12 @@ const COMPOSE_PS_LINE = JSON.stringify({
   State: "running",
   Status: "Up 5 seconds",
   Health: "healthy",
+  Labels: "com.docker.compose.oneoff=False",
 });
 
 const COMPOSE_PS_ARRAY = JSON.stringify([
-  { Service: "vault", Name: "myproject-vault-1", State: "running", Status: "Up 5 seconds", Health: "healthy" },
-  { Service: "redis", Name: "myproject-redis-1", State: "running", Status: "Up 3 seconds", Health: "" },
+  { Service: "vault", Name: "myproject-vault-1", State: "running", Status: "Up 5 seconds", Health: "healthy", Labels: "com.docker.compose.oneoff=False" },
+  { Service: "redis", Name: "myproject-redis-1", State: "running", Status: "Up 3 seconds", Health: "", Labels: "com.docker.compose.oneoff=False" },
 ]);
 
 describe("ComposeServicesAdapter", () => {
@@ -594,5 +595,17 @@ describe("ServiceOrchestrator", () => {
     const orchestrator = new ServiceOrchestrator({ rigRepo, composeAdapter: adapter });
 
     await expect(orchestrator.captureReceipt(rig.id)).rejects.toThrow("compose ps failed");
+  });
+
+  it("captureReceipt keeps a container's unknown kind", async () => {
+    const rig = seedRigWithServices({ kind: "compose", composeFile: "docker-compose.yml" });
+    const adapter = new ComposeServicesAdapter(mockExec({
+      "ps --format json": JSON.stringify({ ID: "aa01", Service: "vault", State: "running", Status: "Up", Health: "" }),
+      "docker inspect": new Error("no such container"),
+    }));
+
+    const receipt = await new ServiceOrchestrator({ rigRepo, composeAdapter: adapter }).captureReceipt(rig.id);
+
+    expect(receipt!.services).toEqual([{ name: "vault", status: "running", health: null, kind: "unknown" }]);
   });
 });

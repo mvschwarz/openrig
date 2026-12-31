@@ -19,14 +19,12 @@ export interface ComposeServiceStatus {
   state: string;
   status: string;
   health: string | null;
+  /** Set when Docker didn't say whether the container is a replica of the service or a one-off of `docker compose run`. */
+  kind?: "unknown";
 }
 
-/** Whether a `docker compose ps` row is a container of `docker compose run`. Older Compose releases leave the labels out;
- *  the name Compose gives such a container tells it there. */
-function isOneOff(row: Record<string, unknown>): boolean {
-  if (typeof row["Labels"] === "string") return row["Labels"].split(",").includes("com.docker.compose.oneoff=True");
-  return /[-_]run[-_][0-9a-f]{12}$/.test(String(row["Name"] ?? ""));
-}
+/** The label Compose gives each of its containers: `True` for one started by `docker compose run`. */
+const ONE_OFF_LABEL = "com.docker.compose.oneoff";
 
 export interface ComposeStatusResult {
   ok: boolean;
@@ -177,7 +175,8 @@ export class ComposeServicesAdapter {
   }
 
   /** Include containers that exited before the first status check. `--all` also lists the one-off containers of
-   *  `docker compose run`, which are no replicas of the service: those are left out. */
+   *  `docker compose run`, which are no replicas of the service: those are left out. A row whose kind can't be read
+   *  stays in, marked as unknown. */
   async status(opts: {
     composeFile: string;
     projectName: string;
@@ -193,7 +192,12 @@ export class ComposeServicesAdapter {
       if (parseInput !== "" && rows.length === 0 && !/^\[\s*\]$/.test(parseInput)) {
         return { ok: false, services: [], error: "docker compose ps returned unparseable JSON output" };
       }
-      return { ok: true, services: rows.filter((row) => !isOneOff(row)).map((row) => this.mapServiceStatus(row)) };
+      const oneOff = await this.readOneOff(rows);
+      return {
+        ok: true,
+        services: rows.filter((row) => oneOff.get(row) !== true)
+          .map((row) => ({ ...this.mapServiceStatus(row), ...(oneOff.has(row) ? {} : { kind: "unknown" as const }) })),
+      };
     } catch (err) {
       return { ok: false, services: [], error: formatExecError(err) };
     }
@@ -391,6 +395,28 @@ export class ComposeServicesAdapter {
       } catch { /* skip malformed lines */ }
     }
     return results;
+  }
+
+  /** Whether each `docker compose ps` row is a one-off container of `docker compose run`. Older Compose releases leave the
+   *  labels out of the rows; for those rows the containers are asked. A row with no answer is missing from the map. */
+  private async readOneOff(rows: Array<Record<string, unknown>>): Promise<Map<Record<string, unknown>, boolean>> {
+    const oneOff = new Map<Record<string, unknown>, boolean>();
+    const unlabelled = new Map<string, Record<string, unknown>>();
+    for (const row of rows) {
+      if (typeof row["Labels"] === "string") oneOff.set(row, row["Labels"].split(",").includes(`${ONE_OFF_LABEL}=True`));
+      else if (typeof row["ID"] === "string" && row["ID"]) unlabelled.set(row["ID"], row);
+    }
+    if (unlabelled.size === 0) return oneOff;
+
+    const format = `{{.Id}} oneoff={{index .Config.Labels "${ONE_OFF_LABEL}"}}`;
+    try {
+      const output = await this.exec(`docker inspect --type container --format ${sq(format)} ${[...unlabelled.keys()].map(sq).join(" ")} 2>&1`);
+      for (const [, id, value] of output.matchAll(/^([0-9a-f]+) oneoff=(True|False)\s*$/gm)) {
+        const row = unlabelled.get(id!);
+        if (row) oneOff.set(row, value === "True");
+      }
+    } catch { /* the rows stay unknown */ }
+    return oneOff;
   }
 
   private mapServiceStatus(obj: Record<string, unknown>): ComposeServiceStatus {

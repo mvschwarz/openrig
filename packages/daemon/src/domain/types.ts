@@ -1832,7 +1832,8 @@ export interface EnvReceipt {
   kind: "compose";
   composeFile: string;
   projectName: string;
-  services: Array<{ name: string; status: string; health?: string | null }>;
+  /** `kind` is set when Docker didn't say whether the container is a replica or a one-off of `docker compose run`. */
+  services: Array<{ name: string; status: string; health?: string | null; kind?: "unknown" }>;
   waitFor: Array<{ target: RigServicesWaitTarget; status: "healthy" | "unhealthy" | "pending"; detail?: string | null }>;
   capturedAt: string;
 }

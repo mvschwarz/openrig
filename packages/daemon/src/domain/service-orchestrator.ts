@@ -1,5 +1,5 @@
 import type { RigRepository } from "./rig-repository.js";
-import type { ComposeServicesAdapter } from "../adapters/compose-services-adapter.js";
+import type { ComposeServicesAdapter, ComposeServiceStatus } from "../adapters/compose-services-adapter.js";
 import type { RigServicesSpec, RigServicesRecord, EnvReceipt } from "./types.js";
 import { evaluateWaitTargets, deriveEnvHealth } from "./services-readiness.js";
 
@@ -210,14 +210,14 @@ export class ServiceOrchestrator {
 
   private buildReceipt(
     record: RigServicesRecord,
-    services: Array<{ name: string; state: string; status: string; health: string | null }>,
+    services: ComposeServiceStatus[],
     waitResults: Array<{ target: import("./types.js").RigServicesWaitTarget; status: string; detail: string | null }>,
   ): EnvReceipt {
     return {
       kind: "compose",
       composeFile: record.composeFile,
       projectName: record.projectName,
-      services: services.map((s) => ({ name: s.name, status: s.state, health: s.health })),
+      services: services.map((s) => ({ name: s.name, status: s.state, health: s.health, ...(s.kind ? { kind: s.kind } : {}) })),
       waitFor: waitResults.map((r) => ({
         target: r.target,
         status: r.status as "healthy" | "unhealthy" | "pending",

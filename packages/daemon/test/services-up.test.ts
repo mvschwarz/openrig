@@ -53,6 +53,7 @@ const COMPOSE_PS_HEALTHY = JSON.stringify({
   State: "running",
   Status: "Up",
   Health: "healthy",
+  Labels: "com.docker.compose.oneoff=False",
 });
 
 describe("Bootstrap service gate (T03)", () => {

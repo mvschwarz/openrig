@@ -88,11 +88,12 @@ Examples:
       }
 
       console.log(`Env: ${res.data["kind"]} (${res.data["projectName"]})`);
-      const services = receipt["services"] as Array<{ name: string; status: string; health?: string | null }>;
+      const services = receipt["services"] as Array<{ name: string; status: string; health?: string | null; kind?: "unknown" }>;
       if (services) {
         for (const svc of services) {
           const health = svc.health ? ` (${svc.health})` : "";
-          console.log(`  ${svc.name}: ${svc.status}${health}`);
+          const kind = svc.kind === "unknown" ? ", kind unknown: a replica or a one-off of docker compose run" : "";
+          console.log(`  ${svc.name}: ${svc.status}${health}${kind}`);
         }
       }
     });
