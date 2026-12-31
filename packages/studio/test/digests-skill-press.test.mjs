@@ -26,6 +26,12 @@ const page = (h, body = "<article data-story><h2>Story</h2><p>Words.</p></articl
 test("a link goes where a reader can open it: https as is, a change as its page in Studio (hosted or local), a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
   assert.equal(hrefOf({ target: "https://github.com/demo/app/pull/7" }), "https://github.com/demo/app/pull/7");
   assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `/work/change/github.com/demo/app@${BASE}..${REV}`, "the Change page offers the forge's own page");
+  // A team on another machine: its change isn't in any folder this Studio reads, so a hosted one goes to the forge's own compare
+  // page and a local-only one has no address (it stays words, as the skill says).
+  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://github.com/demo/app/compare/${BASE}...${REV}`);
+  // GitLab's compare page is under /-/ (its legacy URLs without it were removed), as Studio's own forge links have it.
+  assert.equal(hrefOf({ target: `gitlab.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://gitlab.com/demo/app/-/compare/${BASE}...${REV}`);
+  assert.equal(hrefOf({ target: `app@${BASE}..${REV}`, elsewhere: true }), null);
   assert.equal(hrefOf({ target: "ND-0141" }, press), "/needs?ref=ND-0141"); assert.equal(hrefOf({ target: "ND-0141" }), null, "only Studio's own rule makes a Needs you ref");
   assert.equal(hrefOf({ target: "https://x.example/a b(c)" }), "https://x.example/a%20b%28c%29", "a ) or a space can't break the link");
   assert.equal(hrefOf({ target: "/home/2030-01-14/posts/checkout" }), "/home/2030-01-14/posts/checkout");
@@ -93,6 +99,26 @@ test("a post or page with a commit id, a test count or a command flag isn't writ
   const dir = tmp();
   const bad = filePage(dir, page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" }, "<article data-story><h2>Today</h2><p>Merged 3f2a9c1e, 40 tests passed.</p></article>"), "front-page", press);
   assert.match(bad.invalid[0], /^The page has a commit id/); assert.equal(fs.existsSync(path.join(dir, DAY)), false, "nothing written");
+  // The band's list of what finished quotes the rows as they are: the records, not the writer's prose, so it isn't refused for them.
+  // A whole front page (a band, a marked story), so it's filed unless the list's words are read as the page's.
+  const band = (list) => `<div data-band><p>SINCE YESTERDAY MORNING · 24 hours · Fri 07:00 to Sat 07:00</p>${list}</div>
+<article data-story data-title="Routing works again" data-summary="Requests reach the right machine again."><h2>Routing works again</h2><p>Routing was fixed.</p></article>`;
+  const listed = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    band('<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details>')), "front-page", press);
+  assert.equal(listed.invalid, undefined, `the list's words aren't the page's: ${listed.invalid}`);
+  assert.ok(listed.file && fs.existsSync(listed.file), "the page is filed");
+  // The writer may wrap the list in a block of their own: the list inside it is still the records, and the block's own words still checked.
+  const wrapped = (inner) => filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    band(`<details class="more"><summary>More</summary>${inner}<details data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details></details>`)), "front-page", press);
+  const nested = wrapped("<p>The night's work.</p>");
+  assert.equal(nested.invalid, undefined, `a list inside a block of the writer's is still exempt: ${nested.invalid}`);
+  assert.ok((wrapped("<p>Merged 3f2a9c1e.</p>").invalid ?? []).some((w) => /commit id/.test(w)), "the outer block's own words are still checked");
+  // Only the real mark: "data-finished" as text in a story's own <details> (a quoted value) is the writer's prose, and checked.
+  for (const spoof of ['<details title="data-finished">', "<details class='x' data-title=\"data-finished\">", '<details data-finishedish>']) {
+    const prose = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+      band(`${spoof}<summary>Notes</summary><p>Fix --host routing at 1a2b3c4d</p></details>`)), "front-page", press);
+    assert.ok((prose.invalid ?? []).some((w) => /commit id/.test(w)), `${spoof}: still checked (${prose.invalid})`);
+  }
 });
 
 test("filing a piece writes the next version and never over a published one; Studio's refusal writes nothing", { skip }, () => {

@@ -130,6 +130,19 @@ it('a restore drain returning after the audit does not report the audit completi
  expect(completion).toHaveBeenCalledTimes(1);
 });
 
+it.each(['separate','with_restore'] satisfies NonNullable<ClaudeCompactionPolicy['postRestoreAuditMode']>[])('a delivered restore stays complete when its adoption relation reads unknown during the width receipt (%s)',async mode=>{
+ const f=fixture();f.policy.postRestoreAuditMode=mode;let relation:boolean|null=true;
+ const width=vi.fn(async()=>{f.generation('adopted-generation');relation=null;});
+ const e=await compactedBy(f,{sameOccupantByAdoption:()=>relation,onPostRestoreComplete:width});
+ await staleTick(e);await staleTick(e);
+ f.advance(1000);
+ expect(await e.maybeAutoCompact({...high,usedPercentage:20,sampledAt:new Date(f.now()).toISOString()})).toEqual({triggered:true});
+ expect(e.getOwedRestore(seat)).toBeNull();
+ relation=true;await staleTick(e);
+ const restarted=f.daemon(undefined,{sameOccupantByAdoption:()=>relation});await staleTick(restarted);
+ expect(audits(f)).toHaveLength(mode==='separate'?1:0);expect(width).toHaveBeenCalledTimes(1);
+});
+
 it('a throwing post-restore width receipt in separate mode cannot resend an already delivered audit',async()=>{
  const f=fixture();f.policy.postRestoreAuditMode='separate';
  const width=vi.fn(async()=>{throw new RangeError('PRIVATE RECEIPT ERROR');});
@@ -706,6 +719,19 @@ it('a stranded record reports its debt as unknown, and the next attempt as super
  expect(ended).toHaveBeenLastCalledWith({sessionName:seat,reason:'attempt_superseded',attemptId:next});
 });
 
+// An adopt after a restart (the same native process registered again, no launch) is the same occupant: the owed step stays
+// owed for it, and nothing is ended as replaced.
+it('a restart that finds the same occupant adopted again keeps its owed compaction step',async()=>{
+ const f=fixture();const first=await compactedBy(f);
+ expect(first.getOwedRestore(seat)).not.toBeNull();
+ f.generation('generation-two');
+ const ended=vi.fn();
+ const restarted=f.daemon(undefined,{onCompactionDebtEnded:ended,sameOccupantByAdoption:(_s,a,b)=>[a,b].sort().join()==='generation-one,generation-two'});
+ await stateOf(restarted);await new Promise(resolve=>setImmediate(resolve));
+ expect(ended.mock.calls.map(([end])=>end.reason)).not.toContain('occupant_replaced');
+ expect(restarted.getOwedRestore(seat)).not.toBeNull();
+});
+
 // #3688: a restart that finds another occupant in the seat (a reboot's relaunch mints a new generation without the
 // handover invalidator) settles the earlier occupant's notices.
 it.each(['owed','done','ended'])('a restart that finds another occupant settles the earlier occupant\'s compaction (%s)',async(phase)=>{
@@ -1009,6 +1035,20 @@ it('#2682 n2: a momentarily unknown occupant generation does not erase the ended
  f.hooks.busy=true;f.generation(null as unknown as string);
  expect(await e.maybeAutoCompact(hs)).toMatchObject({triggered:false});
  f.generation('generation-one');
+ expect(await e.maybeAutoCompact(hs)).toEqual({triggered:false,reason:'waiting_for_idle'});
+ expect(prepPrompts(f)).toHaveLength(1);
+});
+
+// An occupant registered again by an adoption whose relation can't be read for a moment is not another occupant either: the
+// ended attempt's gate is kept, and no fresh request goes until it reads.
+it('#2682: an adoption relation unread for a moment does not erase the ended attempt: the busy seat is still held off after',async()=>{
+ let readable=true;
+ const f=fixture();const e=f.daemon(undefined,{sameOccupantByAdoption:()=>(readable?true:null)});
+ await endedPastCooldown(f,e);
+ f.hooks.busy=true;f.generation('generation-two');readable=false;
+ expect(await e.maybeAutoCompact(hs)).toMatchObject({triggered:false});
+ expect(prepPrompts(f)).toHaveLength(1);
+ readable=true;
  expect(await e.maybeAutoCompact(hs)).toEqual({triggered:false,reason:'waiting_for_idle'});
  expect(prepPrompts(f)).toHaveLength(1);
 });
