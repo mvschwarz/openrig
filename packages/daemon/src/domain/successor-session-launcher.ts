@@ -817,7 +817,8 @@ export class SuccessorSessionLauncher {
    *  hard-coded set here false-refused AFTER the destructive cutover). One bounded retry absorbs
    *  shell spawn latency; a null probe counts as unverified (refuse, never assume). */
   /** `startupBudgetMs`: while a login shell's profile still holds the foreground (#5222), more reads until that much time has passed since
-   *  the check began, reads and waits both counted; a read still pending when it runs out is cut off there. */
+   *  the check began, reads and waits both counted. When the budget expires the check stops waiting for a pending read; the
+   *  read itself is not cancelled, and an answer arriving after the budget is not accepted. */
   private async verifyPaneIsBlankShell(paneId: string, expectedShell: string, fresh: boolean, startupBudgetMs = 0): Promise<{ ok: true } | { ok: false; observed: string | null }> {
     const deadline = Date.now() + startupBudgetMs;
     // On native Windows OpenRig's loader is Windows PowerShell, so that name may be the loader before its shell starts.
@@ -834,8 +835,9 @@ export class SuccessorSessionLauncher {
       observed = await this.tmuxAdapter.getPaneCommand(paneId);
       if (named(observed)) return { ok: true };
     } else {
-      // With a budget, every read and every wait is bounded by the time left; a read the budget cuts off, or one that answers after it,
-      // isn't taken: the last answer within it stands.
+      // With a budget, every read and every wait is bounded by the time left. When it expires the check stops waiting for a
+      // pending read (the read itself is not cancelled), and an answer arriving after the budget is not accepted: the last
+      // answer within it stands.
       for (let first = true; ; first = false) {
         let left = deadline - Date.now();
         if (left <= 0) break;

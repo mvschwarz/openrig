@@ -56,7 +56,40 @@ export function redactTranscriptContent(text: string): string {
   for (const pattern of TRANSCRIPT_SECRET_PATTERNS) {
     out = out.replace(pattern, (_match, kept: unknown) => `${typeof kept === "string" ? kept : ""}[REDACTED]`);
   }
-  return out;
+  return redactTruncatedPrivateKeys(out);
+}
+
+const PRIVATE_KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/;
+// One line of a key's body: base64, or an encrypted key's Proc-Type or DEK-Info header.
+const PRIVATE_KEY_BODY_LINE = /^\s*(?:[A-Za-z0-9+/=]+|Proc-Type:[ \t]*\S+|DEK-Info:[ \t]*\S+)\s*$/;
+
+/**
+ * A private key whose BEGIN line isn't in the text (a pane tail that starts below it, say): its END line and the contiguous
+ * key-body lines just above it are masked as one. The rule above needs the BEGIN line; this pass recognizes the key from its
+ * closing marker. One pass over the lines, so the scan stays linear. A body fragment with neither marker isn't recognized
+ * (a hash, a commit or an id on its own stays as written).
+ */
+function redactTruncatedPrivateKeys(text: string): string {
+  if (!PRIVATE_KEY_END.test(text)) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  for (const line of lines) {
+    const end = PRIVATE_KEY_END.exec(line);
+    if (!end) { out.push(line); continue; }
+    // The contiguous body lines just above the END line belong to the key: take them back off the output.
+    let start = out.length;
+    while (start > 0 && PRIVATE_KEY_BODY_LINE.test(out[start - 1]!)) start--;
+    const before = line.slice(0, end.index);
+    // On its own line the body ends at the marker; a body run on the END line itself (before the marker) goes with it.
+    const lead = /[A-Za-z0-9+/=]+\s*$/.test(before) ? before.replace(/[A-Za-z0-9+/=]+\s*$/, "") : before;
+    if (start < out.length || lead !== before) {
+      out.splice(start);
+      out.push(`${lead}[REDACTED]${line.slice(end.index + end[0].length)}`);
+    } else {
+      out.push(line);
+    }
+  }
+  return out.join("\n");
 }
 
 /** Whether any credential shape occurs in the text. Builds fresh non-global probes, since the global patterns

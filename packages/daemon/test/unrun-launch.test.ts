@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
 import { describeFailedLaunchScreen, describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { redactTranscriptContent } from "../src/domain/transcript-redaction.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -17,6 +18,27 @@ const PRESENT = "OpenRig typed its launch line, and its launch script is still p
   + "may have run and failed to remove itself.";
 // A surviving script isn't proof the line wasn't run: the message never says it wasn't.
 const NOT_RUN_CLAIM = /hasn't run it|never ran|didn't run|wasn't run|still unread/;
+
+// A long private key whose BEGIN line scrolled above the captured lines: its body and END line are in the capture, and the
+// tail masks them, recognized from the closing marker. Built at run time, so no key-shaped literal sits in the source.
+describe("a private key whose BEGIN line is outside the captured lines", () => {
+  const body = Array.from({ length: 30 }, (_, i) => `${"MIIEv" + String.fromCharCode(65 + (i % 26))}${"Q".repeat(58)}`);
+  const end = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+  it("masks its body and END line in the described error", async () => {
+    // What tmux returns for the last 40 lines: no BEGIN line, the body, the END line and a prompt after it.
+    const capture = [...body, end, "$ "].join("\n");
+    const said = await describePaneTail({ capturePaneContent: vi.fn(async () => capture) }, "%3");
+    for (const line of body) expect(said).not.toContain(line.slice(0, 20));
+    expect(said).toContain("[REDACTED]");
+    expect(said).not.toContain("-----END");
+    const failed = await describeFailedLaunchScreen({ capturePaneContent: vi.fn(async () => capture) }, "seat@rig", "%3");
+    for (const line of body) expect(failed).not.toContain(line.slice(0, 20));
+  });
+  it("leaves a hash, a commit, a path and an id with no key marker as written", () => {
+    const plain = ["sha256 " + "ab".repeat(32), "commit 0f0e0d0c0b0a09080706050403020100ffeeddcc", "/home/ann/work/notes/a.md", "id 01KDW4TWF09TDHYYK6MJN5K21B"].join("\n");
+    expect(redactTranscriptContent(plain)).toBe(plain);
+  });
+});
 
 describe("describeUnrunLaunch (#4347)", () => {
   it("says the launch script is still present and quotes the pane's last lines, without saying which possibility holds", async () => {

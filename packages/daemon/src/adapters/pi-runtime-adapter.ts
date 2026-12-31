@@ -33,6 +33,7 @@ import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import { describePaneTail, withUnrunLaunch } from "../domain/unrun-launch.js";
+import { redactTranscriptContent } from "../domain/transcript-redaction.js";
 import {
   piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
@@ -584,7 +585,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       // record immediately at startup and exited on death).
       if (state?.launchId === launchId) {
         if (state.exited) {
-          const paneContent = (await this.tmux.capturePaneContent(sessionName, 40)) ?? "";
+          // Masked as every launch error's pane text is (unrun-launch.ts): wrapped lines joined, credentials redacted first.
+          const paneContent = redactTranscriptContent((await this.tmux.capturePaneContent(sessionName, 40, { joinWrappedLines: true })) ?? "");
           return {
             ok: false,
             failure: {
