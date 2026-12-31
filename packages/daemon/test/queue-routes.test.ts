@@ -1889,14 +1889,18 @@ describe("queue routes", () => {
       const item = queueRepo.getById(row.qitemId)!;
       const parse = vi.spyOn(JSON, "parse");
       let read: ReturnType<typeof queueRepo.notesSinceClaim>;
+      let parses: number;
       try {
         read = queueRepo.notesSinceClaim(item);
+        // Counted before the spy is restored: restoring it clears its recorded calls.
+        parses = parse.mock.calls.filter(([text]) => typeof text === "string" && text.includes("mission:x")).length;
       } finally {
         parse.mockRestore();
       }
       expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1 } });
       // The note's own lists are parsed once each; one attempt per embedded "; added [" would be hundreds.
-      expect(parse.mock.calls.filter(([text]) => typeof text === "string" && text.includes("mission:x")).length).toBeLessThanOrEqual(2);
+      expect(parses).toBeGreaterThan(0);
+      expect(parses).toBeLessThanOrEqual(2);
     });
 
     it.each([
