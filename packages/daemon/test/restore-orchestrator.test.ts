@@ -7947,6 +7947,52 @@ describe("RestoreOrchestrator", () => {
       expect(db.prepare("SELECT * FROM events WHERE type = 'restore.outcome_reconciled'").all()).toHaveLength(1);
     });
 
+    // The planner's choice here doesn't depend on table size (no ANALYZE statistics), so a small fixture shows a large install's plan.
+    it("finds a rig's later restore completions through the partial restore index", async () => {
+      const seeded = seedFailedAttempt({ restoreOutcome: "failed" });
+      const orch = createOrchestrator();
+      const statements = new Set<string>();
+      const original = db.prepare;
+      db.prepare = function(sql: string) {
+        statements.add(sql);
+        return original.call(this, sql);
+      } as typeof db.prepare;
+      try { await orch.reconcileNodeRuntimeTruth(seeded.rig.id, seeded.nodeId); } finally { db.prepare = original; }
+
+      const plans = [...statements].filter((sql) => /type = 'restore\.(subset_)?completed'/.test(sql)).map((sql) =>
+        (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(seeded.rig.id, 0) as Array<{ detail: string }>).map((row) => row.detail));
+      const indexed = ["SEARCH events USING INDEX idx_events_restore_rig_seq (rig_id=? AND seq>?)"];
+      expect(plans).toEqual([indexed, indexed]);
+    });
+
+    it.each([
+      { history: "no restore", events: [], outcome: null },
+      { history: "a full restore", events: ["full"], outcome: "resumed" },
+      { history: "a subset launch", events: ["subset"], outcome: "rebuilt" },
+      { history: "a subset launch after a full restore", events: ["full", "subset"], outcome: "rebuilt" },
+      { history: "a full restore after a subset launch", events: ["subset", "full"], outcome: "resumed" },
+    ] as const)("reads a seat's latest attempt from $history, whatever other events the rig has", async ({ events, outcome }) => {
+      const rig = rigRepo.createRig(`r${nextSeed++}`);
+      const other = rigRepo.createRig(`r${nextSeed++}`);
+      const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
+      const emit = (rigId: string, type: string, status?: string) =>
+        db.prepare("INSERT INTO events (rig_id, type, payload) VALUES (?, ?, ?)")
+          .run(rigId, type, JSON.stringify(status ? { result: { nodes: [{ nodeId: node.id, status }] } } : {}));
+      for (const event of events) {
+        if (event === "full") emit(rig.id, "restore.started");
+        emit(rig.id, event === "full" ? "restore.completed" : "restore.subset_completed", event === "full" ? "resumed" : "rebuilt");
+      }
+      // None of these is an attempt of this rig: another type in the same index, a type outside it, another rig's restore.
+      emit(rig.id, "restore.outcome_reconciled", "failed");
+      emit(rig.id, "agent.activity", "failed");
+      emit(other.id, "restore.subset_completed", "failed");
+
+      const result = await createOrchestrator().reconcileNodeRuntimeTruth(rig.id, node.id);
+
+      expect(result).toMatchObject(outcome === null ? { ok: false, code: "no_attempt" }
+        : { ok: false, code: "outcome_not_upgradable", detail: expect.stringContaining(`current outcome is ${outcome}.`) });
+    });
+
     it("a subset-launched seat running another conversation keeps its outcome, and nothing is appended", async () => {
       const seeded = seedSubsetAttempt("attention_required");
       const { tmux, listProcesses } = resumedCodexPane("tok-other-999");
