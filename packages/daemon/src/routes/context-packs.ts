@@ -353,7 +353,10 @@ export function contextPacksRoutes(): Hono {
       }, 400);
     }
     if (selectedProfile && !selectedProfile.situations.includes(situation)) {
-      return c.json({ error: "profile_situation_mismatch", message: `profile '${selectedProfile.id}' does not apply to situation '${situation}'` }, 400);
+      return c.json({
+        error: "profile_situation_mismatch",
+        message: `profile '${selectedProfile.id}' does not apply to situation '${situation}'; supported situations: ${selectedProfile.situations.join(", ")}. Request the pack without --profile to compose its default atoms for '${situation}', or choose a profile authored for that situation.`,
+      }, 400);
     }
     if (selectedProfile && !selectedProfile.runtimes.includes(runtime)) {
       return c.json({ error: "profile_runtime_mismatch", message: `profile '${selectedProfile.id}' does not apply to runtime '${runtime}'` }, 400);

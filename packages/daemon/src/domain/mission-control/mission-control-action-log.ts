@@ -29,7 +29,15 @@ export const MISSION_CONTROL_VERBS = [
   // dismiss: the person closes an open informational update addressed to them (state=done, no-follow-on). Not approval,
   // proof of delivery or a reply: the update's body and history stay inspectable.
   "dismiss",
+  // feedback: what a person did with a card that teaches what to bring them (their Needs you notes): one of FEEDBACK_SIGNALS,
+  // with their words when they gave any. No queue mutation, and a closed card takes it too.
+  "feedback",
 ] as const;
+
+/** A person's signals about a card: more or fewer like this; Later; Declined (with their reason); Already done (done another way, so
+ *  they didn't need to be asked). */
+export const FEEDBACK_SIGNALS = ["more", "fewer", "later", "declined", "already-done"] as const;
+export type FeedbackSignal = (typeof FEEDBACK_SIGNALS)[number];
 
 export type MissionControlVerb = (typeof MISSION_CONTROL_VERBS)[number];
 

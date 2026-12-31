@@ -110,7 +110,7 @@ import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } fr
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
-import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type RemoteBlockerObservation, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
+import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readDependencyWaitView, readWaitingView, WaitingStatements, type DependencyWaitView, type WaitingView, type NetworkWait, type RemoteBlockerObservation, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { hostBlockerRef, isTypedGateBlocker, parseHostBlockerRef, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import type { RemoteBlockerItem } from "./remote-blocker.js";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
@@ -11663,6 +11663,15 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       }
     }
     return view;
+  }
+
+  /** Direct wait on another open agent task, projected from the existing waiting view (#5289). */
+  dependencyWaitView(qitemId: string): DependencyWaitView | null {
+    return readDependencyWaitView(this.db, qitemId, {
+      readWaitingView: (id) => this.waitingView(id),
+      currentParkContinuation: (id) => this.currentParkContinuation(id),
+      isPersonAddress: (address) => this.isPersonAddress(address),
+    });
   }
 
   private handoffAdvisory(row: QueueItemRow): QueueItem["handoffAdvisory"] {
