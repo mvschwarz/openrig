@@ -4,7 +4,7 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore, seatGone, type NetworkBinding } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
 import { directAddressProblem, goneSeatWords, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
-import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import { connectMcpHub, hubFirstContact, type HubConnect } from "../domain/network/hub-client.js";
 import type { AllowlistRoot } from "../domain/files/path-safety.js";
@@ -244,6 +244,13 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       const target = bound(c);
       return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
+    } catch (error) { return refused(c, error); }
+  });
+  // Who has filed a report on the network, in one hub read (Studio's first-pass line pairs it with its own roster's chats). Read-only.
+  router.get("/bindings/:id/reports", async (c) => {
+    try {
+      const target = bound(c);
+      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect }, target));
     } catch (error) { return refused(c, error); }
   });
   router.post("/bindings/:id/requests", async (c) => {

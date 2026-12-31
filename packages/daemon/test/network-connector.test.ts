@@ -28,7 +28,7 @@ import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
-import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -99,6 +99,11 @@ class FakeHub {
   /** Each create's `destination`, as it was sent (undefined for a requester question). */
   readonly createDestinations: Array<string | undefined> = [];
   readonly teamCalls: Array<string | undefined> = [];
+  /** The report items on the network (rig_queue_list team + tag report), newest first, by sender; undefined: a hub without that read. */
+  reportItems: Array<{ address: string; connection: string | null }> | undefined = [];
+  /** A grant that doesn't offer rig_queue_list (its tool list says so), while the session still has the reports call, as connectMcpHub's always does. */
+  listOffered = true;
+  reportLimits: number[] = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
   /** The network's sharing guidance its rig_policy answers. Undefined: a hub without rig_policy. */
@@ -254,6 +259,7 @@ class FakeHub {
         this.noteIssued();
         return { seats: [...this.seats].map(([session, connection]) => ({ session, connection })), ...(this.you ? { you: { ...this.you } } : {}) };
       },
+      ...(this.reportItems ? { reports: async (limit: number) => { this.reportLimits.push(limit); return this.reportItems!.slice(0, limit); } } : {}),
       // As the hub's create does: a destination is an agent's connection (one it issued, reaching whoever holds it now, or
       // refused as gone) or its address, and a requester question goes to the item's requester. The same id with the same parties
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
@@ -311,6 +317,7 @@ class FakeHub {
       offers: async (tool, property) => {
         this.duringOffers?.();
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
+        if (tool === "rig_queue_list" && property === undefined && !this.listOffered) return false;
         return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && (tool === "rig_queue_create" ? this.createTakesFiles : this.takesFiles))
           || (property === "fileId" && this.handsOutFiles) || (property === "humanQuestions" && this.askPersonOffered);
       },
@@ -5137,6 +5144,34 @@ describe("network connector", () => {
       expect(other.status).toBe(201);
       expect((await other.json()).continuationQitemId).toBeTruthy();
       expect(repo.list({ limit: 500 }).filter(item => item.tags?.includes("network-request:req-6c"))).toHaveLength(1);
+    });
+
+    it("reports names who filed a report on the network in one hub read, each once; a hub without that read says so", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-claude1@chats@claude", connection: "con_c1" },
+        { address: "maya-chatgpt1@chats@chatgpt", connection: null }];
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: true, complete: true,
+        reporters: [{ address: "maya-claude1@chats@claude", connection: "con_c1" }, { address: "maya-chatgpt1@chats@chatgpt", connection: null }] });
+      expect(hub.reportLimits).toEqual([REPORTS_READ]);
+      hub.reportItems = Array.from({ length: REPORTS_READ + 5 }, (_, i) => ({ address: `c${i}@chats@claude`, connection: `con_${i}` }));
+      expect((await listNetworkReports(deps, b)).complete).toBe(false);
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+      expect((await app.request(`/api/network/bindings/${b.id}/reports`)).status).toBe(200);
+      expect((await app.request("/api/network/bindings/nobody/reports")).status).toBe(404);
+      hub.reportItems = undefined;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      hub.reportItems = [];
+    });
+
+    it("a grant whose tool list doesn't offer rig_queue_list says the read isn't offered, and never calls it", async () => {
+      const b = bind();
+      hub.reportItems = [{ address: "maya-claude1@chats@claude", connection: "con_c1" }];
+      hub.listOffered = false; hub.reportLimits.length = 0;
+      expect(await listNetworkReports(deps, b)).toEqual({ bindingId: b.id, offered: false, complete: false, reporters: [] });
+      expect(hub.reportLimits).toEqual([]);   // the read isn't asked of a hub that doesn't offer it
+      hub.listOffered = true; hub.reportItems = [];
     });
 
     // The account gives a binding a new key as a new credential revision, and the earlier revision's file is removed.
