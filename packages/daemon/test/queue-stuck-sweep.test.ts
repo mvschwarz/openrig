@@ -1464,6 +1464,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       await runSweep(notRunning);
       expect(reads.mock.calls.filter(([id]) => id === old.qitemId)).toEqual([]);
       await repo.update({ qitemId: old.qitemId, actorSession: "sender@r", transitionNote: "still needed; gone@r's person will start it" });
+      reads.mockClear(); // the update reads the row itself: count only the next pass's reads
       await runSweep(notRunning);
       expect(reads.mock.calls.filter(([id]) => id === old.qitemId).length).toBeGreaterThan(0);
     } finally { reads.mockRestore(); }
