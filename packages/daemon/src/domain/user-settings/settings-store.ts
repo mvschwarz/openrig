@@ -1222,8 +1222,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "health.context_pressure.critical_percent": percentageConstraint("health.context_pressure.critical_percent"),
   "policies.idle_gate_qitem.scan_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.scan_interval_seconds"),
   "policies.idle_gate_qitem.active_wake_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.active_wake_interval_seconds"),
-  "policies.claude_compaction.post_restore_audit_mode": choiceConstraint(["separate", "with_restore"],
-    (raw) => `Invalid value for policies.claude_compaction.post_restore_audit_mode: must be "separate" or "with_restore", got "${raw}"`),
+  "policies.claude_compaction.post_restore_audit_mode": described({ choices: ["separate", "with_restore"] }, (raw, value) => {
+    if (typeof value !== "string" || (value !== "separate" && value !== "with_restore")) {
+      throw new Error(`Invalid value for policies.claude_compaction.post_restore_audit_mode: must be "separate" or "with_restore", got "${raw}"`);
+    }
+  }),
   "policies.idle_gate_qitem.auto_register": choiceConstraint(["off", "all"],
     (raw) => `Invalid value for policies.idle_gate_qitem.auto_register: must be "off" or "all", got "${raw}"`, true),
   // Policy threshold: integer in [1, 100]. Documented contract from

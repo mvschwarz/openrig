@@ -999,6 +999,11 @@ custom instructions still apply and can require their own table. The held packet
 remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
 restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
 
+An unconfirmed restore submission remains held, even if the pane later reads ready. It may still be
+staged in the input box; readiness is not delivery proof. OpenRig records that uncertainty across a
+restart and pastes neither a second restore nor a separate audit. The operator inspects the pane
+before deciding whether to submit it, then cancels the managed attempt to release its hold.
+
 After delivery, combined completion uses the audit's normal presence/runtime checks and idle wait,
 including its draft policy and bounded unknown-activity allowance. An earlier idle hook cannot
 authorize combined completion; it reads pane readiness. After two failed unknown polls,
@@ -1007,8 +1012,9 @@ receipt. Known work and real prompts still wait. Completion types nothing. Queue
 parked-owner reminders remain held until this check finishes; notes remain uptake evidence only.
 Usage otherwise requires an available sample newer than the restore request. As with the normal
 audit, an early idle reading can finish before the model starts; this is no proof of reading.
-Disabling automatic compaction or an unresolved conversation identity holds completion until the
-policy/identity permits it or the attempt is cancelled. Existing context-threshold notices apply.
+Disabling automatic compaction holds completion for automatic attempts; an operator-started attempt
+remains allowed. An unresolved conversation identity holds either until the identity permits it or
+the attempt is cancelled. Existing context-threshold notices apply.
 The saved wait uses the existing audit phase, so rollback to an older daemon can send its legacy
 audit. Completed records are dropped as in separate mode, including after failed writes; no extra
 completion retry list is kept.

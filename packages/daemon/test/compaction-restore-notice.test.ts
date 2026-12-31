@@ -19,7 +19,7 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 beforeEach(() => { vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: null }); });
 afterEach(() => { vi.restoreAllMocks(); });
 
-it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "session_missing"])("a completion-wait notice tells the owner that restore was delivered and no more input is sent: %s", async reason => {
+it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "session_missing", "restore_submission_unconfirmed"])("a completion-wait notice preserves delivery uncertainty and sends no more input: %s", async reason => {
   const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db), rig = rigs.createRig("completion-notice");
@@ -38,11 +38,18 @@ it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "ses
       expect(row.summary).toContain("confirm the conversation before manual restore");
       expect(row.body).toContain("Do not reuse that map or packet without this match");
     }
-    expect(row.summary).toContain("restore completion pending for");
+    expect(row.summary).toContain(reason==='restore_submission_unconfirmed'?'restore submission pending for':"restore completion pending for");
     expect(row.summary).not.toContain("compliance_prompt");
     await reportRestoreDeliveryFailure(db,queue,failure);
     expect(row.destinationSession).toBe("owner@completion-notice"); expect(send).toHaveBeenCalledTimes(1);
-    expect(row.summary).toContain("restore delivered, completion waiting for readiness");
+    if(reason==='restore_submission_unconfirmed'){
+      expect(row.summary).toContain('restore submission unconfirmed');
+      expect(row.summary).not.toContain('restore delivered');
+      expect(row.body).not.toContain('already delivered');
+      expect(row.body).toContain('may still be staged');
+      expect(row.body).toContain('Readiness cannot confirm delivery');
+      expect(row.body).toContain('--cancel');
+    }else expect(row.summary).toContain("restore delivered, completion waiting for readiness");
     expect(row.summary).not.toContain("compliance_prompt undeliverable");
     expect(row.body).toContain("No separate audit or repeated restore request is sent");
     expect(row.body).not.toContain("after repeated delivery failures");

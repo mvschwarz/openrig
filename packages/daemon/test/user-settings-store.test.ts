@@ -952,6 +952,7 @@ describe("SettingsStore (User Settings v0)", () => {
     const key = "policies.claude_compaction.post_restore_audit_mode";
     const store = new SettingsStore(configPath);
     store.set(key, "with_restore");
+    expect(store.resolveOne(key)).toMatchObject({ value: "with_restore", source: "file" });
     expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
     expect(JSON.parse(readFileSync(configPath, "utf8")).policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
     for (const value of ["", "auto", "WITH_RESTORE", "with_restore ", "true"]) {
@@ -963,6 +964,7 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
     vi.unstubAllEnvs();
     writeFileSync(configPath, JSON.stringify({ policies: { claudeCompaction: { postRestoreAuditMode: ["with_restore"] } } }));
+    expect(store.resolveOne(key)).toMatchObject({ value: "separate", source: "default" });
     expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("separate");
   });
 

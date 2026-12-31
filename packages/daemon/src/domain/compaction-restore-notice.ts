@@ -155,7 +155,8 @@ const RESTORE_THRESHOLD_TAG = "restore-threshold";
  *  delivery-failure item exists yet, so closing that early warning cannot suppress a later real delivery failure. */
 export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; unable?: RecoveryInability }): Promise<void> {
   const { sessionName, attemptId, lastDelivery } = failure;
-  const completionWait = failure.postRestoreAuditMode === "with_restore" && lastDelivery.stage === "compliance_prompt";
+  const submissionUnconfirmed = failure.postRestoreAuditMode === "with_restore" && lastDelivery.reason === "restore_submission_unconfirmed";
+  const completionWait = failure.postRestoreAuditMode === "with_restore" && lastDelivery.stage === "compliance_prompt" && !submissionUnconfirmed;
   const failureId = `qitem-compaction-restore-${attemptId}`;
   const thresholdId = `qitem-compaction-restore-threshold-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
@@ -223,9 +224,11 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
   const threshold = duplicateThreshold ? undefined : rawThreshold;
   const pendingText = threshold ? formatPendingDuration(threshold.pendingMs) : "";
   const thresholdSummary = threshold
-    ? `${completionWait ? "restore completion" : threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
+    ? `${submissionUnconfirmed ? "restore submission" : completionWait ? "restore completion" : threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
     : "";
-  const summary = completionWait
+  const summary = submissionUnconfirmed
+    ? `Managed restore for ${sessionName}: restore submission unconfirmed; may still be staged${threshold ? `; ${thresholdSummary}` : ""}`
+    : completionWait
     ? `Managed restore for ${sessionName}: restore delivered, completion waiting for readiness (${reason})${threshold ? `; ${thresholdSummary}` : ""}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`
     : threshold
     ? escalatedFailure
@@ -233,7 +236,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
       : `Managed restore for ${sessionName}: ${thresholdSummary}${reason ? ` (${reason})` : ""}`
     : `Managed restore for ${sessionName}: ${lastDelivery.stage} ${delivered ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
   const thresholdNote = threshold
-    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). No new automatic compaction starts while this restore step is pending, and OpenRig keeps retrying it on its existing polls without dropping the restore. `
+    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). No new automatic compaction starts while this restore step is pending, and OpenRig ${submissionUnconfirmed ? "keeps the unconfirmed restore held without sending it again" : "keeps retrying it on its existing polls without dropping the restore"}. `
     : "";
   const possibleWriteHold = lastDelivery.reason === "input_box_not_empty"
     ? "This step waits because this attempt's /compact may be waiting unsubmitted in the input box, where Enter could submit it; inspect the pane and clear or submit that text so the next poll can retry this restore step. If the box can't be read, cancel and restore by hand using the route below. "
@@ -290,7 +293,9 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     summary: recipient.unresolved ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary, wakeTrigger: "openrig",
     tags: ["compaction", "restore-delivery", ...(threshold ? thresholdTagsToAdd(null) : []), `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
-    body: completionWait
+    body: submissionUnconfirmed
+      ? `${summary}. ${recipient.note} The restore request was rendered, but its submission is unconfirmed and it may still be staged in the input box. Readiness cannot confirm delivery. No separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held. ${thresholdNote}Inspect rig compact ${seat} --state and rig seat status ${seat}, then inspect the pane before deciding whether to submit its existing text. Do not issue another /compact or paste the restore again. Cancel the managed attempt with rig compact ${seat} --cancel to release its hold.`
+      : completionWait
       ? `${summary}. ${recipient.note} OpenRig has already delivered the restore request. Its normal readiness or policy checks have not allowed completion; the reason is above. No separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held. Inspect rig compact ${seat} --state and rig seat status ${seat} before deciding whether intervention is needed. Do not issue another /compact. ${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}If you choose manual recovery, cancel the managed attempt first with rig compact ${seat} --cancel, then inspect the seat and its restore map before sending any recovery instruction.`
       : recipient.kind === "human"
       ? `${summary}. ${recipient.note} ${humanLead} rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`

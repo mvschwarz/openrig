@@ -8,21 +8,28 @@ import {randomUUID} from 'node:crypto';
 import {Hono} from 'hono';
 import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
+import {EventBus} from '../src/domain/event-bus.js';
+import {SessionRegistry} from '../src/domain/session-registry.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
 import {DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION, type ClaudeCompactionPolicy} from '../src/domain/user-settings/settings-store.js';
 import type {AgentActivity} from '../src/domain/types.js';
+import {createFullTestDb} from './helpers/test-app.js';
+import {seatDeliveryGuardSchema} from '../src/db/migrations/087_seat_delivery_guard.js';
+import {outboxEntriesSchema} from '../src/db/migrations/027_outbox_entries.js';
 
 const seat='writer@demo', high={sessionName:seat,runtime:'claude-code',usedPercentage:90};
 const homes:string[]=[];
-afterEach(()=>{vi.restoreAllMocks();for(const h of homes.splice(0))rmSync(h,{recursive:true,force:true});});
+const databases:ReturnType<typeof createFullTestDb>[]=[];
+afterEach(()=>{vi.restoreAllMocks();for(const db of databases.splice(0))db.close();for(const h of homes.splice(0))rmSync(h,{recursive:true,force:true});});
 
-function fixture(){
+function fixture(observeSubmissions=false){
  const home=mkdtempSync(join(tmpdir(),'compaction-restart-'));homes.push(home);
  let clock=10000,generation='generation-one',body='';
  // Transport deadlines and the enforcer's injected sleeps must share the fixture clock.
  vi.spyOn(Date, 'now').mockImplementation(()=>clock);
- const db={prepare:()=>({get:()=>undefined,all:()=>[]})} as any;
+ const db=observeSubmissions?createFullTestDb():{prepare:()=>({get:()=>undefined,all:()=>[]})} as any;
+ if(observeSubmissions){databases.push(db);db.exec(outboxEntriesSchema.sql);db.exec(seatDeliveryGuardSchema.sql);}
  const writes:string[]=[];
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
@@ -34,7 +41,7 @@ function fixture(){
  })};
  const guard=new SeatDeliveryGuard(db,()=>({nodeId:'node-one',session:seat,pane:'%1',occupant:generation}));
  Object.assign(tmux,{deliveryGuard:guard});
- const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:{} as any,tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
+ const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:new SessionRegistry(db),...(observeSubmissions?{eventBus:new EventBus(db)}:{}),tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
  (transport as any).getSessionMeta=()=>({runtime:'claude-code',attachmentType:'tmux',nodeId:'node-one',pane:'%1',occupant:generation,resumeToken:'native-one'});
  (transport as any).claudeDeliveryObservation=async()=>({state:hooks.runtimeState??'unknown',detail:'injected process observation'});
  (transport as any).classifySendReadiness=async()=>({state:hooks.unreadable?'unknown':hooks.needsInput||hooks.draft?'needs_input':hooks.busy?'running':'idle',reason:hooks.draft?'prompt_draft':'fixture',evidenceSource:hooks.draft?'pane_heuristic':'fixture'});
@@ -201,6 +208,38 @@ it('a combined attempt reports completion as a combined restore delivery, before
  expect(completed).toHaveBeenCalledTimes(1);
  expect(completed).toHaveBeenCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',lastDelivery:expect.objectContaining({stage:'restore_prompt',ok:true})}));
  expect(audits(f)).toHaveLength(0);
+});
+
+it('a combined restore left unconfirmed stays held across ready polls and restart without a second paste',async()=>{
+ const f=fixture(true);f.policy.postRestoreAuditMode='with_restore';const completed=vi.fn(async()=>{});
+ const e=await compactedBy(f,{onRestoreDeliveryComplete:completed});await staleTick(e);
+ const record=recordFile(e),send=vi.spyOn(f.transport,'send');
+ // tmux acknowledges every Enter, but the synthetic Claude seat never takes the restore. Its collapsed
+ // paste frame makes the real transport exhaust its guarded Enter retries, without another text write.
+ const enter=vi.spyOn(f.tmux,'sendKeys').mockResolvedValue({ok:true});enter.mockClear();
+ Object.assign(f.tmux,{
+  capturePaneContent:async()=>`● Previous turn\n${'─'.repeat(40)}\n❯ [Pasted text #1 +${f.body().split('\n').length-1} lines]\n${'─'.repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`,
+  lastClientActivity:async()=>null,
+ });
+ const ready=vi.spyOn(f.transport,'waitForRestoreReadiness').mockResolvedValue({ok:true,sessionName:seat,sent:false,inputPhase:'not_reached',activity:{state:'idle',reason:'fixture',evidenceSource:'pane_heuristic'}});
+ await staleTick(e);
+ const staged=f.body();expect(staged).toContain('restoring this Claude session after compaction');
+ expect(await send.mock.results[0]!.value).toMatchObject({ok:true,submission:'unconfirmed',outcome:'rendered-unconfirmed'});
+ expect(enter).toHaveBeenCalledTimes(3);
+ ready.mockRejectedValueOnce(new Error('readiness unavailable'));
+ await expect(staleTick(e)).rejects.toThrow('readiness unavailable');
+ expect(e.getOwedRestore(seat)).toMatchObject({held:true,lastDelivery:{reason:'restore_submission_unconfirmed'}});
+ await staleTick(e);
+ expect(ready).toHaveBeenCalled();expect(completed).not.toHaveBeenCalled();
+ expect(e.getOwedRestore(seat)).toMatchObject({held:true,lastDelivery:{ok:false,reason:'restore_submission_unconfirmed',sent:true}});
+ expect(e.getOwedRestore(seat)?.detail).toContain('submission is unconfirmed');
+ const restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
+ for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(completed).not.toHaveBeenCalled();expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(f.body()).toBe(staged);
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'compliance_prompt',restoreDeliveryCaveat:'restore_submission_unconfirmed',lastDelivery:{ok:false,reason:'restore_submission_unconfirmed'}});
+ expect(restarted.getOwedRestore(seat)).toMatchObject({held:true});
+ restarted.cancelPreparation(seat);expect(restarted.getOwedRestore(seat)).toBeNull();
+ expect(completed).not.toHaveBeenCalled();expect(enter).toHaveBeenCalledTimes(3);expect(f.body()).toBe(staged);
 });
 
 it.each([DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,` ${DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION} `])('combined mode replaces the factory audit with a short note, including a saved default: %s',async instruction=>{

@@ -1057,7 +1057,7 @@ interface CompactionRecord {
   /** Fixed when the attempt starts; absent on older records means separate, even if policy changed. */
   postRestoreAuditMode?: PostRestoreAuditMode;
   /** Keep the request's delivery caveat when later completion-readiness polls replace lastDelivery. */
-  restoreDeliveryCaveat?: "delivered_over_unreadable_pane" | "delivered_over_unreadable_input_box";
+  restoreDeliveryCaveat?: "delivered_over_unreadable_pane" | "delivered_over_unreadable_input_box" | "restore_submission_unconfirmed";
   /** The compaction was cancelled after `done`, so a restart doesn't resume its uptake check. */
   uptakeCancelledAt?: number;
   /** A settle attempt for this attempt's uptake notice has already run (whether or not it found something to
@@ -1235,7 +1235,7 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && text(r.mapPath) && text(r.marker) && text(r.compactInstruction) && textOrNull(r.preparationRoot) && Number.isFinite(r.updatedAt)
       && (r.operatorInitiated === undefined || typeof r.operatorInitiated === "boolean") && (r.compactSending === undefined || r.compactSending === true)
       && (r.postRestoreAuditMode === undefined || r.postRestoreAuditMode === "separate" || r.postRestoreAuditMode === "with_restore")
-      && (r.restoreDeliveryCaveat === undefined || r.restoreDeliveryCaveat === "delivered_over_unreadable_pane" || r.restoreDeliveryCaveat === "delivered_over_unreadable_input_box")
+      && (r.restoreDeliveryCaveat === undefined || r.restoreDeliveryCaveat === "delivered_over_unreadable_pane" || r.restoreDeliveryCaveat === "delivered_over_unreadable_input_box" || r.restoreDeliveryCaveat === "restore_submission_unconfirmed")
       && (r.uncertainCompact === undefined || r.uncertainCompact === true) && (r.compactSubmitted === undefined || r.compactSubmitted === true)
       && (r.prepared === undefined || r.prepared === true) && (r.preparedAt === undefined || Number.isFinite(r.preparedAt))
       && (r.preparedReason === undefined || text(r.preparedReason)) && (r.belowSince === undefined || Number.isFinite(r.belowSince))
@@ -1640,6 +1640,9 @@ export class ClaudeCompactionEnforcer {
     const pendingDetail = pendingSince !== undefined && pendingMs !== undefined
       ? ` Pending for ${formatPendingDuration(pendingMs)} (since ${pendingSince}).` : "";
     if (this.isCombinedCompletionWait(sessionName)) {
+      if (record?.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
+        return { stage, held: true, ...last, ...pending, detail: `The restore request was rendered, but its submission is unconfirmed; it may still be staged in the input box. Readiness cannot confirm delivery. OpenRig keeps this attempt held and sends neither a second restore nor a separate audit. Inspect the pane before deciding whether to submit it; cancel the managed attempt to release its hold.${pendingDetail}` };
+      }
       return { stage, held: failed, ...last, ...pending, detail: `The restore request was delivered. Completion follows the normal audit readiness, including its bounded unknown-activity fallback; no separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held until that check ends.${pendingDetail}${lastDelivery?.stage === "compliance_prompt" ? ` Last readiness result: ${lastDelivery.reason}.` : ""}` };
     }
     if (!this.afterUncertainCompact.has(sessionName)) {
@@ -1968,13 +1971,14 @@ export class ClaudeCompactionEnforcer {
   ): void {
     if (!stage || !record || this.records.get(session) !== record || this.pendingPostCompactRestore.get(session) !== stage) return;
     const prior = record.record.lastDelivery;
+    const unconfirmed = record.record.restoreDeliveryCaveat === "restore_submission_unconfirmed";
     // A later pre-input refusal cannot erase this stage's earlier partial write.
-    const previousEffect = prior?.stage === stage ? prior : undefined;
+    const previousEffect = prior?.stage === stage || unconfirmed ? prior : undefined;
     const inputPhase = result.inputPhase === "written" || previousEffect?.inputPhase === "written" ? "written"
       : result.inputPhase === "attempted" || previousEffect?.inputPhase === "attempted" ? "attempted" : result.inputPhase;
     const inputSent = result.sent === true || previousEffect?.sent === true ? true : result.sent;
     // Active work is the expected wait between restore steps, not an undeliverable stage.
-    const waiting = result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
+    const waiting = !unconfirmed && result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
     const unknownReadinessPolls = !result.ok && result.reason === "target_activity_unknown"
       ? (prior?.stage === stage ? prior.unknownReadinessPolls ?? 0 : 0) + 1 : 0;
     // Retain the earlier input-box diagnostic separately from unknown pane readiness.
@@ -1982,7 +1986,7 @@ export class ClaudeCompactionEnforcer {
     const unreadable = !result.ok && result.reason === "draft_input_unknown" && held && held !== "typed" && held !== "typed-with-suggestion"
       ? (prior && prior.stage === stage ? prior.unreadable ?? 0 : 0) + 1 : 0;
     const lastDelivery: RestoreDeliveryAttempt = {
-      stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: result.reason ?? "send_failed",
+      stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: unconfirmed ? "restore_submission_unconfirmed" : result.reason ?? "send_failed",
       ...(result.outcome ? { outcome: result.outcome } : {}),
       ...(inputPhase ? { inputPhase } : {}), ...(inputSent !== undefined ? { sent: inputSent } : {}),
       ...(result.inputReadFailure ? { inputReadFailure: result.inputReadFailure } : {}),
@@ -2165,12 +2169,21 @@ export class ClaudeCompactionEnforcer {
         // undelivered send — retry the SAME stage next tick.
         return { triggered: false, reason: "send_failed" };
       }
-      this.reportIdentityFreeDelivery(input, "restore_prompt");
-      this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
+      // An unconfirmed write may still be staged. Move out of the sending stage so no poll pastes it twice,
+      // but preserve its uncertainty through readiness polls and restart instead of claiming delivery.
+      const unconfirmed: RestoreDeliveryAttempt | undefined = withRestore && restore.submission === "unconfirmed"
+        ? { stage: "restore_prompt", at: new Date(this.now()).toISOString(), ok: false,
+          reason: "restore_submission_unconfirmed", outcome: restore.outcome, sent: restore.sent,
+          inputPhase: restore.inputPhase, failures: 1 }
+        : undefined;
+      if (!unconfirmed) {
+        this.reportIdentityFreeDelivery(input, "restore_prompt");
+        this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
+      }
       const compliancePendingSince = this.now();
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
-      this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
+      this.persistStage(input.sessionName, "compliance_prompt", undefined, unconfirmed ?? this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
       this.restoreCarry.delete(input.sessionName);
       return { triggered: true };
     }
@@ -2181,6 +2194,14 @@ export class ClaudeCompactionEnforcer {
         const ready = await this.sessionTransport.waitForRestoreReadiness(input.sessionName, { ...sendOpts, readinessFromPaneOnly: true });
         if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
         if (input.isObservationCurrent && !input.isObservationCurrent()) return { triggered: false, reason: "stale_observation" };
+        if (holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
+          const prior = holder.record.lastDelivery;
+          this.recordRestoreFailure(input.sessionName, pendingStage, holder, {
+            ok: false, reason: "restore_submission_unconfirmed", outcome: "rendered-unconfirmed",
+            sent: prior?.sent, inputPhase: prior?.inputPhase, activity: ready.activity,
+          });
+          return { triggered: false, reason: "send_failed" };
+        }
         if (!ready.ok) {
           this.recordRestoreFailure(input.sessionName, pendingStage, holder, ready, undefined,
             { unknownAllowed: sendOpts.allowUnknownWhileIdle === true });
@@ -3679,7 +3700,7 @@ export class ClaudeCompactionEnforcer {
     if (current) this.persist(sessionName, current.record.attemptId, {
       phase, ...(reason !== undefined ? { reason } : {}), lastDelivery,
       ...(phase === "compliance_prompt" && current.record.postRestoreAuditMode === "with_restore" ? {
-        restoreDeliveryCaveat: lastDelivery?.reason === "delivered_over_unreadable_pane" || lastDelivery?.reason === "delivered_over_unreadable_input_box" ? lastDelivery.reason : undefined,
+        restoreDeliveryCaveat: lastDelivery?.reason === "delivered_over_unreadable_pane" || lastDelivery?.reason === "delivered_over_unreadable_input_box" || lastDelivery?.reason === "restore_submission_unconfirmed" ? lastDelivery.reason : undefined,
       } : {}),
       ...(stagePendingSince !== undefined ? { stagePendingSince } : phase === "done" || phase === "ended" ? { stagePendingSince: undefined, restoreOwedSince: undefined } : {}),
     });
