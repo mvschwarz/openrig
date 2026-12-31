@@ -77,7 +77,7 @@ test("the page line never costs the person their allowance: a full message still
   assert.equal((await w.send({ text: "z".repeat(4001) })).status, 400, "past the allowance is refused as before");
   assert.equal(TWORDS.leftOut, "That message was too long to add which page you're on, so it went without it.");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /note\.textContent = r\?\.page === "left out" \? TWORDS\.leftOut : ""/, "the drawer says so");
+  assert.match(src, /note\.textContent = r\?\.page === "left out" \? TWORDS\.leftOut : /, "the drawer says so");
 });
 
 test("an app that hasn't said what's selected is named by itself, not by its description", () => {
@@ -117,8 +117,8 @@ test("the top bar's control names the agent last talked to here, else 'Talk to a
 test("the drawer: '<agent> · Change', Conversation / Terminal (the agent page's own views), and the line that the agent sees the page", () => {
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /<button class="ap-agent-btn" type="button" data-talk-change aria-label=\$\{`\$\{TWORDS\.change\} \(\$\{name\} now\)`\}/);
-  assert.match(src, /if \(tab === "term"\) \{ await agents\.terminal\(box, agent, ctx, signal\); return; \}/);
-  assert.match(src, /body: \{ \.\.\.body, page: pageNow\(doc, globalThis\.location\) \}/);
+  assert.match(src, /if \(tab === "term"\) \{ await agents\.terminal\(box, agent, ctx, tabSignal, null, null, \(\) => \{ void show\("term"\); \}\); return; \}/);
+  assert.match(src, /body: \{ \.\.\.body, \.\.\.\(page\.path \? \{ page \} : \{\}\) \}/);
   assert.equal(TWORDS.change, "Change agent");
   assert.equal(TWORDS.pickTitle, "Which agent do you want to talk to?");
 });
@@ -136,3 +136,66 @@ test("the keyboard goes with the sidebar: into its pick step's question, or to t
   assert.match(src, /to\.matches\("\[data-app-chat-pick-line\]"\) \? !el\.contains\(now\) : \(!now \|\| now === d\.body\)/, "never taken from a control that has it");
 });
 
+
+// A page's name and address carry no control or format character (a word joiner, a NUL), and the address no backslash (a browser reads
+// one as a slash, so "/\elsewhere.example" is another site): the address is refused, the name's marks dropped.
+test("a page address with a backslash or a control or format character is refused, and those characters are dropped from its name", async (t) => {
+  const w = await world(t);
+  for (const path of ["/a\\b", "/a\u0000b", "/a\u2060b", "/\\elsewhere.example/x", "/a\tb", "/a\u00ADb"]) {
+    await w.send({ text: "hi", page: { name: "X", path } });
+    assert.equal(w.writes.at(-1).text, "hi", JSON.stringify(path));
+  }
+  await w.send({ text: "hi", page: { name: "W\u2060ork\u0000\u00AD\tlog", path: "/work" } });
+  assert.equal(w.writes.at(-1).text, `Sent from Studio while your person had "Work log" open: ${w.origin}/work.\n\nhi`);
+});
+
+// A page's address is sent whole or not at all: never cut into a different one. Files' paths can run past 300 characters.
+test("a long page address is sent whole up to the bound, and one past it is left out and said so, never cut short", async (t) => {
+  const { PAGE_PATH_MAX } = await import("../web/shell/talk.mjs");
+  assert.equal(PAGE_PATH_MAX, 2000);
+  const doc = { querySelector: (q) => (q.includes("[slot=tools]") ? { textContent: "Files" } : null) };
+  const long = `/files/work/${"a".repeat(150)}/${"b".repeat(150)}/notes.md`;
+  assert.equal(long.length > 300, true);
+  assert.equal(pageNow(/** @type {any} */ (doc), new URL(`https://studio.example${long}`)).path, long, "whole");
+  const over = `/files/work/${"c".repeat(PAGE_PATH_MAX)}`;
+  assert.equal(pageNow(/** @type {any} */ (doc), new URL(`https://studio.example${over}`)).path, null, "past the bound: none, never a shortened one");
+  const w = await world(t);
+  await w.send({ text: "hi", page: { name: "Files", path: long } });
+  assert.equal(w.writes.at(-1).text, `Sent from Studio while your person had "Files" open: ${w.origin}${long}.\n\nhi`, "the host sends it whole");
+  const edge = `/${"d".repeat(PAGE_PATH_MAX - 1)}`;
+  await w.send({ text: "hi", page: { name: "Files", path: edge } });
+  assert.ok(w.writes.at(-1).text.includes(`${w.origin}${edge}.`), "the bound itself is sent");
+  await w.send({ text: "hi", page: { name: "Files", path: `${edge}e` } });
+  assert.equal(w.writes.at(-1).text, "hi", "one past it isn't");
+  assert.equal(TWORDS.noAddress, "This page's address is too long to send, so the message went without which page you're on.");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /!page\.path && r\?\.delivered !== false \? TWORDS\.noAddress/, "the drawer says it went without the page");
+  const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  assert.ok(host.includes("{0,1999}$/u.test(b.page.path)"), "the host's bound is PAGE_PATH_MAX");
+});
+
+// Each of the drawer's tabs runs under its own signal, ended before another view takes the box, and Watch / Type remounts the Terminal in
+// the drawer (the page's own redraw keeps the drawer as it is).
+test("the drawer's tabs: the view before is ended before another mounts, and Watch or Type remounts the Terminal there", () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /signal\.addEventListener\("abort", \(\) => tabCtl\?\.abort\(\), \{ once: true \}\);/, "the drawer's close ends the tab's view");
+  assert.match(src, /tabCtl\?\.abort\(\); const tc = new AbortController\(\); tabCtl = tc; if \(signal\.aborted\) tc\.abort\(\);/, "each show ends the view before");
+  assert.match(src, /await agents\.conversation\(box, agent, \{\}, ctx, tabSignal, \{/, "the Conversation runs under the tab's signal");
+  const agents = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(agents, /export async function terminal\(el, a, ctx, signal, needs = null, paired = null, remount = /);
+  assert.match(agents, /const again = \(\) => \(remount \? remount\(\) : ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\)\);/);
+  assert.match(agents, /else ctx\.store\.set\("termMode", m\); again\(\); \};/, "Watch / Type");
+  assert.match(agents, /forgetMachines\(\); again\(\); \};/, "a retry");
+});
+
+// On an app the top bar's control names what it opens: the app's own agent, or the pick when it has none; elsewhere the agent last talked to.
+test("the top bar's Talk to names the app's own agent on an app page, and redraws once the app has drawn", () => {
+  const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  const label = app.slice(app.indexOf("const talkLabel = () => {"), app.indexOf("async function openTalk()"));
+  assert.match(label, /if \(document\.querySelector\("\[data-app-talk-choose\]"\)\) return TWORDS\.talkAny;/);
+  assert.match(label, /document\.querySelector\("button\[data-app-talk\]\[data-app-talk-name\]"\)/);
+  assert.ok(label.indexOf("data-app-talk-choose") < label.indexOf("lastAgent("), "the app's own first; the remembered agent only after");
+  const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(apps, /data-app-talk data-app-talk-name=\$\{talker\}/);
+  assert.match(apps, /globalThis\.dispatchEvent\?\.\(new CustomEvent\("or-talk-agent"\)\);/);
+});

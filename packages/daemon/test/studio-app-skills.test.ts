@@ -475,6 +475,23 @@ describe("a pick's moves hold under failure, overlap and a switch", () => {
   });
 });
 
+describe("an app's agent is the seat its record names", () => {
+  it("a seat whose session name another rig took since is still the recorded rig's seat", () => {
+    const w = world();
+    try {
+      const other = w.rigRepo.createRig("replacement"), there = w.rigRepo.addNode(other.id, "dev.claude", { runtime: "claude-code", cwd: "/elsewhere" });
+      // The same session name, now the replacement rig's newer session (as once the first rig was archived and the name taken again).
+      w.db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES (?, ?, ?)").run("zz-replacement-session", there.id, "dev-claude@studio");
+      const seat = appAgent.seatOf(w.db, w.rig.id, "dev.claude");
+      expect(seat?.rigId).toBe(w.rig.id);
+      expect(seat?.nodeId).toBe(w.claude.id);
+      expect(seat?.cwd).toBe("/project");
+      expect(appAgent.seatOf(w.db, other.id, "dev.claude")?.nodeId).toBe(there.id);
+      expect(appAgent.seatOf(w.db, w.rig.id, "dev.nobody")).toBeNull();
+    } finally { w.db.close(); }
+  });
+});
+
 describe("the daemon's own app skills refresh", () => {
   it("a refresh whose deps can't be built (a settings file that can't be read) is reported, never an unhandled rejection", async () => {
     const quietly = (appAgent as Record<string, unknown>)["refreshAppAgentsQuietly"] as
@@ -483,6 +500,23 @@ describe("the daemon's own app skills refresh", () => {
     const warned: string[] = [];
     await expect(quietly!(() => { throw new Error("config.json: Unexpected token"); }, (m) => warned.push(m))).resolves.toBeUndefined();
     expect(warned).toEqual(["app skills not refreshed: config.json: Unexpected token"]);
+  });
+
+  it("a refresh that resolves with a seat whose copy couldn't be written (an operator's edit) reports that seat too", async () => {
+    const w = world();
+    try {
+      new AppAgentStore(w.db).set("sketch", { rigId: w.rig.id, logicalId: "dev.claude" }, "Rosa");
+      const warned: string[] = [];
+      await appAgent.refreshAppAgentsQuietly(() => w.deps, (m) => warned.push(m));
+      expect(warned).toEqual([]);
+      expect(existsSync(join(w.claudeSkill, "SKILL.md"))).toBe(true);
+      // An edit by hand in the agent's copy: the next refresh refuses to write over it, and says so.
+      writeFileSync(join(w.claudeSkill, "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: Edited by hand.\n---\n");
+      writeFileSync(join(w.ws, "extensions", "apps", "sketch", "skills", "drawing-in-sketch", "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: A new release.\n---\n\nnew\n");
+      await appAgent.refreshAppAgentsQuietly(() => w.deps, (m) => warned.push(m));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toMatch(/^app skills not refreshed on dev-claude@studio: /);
+    } finally { w.db.close(); }
   });
 
   it("runs again once a Studio start is ready, so a new release's shipped skill reaches its agent then, not at its next launch", () => {

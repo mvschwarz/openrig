@@ -230,7 +230,15 @@ let headerShell = null, headerMarkup = null;
 // Talk to an agent from any page (talk.mjs): the top bar's control opens that agent's conversation beside the page, or closes it. On an
 // app with no agent yet, it is the app's own Talk to (its pick step gives the app's skill and opens the conversation); elsewhere the agent
 // this person last talked to here, else the pick.
-const talkLabel = () => { const a = lastAgent(String(S.info.workspace || "")); return a ? TWORDS.talkTo(a.name) : TWORDS.talkAny; };
+// Its words say what it opens: on an app, the app's own agent (or the pick, with none yet); elsewhere the last agent talked to.
+const talkLabel = () => {
+  if (/^\/apps\/[^/]+/.test(location.pathname)) {
+    if (document.querySelector("[data-app-talk-choose]")) return TWORDS.talkAny;
+    const own = /** @type {HTMLElement | null} */ (document.querySelector("button[data-app-talk][data-app-talk-name]"));
+    if (own?.dataset.appTalkName) return TWORDS.talkTo(own.dataset.appTalkName);
+  }
+  const a = lastAgent(String(S.info.workspace || "")); return a ? TWORDS.talkTo(a.name) : TWORDS.talkAny;
+};
 async function openTalk() {
   if (parse().peek?.kind === "app-agent") { go(withPeek(null)); return; }
   const onApp = /^\/apps\/[^/]+/.test(location.pathname);

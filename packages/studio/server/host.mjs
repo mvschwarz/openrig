@@ -4632,10 +4632,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const slice = kind ? absOfRoot(b.about.folder?.root, b.about.folder?.path) : null;
           // One line of plain text, always: every kind of line break (CR, LF, NEL, U+2028/9) is a space, and the invisible marks that
           // change direction or hide text (zero-width, bidi embeddings and isolates, BOM) are dropped.
-          const oneLine = (t, n) => String(t ?? "").replace(/[\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "").replace(/ {2,}/g, " ").trim().slice(0, n);
+          const oneLine = (t, n) => String(t ?? "").replace(/[\t\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/ {2,}/g, " ").trim().slice(0, n);
           // The agent sidebar (web/shell/talk.mjs): the page the person had open, as data from Studio: its name and its address on this
-          // Studio (a path on this origin, never another site's). One line, as data. Only from this Studio's own page (its Origin).
-          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s\u0085\u2028\u2029\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]{0,299}$/.test(b.page.path) ? b.page : null;
+          // Studio (a path on this origin, never another site's: no backslash, which a browser reads as a slash). One line, as data, with no
+          // control or format character in it, and whole: up to talk.mjs's PAGE_PATH_MAX (2,000), never cut short into another address.
+          // Only from this Studio's own page (its Origin).
+          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{0,1999}$/u.test(b.page.path) ? b.page : null;
           const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
           const about = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + oneLine(ab.title, 160) : ""}\n\n`
             : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "";

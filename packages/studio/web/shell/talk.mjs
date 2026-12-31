@@ -13,7 +13,11 @@ export const TWORDS = Object.freeze({
   on: (/** @type {string} */ what) => `Each message tells it you're on ${what}.`,
   // When a message is too long for the page line too, the message goes whole and the line is left out: said, once, under it.
   leftOut: "That message was too long to add which page you're on, so it went without it.",
+  // A page whose address is longer than an agent is sent: the message goes without the page line, and says so.
+  noAddress: "This page's address is too long to send, so the message went without which page you're on.",
 });
+/** The longest page address an agent is sent (the host's bound too): a longer one is left out, never cut into a different address. */
+export const PAGE_PATH_MAX = 2000;
 
 const LAST = "openrig.talkAgent";
 /** The agent this person last talked to from the sidebar, kept in this browser per workspace: { id, name } or null. */
@@ -39,5 +43,6 @@ export function pageNow(doc, loc) {
   const crumb = clean(doc.querySelector("#apptitle") ? doc.querySelector("#appcrumb[data-app-said]")?.textContent : "");
   const name = [place, head, crumb].filter((x, i, all) => x && all.indexOf(x) === i).join(" › ");
   const u = new URL(loc.href); u.searchParams.delete("peek");
-  return { name, path: (u.pathname + u.search).slice(0, 300), seeing: crumb || head || place };
+  const path = u.pathname + u.search;
+  return { name, path: path.length <= PAGE_PATH_MAX ? path : null, seeing: crumb || head || place };
 }

@@ -474,20 +474,29 @@ export default /** @satisfies {import("../../types").Place} */ ({
       seeNow(); const seeTimer = setInterval(seeNow, 1000); signal.addEventListener("abort", () => clearInterval(seeTimer), { once: true });
       el.replaceChildren(bar, job, sees, box, note);
       const term = !!agent.capabilities?.terminal;
+      // Each tab's view runs under its own signal, ended when another tab (or the same one, remounted) takes the box or the drawer closes:
+      // a view still reading, polling or connected never draws into the box once it's another view's.
+      let tabCtl = /** @type {AbortController | null} */ (null);
+      signal.addEventListener("abort", () => tabCtl?.abort(), { once: true });
       const show = async (/** @type {"conv" | "term"} */ tab) => {
+        tabCtl?.abort(); const tc = new AbortController(); tabCtl = tc; if (signal.aborted) tc.abort();
+        const tabSignal = tc.signal;
         talkTab = tab;
         // One row: Conversation / Terminal (the agent's name is the drawer's title), and Change agent.
         render(html`${
           term ? html`<div class="or-tabs segmented" role="group" aria-label=${name}><button type="button" data-talk-tab="conv" aria-pressed=${String(tab === "conv")} @click=${() => tab !== "conv" && show("conv")}>${TWORDS.conversation}</button><button type="button" data-talk-tab="term" aria-pressed=${String(tab === "term")} @click=${() => tab !== "term" && show("term")}>${TWORDS.terminal}</button></div>` : html`<span></span>`}<button class="ap-agent-btn" type="button" data-talk-change aria-label=${`${TWORDS.change} (${name} now)`} @click=${() => ctx.peek?.({ kind: "app-agent", ref: "-" })}>${TWORDS.change}</button>`, bar);
         note.textContent = "";
         box.replaceChildren();
-        if (tab === "term") { await agents.terminal(box, agent, ctx, signal); return; }
+        // Watch / Type (and a retry) remount the Terminal here: the page's own redraw keeps this drawer as it is.
+        if (tab === "term") { await agents.terminal(box, agent, ctx, tabSignal, null, null, () => { void show("term"); }); return; }
         // Each message carries the page the person has open (pageNow): the host adds one line for the agent (host.mjs, agent send).
         const base = `/api/studio/agents/${encodeURIComponent(agent.id)}`;
-        await agents.conversation(box, agent, {}, ctx, signal, { canSend: v.canSend,
+        await agents.conversation(box, agent, {}, ctx, tabSignal, { canSend: v.canSend,
           api: { send: async (/** @type {any} */ body) => {
-            const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, page: pageNow(doc, globalThis.location) } });
-            note.textContent = r?.page === "left out" ? TWORDS.leftOut : "";   // the person's whole text went; only the page line didn't
+            // A page whose address is too long to send goes without the page line, and the note says so.
+            const page = pageNow(doc, globalThis.location);
+            const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, ...(page.path ? { page } : {}) } });
+            note.textContent = r?.page === "left out" ? TWORDS.leftOut : !page.path && r?.delivered !== false ? TWORDS.noAddress : "";   // the person's whole text went; only the page line didn't
             return r;
           } } });
       };
@@ -609,7 +618,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // preview has none.
       agentable ? html`<span class="ap-agentwrap" id="appagent">${agentPartTpl(a, a.by ? seatName(a.by) : "")}</span>` : nothing}</div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)} aria-label=${AWORDS.talk(talker)} title=${AWORDS.talk(talker)}>${AWORDS.talkChoose}</button>`
+      talker ? html`<button class="or-btn small" type="button" data-app-talk data-app-talk-name=${talker} aria-pressed=${String(talking)} aria-label=${AWORDS.talk(talker)} title=${AWORDS.talk(talker)}>${AWORDS.talkChoose}</button>`
         : agentable ? html`<button class="or-btn small" type="button" data-app-talk-choose>${AWORDS.talkChoose}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
@@ -654,6 +663,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const back = /** @type {HTMLElement | null} */ (el.querySelector("[data-app-agent-open]"));
         (back && back.offsetParent !== null ? back : /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary")))?.focus();
       }
+      // The top bar's Talk to names this app's agent (shell/app.mjs talkLabel reads the row's button): it redraws once the app has drawn.
+      globalThis.dispatchEvent?.(new CustomEvent("or-talk-agent"));
       el.querySelector("[data-app-agent-open]")?.addEventListener("click", () => opened(false));
       el.querySelector("[data-app-talk-choose]")?.addEventListener("click", () => opened(true));
       el.querySelector("[data-app-talk-choose-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(true); });
