@@ -40,11 +40,18 @@ export const MENU_ITEM = '[role="menuitem"], [role="menuitemcheckbox"], [role="m
 // A hidden item (the agent page's "Just you" on a tab that isn't the Conversation) isn't one: the keys never land on it.
 export const menuItems = (panel) => [...(panel?.querySelectorAll(MENU_ITEM) ?? [])].filter((el) => !el.disabled && !el.hidden && !el.closest?.("[hidden]"));
 const isOff = (el) => el?.getAttribute?.("aria-disabled") === "true";
-/** An item's name for typeahead: its aria-label when it has one (an input whose visible words live in a sibling span),
- *  else its own words without the note in its <small>, lower-cased. */
-export const itemName = (el) => ((el?.getAttribute?.("aria-label") ?? "").trim()
-  || [...(el?.childNodes ?? [])].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.localName !== "small"))
-    .map((n) => n.textContent).join("").trim()).toLowerCase();
+/** An item's name for typeahead, lower-cased: its aria-label; else the words of what its aria-labelledby names (an input, such as a switch,
+ *  whose words sit beside it); else its own words, without the note in its <small>. */
+export const itemName = (el) => {
+  const attr = (/** @type {string} */ k) => String(el?.getAttribute?.(k) ?? "").trim();
+  const label = attr("aria-label");
+  if (label) return label.toLowerCase();
+  const doc = el?.ownerDocument, by = attr("aria-labelledby").split(/\s+/).filter(Boolean)
+    .map((id) => String(doc?.getElementById?.(id)?.textContent ?? "").trim()).filter(Boolean).join(" ");
+  if (by) return by.toLowerCase();
+  return [...(el?.childNodes ?? [])].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.localName !== "small"))
+    .map((n) => n.textContent).join("").trim().toLowerCase();
+};
 /** Typeahead: the index of the item whose name starts with what was typed, searching after the current one and wrapping; null if none.
  *  One letter, or the same letter again and again, moves on to the next match; a longer word can stay on the current item. */
 export function menuFind(names, typed, current) {

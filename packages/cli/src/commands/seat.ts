@@ -528,8 +528,8 @@ function printHuman(status: SeatStatusResponse): void {
 
 /** #4443: the runtime is ready, and the conversation it was asked to resume isn't proven yet. */
 export function conversationUnverifiedLine(unverified: { since: string; detail: string }): string {
-  return `Conversation: unverified since ${unverified.since}: the runtime is ready, but the conversation it was asked to `
-    + `resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
+  return `Conversation: unverified since ${unverified.since}: the seat is running, but the conversation it was asked to `
+    + `resume isn't proven. A later proof of that conversation marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 function printHumanHandoverPlan(plan: SeatHandoverPlan): void {
@@ -717,6 +717,33 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     console.log(JSON.stringify(result.data, null, json ? undefined : 2));
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
+  cmd.command("rename")
+    .argument("<seat>", "Canonical session, logical id or exact durable node id on this daemon")
+    .requiredOption("--to <pod.member>", "New logical name in the same rig; no alias remains")
+    .option("--dry-run", "List stopped-seat readiness, files, work, timers, bindings and omissions without changing anything")
+    .option("--rename-id <id>", "Retry this exact operation after a lost answer or an interrupted file move")
+    .option("--reason <text>", "Why the seat is renamed; required for apply")
+    .option("--operator <address>", "Operator when no managed sender identity is present")
+    .option("--json", "Print JSON for agents")
+    .description("Rename an intentionally stopped managed seat in place, preserving its identity and leaving its old name free")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; renameId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      if (!opts.dryRun && !opts.reason?.trim()) { console.error("Apply needs --reason <text>; use --dry-run to inspect first."); process.exitCode = 1; return; }
+      const deps = getDeps(), daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const renameId = opts.dryRun ? undefined : opts.renameId ?? `rename-${randomUUID()}`;
+      if (renameId) console.error(`Rename id: ${renameId}. If the answer is lost, repeat this command with --rename-id ${renameId}; its recorded node is used even if the old name is reused.`);
+      try {
+        const result = await deps.clientFactory(getDaemonUrl(daemon)).post<Record<string, unknown>>("/api/seat/rename", {
+          source, to: opts.to, dryRun: !!opts.dryRun,
+          ...(renameId ? { renameId } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+        console.log(JSON.stringify(result.data, null, opts.json ? undefined : 2));
+        if (result.status >= 400 || result.data.ok !== true) process.exitCode = 1;
+      } catch (error) {
+        console.error(`Rename outcome is unknown: ${error instanceof Error ? error.message : "daemon request failed"}. ${renameId ? `Retry the same command with --rename-id ${renameId}.` : "Preview again."}`);
+        process.exitCode = 1;
+      }
+    });
   cmd.command("history")
     .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
@@ -1066,7 +1093,7 @@ rig seat handover, THEN retarget the view. Examples:
   cmd
     .command("clear-attention")
     .argument("<session>", "Canonical session name (e.g. dev-impl@my-rig)")
-    .option("--reason <text>", "Attest startup or subset-restore attention, or that a prompt the latest hook names is gone; cannot bypass full-restore or pane-identity checks")
+    .option("--reason <text>", "Attest startup or subset-restore attention, acknowledge a full restore's attention its checks can't settle (recovery stays unproven), or say a prompt the latest hook names is gone; cannot bypass pane-identity checks")
     .option("--json", "JSON output for agents")
     .description("Reconcile seat attention using the checks for its attention class")
     .addHelpText("after", `
@@ -1079,9 +1106,13 @@ Examples:
 also say a prompt is gone: when the seat's latest hook still says it waits on a
 person (a permission prompt declined or answered with no hook after) and sends
 are refused, --reason "<what you saw>" records the prompt cleared. Each send
-still checks the pane for a prompt it recognizes. It does
-not bypass full-restore continuity or pane-identity checks. Acknowledgment alone
-does not prove that the original conversation resumed.
+still checks the pane for a prompt it recognizes. A full restore's attention is
+first checked against the live seat; when that check can't settle it, --reason
+acknowledges it and prints what stays unproven. The outcome stays as it was:
+acknowledgment never records the conversation as resumed. It covers only the
+attempt and occupant you addressed: a newer occupant, a changed binding or
+token, or a restore that includes the seat while it was checked is not
+acknowledged. It does not bypass pane-identity checks.
 If the recorded native token needs correction and you know the actual token:
 ${process.platform === "win32" ? "In PowerShell:\n" : ""}  ${resumeTokenStdinExample("dev-impl@my-rig", "verified native token")}
 Then rerun clear-attention to check the live evidence. Setting the token alone,
@@ -1113,6 +1144,13 @@ identity remains unverified; a version number alone cannot clear it.
         const detail = res.data["detail"] as string | undefined;
         console.error(`${code ?? "error"}: ${detail ?? String(res.data["error"] ?? "unknown")}`);
         process.exitCode = 1;
+        return;
+      }
+      const ack = res.data["acknowledgment"] as { attemptId?: number; from?: string; unproven?: { code?: string; detail?: string };
+        paneIdentity?: string } | undefined;
+      if (ack) {
+        console.log(`Acknowledged ${session}'s full-restore attention (attempt ${ack.attemptId}, ${ack.from}): recovery not proven (${ack.unproven?.code}: ${ack.unproven?.detail})`
+          + (ack.paneIdentity === "unverified" ? ". Its pane identity is still unverified; only live evidence clears that." : ""));
         return;
       }
       const clearedBy = res.data["clearedBy"] as string | undefined;

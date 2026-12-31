@@ -49,6 +49,115 @@ describe("reading references in text", () => {
     const text = "Read /etc/team/a.md and ~/notes/b.md.\nRun /compact.\n```\ncat /etc/in/fence.md\n```\nWorktrees go in ~/work/wt/<name>.\nGET /api/rigs/x\n";
     expect(pathsIn(text).map((p) => [p.path, p.line])).toEqual([["/etc/team/a.md", 1], ["~/notes/b.md", 1]]);
   });
+  it("preserves colons in filenames while removing trailing line and column references", () => {
+    const text = [
+      "Read /home/me/skills/shared:orchestration-team/SKILL.md.",
+      "Read ~/skills/shared:orchestration-team/SKILL.md:48.",
+      "Read /home/me/notes:review.md.",
+      "Read /home/me/file.md:48 and /home/me/file.md:48:7.",
+      "Read /home/me/skills/shared:orchestration-team/SKILL.md:48#details.",
+    ].join("\n");
+    expect(pathsIn(text)).toEqual([
+      { path: "/home/me/skills/shared:orchestration-team/SKILL.md", line: 1 },
+      { path: "~/skills/shared:orchestration-team/SKILL.md", line: 2 },
+      { path: "/home/me/notes:review.md", line: 3 },
+      { path: "/home/me/file.md", line: 4 },
+      { path: "/home/me/file.md", line: 4 },
+      { path: "/home/me/skills/shared:orchestration-team/SKILL.md", line: 5 },
+    ]);
+  });
+  it("checks the full namespaced skill path on disk and reports only a genuinely missing file", () => {
+    const s = seat(({ home }) => `Read ${home}/skills/shared:orchestration-team/SKILL.md:48.\nRead ${home}/skills/shared:missing/SKILL.md.`);
+    write(path.join(s.home, "skills", "shared:orchestration-team", "SKILL.md"), "# Orchestration");
+    const findings = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/skills/`));
+    expect(findings.map((f) => [f.severity, f.ref])).toEqual([
+      ["gap", `${s.home}/skills/shared:missing/SKILL.md`],
+    ]);
+  });
+  it.each([
+    ["Read /home/me/a.md:/home/me/b.md before you start.", "/home/me/a.md"],
+    ["export PATH=/usr/bin:/bin", "/usr/bin"],
+    ["export PATH=/usr/bin:node_modules/.bin", "/usr/bin"],
+    ['export PATH="/usr/bin:node_modules/.bin"', "/usr/bin"],
+    ["Read /home/me/a.md:12-20", "/home/me/a.md"],
+    ["Mount /srv/data:/data:ro", "/srv/data"],
+    ["Run /home/me/test_x.py::test_one", "/home/me/test_x.py"],
+    ["See /home/me/check.ts:pathsIn", "/home/me/check.ts"],
+  ])("keeps colon-separated expressions from becoming a filename: %s", (text, expected) => {
+    expect(pathsIn(text)).toEqual([{ path: expected, line: 1 }]);
+  });
+  it.each([
+    "PYTHONPATH=/home/me/lib:vendor", "export PYTHONPATH=/home/me/lib:vendor",
+    'PYTHONPATH="/home/me/lib:vendor"', "export PYTHONPATH='/home/me/lib:vendor'",
+    "LD_LIBRARY_PATH=/home/me/lib:vendor", "export LD_LIBRARY_PATH=/home/me/lib:vendor",
+    "LD_LIBRARY_PATH='/home/me/lib:vendor'", 'export LD_LIBRARY_PATH="/home/me/lib:vendor"',
+    "NODE_PATH=/home/me/lib:vendor", "CPATH=/home/me/lib:vendor",
+  ])("reads a search-path assignment as entries: %s", (text) => {
+    expect(pathsIn(text)).toEqual([{ path: "/home/me/lib", line: 1 }]);
+  });
+  it("finds every absolute and home-relative entry in quoted and unquoted search-path lists", () => {
+    expect(pathsIn('export LD_LIBRARY_PATH="/home/me/one:vendor:/home/me/two:~/lib/three"\nPYTHONPATH=vendor:/home/me/four::/home/me/five')).toEqual([
+      { path: "/home/me/one", line: 1 }, { path: "/home/me/two", line: 1 }, { path: "~/lib/three", line: 1 },
+      { path: "/home/me/four", line: 2 }, { path: "/home/me/five", line: 2 },
+    ]);
+  });
+  it("reports a missing absolute search-path entry while retaining existing entries", () => {
+    const s = seat(({ home }) => `export PYTHONPATH="${home}/lib:vendor:${home}/missing:${home}/other"`);
+    fs.mkdirSync(path.join(s.home, "lib")); fs.mkdirSync(path.join(s.home, "other"));
+    expect(checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/`)).map((f) => [f.severity, f.ref]))
+      .toEqual([["gap", `${s.home}/missing`]]);
+  });
+  it.each(["", '"', "'"])("repairs a search-path entry with quote %j, retaining the relative entry", (quote) => {
+    const s = seat(({ home }) => `export PYTHONPATH=${quote}${home}/lib:vendor${quote}`);
+    const replacement = write(path.join(s.home, "moved/lib"), "Moved reference");
+    const original = fs.readFileSync(s.guidanceFile, "utf8");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .find((f) => f.ref === `${s.home}/lib`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair?.after).toBe(`export PYTHONPATH=${quote}${replacement}:vendor${quote}`);
+    expect(fs.readFileSync(s.guidanceFile, "utf8")).toBe(original);
+  });
+  it("keeps a search-path gap without inserting the only colon-containing candidate", () => {
+    const s = seat(({ home }) => `export PYTHONPATH="${home}/missing/lib:vendor"`);
+    write(path.join(s.home, "shared:tools/lib"), "Only same-named candidate");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find(f => f.ref === `${s.home}/missing/lib`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair).toBeUndefined();
+  });
+  it("still repairs an ordinary colon filename beside a search-path assignment", () => {
+    const s = seat(({ home }) => `PYTHONPATH=${home}/existing:vendor Read ${home}/missing/shared:tool.`);
+    write(path.join(s.home, "existing"), "Existing search-path entry");
+    const candidate = write(path.join(s.home, "shared:tools/shared:tool"), "Only ordinary file candidate");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find(f => f.ref === `${s.home}/missing/shared:tool`);
+    expect(finding?.severity).toBe("gap");
+    expect(finding?.repair?.after).toBe(`PYTHONPATH=${s.home}/existing:vendor Read ${candidate}.`);
+  });
+  it("preserves namespaced filenames outside known search-path assignments on the same line", () => {
+    expect(pathsIn('PYTHONPATH=/home/me/lib:vendor; FILE=/skills/provider:skill Read /skills/provider:skill')).toEqual([
+      { path: "/home/me/lib", line: 1 }, { path: "/skills/provider:skill", line: 1 }, { path: "/skills/provider:skill", line: 1 },
+    ]);
+    expect(pathsIn('OUTPUT_PATH="/skills/provider:skill"')).toEqual([{ path: "/skills/provider:skill", line: 1 }]);
+  });
+  it("repairs only the missing namespaced reference, preserving a longer filename and numeric suffix", () => {
+    const s = seat(({ home }) => `Read ${home}/skills/shared:review:extra then ${home}/skills/shared:review:48:7.`);
+    const extra = path.join(s.home, "skills/shared:review:extra");
+    const replacement = path.join(s.home, "skills/new/shared:review");
+    write(extra, "Existing longer filename");
+    write(replacement, "Moved reference");
+    const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .find((f) => f.ref === `${s.home}/skills/shared:review`);
+    expect(finding?.repair?.after).toBe(`Read ${extra} then ${replacement}:48:7.`);
+    expect(fs.readFileSync(extra, "utf8")).toBe("Existing longer filename");
+  });
+  it("offers no destructive path repair for existing colon-separated files or a line range", () => {
+    const s = seat(({ home }) => `Read ${home}/a.md:${home}/b.md before you start.\nRead ${home}/a.md:12-20.`);
+    write(path.join(s.home, "a.md"), "a");
+    write(path.join(s.home, "b.md"), "b");
+    expect(checkSeatContext(buildSeatContext(s.input), s.env()).findings
+      .filter((f) => f.kind === "path" && f.ref.startsWith(`${s.home}/`))).toEqual([]);
+  });
   it("skips paths the text tells the seat to create, across a sentence that runs onto the next line", () => {
     expect(pathsIn("Make a key: ssh-keygen -f ~/keys/deploy\n`~/PAUSE` pauses every agent (all of\nthem): don't create it")).toEqual([]);
   });
@@ -133,6 +242,14 @@ describe("foreignPath", () => {
   it("is this machine's when it reaches into this machine's own tree, a typo included", () => {
     expect(foreignPath("/home/me/wrok/a.md", exists, "/home/me")).toBe(false);
     expect(foreignPath("/home/me/work/missing.md", exists, "/home/me")).toBe(false);
+  });
+  it("does not treat a '..'-prefixed file or folder under home as another user's home", () => {
+    const onlyHomeParent = new Set(["/", "/home"]);
+    const existsParent = (p: string) => onlyHomeParent.has(p);
+    expect(foreignPath("/home/me/..notes.md", existsParent, "/home/me")).toBe(false);
+    expect(foreignPath("/home/me/..dir/plan.md", existsParent, "/home/me")).toBe(false);
+    expect(foreignPath("/home/someone/a.md", existsParent, "/home/me")).toBe(true);
+    expect(foreignPath("/home/me-other/a.md", existsParent, "/home/me")).toBe(true);
   });
   it("on a Mac, another person's /Users folder is another machine's, wherever this daemon's own home is; a typo in your own is a gap", () => {
     const mac = new Set(["/", "/Users", "/Users/maya", "/Users/maya/code", "/private/var/run/openrig-home"]);
@@ -232,6 +349,23 @@ describe("checkSeatContext", () => {
     const rigOwn = run(path.join(s.root, "rig-assets"));
     expect(rigOwn.repair?.file, "a source that isn't OpenRig's is repairable").toBe(path.join(s.root, "rig-assets", "guidance", "CULTURE-default.md"));
     expect(run(path.join(s.root, "old", "node_modules", "@openrig", "cli", "daemon", "assets")).repair, "another install's shipped file never is").toBeUndefined();
+  });
+
+  it("treats '..'-prefixed files directly inside protectedRoots as built-in while keeping outside '..'-prefixed rig files repairable", () => {
+    const s = seat(() => "# dev1-impl");
+    const text = `# Notes\nRead ${s.home}/docs/playbook.md before you start.`;
+    write(path.join(s.home, "docs", "team", "playbook.md"), "the playbook");
+    const run = (src: string, owner: string) => {
+      write(src, text);
+      fs.writeFileSync(s.guidanceFile, `# dev1-impl\n\n${block("..notes.md", text)}\n`);
+      const files = [{ path: "..notes.md", absolutePath: src, ownerRoot: owner, deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["fresh_start" as const] }];
+      return checkSeatContext(buildSeatContext({ ...s.input, startupFiles: files }), s.env())
+        .findings.find((x) => x.kind === "path" && x.severity === "gap")!;
+    };
+    const inProtected = run(path.join(s.assets, "..notes.md"), s.assets);
+    expect(inProtected.repair).toBeUndefined();
+    const outsideProtected = run(path.join(s.root, "..rig-notes", "..notes.md"), path.join(s.root, "..rig-notes"));
+    expect(outsideProtected.repair?.file).toBe(path.join(s.root, "..rig-notes", "..notes.md"));
   });
 
   it("reads a block's commands from its source as the next start writes it, not the copy the seat started with (#5439)", () => {

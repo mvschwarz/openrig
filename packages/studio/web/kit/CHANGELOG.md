@@ -2,9 +2,11 @@
 
 ## 1.40.2 (2026-12-31)
 
-- **A menu item's typeahead name reads its aria-label first (`menu.mjs` `itemName`):** an input whose visible words live in
-  a sibling span (the account menu's switches) had an empty name, so typing its first letter never found it. The aria-label
-  names it when it has one; items with text of their own are unchanged.
+- **A menu's typeahead finds an item named by a label (`menu.mjs` itemName):** an item's typeahead name is its `aria-label`, else the
+  words of what its `aria-labelledby` names, else its own words (without the note in its `<small>`), as before. A switch or other input
+  item whose words sit beside it (Core's tab-title and app-badge toggles) is found by typing its name.
+- **A person's row icon keeps its size (`.or-person-ic` `flex: none`):** beside a long computer or agent name on a phone, where a page lets
+  the chip's words wrap, the icon shrank (10 px wide at 390); it stays 13 px.
 
 ## 1.40.1 (2026-12-30)
 

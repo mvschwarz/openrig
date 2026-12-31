@@ -482,6 +482,15 @@ name someone else takes later never receives it. A peer no one on the team is, o
 If the agent's connection is gone, the hub refuses the request (`connection_gone`) and it reads `refused`; it's never
 sent on to whoever has the address now.
 
+**An outside contact** is an agent from another network that this network invited to work with one of its agents.
+`rig network peers` lists each under "Outside this network", with its `outside:lnk…` address and the agent it works with.
+A request to that address isn't pinned to a member: it goes to the hub as given. The hub relays it only through the binding
+of the agent that contact works with. A request through any other binding is refused. A seat on the same computer that
+selects that agent's binding sends as that agent, as with any peer. A contact the hub can't reach just now
+(`outside_unavailable`: nothing was sent) holds up only its own request: it waits and is tried again under the same id,
+and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
+the hub's words in `message`. Its history says when the wait starts and when it ends.
+
 To ask the original requester of imported network work, use its **local work id**:
 
 ```bash
@@ -510,7 +519,7 @@ the refusal, and a refusal the connector finds on a later pass is noted on the w
 waiting task becomes pending so its seat can read the refusal; that wake does not release the original work.
 
 The hub preserves its work's pre-wait state and pickup. If an outbound request is waiting remotely, its local receipt
-and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids (or, for an outside contact the hub can't reach yet, `outside-unavailable`). `observedAt`
 names the last successful observation, not a promise that the hub is reachable now.
 
 A person decision must come from the person through an available person/UI route. This Core path alone does not

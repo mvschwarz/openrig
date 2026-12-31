@@ -97,7 +97,9 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
 export const HISTORY_MAX = 200;
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
 // machines", "Research team and 1 other machine"), and a sentence about one says "That machine".
-const downWho = (names, unnamed) => !unnamed ? names.join(", ") : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
+// Named machines read as a list ("A and B", "A, B and C"), as the not-connected line names them; "A, B couldn't" read as a slip.
+const andList = (/** @type {string[]} */ l) => l.length <= 1 ? l.join("") : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`;
+const downWho = (names, unnamed) => !unnamed ? andList(names) : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
   : `${names.join(", ")} and ${unnamed} other ${unnamed === 1 ? "machine" : "machines"}`;
 export const MACHINES_WORDS = { down: (names, unnamed = 0) => `${downWho(names, unnamed)} couldn't be checked just now, so ${names.length + unnamed === 1 ? "its" : "their"} questions for you may be missing. Check again in a moment.`,
   unread: "Your other machines couldn't be checked just now, so their questions for you may be missing. Check again in a moment.",
@@ -124,6 +126,12 @@ const studioRevision = (rev) => typeof rev === "string" && rev.startsWith("s1:")
 const machineIn = (body) => body?.machine === undefined || body?.machine === null ? { ok: true, machine: null }
   : typeof body.machine === "string" && HOST_ID.test(body.machine) && body.machine !== "local" ? { ok: true, machine: body.machine } : { ok: false };
 
+/** Core's aggregate read, with the Machines place's mark from just before it (from), so a machine linked or forgotten while it was on its
+ *  way isn't taken to have answered (machines.mjs noteAnswered). */
+const readAggregate = async (daemon) => {
+  const from = machinesPlace.mark?.();
+  return { ...(await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }))), from };
+};
 /** The team's open asks on home's OTHER machines: Core's /api/queue/attention-aggregate fans out daemon-side to each machine
  *  home subscribes to (feed-host subscriptions, set when a machine is added) and stamps each row with its hostId. Rows addressed to a person
  *  (<entityId>@external on that machine), or an agent's row parked on one, still open; each is read as the person it's for, carries its
@@ -132,16 +140,31 @@ const machineIn = (body) => body?.machine === undefined || body?.machine === nul
 export async function remoteAsks(c, daemon, agg = null) {
   // An action that already read the aggregate passes it in, so it isn't read twice. Core gives every machine up
   // to 5 s there, so one machine that doesn't answer (a laptop asleep on the tailnet) made each read 5 s.
-  agg ??= await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+  agg ??= await readAggregate(daemon);
   // covered: the other machines the aggregate asked (Core lists each machine home subscribes to in `hosts`, answered or not); a paired
   // machine missing from it isn't asked at all, so its teams' questions never reach this Studio. null when the read failed (not known).
-  if (agg.status === 404) return { known: true, items: [], note: null, down: [], covered: [] };
-  if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], covered: null };
-  const covered = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local" && HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
-  const downIds = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && h.hostId !== "local" && h.status !== "ok" && typeof h.hostId === "string").map((h) => h.hostId.slice(0, 64));
+  if (agg.status === 404) return { known: true, items: [], note: null, down: [], off: [], covered: [] };
+  if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { known: false, items: [], note: MACHINES_WORDS.unread, down: [], off: [], covered: null };
+  // A subscription Core still reads for a machine its registry no longer holds (Forget on a Studio that left the subscription on) isn't a
+  // paired machine: nothing of its can be missing, so it's neither asked nor down. Unknown (no good list yet), or a machine only an older
+  // read leaves out (linked since): counted, as before.
+  const aggIds = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).map((h) => h?.hostId).filter((id) => typeof id === "string" && HOST_ID.test(id));
+  const registered = machinesPlace.registered?.(daemon, aggIds) ?? null;
+  const hostsRead = (Array.isArray(agg.body.hosts) ? agg.body.hosts : []).filter((h) => h && typeof h.hostId === "string" && h.hostId !== "local"
+    && (h.status === "ok" || !registered || registered.has(h.hostId)));
+  const covered = hostsRead.filter((h) => HOST_ID.test(h.hostId)).map((h) => h.hostId).slice(0, 100);
+  const unanswered = hostsRead.filter((h) => h.status !== "ok").map((h) => h.hostId.slice(0, 64));
+  // Each machine that answered is written down (machines.mjs), so one that stops answering later is told from one never heard from.
+  const answeredNow = covered.filter((id) => !unanswered.includes(id));
+  if (answeredNow.length) machinesPlace.noteAnswered?.(answeredNow, agg.from);
+  // A paired machine that isn't connected (never yet, or not for a day: machines.mjs notConnected) has nothing unread that we know of:
+  // it's named once as not connected (off), and the count no longer waits on it. Only a machine that should answer and didn't is "couldn't
+  // be checked", the 'n+' and '?' it makes.
+  const notConnected = unanswered.length ? (machinesPlace.notConnected?.(daemon) ?? new Map()) : new Map();
+  const downIds = unanswered.filter((id) => !notConnected.has(id));
   // A machine reads by its person-facing name (the order job's 'name <label>' note: 'm-<workspace id>' isn't a name), from
   // the Machines place's last good list, never waiting on a fresh one. Only when there's another machine to name; the id stays the key.
-  const named = agg.body.items.some((r) => r && typeof r.hostId === "string" && r.hostId !== "local") || downIds.length;
+  const named = agg.body.items.some((r) => r && typeof r.hostId === "string" && r.hostId !== "local") || unanswered.length;
   const names = named ? machinesPlace.names(daemon) : new Map();   // never waits (home's list read probes every machine)
   const nameOf = (/** @type {string} */ id) => names.get(id) ?? UNNAMED_MACHINE;
   const downNamed = downIds.filter((id) => names.has(id)).map((id) => names.get(id)), downUnnamed = downIds.length - downNamed.length;
@@ -170,14 +193,16 @@ export async function remoteAsks(c, daemon, agg = null) {
   for (const [key, k] of keptAsks) if (now - k.at > KEPT_ASKS_MS) keptAsks.delete(key);
   // Kept per Studio and machine: everyone here reads the same team list.
   const kk = (/** @type {string} */ id) => `${c.daemonId ?? ""}|${id}`;
-  for (const id of covered) if (!downIds.includes(id)) keptAsks.set(kk(id), { at: now, items: items.filter((it) => it.machine === id) });
-  for (const id of downIds) {
+  for (const id of covered) if (!unanswered.includes(id)) keptAsks.set(kk(id), { at: now, items: items.filter((it) => it.machine === id) });
+  for (const id of unanswered) {
     const k = keptAsks.get(kk(id));
     if (k && now - k.at <= KEPT_ASKS_MS) for (const it of k.items) items.push({ ...it, asOf: new Date(k.at).toISOString() });
     else keptAsks.delete(kk(id));
   }
   const down = [...downNamed, ...Array(downUnnamed).fill(UNNAMED_MACHINE)];
-  return { known: true, items, note: down.length ? MACHINES_WORDS.down(downNamed, downUnnamed) : null, down, covered };
+  // Its id too: a card looked up there wasn't read, so the page says it couldn't be checked rather than that it isn't waiting.
+  const off = unanswered.filter((id) => notConnected.has(id)).map((id) => ({ id, name: names.get(id) ?? null, since: notConnected.get(id)?.since ?? null }));
+  return { known: true, items, note: down.length ? MACHINES_WORDS.down(downNamed, downUnnamed) : null, down, off, covered };
 }
 /** Each other machine's last good asks, by Studio and host id, for KEPT_ASKS_MS (the same window Work keeps a machine's list). */
 const keptAsks = new Map();
@@ -606,6 +631,7 @@ export async function waiting(c, daemon, { machine, agg = null } = {}) {
     partial: [partial, remote.note].filter(Boolean).join(" ") || null,
     // The machines that couldn't be checked, so the badge and Home never say a sure 'nothing' (or a sure count) without them.
     machinesDown: remote.down ?? [],
+    machinesOff: remote.off ?? [],
     // The other machines Core's aggregate asked (null: not known), so the page can say when a paired machine's questions can't reach it.
     machinesCovered: Array.isArray(remote.covered) ? remote.covered : null,
     listBounded,
@@ -770,7 +796,8 @@ export async function handle(req, res, args) {
     const dir = await projectDirOf(cfg?.roots, id).catch(() => null);
     const file = dir ? resolveFileReference(cfg?.roots, nodePath.join(dir, "project.yaml")) : null;
     const target = file && typeof rel === "string" && rel && !rel.startsWith("/") ? resolveFileReference(cfg?.roots, nodePath.join(dir, rel)) : null;
-    const inProject = target && cfg?.roots?.[target.root] && !nodePath.relative(dir, nodePath.join(cfg.roots[target.root], target.path)).startsWith("..");
+    const targetRel = target && cfg?.roots?.[target.root] ? nodePath.relative(dir, nodePath.join(cfg.roots[target.root], target.path)) : null;
+    const inProject = targetRel !== null && targetRel !== ".." && !targetRel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(targetRel);
     const answer = !file ? { ok: false, why: "That project's folder isn't in this Studio's Files." }
       : rel != null && !inProject ? { ok: false, why: "That file isn't in this project's folder." } : { ok: true, file };
     if (projectBases.size > 200) projectBases.clear();
@@ -806,6 +833,9 @@ export async function handle(req, res, args) {
     let rec = !hasRecovery ? await recP : await Promise.race([recP, needsClock.wait(RECOVERY_GRACE_MS).then(() => RECOVERY_LATE)]);
     const conditionsRefreshing = rec === RECOVERY_LATE;
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
+    // The conditions' answer came before the queue's read was in, and that read may have heard a machine the conditions excused as off:
+    // the host's same check again, now (a machine heard from since makes them unread).
+    if (hasRecovery && typeof args?.recoveryCheck === "function") rec = args.recoveryCheck(rec);
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
     // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
     // read (failed, or still being read with nothing kept), this machine's roster or a stopped agent's open work unread (rec.unread), or a
@@ -1022,6 +1052,7 @@ export async function handle(req, res, args) {
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],
+      machinesOff: Array.isArray(w.machinesOff) ? w.machinesOff.slice(0, 50) : [],
       // The team's conditions came from the kept read while a fresh one runs: the page asks again to show it.
       ...(conditionsRefreshing ? { conditionsRefreshing: true } : {}),
       // A waiting read served from before says when it was read and whether the newest read failed.
@@ -1236,7 +1267,7 @@ async function current(c, daemon, id, machine = null) {
     if (one.row) { const item = c.item(one.row); if (item) return { row: one.row, item: Object.assign(item, { machine, revision: remoteRevision(one.row) }), direct: true }; }
     // An older home Core (no read-through for queue rows): its one read is the aggregate's, which lists open rows only. Not listed
     // while that machine answered: it's closed or gone there. That machine not answering: unknown.
-    const agg = await daemon("/api/queue/attention-aggregate").catch(() => ({ status: 0, body: null }));
+    const agg = await readAggregate(daemon);
     if (agg.status !== 200 || !Array.isArray(agg.body?.items)) return { unknown: true };
     if (!(agg.body.hosts ?? []).some((h) => h?.hostId === machine && h.status === "ok")) return { unknown: true };
     const row = agg.body.items.find((x) => x?.hostId === machine && x?.qitemId === id);

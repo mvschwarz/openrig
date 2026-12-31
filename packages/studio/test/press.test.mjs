@@ -393,7 +393,8 @@ test("a linked Press root never contributes an opening or any readable pieces", 
   assert.match(JSON.stringify(read), /link/);
 });
 
-test("one piece: a post under two journals has the day, its front page and its first journal in its breadcrumb, Also in the other, and its text without front matter", async () => {
+test("one piece: a post under two journals has the day, its front page and its first journal in its breadcrumb, Also in the other, and its text without front matter", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 4, 12) }); // Keep the rendering clock in the fixture year.
   const cfg = homeCfg();
   const r = await get(cfg, "press/piece/2026-12-03/posts/checkout");
   assert.equal(r.code, 200);
@@ -426,7 +427,8 @@ test("one piece: a post under two journals has the day, its front page and its f
   assert.deepEqual((await get(homeCfg(root), "press/piece/2026-12-04/posts/hi")).body.crumbs.map((c) => c.label), ["Fri 4 Dec", "Hello"]);
 });
 
-test("one older piece: the old daily as that day's front page, a welcome as a post, with their mentions resolved", async () => {
+test("one older piece: the old daily as that day's front page, a welcome as a post, with their mentions resolved", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 4, 12) }); // Keep the rendering clock in the fixture year.
   const f = await get(homeCfg(), "press/piece/2026-12-01/front-page");
   assert.equal(f.code, 200);
   assert.equal(f.body.piece.source, "older"); assert.equal(f.body.older.edition.kind, "daily"); assert.equal(f.body.older.edition.sections.length, 2);
@@ -590,7 +592,8 @@ test("last night's post nests under this morning's journal, and its breadcrumb l
   assert.equal(r.body.crumbs[0].link, `/home/${D}`, "its edition is the next morning's");
 });
 
-test("a team's post keeps its id every day: today's opens as today's, with its own journal, though this morning's journal also nests yesterday's", async () => {
+test("a team's post keeps its id every day: today's opens as today's, with its own journal, though this morning's journal also nests yesterday's", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 17, 12) }); // Keep the rendering clock in the fixture year.
   const root = tmp(), Y = "2026-12-16", D = "2026-12-17", dir = path.join(root, "project", "press");
   for (const d of [Y, D]) fs.mkdirSync(path.join(dir, d, "posts"), { recursive: true });
   fs.mkdirSync(path.join(dir, D, "journals"), { recursive: true });

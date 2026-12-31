@@ -250,3 +250,251 @@ describe("a ready Codex runtime beside an unproven conversation (#4443)", () => 
     expect(read(db).conversationUnverified).toBeUndefined();
   })());
 });
+
+// A start that records whether its resume was only unproven decides the overlay for any
+// runtime, and a later proof of that conversation settles the restore outcome, not only the overlay.
+describe("an explicitly unproven resume, and its later proof", () => {
+  /** The launch's own process: started after the session was registered (00:00:00) and before its failure (00:00:20). */
+  const LAUNCHED = { pid: 101, startedAt: "2026-07-01T00:00:10Z", token: TOKEN };
+  /** A restore receipt whose node result carries the start's mark, as restore records it. */
+  function markedReceipt(bus: EventBus, resumeUnproven: boolean): number {
+    const start = bus.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1", intendedRoster: [{ nodeId: "n1", logicalId: "dev.impl" }] } as never) as { seq: number };
+    bus.emit({ type: "restore.completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: null, rigResult: "partially_restored",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", ...(resumeUnproven ? { resumeUnproven: true } : {}) }], warnings: [] } } as never);
+    return start.seq;
+  }
+  /** The restore owner's later-proof settle, on this database. */
+  async function settler(db: Database.Database) {
+    const { RestoreOrchestrator } = await import("../src/domain/restore-orchestrator.js");
+    const orchestrator = Object.create(RestoreOrchestrator.prototype) as InstanceType<typeof RestoreOrchestrator>;
+    Object.assign(orchestrator, { db, sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db) });
+    return orchestrator;
+  }
+
+  it("names a marked unproven Claude resume as unverified, before any promotion", withDb((db) => {
+    seedCodexSeat(db, { runtime: "claude-code", startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    expect(read(db).conversationUnverified).toMatchObject({ detail: UNPROVEN });
+  }));
+
+  it("names a marked unproven Codex resume as unverified while startup still reads attention", withDb((db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    expect(read(db).conversationUnverified).toBeDefined();
+  }));
+
+  it("never names a start marked as not unproven (a proven other conversation, or a gate) as unverified", withDb((db) => {
+    seedCodexSeat(db);
+    unprovenFailure(db, { resumeUnproven: false });
+    expect(read(db).conversationUnverified).toBeUndefined();
+  }));
+
+  it("a later proof settles the restore outcome once: resumed, attention cleared, startup ready", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    expect(read(db).restoreOutcome).toBe("attention_required");
+    const orchestrator = await settler(db);
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    const entry = read(db);
+    expect(entry.restoreOutcome).toBe("resumed");
+    expect(entry.startupStatus).toBe("ready");
+    expect(seatNeedsAttention(entry)).toBe(false);
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(false);
+    const cleared = db.prepare("SELECT payload FROM events WHERE type = 'seat.attention_cleared'").all();
+    expect(cleared).toHaveLength(1);
+  }));
+
+  // The proof names the conversation read from the process. Only the launch's requested one settles it: the stored token
+  // can change while the read is in flight, so a process showing another conversation leaves the label, whatever the
+  // store says now, and a proof that names none settles nothing.
+  it("a later proof settles only when the conversation read from the process is the launch's requested one", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    const orchestrator = await settler(db);
+    expect(orchestrator.settleUnprovenResume("sess1", { ...LAUNCHED, token: `${TOKEN}-other` })).toBe(false);
+    const { token: _token, ...unnamed } = LAUNCHED;
+    expect(orchestrator.settleUnprovenResume("sess1", unnamed as never)).toBe(false);
+    expect(read(db).conversationUnverified).toBeDefined();
+    expect(read(db).startupStatus).toBe("attention_required");
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    expect(read(db).conversationUnverified).toBeUndefined();
+  }));
+
+  // A single-seat or keep-alive launch records its attempt as the subset completion itself: a later proof of that attempt
+  // clears "conversation unverified" as a full restore's does, not only the outcome and startup.
+  it("a later proof of a subset launch's attempt clears the label, as for a full restore", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    new EventBus(db).emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never);
+    const orchestrator = await settler(db);
+    expect(orchestrator.settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    const entry = read(db);
+    expect(entry.restoreOutcome).toBe("resumed");
+    expect(entry.startupStatus).toBe("ready");
+    expect(entry.conversationUnverified).toBeUndefined();
+  }));
+
+  // A later proof must match the node's current attempt: an older full restore's start doesn't stand in for a newer subset
+  // launch of the same node, so a proof naming it leaves the newer launch's label; one naming the newer launch clears it.
+  it.each([false, true])("later proof uses the newer subset attempt, not the older full attempt (current=%s)", (current) => withDb((db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    const bus = new EventBus(db);
+    const olderFull = markedReceipt(bus, true);
+    unprovenFailure(db, { resumeUnproven: true });
+    const subset = bus.emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s2", result: { snapshotId: "s2",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never) as { seq: number };
+    expect(subset.seq).toBeGreaterThan(olderFull);
+    expect(read(db).conversationUnverified).toBeDefined();
+    bus.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n1", attemptId: current ? subset.seq : olderFull,
+      from: "attention_required", to: "resumed", evidence: { source: "later_proof" } } as never);
+    if (current) expect(read(db).conversationUnverified).toBeUndefined();
+    else expect(read(db).conversationUnverified).toBeDefined();
+  })());
+
+  // A proof naming an older attempt is not this node's: it neither replaces the attempt later proofs are matched against nor
+  // displaces the current reading. So stale then current clears, stale twice doesn't, and stale after current doesn't undo it.
+  it.each([
+    ["stale full, then the current subset", ["full", "subset"], false],
+    ["stale full twice", ["full", "full"], true],
+    ["the current subset, then stale full", ["subset", "full"], false],
+  ] as const)("later proofs: %s", (_name, order, labelled) => withDb((db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    const bus = new EventBus(db);
+    const olderFull = markedReceipt(bus, true);
+    unprovenFailure(db, { resumeUnproven: true });
+    const subset = bus.emit({ type: "restore.subset_completed", rigId: "rig-1", snapshotId: "s2", result: { snapshotId: "s2",
+      nodes: [{ nodeId: "n1", logicalId: "dev.impl", status: "attention_required", resumeUnproven: true }], warnings: [] } } as never) as { seq: number };
+    for (const which of order) {
+      bus.emit({ type: "restore.outcome_reconciled", rigId: "rig-1", nodeId: "n1", attemptId: which === "subset" ? subset.seq : olderFull,
+        from: "attention_required", to: "resumed", evidence: { source: "later_proof" } } as never);
+    }
+    if (labelled) expect(read(db).conversationUnverified).toBeDefined();
+    else expect(read(db).conversationUnverified).toBeUndefined();
+  })());
+
+  // The settle is proof of the requested conversation, whatever second it lands in: the status display drops "conversation
+  // unverified" at once, not only after a later-second stamp.
+  // A marked unproven resume clears only by the proof bound to the launch's own process: a later `resumable` stamp alone (written
+  // before a capture that found nothing to bind) leaves the label, so it agrees with the restore outcome, still attention.
+  it("a later stamp alone doesn't clear a marked unproven resume: the label stays while the outcome stays attention", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    db.prepare("UPDATE sessions SET resume_last_probe_status = 'resumable', resume_last_verified = datetime('now', '+5 seconds') WHERE id = 'sess1'").run();
+    expect(read(db).restoreOutcome).toBe("attention_required");
+    expect(read(db).conversationUnverified).toBeDefined();
+  }));
+
+  it("a later proof settled in the failure's own second clears 'conversation unverified' in the inventory too", withDb(async (db) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+    expect(read(db).conversationUnverified).toBeDefined();
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+    expect(read(db)).toMatchObject({ restoreOutcome: "resumed", startupStatus: "ready" });
+    expect(read(db).conversationUnverified).toBeUndefined();
+  }));
+
+  it.each([
+    ["a restore result without the mark (a real failure)", { receiptMark: false, startMark: true, token: TOKEN }],
+    ["a start without the mark", { receiptMark: true, startMark: false, token: TOKEN }],
+    ["a session whose token moved on from the one the start asked for", { receiptMark: true, startMark: true, token: OTHER }],
+  ] as const)("settles nothing for %s", withDbEach(async (db, opts: { receiptMark: boolean; startMark: boolean; token: string }) => {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE id = 'sess1'").run(opts.token);
+    unprovenFailure(db, { resumeUnproven: opts.startMark });
+    markedReceipt(new EventBus(db), opts.receiptMark);
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(false);
+    expect(read(db).restoreOutcome).toBe("attention_required");
+  }));
+
+  /** The real refresher over a pane whose Codex process (pid 101, started `codexStart`) logged the stored thread. `panePids`
+   *  answers the pane's process for each read in turn: the read before the thread, then the recheck after it. */
+  async function refreshSettles(db: Database.Database, opts: { codexStart?: string; shellStart?: string; panePids?: number[];
+    /** The tick's shared (cached) table the capture reads; the refresher's own lister answers the fresh recheck. */
+    cachedRows?: unknown[]; freshChild?: number } = {}) {
+    const orchestrator = await settler(db);
+    const panes = [...(opts.panePids ?? [100, 100])];
+    const rows = (child: number) => [{ pid: 100, ppid: 1, command: "-zsh", ...(opts.shellStart ? { startedAt: opts.shellStart } : {}) },
+      { pid: child, ppid: 100, command: `codex resume ${TOKEN}`, startedAt: opts.codexStart ?? LAUNCHED.startedAt },
+      { pid: 201, ppid: 200, command: `codex resume ${TOKEN}`, startedAt: LAUNCHED.startedAt }];
+    const refresher = new ResumeMetadataRefresher({
+      sessionRegistry: new SessionRegistry(db),
+      tmuxAdapter: { getPanePid: async () => panes.length > 1 ? panes.shift() : panes[0] } as never,
+      listProcesses: () => rows(opts.freshChild ?? 101) as never,
+      readCodexThreadIdByPid: (pid: number) => (pid === 101 ? TOKEN : undefined),
+      sleep: async () => {}, log: () => {},
+      onResumeProven: (sessionId, process) => { orchestrator.settleUnprovenResume(sessionId, process); },
+      resumeProofWanted: (sessionId) => orchestrator.unprovenResumePending(sessionId),
+    });
+    await refresher.refresh([{ sessionId: "sess1", sessionName: "dev-impl@test-rig", nodeId: "n1", runtime: "codex", resumeToken: TOKEN }] as never,
+      { fillNullOnly: true, ...(opts.cachedRows ? { listProcesses: async () => opts.cachedRows as never } : {}) });
+  }
+  function unprovenRestore(db: Database.Database) {
+    seedCodexSeat(db, { startupStatus: "attention_required" });
+    unprovenFailure(db, { resumeUnproven: true });
+    markedReceipt(new EventBus(db), true);
+  }
+
+  it("the snapshot refresher's match in Codex's own records settles it, end to end, for the launch's own process", withDb(async (db) => {
+    unprovenRestore(db);
+    await refreshSettles(db);
+    expect(read(db).restoreOutcome).toBe("resumed");
+    expect(read(db).conversationUnverified).toBeUndefined();
+  }));
+
+  // The proof is bound to the launch it clears.
+  it("settles nothing when the pane's process changes during the awaited thread read (the proof is still stamped)", withDb(async (db) => {
+    unprovenRestore(db);
+    await refreshSettles(db, { panePids: [100, 200] });
+    expect(read(db).restoreOutcome).toBe("attention_required");
+    expect((db.prepare("SELECT resume_last_probe_status AS s FROM sessions WHERE id = 'sess1'").get() as { s: string }).s).toBe("resumable");
+  }));
+
+  it("settles nothing for a process that started after the launch's own failure record", withDb(async (db) => {
+    unprovenRestore(db);
+    await refreshSettles(db, { codexStart: "2026-07-01T00:05:00Z" });
+    expect(read(db).restoreOutcome).toBe("attention_required");
+  }));
+
+  // The recheck reads the table afresh, not the tick's cached one it is checking.
+  it("settles nothing when the fresh recheck finds another child under the pane than the tick's cached table showed", withDb(async (db) => {
+    unprovenRestore(db);
+    const cached = [{ pid: 100, ppid: 1, command: "-zsh" }, { pid: 101, ppid: 100, command: `codex resume ${TOKEN}`, startedAt: LAUNCHED.startedAt }];
+    await refreshSettles(db, { cachedRows: cached, freshChild: 301 });
+    expect(read(db).restoreOutcome).toBe("attention_required");
+  }));
+
+  // A launch kept while it was still starting can start its Codex after the failure record, in the shell
+  // it was kept in; a shell that started after the record isn't the launch's.
+  it.each([
+    ["under the pane's shell that ran before the failure record", { shellStart: "2026-07-01T00:00:01Z", outcome: "resumed" }],
+    ["under a shell that started after the failure record", { shellStart: "2026-07-01T00:04:00Z", outcome: "attention_required" }],
+  ] as const)("a Codex that started after the failure record settles only %s", withDbEach(async (db, opts: { shellStart: string; outcome: string }) => {
+    unprovenRestore(db);
+    await refreshSettles(db, { codexStart: "2026-07-01T00:05:00Z", shellStart: opts.shellStart });
+    expect(read(db).restoreOutcome).toBe(opts.outcome);
+  }));
+
+  // A launch that recorded its process needs the proof's pid too.
+  it("a proof without a pid doesn't match a launch that recorded one", withDb(async (db) => {
+    unprovenRestore(db);
+    db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = 'sess1'")
+      .run(JSON.stringify({ token: TOKEN, pid: LAUNCHED.pid, startedAt: LAUNCHED.startedAt }));
+    expect((await settler(db)).settleUnprovenResume("sess1", { startedAt: LAUNCHED.startedAt })).toBe(false);
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+  }));
+
+  it("settles nothing when the launch recorded a different process for this token", withDb(async (db) => {
+    unprovenRestore(db);
+    db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = 'sess1'")
+      .run(JSON.stringify({ token: TOKEN, pid: 99, startedAt: "2026-07-01T00:00:05Z" }));
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(false);
+    db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = 'sess1'")
+      .run(JSON.stringify({ token: TOKEN, pid: LAUNCHED.pid, startedAt: LAUNCHED.startedAt }));
+    expect((await settler(db)).settleUnprovenResume("sess1", LAUNCHED)).toBe(true);
+  }));
+});
