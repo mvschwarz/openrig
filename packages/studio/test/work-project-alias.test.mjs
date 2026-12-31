@@ -1,0 +1,75 @@
+// Core lets a project declare aliases. A queue row tagged with one is that project's work, so Work lists, counts and filters it
+// under the project's id. The rows in Core are only read. Invented folders and Core.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { handle, forgetCatalog, forgetMachineRoots } from "../server/places/work.mjs";
+import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
+
+const dirs = [];
+test.afterEach(() => { _closeStores(); _resetAgents(); forgetCatalog(); forgetMachineRoots(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+const tmp = () => { const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "work-alias-"))); dirs.push(d); return d; };
+const put = (p, text) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+
+const row = (qitemId, project, tsUpdated) => ({ qitemId, state: "pending", tags: [`project:${project}`, "mission:launch"],
+  destinationSession: "dev@build", sourceSession: "lead@build", summary: qitemId, body: qitemId, tsCreated: tsUpdated, tsUpdated });
+
+function setup({ projects, rows }) {
+  const work = tmp(), dir = path.join(work, "site");
+  put(path.join(dir, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: site\n");
+  put(path.join(dir, "missions", "launch", "SPEC.md"), '---\nid: launch\nintent: "Ship it."\n---\n\n# launch\n');
+  put(path.join(dir, "missions", "launch", "slices", "cut", "SPEC.md"), "---\nid: launch.1\n---\n# Cut\n");
+  const asked = [];
+  const daemon = async (u) => {
+    asked.push(u);
+    const url = new URL(u, "http://core");
+    if (url.pathname === "/api/scopes/projects") return { status: 200, body: { projects: projects ?? [{ id: "site", root: dir, aliases: ["example.com"] }] } };
+    if (url.pathname !== "/api/queue/list") return { status: 200, body: [] };
+    const tags = url.searchParams.getAll("tag");   // Core: every tag must be on the row
+    return { status: 200, body: structuredClone(rows.filter((r) => tags.every((t) => r.tags.includes(t))))
+      .sort((a, b) => b.tsUpdated.localeCompare(a.tsUpdated)).slice(0, Number(url.searchParams.get("limit") ?? 100)) };
+  };
+  const cfg = { daemon: "http://invented", dataDir: tmp(), daemonId: `alias-${path.basename(work)}`, roots: { work } };
+  const get = async (p, q = "") => {
+    let body;
+    await handle({ method: "GET", url: `http://x/api/places/work${p}${q ? `?${q}` : ""}` }, {}, { path: p, viewer: { owner: true, entityId: "maya" }, cfg,
+      json: (_r, _s, b) => { body = b; return true; }, daemon });
+    return body;
+  };
+  return { get, asked };
+}
+
+const ROWS = () => [row("qitem-1", "site", "2026-01-03T00:00:00Z"), row("qitem-2", "example.com", "2026-01-02T00:00:00Z"), row("qitem-3", "other", "2026-01-01T00:00:00Z")];
+
+test("the tree counts an alias's rows under the project, with no row of its own, and Core's rows are unchanged", async () => {
+  const rows = ROWS(), { get } = setup({ rows });
+  const { tree } = await get("/tree");
+  assert.deepEqual(tree.projects.map((p) => [p.id, p.count]), [["other", 1], ["site", 2]]);
+  assert.deepEqual(tree.projects[1].missions.map((m) => [m.id, m.count]), [["launch", 2]]);
+  assert.deepEqual(rows[1].tags, ["project:example.com", "mission:launch"]);
+});
+
+test("a project's list holds its own and its aliases' rows, newest first, asked by either name", async () => {
+  const { get } = setup({ rows: ROWS() });
+  for (const name of ["site", "example.com"]) {
+    const { items } = await get("/list", `project=${name}`);
+    assert.deepEqual(items.map((i) => [i.id, i.project]), [["qitem-1", "site"], ["qitem-2", "site"]], name);
+  }
+});
+
+test("a mission's plan includes an alias's rows", async () => {
+  const { get } = setup({ rows: ROWS().slice(0, 2) });
+  const plan = await get("/plan", "project=example.com&mission=launch");
+  assert.equal(plan.ok, true, plan.why);
+  assert.equal(plan.mission.project, "site");
+  for (const id of ["qitem-1", "qitem-2"]) assert.ok(JSON.stringify(plan).includes(id), id);
+});
+
+test("a name two projects claim, or that is another project's id, is left as recorded", async () => {
+  const rows = [row("qitem-1", "shared", "2026-01-02T00:00:00Z"), row("qitem-2", "other", "2026-01-01T00:00:00Z")];
+  const { get } = setup({ rows, projects: [{ id: "site", aliases: ["shared", "other"] }, { id: "other", aliases: ["shared"] }] });
+  const { tree } = await get("/tree");
+  assert.deepEqual(tree.projects.map((p) => p.id), ["other", "shared"]);
+});

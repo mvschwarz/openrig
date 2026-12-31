@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
+import { aliasMap, foldingAliases } from "./lib/project-alias.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -1589,8 +1590,10 @@ export const expireMachineRoots = () => { machineRootsKept = null; };
 export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); };
 
 export async function handle(req, res, args) {
-  const { path, viewer, daemon, json, cfg } = normalize(args);
+  const { path, viewer, daemon: core, json, cfg } = normalize(args);
   if (req.method !== "GET") return false;
+  // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
+  const daemon = foldingAliases(core, async () => { await readCatalog(core); return aliasMap(catalogEntries()); });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
   // A paired machine Work couldn't read just now: said with the answer (its projects as of when), and a plan it can't find names that
@@ -1616,6 +1619,12 @@ export async function handle(req, res, args) {
     const pre = `m:${asked.slice(at + 1)}:`;
     roots = Object.fromEntries(Object.entries(roots ?? {}).filter(([k]) => k.startsWith(pre)));
     url.searchParams.set("project", asked.slice(0, at));
+  }
+  // A link that names a project by its alias is that project's.
+  if (url.searchParams.get("project")) {
+    await readCatalog(core);
+    const id = aliasMap(catalogEntries()).get(url.searchParams.get("project") ?? "");
+    if (id) url.searchParams.set("project", id);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
