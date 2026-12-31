@@ -13,7 +13,7 @@ import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
-import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
+import { freshSeatLaunchCommand, resolveActiveSnapshotSession } from "../domain/active-occupant.js";
 import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
 import { claudeTokenStepSessionProblem } from "../domain/seat-launch-environment.js";
@@ -172,7 +172,7 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
             source?.id ?? null, "claude-code", source?.resumeToken);
           if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: follow.session.resumeToken ?? null };
-          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
+          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, freshSeatLaunchCommand(node?.logicalId ?? nodeId, rigRepo.getRig(rigId)?.rig.name ?? rigId))}` };
         }
       }
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);

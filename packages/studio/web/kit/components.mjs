@@ -1170,6 +1170,11 @@ openrig-shell[narrow] .or-person-row { grid-template-columns: minmax(0, 1fr); ga
   .or-wait-mark i { animation: none; opacity: .5; }
   .or-wait-what, .or-wait-long { animation-duration: 0s; }
 }
+/* waiting(what, { lines }): grey placeholder lines where the content will be, so a page keeps its shape while it reads. */
+.or-wait.or-wait-ph { flex-wrap: wrap; }
+.or-wait-lines { flex-basis: 100%; display: grid; gap: 10px; margin-top: 12px; }
+.or-wait-lines i { display: block; height: 12px; border-radius: 4px; background: color-mix(in srgb, var(--or-text) 8%, transparent); }
+.or-wait-lines b { display: block; height: 10px; }
 `;
 // The same rules without comments, blank lines or trailing spaces, for a page's own <style>.
 export const COMPONENTS_CSS_BARE = COMPONENTS_CSS.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n") + "\n";

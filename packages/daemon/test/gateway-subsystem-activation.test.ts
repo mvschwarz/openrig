@@ -86,7 +86,7 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
     }
   });
 
-  it("activates relay-only outbound polling post-bind with no Slack credentials while keeping Slack status unconfigured", async () => {
+  it.each(["absent", "malformed"])("activates relay-only outbound polling post-bind with no Slack credentials while keeping Slack status unconfigured (Slack config %s)", async (slackConfig) => {
     const { buildSlackGatewayWire } = await import("../src/domain/gateway/slack/slack-subsystem.js");
     const { createDb } = await import("../src/db/connection.js");
     const { migrate } = await import("../src/db/migrate.js");
@@ -98,6 +98,9 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
 
     const home = mkdtempSync(join(tmpdir(), "s10-relay-only-"));
     const db = createAllMigrationsTestDb();
+    const slackConfigFile = join(home, "slack-connector.json");
+    if (slackConfig === "malformed") writeFileSync(slackConfigFile, '{ "enabled": true "channel": "C1" }');
+    const logs: string[] = [];
     const secretsFile = join(home, "relay.env");
     writeFileSync(
       secretsFile,
@@ -155,6 +158,7 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
       queueRepo: repo,
       registry: { loadHumanRegistry: () => registry, resolveSlackHandle },
       outboundIntervalMs: 15,
+      log: (line) => logs.push(line),
       fetchImpl: async (_url, init) => {
         deliveredEnvelopes.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -169,6 +173,13 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
         outboundReady: false,
         inboundReady: false,
       });
+      if (slackConfig === "malformed") {
+        const named = `Slack config file at ${slackConfigFile} is malformed: `;
+        expect(wire.status()).toMatchObject({ configProblem: { path: slackConfigFile, message: expect.stringContaining(named) } });
+        expect(logs.filter((line) => line.includes(named))).toHaveLength(1);
+      } else {
+        expect(wire.status()).not.toHaveProperty("configProblem");
+      }
 
       // Post-bind startServices() starts outbound polling and delivers to the relay bridge
       wire.startServices?.();

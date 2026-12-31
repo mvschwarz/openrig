@@ -39,9 +39,9 @@ test("the chooser's list: this computer's enrollments with their state; a connec
   assert.match(desk, /<a slot="places" aria-disabled="true" data-place="network"><span class="or-dot hollow" aria-hidden="true"><\/span><span>A network on test\.openrig\.ai<\/span><small>Not connected<\/small><\/a>/);
   assert.ok(desk.indexOf("Rosa lab") < desk.indexOf("A network on"), "in the host's order: connected first");
   assert.equal(placesHtml({ desk: [] }), "", "no enrollments, no openrig.ai address: nothing");
-  assert.equal(placesHtml({ desk: [], networksHref: "https://app.invented.example/networks" }), '<a slot="places" href="https://app.invented.example/networks" data-all-networks>All networks →</a>');
+  assert.equal(placesHtml({ desk: [], networksHref: "https://app.invented.example/networks" }), '<a slot="places" href="https://app.invented.example/networks" data-all-networks>My networks →</a>');
   assert.match(placesHtml({ desk: [A], networksHref: "https://app.invented.example/networks" }), /<hr slot="places"><a slot="places" href="https:\/\/app\.invented\.example\/networks" data-all-networks>/);
-  assert.doesNotMatch(placesHtml({ desk: [A] }), /data-all-networks|<hr/, "no href: no All networks link");
+  assert.doesNotMatch(placesHtml({ desk: [A] }), /data-all-networks|<hr/, "no href: no My networks link");
   const at = new Date(2026, 11, 4, 16, 20), now = new Date(2026, 11, 4, 18, 0);
   assert.match(placesHtml({ desk: [A], stale: true, asOf: at.toISOString(), now }), /data-switcher-foot>Couldn(&#39;|')t reach openrig\.ai\. Showing your networks as of 4:20 PM\.<\/p>/);
   assert.match(placesHtml({ desk: [C], stale: true, asOf: null, now }), /data-switcher-foot>Couldn(&#39;|')t reach openrig\.ai\.<\/p>/, "never answered: no time to give");
@@ -85,11 +85,11 @@ test("openrig.ai's links: from the Studio's account link, else its enrollments a
   assert.equal(siteLinks({}, { networks: [{ id: "e1", site: "not a host", connected: true }] }).site, "", "a site that isn't a host name is never linked");
 });
 
-test("the account menu: who, Account, Plan & billing, All networks; Viewing as; Your mode. Same tab, kit avatar", () => {
+test("the account menu: who, Account, Plan & billing, My networks; Viewing as; Your mode. Same tab, kit avatar", () => {
   const links = siteLinks({ account: { href: "https://app.invented.example/account?n=net1" } });
   const viewing = peopleHtml({ people: [{ id: "p1", name: "Maya" }, { id: "p2", name: "Sam" }], state: "ok", cur: "p1", source: "default" });
   const h = accountHtml({ email: "maya@example.com", links, choosable: true, viewing, mode: true });
-  const order = ["data-menu-email", ">Account<", ">Plan &amp; billing<", ">All networks<", ">Viewing as<", 'data-person="p1"', ">Your mode<", ">At my desk<"].map((k) => h.indexOf(k));
+  const order = ["data-menu-email", ">Account<", ">Plan &amp; billing<", ">My networks<", ">Viewing as<", 'data-person="p1"', ">Your mode<", ">At my desk<"].map((k) => h.indexOf(k));
   assert.ok(order.every((i, n) => i > 0 && (n === 0 || i > order[n - 1])), `in order: ${order}`);
   assert.match(h, /^<span slot="header-actions" class="ors-actions"><or-menu label="Your account"><details class="or-menu st-acct" data-account-menu><summary class="or-avatar" id="youbtn" aria-label="Your account" title="Signed in as maya@example\.com">M<\/summary>/);
   assert.doesNotMatch(h, /target=/, "openrig.ai's pages open in this same tab");
@@ -99,7 +99,7 @@ test("the account menu: who, Account, Plan & billing, All networks; Viewing as; 
   assert.equal(helpHtml(links.help), '<a slot="help" class="ors-help" href="https://app.invented.example/account?view=help&amp;n=net1">Help</a>', "Help is its own slot");
   assert.doesNotMatch(accountHtml({ email: "maya@example.com", links, choosable: false }), /Viewing as|Your mode/, "one person, no mode: neither row");
   const local = accountHtml({ name: "Maya", links: siteLinks({}) });
-  assert.match(local, /class="or-avatar" id="youbtn" aria-label="Your account">M</); assert.doesNotMatch(local, /Account<|All networks|Plan/, "no account link: no openrig.ai links");
+  assert.match(local, /class="or-avatar" id="youbtn" aria-label="Your account">M</); assert.doesNotMatch(local, /Account<|My networks|Plan/, "no account link: no openrig.ai links");
   assert.equal(helpHtml(""), "");
   assert.match(peopleHtml({ state: "loading" }), /Finding the people/); assert.match(peopleHtml({ state: "failed" }), /data-people-retry/);
 });
