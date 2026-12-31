@@ -124,4 +124,17 @@ describe("a seat held at its usage limit (#99)", () => {
       agentActivity: agentActivity as never }).getEntries();
     expect(rig!.attentionCount).toBe(expected);
   });
+
+  // A sign-in or billing failure newer than the held limit is the seat's state: the rig total counts its attention, as the
+  // row does. The limit's own reset won't fix it.
+  it("rig ps counts a sign-in failure newer than the held limit as attention", () => {
+    const base = seatWith(db, "r9", LIMIT, false);
+    const failure = { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: "2026-12-30T17:30:00.000Z",
+      eventAt: "2026-12-30T17:30:00.000Z", evidence: "authentication_failed", rawEvent: "StopFailure", rawSubtype: "authentication_failed",
+      runtime: "claude-code", stale: false, fallback: false };
+    const agentActivity = { getLatestForNode: () => failure };
+    const [rig] = new PsProjectionService({ db, seatActivity: base as never, agentActivity: agentActivity as never,
+      structuralActivity: { getStructuralActivity: () => null } as never }).getEntries();
+    expect(rig!.attentionCount).toBe(1);
+  });
 });

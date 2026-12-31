@@ -1945,6 +1945,15 @@ export function providerFailureNeedsAttention(activity: AgentActivity | null | u
   return (reason === "provider_auth_error" || reason === "provider_billing_error") && activity.reason === reason;
 }
 
+/** #99: a current, occupant-checked sign-in or billing failure (providerFailureNeedsAttention) no older than the usage limit
+ *  the oracle holds: it's the seat's state now, and waiting for the limit's reset won't fix it, so the row keeps its typed
+ *  reason and its attention. The held limit stays served beside it (activityState.usageLimit). */
+export function providerFailureSinceLimit(served: AgentActivity | null | undefined, held: { observedAt: string }, runtime: string | null | undefined): boolean {
+  if (!providerFailureNeedsAttention(served, runtime)) return false;
+  const at = Date.parse(served!.eventAt ?? served!.sampledAt), limitAt = Date.parse(held.observedAt);
+  return !Number.isFinite(limitAt) || !Number.isFinite(at) || at >= limitAt;
+}
+
 /** #3571: the current occupant's last Claude authentication or billing failure that no newer turn has superseded, for
  *  a Claude seat whose newest hook isn't a turn. A store that can't read it (a partial double) gives the newest hook,
  *  which providerFailureActivity still judges as before. */
@@ -2054,7 +2063,8 @@ export function attachTerminalActivityAndWork(
     const held = heldUsageLimitOf(arb, now);
     // While the oracle holds a limit, the older reading (agentActivity) serves it too: a stale hook, the idle prompt or a
     // redraw isn't a newer turn, so `--active`, the activity column and attention don't present the seat as busy or resting.
-    const agentActivity = held ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime, (arb?.needsInput.count ?? 0) > 0) : entry.agentActivity;
+    const agentActivity = held && !providerFailureSinceLimit(entry.agentActivity, held, entry.runtime)
+      ? activityUnderUsageLimit(entry.agentActivity, held, entry.runtime, (arb?.needsInput.count ?? 0) > 0) : entry.agentActivity;
     if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {

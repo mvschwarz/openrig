@@ -9,6 +9,7 @@ import {
   arbitratedNeedsInputSignal,
   hookOrPaneActivity,
   providerFailureActivity,
+  providerFailureSinceLimit,
   retainedProviderFailure,
   getNodeInventoryForAllRigs,
   getNodeInventoryForRigs,
@@ -362,7 +363,8 @@ export class PsProjectionService {
         // #99: while the oracle holds a usage limit, the row serves the limit (activityUnderUsageLimit), so the total reads
         // the same: the limit's own menu isn't a person's question unless the oracle counts one.
         const heldLimit = heldUsageLimitOf(arbitrated, nowDate);
-        const served = heldLimit ? activityUnderUsageLimit(activity, heldLimit, node.runtime, (arbitrated?.needsInput.count ?? 0) > 0) ?? activity : activity;
+        const served = heldLimit && !providerFailureSinceLimit(activity, heldLimit, node.runtime)
+          ? activityUnderUsageLimit(activity, heldLimit, node.runtime, (arbitrated?.needsInput.count ?? 0) > 0) ?? activity : activity;
         if (seatNeedsAttention(node, served, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
       }
 

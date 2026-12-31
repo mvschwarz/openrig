@@ -487,6 +487,36 @@ describe("Claude provider interruptions (#99)", () => {
       expect(await events()).toEqual([]);
     });
 
+    // A sign-in or billing failure after an earlier usage limit, with no turn between, is the seat's current state: the
+    // oracle still holds the limit (its reset is beside it), but waiting for that reset won't fix a sign-in or a bill. The
+    // row keeps the failure's typed reason and its attention, live and when a restarted daemon reads the same records.
+    it.each([
+      ["authentication_failed", "provider_auth_error"],
+      ["billing_error", "provider_billing_error"],
+    ])("a %s after a usage limit keeps %s and its attention under the held limit, before and after a restart", async (error, reason) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown", needsInput: { count: 0, reason: null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const read = async (activityStore: AgentActivityStore) => {
+        const [withActivity] = await attachAgentActivity([{ ...seat }] as Parameters<typeof attachAgentActivity>[0],
+          { tmuxAdapter: { capturePaneContent: async () => null } as never, activityStore, now: new Date() });
+        const [entry] = attachTerminalActivityAndWork([withActivity!], { db, seatActivity: oracle as never, agentActivity: activityStore, now: new Date() });
+        return entry!;
+      };
+      for (const activityStore of [store, new AgentActivityStore({ db, eventBus: new EventBus(db),
+        resolveOccupantGeneration: () => liveGeneration, isRegisteredOccupantGeneration: (_n, g) => g === GENERATION })]) {
+        const entry = await read(activityStore);
+        expect(entry.agentActivity).toMatchObject({ state: "unknown", reason, rawSubtype: error });
+        expect(entry.needsAttention).toBe(true);
+        expect(entry.activityState!.usageLimit).toMatchObject({ observedAt: limitAt, resetsAt: held.resetsAt });
+      }
+    });
+
     it("keeps rate_limit the usage limit, and another runtime's claim on the seat unmapped", () => {
       reportLimit();
       expect(latest()).toMatchObject({ reason: "usage_limit" });
