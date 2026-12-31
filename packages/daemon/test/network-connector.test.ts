@@ -1149,6 +1149,53 @@ describe("network connector", () => {
       expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-old'").get()).toMatchObject({ held_sent_at: expect.any(String) });
     });
 
+    it("an older hub's held note that returns after the request was carried to its successor still marks it: not posted again", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-carry");
+      await pass(b.id);
+      const [local] = runs("hub-held-carry");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:ci" });
+      // The note is held in flight; meanwhile a handoff carries the request's receipt to its successor (as carryLinks does).
+      let release!: () => void; let noting = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, note: async (...input) => { noting = true; await gate; return session.note(...input); } };
+      };
+      const running = runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
+      await vi.waitFor(() => expect(noting).toBe(true));
+      db.prepare("UPDATE network_receipts SET local_qitem_id = 'successor-item' WHERE local_qitem_id = ?").run(local!.qitemId);
+      release();
+      await running;
+      expect(db.prepare("SELECT local_qitem_id, held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-carry'").get())
+        .toMatchObject({ local_qitem_id: "successor-item", held_sent_at: expect.any(String) });
+      // A fresh connector (a restart): the note isn't posted again.
+      const notes = hub.items.get("hub-held-carry")!.notes.filter(n => n === "Held on the connected OpenRig.").length;
+      expect(notes).toBe(1);
+    });
+
+    it("an older hub's held note that fails stays unmarked, and the next pass posts it", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-fail");
+      await pass(b.id);
+      const [local] = runs("hub-held-fail");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:ci" });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, note: async () => { throw new HubError("unavailable", "fixture: note unavailable"); } };
+      };
+      await runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!).catch(() => undefined);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-fail'").get()).toEqual({ held_sent_at: null });
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-fail")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-fail'").get()).toMatchObject({ held_sent_at: expect.any(String) });
+    });
+
     it("an older hub that doesn't know 'held': a timer-only wait gets the old note once, across a restart too", async () => {
       const b = bind();
       hub.noHeldHold = true;

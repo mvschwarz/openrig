@@ -979,12 +979,14 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       WHEN r.queued_sent_at IS NULL THEN 2
       ELSE 3 END,
       COALESCE(r.checked_at, ''), r.created_at LIMIT ?`).all(binding.id, binding.id, deps.reportLimit ?? REPORT_LIMIT) as Receipt[];
+  // A receipt is marked by its binding and hub item, which a carry never changes: a handoff that carries the request moves
+  // its local item (carryLinks) while a hub write awaits, and a mark by the old local item would then update nothing.
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "held_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
-    deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
-      .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
+    deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?`)
+      .run(now().toISOString(), outcome ?? null, lastError, receipt.binding_id, receipt.hub_qitem_id);
   // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
-  const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE local_qitem_id = ?")
-    .run(GIVEN_BACK, now().toISOString(), receipt.local_qitem_id);
+  const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE binding_id = ? AND hub_qitem_id = ?")
+    .run(GIVEN_BACK, now().toISOString(), receipt.binding_id, receipt.hub_qitem_id);
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
     if (pastShare()) break;
