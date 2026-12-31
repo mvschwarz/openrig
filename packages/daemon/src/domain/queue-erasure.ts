@@ -1,5 +1,6 @@
 import { OutboxHandler } from "./outbox-handler.js";
 import { redactCoreAppSubmissions } from "./core-app-access.js";
+import { eraseExecRunEvents } from "./exec-run-events.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
@@ -286,8 +287,9 @@ const MEMBERS = "(SELECT value FROM json_each(@members))";
 const EVENT_ID_KEYS = ["qitemId", "promotedQitemId", "priorQitemId", "nextQitemId"] as const;
 /** The content keys of row-naming events; a scrubbed event keeps its type and ids. closureTarget goes too, unless it
  *  names a successor. project, mission, slice, filedFrom and gates are copies of the row's tags (queue.created and a tag-add's
- *  queue.updated carry them for Live), so they go with the tags the scrub clears. */
-const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates"] as const;
+ *  queue.updated carry them for Live), and so are a filing correction's tagsRemoved and tagsAdded, so they go with the tags the
+ *  scrub clears. */
+const EVENT_CONTENT_KEYS = ["summary", "reason", "error", "project", "mission", "slice", "missions", "filedFrom", "gates", "tagsRemoved", "tagsAdded"] as const;
 /** instr is a cheap prefilter for row-naming events: every id key ends in "temId" (qitemId, promotedQitemId, ...). */
 const NAMES_A_ROW = "instr(payload, 'temId') > 0";
 
@@ -1337,6 +1339,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           conversationKeys = rows.map(row => row.conversation_key);
         }
         if (scrub.length > 0 || remove.length > 0) redactCoreAppSubmissions(db, [...scrub, ...remove], opts.nowIso);
+        // #4903: an exec run's stored events go with its row (scrub and delete alike); a permission row's erasure strips its
+        // tool call and options from the run events that name it.
+        if (scrub.length > 0 || remove.length > 0) eraseExecRunEvents(db, [...scrub, ...remove], opts.nowIso);
         if (scrub.length > 0) scrubRows(st, scrub, opts.nowIso);
         if (remove.length > 0) retireDeletedParkTimers(db, st, remove, heldTimers);
         if (remove.length > 0) deleteRows(st, remove, opts.nowIso, reason, originOf, (qitemId) => carried.has(qitemId), rowKind);

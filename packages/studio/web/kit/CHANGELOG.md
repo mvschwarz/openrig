@@ -1,13 +1,59 @@
 # OpenRig UI kit: changelog
 
-## 1.37.5 (2026-12-28)
+## 1.40.1 (2026-12-30)
 
-- **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override`
-  now tries `minimal-ui` before falling back to `standalone`, so an installed window whose browser
-  honors `minimal-ui` keeps its browser chrome (Back arrow, Reload, title bar) instead of hiding it
-  entirely. The controls are the browser's to provide: one that doesn't support `minimal-ui` falls
-  back to `standalone` (the second override entry, or the plain `display` value) and may not show
-  them - today's unchanged behavior there.
+- **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override` tries `minimal-ui` before
+  falling back to `standalone`, so an installed window whose browser honors `minimal-ui` keeps its browser chrome (Back arrow, Reload,
+  title bar) instead of hiding it entirely. A browser that doesn't support `minimal-ui` falls back to `standalone`, today's behavior there.
+  Core made this change in its own copy (its kit 1.37.5); it lives here now, so the two kits are one again and a re-pin keeps it.
+
+## 1.40.0 (2026-12-29)
+- **The chooser stands in the top line, between its lead and the levels** ("My networks › <network> › Work"): the shell had moved it back
+  to the header, after the levels, so the line read "My networks › › Work". `topline` is observed, so setting it later places the chooser too.
+- **The top line shortens only its network's name and its last part:** the levels between keep their words (they squeezed to one
+  letter at 1024), and on a phone the line shortens inside the room left of the header actions instead of running under the header actions.
+
+- **The top line (`openrig-shell.mjs`, attribute `topline`):** the header becomes one "where you are" line. Left, what you're looking
+  at: slot `crumbs-lead` (e.g. "My networks") and a "›", the network chooser, then slot `crumbs` (the levels below it, the current one
+  `aria-current="page"`). Right, slot `from`: where you're looking from ("on openrig.ai", "Viewing from <machine>"). No product name
+  beside the mark. Narrow, only a slotted `[data-back]` ("‹") and the current part show (the chooser when there's no deeper level), each
+  at least 40px tall to press; `crumbs-lead` and `from` aren't shown. Reflected `has-lead`, `has-crumbs`, `has-deep`, `has-from`.
+  Without `topline` the header is 1.39's.
+## 1.39.1 (2026-12-29)
+
+- **`crossing.mjs` `networkAgentHref`:** a network link at the site's root (`/?n=<id>`, which now opens the network's Studio) is a network
+  link too, so an agent's "On openrig.ai" link is drawn again (it accepted only `/account`); the agent's page it builds is unchanged.
+
+## 1.39.0 (2026-12-28)
+
+- **`waiting.mjs`:** `waiting(what, { lines })` adds grey placeholder lines below the words, each as wide as the given percent (0 is a
+  gap), where the content will be, so a page keeps its shape while it reads (`.or-wait-lines` in `components.css`).
+- **`menu.mjs`:** the keys, typeahead and the disabled-click guard reach `menuitemcheckbox` and `menuitemradio` items too (`MENU_ITEM`),
+  not only `menuitem`; choosing one closes the menu as a plain item does, and a hidden item is never one the keys reach.
+
+## 1.38.2 (2026-12-28)
+
+- **"My networks" (`shell-words.mjs`):** the list of a person's networks is called My networks everywhere, so the chooser's last link reads
+  "My networks →" (`allNetworks`) and the account menu's item "My networks" (`allNetworksMenu`). Both frames that use the kit's words move
+  together.
+- **No dot on a place that isn't one network (`openrig-shell.mjs`):** `place-state="hidden"` draws no chooser dot and no ring, and leaves
+  no space for one, for a page such as My networks. A page that set the shell's private dot variables for this can drop them.
+
+## 1.38.1 (2026-12-28)
+
+- **A chart point says its month (`line-chart.mjs` `pointWords`):** a point's tip and its row in the values table read "Tue 1 Dec" (and
+  "Tue 1 Dec 14:30" under a day's step), so in a span over a month, Nov 1 and Dec 1 no longer read the same. The axis keeps its short ticks.
+
+## 1.38.0 (2026-12-28)
+
+- **A line chart over time (`line-chart.mjs`, `line-chart.css`, `.or-chart-card`):** `lineChart(chart, { narrow, tzOffsetMin, xLabel })` draws one chart as an
+  SVG string, with both axes named, round steps (a count axis never steps by a fraction), one line per series, a "·" on the baseline
+  for a period not measured (the line breaks there, never drawn as 0), and a hollow point for a period still filling (never read as a
+  drop). The time axis ticks on the reader's clock, or on UTC with `tzOffsetMin: 0` for figures counted by UTC day, and says the day at
+  its first tick and at each midnight. `chartLegend(series)` names the lines; `chartValues(chart)` gives the same numbers as a table in a
+  `<details>`. Series colours are `--or-series-0` … `--or-series-3`. `sparkline.mjs` stays the small line in a metric tile.
+  The styles are their own file, with a fallback for each token, so a consumer on an older kit pins just these two files
+  (`pin.mjs --files line-chart.mjs,line-chart.css`); `components.css` is unchanged.
 
 ## 1.37.4 (2026-12-28)
 
@@ -56,7 +102,6 @@
   1.32.1, so neither had the other's changes; this release has both.
 
 ## 1.36.4 (2026-12-25)
-
 - **A long sidebar's list ends above its foot (openrig-shell.mjs):** the foot ("Get help", "Add a location") was sticky over the list, and a
   tree's labels and toggles, drawn at z-index 1, printed over it wherever the sidebar was long (Work, a mission, a slice, services, Agents,
   Apps). The list now scrolls inside itself and stops above the foot, which sits outside that scroll on a solid background and above the
@@ -242,7 +287,6 @@ their tests check that their copy equals the declared release.
 ## 1.23.0 (2026-12-10)
 
 The network side and Studio match one design:
-
 - **The shell's sidebar foot stays on screen:** `.ors-side` and `.ors-tools` are `calc(100vh - header)` tall, not `100vh`, so the foot
   (Add a location) shows before the page scrolls, not one header height under the window's edge.
 - **A folded sidebar folds its foot too:** narrow with `narrow-menu` and the menu closed, `.ors-side-foot` is hidden with the list; before,
@@ -398,7 +442,6 @@ the self-hosted Studio follow it together.
 ## 1.14.2 (2026-12-04)
 
 One header on both sides:
-
 - **The account button stays round** when it's an `<or-menu>`'s summary (`.or-menu > summary.or-avatar`): the menu summary's rule
   outweighed `.or-avatar`, so the network's button was a 40px square while Studio's was round.
 - **Help in the shell's header** is the second ink and turns the accent on hover or focus (it turned ink).
@@ -411,7 +454,6 @@ One header on both sides:
 ## 1.14.0 (2026-12-04)
 
 Parts for Studio's Sign-ins page. Public pages are unchanged.
-
 - **A state in its colour** (`.or-status.ok`, `.wait`, `.bad`, `.off`): the word takes its dot's colour ('Signed in' / 'Signed out' at a
   card's right); the dot keeps the shape, so colour never carries it alone.
 - **A 36px logo tile** (`.or-logo.md`), between 28px and `.lg`'s 44px: a service's mark on a card.
@@ -426,7 +468,6 @@ Parts for Studio's Sign-ins page. Public pages are unchanged.
 ## 1.13.0 (2026-12-04)
 
 Parts for Studio's Apps page. Public pages are unchanged.
-
 - **A card that is a link** (`.or-card.link` with `.or-card-link`, `.or-card-thumb`, `.or-card-body`): the whole card one link, a picture
   band on top (88px; 56px in a narrow shell); other links or buttons in it stay their own targets.
 - **The search key** (`search-key.mjs`, `installSearchKey(root)`): "/" moves to the first search showing the key hint, unless the person
@@ -442,7 +483,6 @@ Parts for Studio's Apps page. Public pages are unchanged.
 ## 1.12.0 (2026-12-04)
 
 Parts for Studio's Needs you and Work pages. Public pages are unchanged.
-
 - **New items held back** (`.or-held` in `.or-heldbar`): "3 new · Show" over a list that doesn't move until it's pressed. Amber surface and
   ring, the control's corners (never a pill).
 - **A done row** (`.or-done-row`): Answered, one line each: a check, the ref, the title (cut with an ellipsis), who chose what, when.
@@ -461,7 +501,6 @@ Parts for Studio's Needs you and Work pages. Public pages are unchanged.
 ## 1.11.0 (2026-12-04)
 
 Three small parts for Studio's Files, People and Decisions pages. Public pages are unchanged.
-
 - **A document icon** (`document`, Lucide's file-text, vendored byte for byte from lucide-static 1.77.0): a file row that isn't a picture
   or a film.
 - **Chips that are links** (`a.or-chip`): the chip's look with no underline, a hover ring and the focus ring; a leading icon or app mark
@@ -472,7 +511,6 @@ Three small parts for Studio's Files, People and Decisions pages. Public pages a
 ## 1.10.0 (2026-12-04)
 
 The parts an agent's page needs, for Studio's agent page. Public pages are unchanged.
-
 - **A conversation** (`.or-thread`, `.or-msg`, `.or-day`, `.or-composer`): the agent's message is its "name · time" label
   (`.or-msg-by`) over plain text (`.or-msg-text`); yours is a bubble on the right (`.or-msg.me`); `.or-day` is a day's line; the composer
   puts the box and Send on one row under the thread. Tighter padding inside a narrow shell.
@@ -485,7 +523,6 @@ The parts an agent's page needs, for Studio's agent page. Public pages are uncha
 ## 1.9.1 (2026-12-04)
 
 The graph's small fixes, from its first two real pages (the network page and Studio):
-
 - **The legend's marks** are at a chip's size (12px). 1.9.0 sized a mark only inside an agent chip.
 - **The side column:** a location's count goes under its name, so a location with a note and 'Not reported' keeps its name readable in
   256px.
@@ -671,7 +708,6 @@ byte-identical (a test pins it), and every change below is in the app scope (`:w
 ## 1.1.0 (2026-11-22)
 
 Before the reference baseline:
-
 - A button label never wraps (`.or-btn`: `white-space: nowrap`); a narrow cell grows or scrolls instead.
 - Orange is for actions only: `.or-notice.confirm` takes the neutral line (red stays on its danger button), and `.or-notice.accent`
   now reads as the neutral notice (the class still works; the page no longer shows it).
@@ -682,7 +718,6 @@ Before the reference baseline:
 ## 1.0.0 (2026-11-21)
 
 The first versioned release: the kit as its consumers (openrig.ai, the Studio shell and the Studio Apps among them) ship it.
-
 - Tokens (tokens.css): colour, type, space, shape, focus. Dark only; system font stacks, no web fonts.
 - Components (components.css): fields, search, tables, status dots, chips, notices, menus, drawers, buttons (`.or-btn`: a dashed outline
   when disabled; busy keeps its look), the arrow link (`.or-arrow`), the in-text link (`.or-link`), cards, disclosures, logo tiles, page
