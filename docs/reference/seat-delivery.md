@@ -280,8 +280,8 @@ to finish. The API may return HTTP 202 with `pending: true`; wait for
 and effective modes and retains the text `Typing guard: on (hold)` for hold.
 
 A send kept as a queue row, not typed: exit 0. It returns `outcome: "queued"`
-and its `qitemId`. This includes `--verify`: nothing was typed, so there is no
-pane check. An exit status never means the agent read the message. Read the printed
+and its `qitemId`. This includes `--verify`: nothing was typed, so there is
+nothing for it to check. An exit status never means the agent read the message. Read the printed
 result or JSON outcome to see what happened.
 
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact

@@ -456,8 +456,7 @@ can still race a capture and paste; the check is not atomic.
 Exit status:
   0  The message was typed into the seat, including "Typed into <seat>,
      unconfirmed". Or it was kept as a queue row, not typed: exit 0,
-     including with --verify. Nothing was typed in that queued case,
-     so there is no pane check.
+     including with --verify, which has nothing typed to check.
   1  It was refused. Or it reached no seat's terminal and was kept only in
      the outbox ("Recorded, not delivered"; the Destination status line says
      why: no seat or rig by that name, an archived rig, a hosted member, a
