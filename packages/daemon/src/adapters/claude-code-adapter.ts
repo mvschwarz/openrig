@@ -2260,7 +2260,8 @@ function stableJsonKey(value: unknown): string {
 export interface ClaudeSelfReportRead {
   listFiles(dir: string): string[];
   readFile(path: string): string;
-  /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
+  /** False only when the process with this PID is known to be gone; a throw means it can't tell. Default: signal 0,
+   *  where only ESRCH says gone (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
   /** Set on a shared reader: the reader it shares, for what a seat must read as it is observed. */
   unshared?: ClaudeSelfReportRead;
@@ -2269,8 +2270,13 @@ export interface ClaudeSelfReportRead {
 const defaultSelfReportRead: ClaudeSelfReportRead = {
   listFiles: (dir) => fs.readdirSync(dir),
   readFile: (p) => fs.readFileSync(p, "utf8"),
-  isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
+  isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; } },
 };
+
+/** Whether to read the file of this PID: yes, unless its process is known to be gone. */
+function mayBeRunning(read: ClaudeSelfReportRead, pid: number): boolean {
+  try { return (read.isAlive ?? defaultSelfReportRead.isAlive!)(pid); } catch { return true; }
+}
 
 /** A reader that lists a folder, reads a file and checks a PID once, however many seats ask: make one per sweep, never
  *  keep it. A read that throws isn't kept. The name match uses the shared copies only to find a seat's files: the seat
@@ -2289,8 +2295,8 @@ export function sharedClaudeSelfReportRead(read: ClaudeSelfReportRead = defaultS
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
  *  one pass at a time, so a slow pass leaves the stored verdict older than that. Until then the reader checks only that
- *  some process holds the PID (signal 0) and that its `<pid>.json` records the same `pid`; nothing binds the file to the
- *  process's start. So if the process ended and its number was reused, a surviving old file for that PID still reads as
+ *  the PID's process isn't known to be gone (signal 0) and that its `<pid>.json` records the same `pid`; nothing binds
+ *  the file to the process's start. So if the process ended and its number was reused, a surviving old file for that PID still reads as
  *  the seat's. */
 export function verifiedSelfReportPid(verdict: SeatIdentityVerdict | null | undefined, sessionName: string): number | undefined {
   return verdict?.verdict === "verified" && verdict.sessionName === sessionName ? verdict.evidence.observedPid ?? undefined : undefined;
@@ -2307,16 +2313,16 @@ export function readClaudeSelfReportEvidence(input: {
   sessionName: string;
   seatNodeId: string;
   /** The seat's verified native Claude PID. Its own `<pid>.json` is the seat's, whatever its `name` (the conversation
-   *  title, which `/rename` changes) says, while a process holds that PID; verifiedSelfReportPid names the limit. */
+   *  title, which `/rename` changes) says, unless that PID's process is known to be gone; verifiedSelfReportPid names
+   *  the limit. */
   pid?: number;
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
-  const isAlive = read.isAlive ?? defaultSelfReportRead.isAlive!;
   try {
     let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
     const own = read.unshared ?? read;
-    if (input.pid !== undefined && (own.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
+    if (input.pid !== undefined && mayBeRunning(own, input.pid)) {
       try {
         const record = JSON.parse(own.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
@@ -2329,7 +2335,7 @@ export function readClaudeSelfReportEvidence(input: {
       if (!file.endsWith(".json")) continue;
       // Ended processes' files pile up: don't open theirs.
       const filePid = /^(\d+)\.json$/.exec(file)?.[1];
-      if (filePid && !isAlive(Number(filePid))) continue;
+      if (filePid && !mayBeRunning(read, Number(filePid))) continue;
       let record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown };
       try {
         const path = nodePath.join(input.sessionsDir, file);

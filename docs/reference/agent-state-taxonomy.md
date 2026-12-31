@@ -208,8 +208,8 @@ State is computed by ONE arbitration point (`SeatActivityService`) from ranked,
 time-bounded evidence. Rungs, top down, with each rung's retirement condition:
 
 - **r3 — Claude `sessions/<pid>.json` self-report** (busy/shell/idle/waiting, since
-  v2.1.139): standing, above hooks for working/idle. A `<pid>.json` whose process isn't
-  running is not read. Undocumented internal — unreadable means fall down the ladder,
+  v2.1.139): standing, above hooks for working/idle. A `<pid>.json` whose process is known
+  to be gone is not read. Undocumented internal — unreadable means fall down the ladder,
   never error.
 - **r2 — lifecycle hooks** (Claude SessionStart/UserPromptSubmit/PostToolBatch/Stop/StopFailure/Notification;
   Codex SessionStart/UserPromptSubmit/Stop/PermissionRequest): standing for Claude; Codex's

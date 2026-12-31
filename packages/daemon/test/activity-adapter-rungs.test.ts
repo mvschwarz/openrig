@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -111,6 +111,39 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
       readFile: (p) => { opened.push(p.split("/").pop()!); return files.readFile(p); } }))!;
     expect(opened).toEqual(["102.json"]);
     expect(ev.activity).toBe("idle-at-prompt");
+  });
+
+  // The default probe (signal 0), so no injected isAlive.
+  it.each([
+    ["a confirmed absence leaves the file unopened", "ESRCH", ["102.json"], "idle-at-prompt"],
+    ["permission denied reads the record", "EPERM", ["101.json", "102.json"], "working"],
+    ["another probe failure reads the record, and later files too", "EIO", ["101.json", "102.json"], "working"],
+  ])("#5684: %s", (_, code, expected, activity) => {
+    const { listFiles, readFile } = readOf({
+      "101.json": record({ status: "busy", statusUpdatedAt: 1_787_787_999_000 }),
+      "102.json": record({ status: "idle" }),
+    });
+    const opened: string[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid) => {
+      if (pid === 101) throw Object.assign(new Error(code), { code });
+      return true;
+    });
+    try {
+      const ev = readClaudeSelfReportEvidence(input({ listFiles, readFile: (p) => { opened.push(p.split("/").pop()!); return readFile(p); } }))!;
+      expect(opened).toEqual(expected);
+      expect(ev.activity).toBe(activity);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it.each([["name match", undefined], ["verified PID", 101]])("#5684: a liveness reader that throws doesn't skip the file or end the read (%s)", (_, pid) => {
+    const files = readOf({
+      "101.json": record({ pid: 101, status: "busy", statusUpdatedAt: 1_787_787_999_000 }),
+      "102.json": record({ status: "idle" }),
+    });
+    const ev = readClaudeSelfReportEvidence({ ...input({ ...files, isAlive: (p) => { if (p === 101) throw new Error("probe failed"); return true; } }), pid });
+    expect(ev).toMatchObject({ activity: "working", sourceFile: "101.json" });
   });
 
   it("#3605: the PID comes only from a verified verdict for this same session", () => {
