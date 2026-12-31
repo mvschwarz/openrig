@@ -4646,10 +4646,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // (text Studio doesn't control: a heading, an app's crumb) is quoted; when the whole line doesn't fit, the name is cut ("…"), and
           // when even that doesn't fit, the line is left out. The answer says which (page: sent | trimmed | left out).
           const room = 4000 - (about + text).length, said = (/** @type {string} */ n) => `Sent from Studio while your person had "${n}" open: ${origin}${pg.path}.\n\n`;
-          let pageLine = "", page = pg ? "left out" : undefined;
+          // Page metadata sent but not usable as given (an address that isn't a plain path here) is left out the same way, and said: why too.
+          let pageLine = "", page = b.page !== undefined && b.page !== null ? "left out" : undefined;
+          const pageWhy = b.page !== undefined && b.page !== null && !pg ? "address" : undefined;
           if (pg) {
-            const name = oneLine(pg.name, 120).replace(/"/g, "'") || "a page";
-            if (said(name).length <= room) { pageLine = said(name); page = "sent"; }
+            // A name past 120 characters is cut ("…"), which is a trimmed line too, never reported as sent whole.
+            const whole = oneLine(pg.name, Infinity).replace(/"/g, "'"), cut = whole.length > 120;
+            const name = (cut ? whole.slice(0, 119) + "…" : whole) || "a page";
+            if (said(name).length <= room) { pageLine = said(name); page = cut ? "trimmed" : "sent"; }
             else {
               const keep = room - said("…").length;
               if (keep >= 1) { pageLine = said(name.slice(0, keep) + "…"); page = "trimmed"; }
@@ -4657,7 +4661,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           }
           const line = about + pageLine;
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
-          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery, ...(page ? { page } : {}) });
+          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery, ...(page ? { page } : {}), ...(pageWhy ? { pageWhy } : {}) });
           if (code === 503 && s?.result === "unknown") return json(res, 200, { delivered: false, unknown: true, why: s.reason });
           await fresher(code);   // nothing was sent; the next Send uses the refreshed binding
           // Core refuses a send while the seat is at its own prompt (needs-input, e.g. a selection_prompt). The page says

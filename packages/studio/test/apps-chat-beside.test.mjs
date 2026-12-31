@@ -198,3 +198,18 @@ test("a pick or an archive draws the app again from Core's record, with the draw
   assert.match(src, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
 });
 
+
+// An agent with a Terminal but no Conversation here (a Pi seat, or one whose conversation isn't recorded yet) opens in the drawer too: on its
+// Terminal, with the Conversation tab saying why. One with neither still says why, with its page.
+test("chatOf: an agent with a Terminal but no Conversation opens in the drawer on its Terminal; the Conversation tab says why", async () => {
+  const pi = { id: "pi@team", name: "pi", capabilities: { conversation: false, terminal: true } };
+  const v = await chatOf("pi@team", ctxFor({ canSend: true, agents: [pi] }), new AbortController().signal);
+  assert.equal(v.agent?.id, "pi@team", "its drawer opens");
+  assert.deepEqual(v.head, { kind: "Talk to", name: "pi", fullHref: "/agents/pi@team" });
+  const none = await chatOf("quiet@team", ctxFor(ROSTER), new AbortController().signal);
+  assert.equal(none.agent, undefined, "neither: still the line with its page");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /const term = !!agent\.capabilities\?\.terminal, conv = !!agent\.capabilities\?\.conversation;/);
+  assert.match(src, /if \(!conv\) \{ render\(html`<p class="v2-sub" role="status" data-app-chat-none>\$\{AWORDS\.chatNoConv\(name\)\} <a class="or-link" href=\$\{ctx\.href\(\{ agent: agent\.id \}\)\}>\$\{AWORDS\.chatOpenPage\}<\/a><\/p>`, box\); return; \}/, "the Conversation tab says why");
+  assert.match(src, /await show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\);/, "it opens on its Terminal");
+});

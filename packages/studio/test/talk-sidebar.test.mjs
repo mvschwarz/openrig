@@ -77,7 +77,7 @@ test("the page line never costs the person their allowance: a full message still
   assert.equal((await w.send({ text: "z".repeat(4001) })).status, 400, "past the allowance is refused as before");
   assert.equal(TWORDS.leftOut, "That message was too long to add which page you're on, so it went without it.");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /note\.textContent = r\?\.page === "left out" \? TWORDS\.leftOut : /, "the drawer says so");
+  assert.match(src, /note\.textContent = r\?\.page === "left out" \? \(r\.pageWhy === "address" \? TWORDS\.noAddress : TWORDS\.leftOut\)/, "the drawer says so");
 });
 
 test("an app that hasn't said what's selected is named by itself, not by its description", () => {
@@ -167,7 +167,7 @@ test("a long page address is sent whole up to the bound, and one past it is left
   assert.ok(w.writes.at(-1).text.includes(`${w.origin}${edge}.`), "the bound itself is sent");
   await w.send({ text: "hi", page: { name: "Files", path: `${edge}e` } });
   assert.equal(w.writes.at(-1).text, "hi", "one past it isn't");
-  assert.equal(TWORDS.noAddress, "This page's address is too long to send, so the message went without which page you're on.");
+  assert.equal(TWORDS.noAddress, "This page's address can't be sent, so the message went without which page you're on.");
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /!page\.path && r\?\.delivered !== false \? TWORDS\.noAddress/, "the drawer says it went without the page");
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
@@ -198,4 +198,25 @@ test("the top bar's Talk to names the app's own agent on an app page, and redraw
   const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(apps, /data-app-talk data-app-talk-name=\$\{talker\}/);
   assert.match(apps, /globalThis\.dispatchEvent\?\.\(new CustomEvent\("or-talk-agent"\)\);/);
+});
+
+// Page metadata that came but can't be used as given (an address that isn't a plain path here) is left out and said, with why: the message
+// still goes whole. And a page name cut to fit is said as trimmed, never sent.
+test("a page the host can't use is reported left out, with why; a name cut to fit is reported trimmed", async (t) => {
+  const w = await world(t);
+  for (const path of ["//elsewhere.example/x", "/a\\b", "work"]) {
+    const r = await w.send({ text: "hi", page: { name: "X", path } });
+    assert.equal(w.writes.at(-1).text, "hi", "the message whole, without the page line");
+    const j = await r.json();
+    assert.deepEqual([j.page, j.pageWhy], ["left out", "address"], JSON.stringify(path));
+  }
+  const plain = await (await w.send({ text: "hi" })).json();
+  assert.deepEqual([plain.page, plain.pageWhy], [undefined, undefined], "no page sent, nothing to say");
+  const long = "N".repeat(130);
+  const r = await (await w.send({ text: "hi", page: { name: long, path: "/work" } })).json();
+  assert.equal(r.page, "trimmed");
+  assert.equal(w.writes.at(-1).text, `Sent from Studio while your person had "${"N".repeat(119)}…" open: ${w.origin}/work.\n\nhi`);
+  assert.equal((await (await w.send({ text: "hi", page: { name: "N".repeat(120), path: "/work" } })).json()).page, "sent", "120 is whole");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /r\?\.page === "left out" \? \(r\.pageWhy === "address" \? TWORDS\.noAddress : TWORDS\.leftOut\)/, "the drawer says which");
 });

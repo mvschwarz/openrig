@@ -383,7 +383,9 @@ export async function chatOf(ref, ctx, signal) {
   const pickHead = { kind: AWORDS.chatKind, name: AWORDS.chatPick };
   if (!r || r.ok === false || !Array.isArray(r.agents)) return { head: pickHead, tpl: html`<p class="v2-sub" role="status" data-app-chat-unread>${AWORDS.chatUnread}</p>` };
   const a = r.agents.find((/** @type {any} */ x) => x?.id === ref);
-  if (a && a.capabilities?.conversation) return { head: { kind: AWORDS.chatKind, name: a.name ?? a.id, fullHref: ctx.href({ agent: a.id }) }, agent: a, canSend: r.canSend === true };
+  // An agent with a Terminal but no Conversation here (a Pi seat, or one whose conversation isn't recorded yet) still opens: its Terminal tab,
+  // and the Conversation tab saying why.
+  if (a && (a.capabilities?.conversation || a.capabilities?.terminal)) return { head: { kind: AWORDS.chatKind, name: a.name ?? a.id, fullHref: ctx.href({ agent: a.id }) }, agent: a, canSend: r.canSend === true };
   if (a) return { head: { kind: AWORDS.chatKind, name: a.name ?? a.id, fullHref: ctx.href({ agent: a.id }) },
     tpl: html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNoConv(a.name ?? a.id)} <a class="or-link" href=${ctx.href({ agent: a.id })}>${AWORDS.chatOpenPage}</a></p>` };
   const can = r.agents.filter((/** @type {any} */ x) => x?.capabilities?.conversation);
@@ -473,7 +475,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const seeNow = () => { const s = pageNow(doc, globalThis.location).seeing; sees.textContent = s ? TWORDS.on(s) : ""; };
       seeNow(); const seeTimer = setInterval(seeNow, 1000); signal.addEventListener("abort", () => clearInterval(seeTimer), { once: true });
       el.replaceChildren(bar, job, sees, box, note);
-      const term = !!agent.capabilities?.terminal;
+      const term = !!agent.capabilities?.terminal, conv = !!agent.capabilities?.conversation;
       // Each tab's view runs under its own signal, ended when another tab (or the same one, remounted) takes the box or the drawer closes:
       // a view still reading, polling or connected never draws into the box once it's another view's.
       let tabCtl = /** @type {AbortController | null} */ (null);
@@ -489,6 +491,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         box.replaceChildren();
         // Watch / Type (and a retry) remount the Terminal here: the page's own redraw keeps this drawer as it is.
         if (tab === "term") { await agents.terminal(box, agent, ctx, tabSignal, null, null, () => { void show("term"); }); return; }
+        if (!conv) { render(html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNoConv(name)} <a class="or-link" href=${ctx.href({ agent: agent.id })}>${AWORDS.chatOpenPage}</a></p>`, box); return; }
         // Each message carries the page the person has open (pageNow): the host adds one line for the agent (host.mjs, agent send).
         const base = `/api/studio/agents/${encodeURIComponent(agent.id)}`;
         await agents.conversation(box, agent, {}, ctx, tabSignal, { canSend: v.canSend,
@@ -496,12 +499,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
             // A page whose address is too long to send goes without the page line, and the note says so.
             const page = pageNow(doc, globalThis.location);
             const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, ...(page.path ? { page } : {}) } });
-            note.textContent = r?.page === "left out" ? TWORDS.leftOut : !page.path && r?.delivered !== false ? TWORDS.noAddress : "";   // the person's whole text went; only the page line didn't
+            note.textContent = r?.page === "left out" ? (r.pageWhy === "address" ? TWORDS.noAddress : TWORDS.leftOut) : !page.path && r?.delivered !== false ? TWORDS.noAddress : "";   // the person's whole text went; only the page line didn't
             return r;
           } } });
       };
       keyboardIn(/** @type {HTMLElement | null} */ (el.closest?.("or-drawer")?.querySelector("button, [href], textarea") ?? null));
-      await show(term && talkTab === "term" ? "term" : "conv");   // its first read; a failure is the drawer's to say
+      await show(term && (talkTab === "term" || !conv) ? "term" : "conv");   // its first read; a failure is the drawer's to say
       return signal.aborted ? null : head;
     }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;

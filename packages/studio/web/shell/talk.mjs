@@ -13,8 +13,9 @@ export const TWORDS = Object.freeze({
   on: (/** @type {string} */ what) => `Each message tells it you're on ${what}.`,
   // When a message is too long for the page line too, the message goes whole and the line is left out: said, once, under it.
   leftOut: "That message was too long to add which page you're on, so it went without it.",
-  // A page whose address is longer than an agent is sent: the message goes without the page line, and says so.
-  noAddress: "This page's address is too long to send, so the message went without which page you're on.",
+  // A page whose address can't be sent (longer than an agent is sent, or not a plain address here): the message goes without the page
+  // line, and says so.
+  noAddress: "This page's address can't be sent, so the message went without which page you're on.",
 });
 /** The longest page address an agent is sent (the host's bound too): a longer one is left out, never cut into a different address. */
 export const PAGE_PATH_MAX = 2000;
