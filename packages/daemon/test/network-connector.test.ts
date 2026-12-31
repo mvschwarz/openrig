@@ -3086,10 +3086,19 @@ describe("network connector", () => {
     expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
     expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean).join("\n")).toContain(
       "Not delivered: the requester's hub item was already closed (canceled: The connection ended before team-lead answered. This request is closed.) before this answer reached it");
+    // The lead that answered is told on its next turn, by one row to its own seat that says what happened and what to do, so it
+    // doesn't go on telling its person the answer was sent.
+    const told = repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(told).toHaveLength(1);
+    expect(told[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(told[0]!.summary).toBe(`Not delivered: your answer on ${local!.qitemId} didn't reach the requester`);
+    expect(told[0]!.body).toContain("canceled: The connection ended before team-lead answered.");
+    expect(told[0]!.body).toContain("Don't tell anyone it was sent.");
     // Said once: a later pass adds nothing.
     const notes = repo.listTransitions(local!.qitemId).length;
     await pass(b.id);
     expect(repo.listTransitions(local!.qitemId).length).toBe(notes);
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`))).toHaveLength(1);
   });
 
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
