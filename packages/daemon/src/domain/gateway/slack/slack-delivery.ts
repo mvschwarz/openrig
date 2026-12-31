@@ -164,10 +164,12 @@ function pendingTransportFailureReceipt(
 /** Default local-attachment reader: an absolute path with an attachment extension, a regular file
  *  of at most `maxBytes` (LOCAL_ATTACHMENT_MAX_BYTES unless a caller with a smaller cap names one), readable — else null
  *  (not an attachment), or { skipped } when it is an attachment that can't be sent (too large, missing, unreadable), so
- *  the miss is logged rather than silent. A network answer's file reads through this too (network-connector.ts). */
-export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES): LocalAttachment | null {
+ *  the miss is logged rather than silent. A network request's or answer's file reads through this too, with the kinds the
+ *  network keeps as its extensions (network-files.ts). */
+export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES,
+  extensions: ReadonlySet<string> = LOCAL_ATTACHMENT_EXT): LocalAttachment | null {
   if (!path.isAbsolute(refPath)) return null;
-  if (!LOCAL_ATTACHMENT_EXT.has(path.extname(refPath).toLowerCase())) return null;
+  if (!extensions.has(path.extname(refPath).toLowerCase())) return null;
   // A scoped writer's evidence is read only inside the roots its grant names, judged now, at the read: the reference
   // as written must sit under one of them and its real target must stay there (the file reader's own containment).
   // That real file is then opened without following a final link and checked to still be the file at that real path,
@@ -599,7 +601,7 @@ const DETAIL_NOTE = "Supplemental detail follows in this thread.";
 /** #897 — what an ask's first attempt chose: the mention it rendered and, for a split, the length of
  *  each piece. It is kept with the attempt, so a retry posts the same parts under the same ids even
  *  if the mention has changed since. */
-interface DeliveryPlan { mention?: string; body?: number[]; detail?: number[] }
+interface DeliveryPlan { mention?: string; body?: number[]; detail?: number[]; labelsOnly?: true }
 
 const DELIVERY_PLAN = "::delivery-plan::";
 
@@ -660,7 +662,31 @@ function renderPart(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, part: Del
 /** #897 — a brief or supplemental detail too long for one message: the primary keeps the
  *  subject, the start of the brief, any options and the evidence; the rest follows as
  *  numbered replies in its thread, each sized to its own message limits. */
+/** The ask with its options' thens left out: what Slack shows when they don't fit (message.ts's labels-only render). */
+function withoutThens(q: DeliveryPart): DeliveryPart {
+  return q.humanQuestions?.some((x) => x.options.some((o) => o.then))
+    ? { ...q, humanQuestions: q.humanQuestions.map((x) => ({ ...x, options: x.options.map(({ then: _then, ...o }) => o) })) } : q;
+}
+
 function splitIntoParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
+  // An option's then gives way here too, as in one message: a plan made without them is replayed without them. They're kept only when
+  // the brief splits with them and the message with the buttons carries as much of the brief as without them, so no brief text
+  // moves to a later reply (a person may answer before reading those). Otherwise it's planned without them, refused only if even
+  // that can't fit.
+  if (recorded?.labelsOnly) return { ...planParts(opts, withoutThens(q), decisionId, { ...recorded, labelsOnly: undefined }), plan: recorded };
+  const bare = withoutThens(q);
+  if (recorded || bare === q) return planParts(opts, q, decisionId, recorded);
+  const labelsOnly = planParts(opts, bare, decisionId);
+  try {
+    const withThens = planParts(opts, q, decisionId);
+    if ((withThens.plan.body?.[0] ?? 0) >= (labelsOnly.plan.body?.[0] ?? 0)) return withThens;
+  } catch (err) {
+    if (!(err instanceof HumanMessageShapeError)) throw err;
+  }
+  return { parts: labelsOnly.parts, plan: { ...labelsOnly.plan, labelsOnly: true } };
+}
+
+function planParts(opts: SubsystemSlackDeliveryOpts, q: DeliveryPart, decisionId: string, recorded?: DeliveryPlan): { parts: DeliveryPart[]; plan: DeliveryPlan } {
   const reply = (summary: string): DeliveryPart => ({ ...q, humanDetail: undefined, humanQuestions: undefined, summary, media: [], evidenceRef: null });
   const widest = `${MAX_HUMAN_MESSAGE_PARTS} of ${MAX_HUMAN_MESSAGE_PARTS}`;
   // A part's room is what its subject, options, evidence, sender and marker leave of both limits.

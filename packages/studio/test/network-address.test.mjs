@@ -226,3 +226,10 @@ test("an item's network agent shows its address where it is now: the host's look
   assert.equal(toItem(row, { who: { netAddress: (_s, c) => (c === "con_advisor01" ? "advisor-lead@kernel@cloud2" : null) } }).network.fromAddress, "advisor-lead@kernel@cloud2", "renamed: its address now");
   assert.equal(toItem(row, { who: {} }).network.fromAddress, undefined, "not listed now: no address, never the one the row recorded");
 });
+
+test("a network agent's group passes through when it's one of the kit's five, and nothing else does", async () => {
+  const { projectNetworkAgents } = await import("../server/host.mjs");
+  const [a, b, c] = projectNetworkAgents([{ id: "p1", name: "Claude Code Project 1", app: "claude", group: "coding" }, { id: "c1", name: "Trip planner", app: "claude" },
+    { id: "x1", name: "Odd", app: "claude", group: "admin" }]);
+  assert.equal(a.group, "coding"); assert.equal(b.group, undefined); assert.equal(c.group, undefined);
+});

@@ -146,7 +146,8 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
         const state = r["state"] as string;
         const label = state === "explicit_unknown" ? "unknown" : state;
         const wins = ((r["windows"] as Array<Record<string, unknown>>) ?? [])
-          .map((w) => `${w["window"]} ${w["usedPercent"] ?? "?"}%`).join(", ");
+          // With its time: an old reading is listed too, though it doesn't decide the state.
+          .map((w) => `${w["window"]} ${w["usedPercent"] ?? "?"}% read ${w["asOf"] ?? "at an unknown time"}`).join(", ");
         let line = `  ${r["provider"]}  ${label}`;
         if (state === "limited" && r["resetsAt"]) line += `  until ${r["resetsAt"]}`;
         if (state === "explicit_unknown" && r["unknownReason"]) line += `  (${r["unknownReason"]})`;
@@ -355,7 +356,8 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
       const seat = w["seatSession"] ? ` by seat ${w["seatSession"]}` : "";
       console.log(`${pad}  ${windowName(w)}  ${left}  ${level}  resets ${w["resetsAt"] ?? "unknown"}  observed ${w["observedAt"]}${seat} (${fresh})${w["status"] ? ` · provider ${w["status"]}` : ""}`);
       for (const d of (w["disagreeingSeats"] as Array<Record<string, unknown>> | undefined) ?? []) {
-        console.log(`${pad}    seat ${d["seatSession"]} reports ${Math.max(0, 100 - Number(d["usedPercent"]))}% left  resets ${d["resetsAt"] ?? "unknown"}  observed ${d["observedAt"]}`);
+        const used = d["usedPercent"];
+        console.log(`${pad}    seat ${d["seatSession"]} reports ${typeof used === "number" && used >= 0 && used <= 100 ? 100 - used : "?"}% left  resets ${d["resetsAt"] ?? "unknown"}  observed ${d["observedAt"]}`);
       }
       const expect = w["expectation"] as Record<string, unknown> | undefined;
       if (expect) console.log(`${pad}    expected full since ${expect["expectedFullSince"]}, not yet observed (${expect["note"]})`);
@@ -365,6 +367,9 @@ export function providerCommand(depsOverride?: StatusDeps, remote: { host?: RunO
     if (r["limitEvidence"]) console.log(`${pad}  limit evidence: ${r["limitEvidence"]}`);
     const codexCredits = r["codexCredits"] as Record<string, unknown> | undefined;
     if (codexCredits) console.log(`${pad}  ${codexCreditsLine(codexCredits)}`);
+    // #5537: a Claude token probe's paid-use fact, as served.
+    const claudeCredits = r["claudeCredits"] as Record<string, unknown> | undefined;
+    if (claudeCredits) console.log(`${pad}  credits: ${claudeCredits["creditAvailability"]} (${claudeCredits["availabilityReason"]}) · observed ${claudeCredits["observedAt"]}`);
     const last = r["lastRefresh"] as Record<string, unknown> | null;
     if (last?.["outcome"] === "failed") {
       // Claude's refresh reads identity only; its windows keep coming from the seats' samples.

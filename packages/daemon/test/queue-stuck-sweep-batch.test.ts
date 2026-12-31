@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, createLinkedSuccessorLookup, hasLinkedSuccessor } from "../src/domain/queue-repository.js";
-import { createRecoveryLookup, findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
+import { createRecoveryLookup, findQueueRecovery, RECOVERY_INDEX_SQL, recoveryTag } from "../src/domain/queue-recovery.js";
 import { runStuckSweep, STUCK_SWEEP_YIELD_EVERY_ROWS } from "../src/domain/queue-stuck-sweep.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -57,7 +57,23 @@ describe("createRecoveryLookup: the recovery index held by its caller", () => {
     expect(asks.map(([id, ex]) => lookup.find(id, ex))).toEqual(asks.map(([id, ex]) => findQueueRecovery(db, id, ex)));
   });
 
-  it("builds once until invalidated, and a rebuild sees what changed", async () => {
+  // #4489: with queue_item_tags (migration 231) a lookup is a key read, so the caller holds no index: nothing to rebuild.
+  it("reads live by the tag key, never building an index, with queue_item_tags", async () => {
+    row("qitem-n", { state: "pending" });
+    const lookup = createRecoveryLookup(db);
+    expect(await countPrepared((sql) => sql === RECOVERY_INDEX_SQL, async () => {
+      expect(lookup.find("qitem-n")).toBeNull();
+      row("rec-n", { state: "pending", tags: JSON.stringify([recoveryTag("qitem-n")]) });
+      expect(lookup.find("qitem-n")?.qitemId).toBe("rec-n"); // a key read sees the new row at once
+      lookup.invalidate();
+      expect(lookup.run(() => findQueueRecovery(db, "qitem-n"))?.qitemId).toBe("rec-n");
+    })).toBe(0);
+    expect(await countPrepared(perRowRecovery, () => { for (let i = 0; i < 20; i++) lookup.find(`qitem-${i}`); })).toBe(0);
+  });
+
+  it("builds once until invalidated, and a rebuild sees what changed, on a database migrated short of queue_item_tags", async () => {
+    db.exec(`DROP TRIGGER trg_queue_item_tags_insert; DROP TRIGGER trg_queue_item_tags_update; DROP TRIGGER trg_queue_item_tags_delete;
+      DROP TABLE queue_item_tags;`);
     row("qitem-n", { state: "pending" });
     const lookup = createRecoveryLookup(db);
     expect(lookup.find("qitem-n")).toBeNull();
@@ -289,6 +305,19 @@ describe("runStuckSweep: batched reads and a yielding loop", () => {
     expect(second.findings.filter((f) => f.qitemId === "qitem-pre" && f.action === "refreshed")).toEqual([]);
     expect(second.findings.filter((f) => f.qitemId === "qitem-pre" && f.action === "closed")).toHaveLength(1);
     expect(repo.getById(finding!.findingQitemId)?.state).toBe("done");
+  });
+
+  // #4489: each awaited create dropped the recovery index and the next candidate rebuilt it, one json_each read of every
+  // recovery-tagged row per finding. With queue_item_tags a lookup is a key read and a pass builds no index at all.
+  it("builds no recovery index while it creates and refreshes findings", async () => {
+    custodyRows(60);
+    let first: Awaited<ReturnType<typeof runStuckSweep>> | undefined, second: typeof first;
+    expect(await countPrepared((sql) => sql === RECOVERY_INDEX_SQL, async () => {
+      first = await runStuckSweep({ db, queueRepo: repo, log: () => {} });
+      second = await runStuckSweep({ db, queueRepo: repo, log: () => {} });
+    })).toBe(0);
+    expect(first!.findings.filter((f) => f.action === "created")).toHaveLength(60);
+    expect(second!.findings.filter((f) => f.action === "refreshed")).toHaveLength(60);
   });
 
   it("finds the same thing on a second pass: the open findings are refreshed, not duplicated", async () => {

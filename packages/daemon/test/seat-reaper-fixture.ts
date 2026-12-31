@@ -35,20 +35,32 @@ export function fixture() {
     maxReapsPer24h: 12, protectedRigs: [], optInRigs: ["test"] };
   const state: ReaperActivity = { activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, backgroundWork: null, seq: 1 };
   let workspace: "clean" | "dirty-workspace" | "defer-probe-failed" = "clean";
+  const inputBox: { empty: boolean | null } = { empty: true };
   const stops: unknown[] = [];
+  const hooks: { duringStop?: () => void } = {};
   const bus = new EventBus(db);
   let result: StopSeatResult = { ok: false, code: "selection_changed", message: "changed" };
   const deps = { db, eventBus: bus, now: () => at, settings: () => settings,
     activity: { getSeatStateBySession: (): ReaperActivity | null => state },
-    guard: { lifecycle: async <T>(_ids: string[], fn: () => Promise<T>) => fn() },
+    // The seat's input box reads empty unless a test says otherwise (inputBox.empty = false; null: unreadable).
+    guard: { lifecycle: async <T>(_ids: string[], fn: () => Promise<T>) => fn(), inputPositivelyEmpty: async () => inputBox.empty === true },
     workspaceProbe: async () => workspace,
     capture: async (): Promise<ResumeTokenDeriveResult> => ({ outcome: "captured", resumeType: "pi_session_file", token: sessionFile }),
     lifecycle: { stopPrecondition: () => ({ contract: "seat-stop.v1" as const, expected: { nodeId: "a", sessionId: "s" } }),
-      stopSeat: async (input: unknown) => { stops.push(input); return result; } } };
+      // Like the checked stop, it runs the caller's recheck at its last step before the effect (duringStop is a turn
+      // starting while the stop's liveness probe runs): a refusal there has no effect. The recheck isn't part of what a
+      // test compares.
+      stopSeat: async (input: unknown) => {
+        const { recheck, ...rest } = input as { recheck?: () => StopSeatResult | null };
+        stops.push(rest);
+        hooks.duringStop?.();
+        const refusal = recheck?.();
+        return refusal ? { ...refusal, partialEffect: false, stopPhase: "none" } as StopSeatResult : result;
+      } } };
   const service = new SeatReaperService(deps);
   const tick = async (minutes = 1) => { at += minutes * 60_000; await service.tick(); };
   const mature = async () => { await tick(); for (let i = 0; i < 60; i++) await tick(); };
   const events = () => bus.replayAll(0).filter(e => e.type === "seat.reaped");
-  return { db, deps, service, settings, state, stops, tick, mature, events, bus, sessionFile,
+  return { db, deps, service, settings, state, stops, hooks, tick, mature, events, bus, sessionFile, inputBox,
     workspace: (value: typeof workspace) => { workspace = value; }, result: (value: StopSeatResult) => { result = value; } };
 }

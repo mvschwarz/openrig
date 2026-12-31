@@ -398,7 +398,14 @@ export function routingDependencies(db: Database.Database, options: RoutingRepor
       const owner = outcomes.get(seat.nodeId);
       if (!owner) continue;
       if (owner.outcome === "none" && owner.reason === "no escalation destination declared") topLevel.add(seat.nodeId);
-      else if (NO_OWNER.has(owner.outcome)) {
+      else if (owner.outcome === "unavailable" && owner.reason.startsWith("escalates_to unavailable: destination is on another host")) {
+        // A lead on another host is a declared choice, not a broken edge: the idle lead notice reaches it there.
+        add(seat, {
+          code: "escalation-outcome",
+          message: `${seat.address}'s escalates_to lead is on another host. The idle lead notice reaches it there; this daemon's other escalations about the seat can't go to another host and take their usual fallback here.`,
+          action: "Nothing to fix if that's intended.",
+        });
+      } else if (NO_OWNER.has(owner.outcome)) {
         const undeclared = owner.outcome === "ambiguous" && owner.reason.startsWith("delegates_to ambiguous");
         add(seat, {
           code: "escalation-outcome",

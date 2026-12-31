@@ -19,6 +19,7 @@
     "./windows-launch": { "types": "./dist/windows-launch-surface.d.ts", "import": "./dist/windows-launch-surface.js" },
     "./bundle-behaviour": { "types": "./dist/bundle-behaviour-surface.d.ts", "import": "./dist/bundle-behaviour-surface.js" },
     "./router-line": { "types": "./dist/router-line-surface.d.ts", "import": "./dist/router-line-surface.js" },
+    "./text-cut": { "types": "./dist/text-cut-surface.d.ts", "import": "./dist/text-cut-surface.js" },
     "./bind-plan": { "types": "./dist/bind-plan-surface.d.ts", "import": "./dist/bind-plan-surface.js" },
     "./spec-validation": {
       "types": "./dist/spec-validation-surface.d.ts",
@@ -31,6 +32,10 @@
     "./mission-parent": { "types": "./dist/mission-parent-surface.d.ts", "import": "./dist/mission-parent-surface.js" },
     "./scope-manifest": { "types": "./dist/scope-manifest-surface.d.ts", "import": "./dist/scope-manifest-surface.js" },
     "./transcript-redaction": { "types": "./dist/transcript-redaction-surface.d.ts", "import": "./dist/transcript-redaction-surface.js" },
+    "./home-instance-id": {
+      "types": "./dist/home-instance-id.d.ts",
+      "import": "./dist/home-instance-id.js"
+    },
     "./daemon-shutdown": {
       "types": "./dist/daemon-shutdown.d.ts",
       "import": "./dist/daemon-shutdown.js"
@@ -148,7 +153,7 @@
     "@hono/node-server": "^1.19.19",
     "@hono/node-ws": "1.3.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@openrig/work-rules": "0.2.1",
+    "@openrig/work-rules": "0.3.1",
     "better-sqlite3": "^13.0.3",
     "hono": "^4.7.0",
     "smol-toml": "^1.8.0",

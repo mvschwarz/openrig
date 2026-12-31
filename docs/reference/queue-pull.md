@@ -14,7 +14,7 @@ rig host add --id laptop --queue-delivery pull
 
 Use `--host-id <hostId>` on `rig host add` or `rig host edit laptop` to set the receiving daemon's own host id in this entry. Use `rig host edit laptop --host-id ""` to clear it. `GET /api/hosts` returns address-less receivers in `pullReceivers`. The TUI labels them as pull receivers without probing them.
 
-An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged. A handoff to a pull-delivered host is refused before anything is written, never pushed to its address. Verbs that name an existing row with `--host` (`show`, `update`, `block`) still use the entry's address, as before. `rig queue claim` has no `--host`: the destination claims on the host that holds the row. In `hosts.yaml`:
+An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged. A handoff to a pull-delivered host is refused before anything is written, never pushed to its address. Verbs that name an existing row with `--host` (`show`, `update`, `block`, `transitions`) still use an `http` entry's address, as before; they refuse an `ssh` entry (`host_not_http`), and an address-less pull receiver is not a `--host` target for them (`unknown_host`). `rig queue claim` has no `--host`: the destination claims on the host that holds the row. In `hosts.yaml`:
 
 ```yaml
 hosts:
@@ -47,7 +47,7 @@ The answer is `202` with `staged: true` and `state: awaiting-pull`, and the CLI 
 On the laptop:
 
 ```sh
-rig queue pull            # every ssh entry with queue_pull: true
+rig queue pull            # every ssh or http entry with queue_pull: true
 rig queue pull --host team-a --json
 ```
 

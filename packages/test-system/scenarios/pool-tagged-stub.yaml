@@ -1,0 +1,11 @@
+version: "0.2"
+name: pool-tagged-stub
+culture_file: culture.md
+pods:
+  - id: work
+    label: Work
+    members:
+      # The model of a seat pool of one that takes only rows tagged `pool`, and holds one for 10 minutes: its window (0 s
+      # plus the job's 60 s evaluation) plus one cooldown.
+      - {id: worker, agent_ref: "local:agents/worker", profile: default, runtime: stub, cwd: ., pool: {max: 1, dispatch_after_s: 0, cooldown_s: 540, dispatch_tag: pool}}
+    edges: []

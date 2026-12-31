@@ -56,11 +56,14 @@ not fill in; if so, follow the form.
    your Slack user ID (`rig gateway human add`; its `--help` shows the binding format).
    If the shared channel is registered, messages from otherwise unregistered Slack users
    can be admitted as that channel participant; the envelope preserves the actual Slack
-   sender. `rig slack enable` needs a readable human registry: on a fresh install with no
-   registry, or with an invalid one, it is refused.
+   sender. `rig slack enable` needs a readable human registry: one that's invalid, or that
+   OpenRig can't read, is refused. On a fresh install with nobody registered yet, it goes ahead
+   and says so: someone you register later with a Slack binding can still get an ask that was
+   already waiting for them.
 10. Run `rig slack setup --channel <channel-id> --secrets-env-file <path>`, then
     `rig slack verify`, then `rig slack enable`.
-11. Enabling treats the asks already open as seen, so none of them post. To see them in Slack, run
+11. Enabling treats the asks already open to registered people and shared channels as seen, so none
+    of them post. To see them in Slack, run
     `rig slack post-open-asks`. Each goes through ordinary delivery at the level it was asked at
     (quiet hours, digest and the posting floor apply), and the command says what became of each:
     posted, already posted, queued awaiting its receipt, held, below the posting floor, no longer
@@ -286,6 +289,12 @@ entries, each with an optional `"inbound"` seat. Saving refuses any other field.
 connector reads the file, and `rig slack status` names it. A private channel can be a target once
 the app has the private-channel scopes ([Using a private channel](#using-a-private-channel)).
 Direct messages are not supported targets.
+
+After a hand edit that leaves `slack-connector.json` invalid JSON, commands that change it, such as `rig slack setup`,
+`channel-map set` or `enable`, name the file and the error and change nothing. `rig slack status`, `verify` and
+`channel-map list` go on with the defaults and say first that the file is malformed (`configProblem` with `--json`). A
+connector that starts with such a file runs on the defaults too: it doesn't use Slack, and it keeps delivering through a
+relay. Fix the file, then restart the daemon.
 
 ## Named bots (optional)
 
