@@ -282,7 +282,8 @@ and effective modes and retains the text `Typing guard: on (hold)` for hold.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below). A held message isn't delivered, so `rig send` exits 1 for it,
+for a draft" below) and a message kept while its seat wakes, which goes once the seat
+runs again: don't resend it. A held message isn't delivered, so `rig send` exits 1 for it,
 as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
 changes: the saved message, its reason and outbox ids stay as they are, and it isn't
 retried, retired or marked failed because of it. `rig send` to several seats and
@@ -321,8 +322,9 @@ saved for later delivery, but this attempt has not delivered it. A failed wake m
 need recovery. Do not resend just because of the exit status: read the returned
 reason and inspect the original held message (`rig seat held-messages <seat>`). In
 JSON, `ok: true` means the request was accepted; `outcome: retained` and
-`sent: false` mean it has not been delivered. Sends to several seats and
-`rig broadcast` count such a recipient as held, as above.
+`sent: false` mean it has not been delivered. Keeping a message while its seat
+wakes applies to a send to one seat: `rig send --to`, `--pod`, `--rig` and
+`rig broadcast` take the fan-out path, which doesn't keep it for a sleeping seat.
 
 An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
 with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
@@ -341,7 +343,7 @@ refusal nor retries an attempt; missing metadata cannot establish which check
 caused a historical refusal.
 
 Clearing a draft, changing modes or restarting does not flush saved messages or
-callbacks, except a message held only for a draft (below). To try again, send a current request: it rechecks the recipient and input.
+callbacks, except a message held only for a draft (below) and a message kept while its seat wakes, which goes once the seat runs again (don't resend it). To try again, send a current request: it rechecks the recipient and input.
 A caller abort before paste cancels input; after a write may have started, the
 result preserves that uncertainty rather than claiming nothing was sent.
 
