@@ -63,23 +63,30 @@ export function isIdleLeadInformational(db: Database.Database, qitemId: string):
  *  only transitions later than it are read, through the transitions' time index. */
 export function idleLeadLastWorkChangeAt(db: Database.Database, addresses: readonly string[], after: string | null = null): string | null {
   if (!addresses.length) return null;
-  const own = seatWorkChangeAt(db, addresses, after), moved = reroutedAwayAt(db, addresses, after);
-  return own === null ? moved : moved === null ? own : Date.parse(moved) > Date.parse(own) ? moved : own;
+  const own = seatWorkChangeAt(db, addresses, after);
+  // Only a reroute later than the seat's own last change (or the bound) can change the answer, so the reroute read stops there.
+  const moved = reroutedAwayAt(db, addresses, laterOf(after, own));
+  return laterOf(own, moved);
 }
+
+const laterOf = (a: string | null, b: string | null): string | null => a === null ? b : b === null ? a : Date.parse(b) > Date.parse(a) ? b : a;
 
 const FALLBACK_ACTOR = "system:queue-fallback";
 const FALLBACK_NOTE = "fallback-routed: ";
 const FALLBACK_ORIGIN = /^fallback-routed: (\S+) → /;
 
-/** When a fallback reroute last moved one of the seat's rows to another seat (#5842): the reroute rewrites the row's
- *  destination in place, so the row's own reads no longer find it under this seat, but the move was a change to this seat's
- *  work. Read from the reroute's own transition (its actor, through the actor index, and its note's `<from> → <to>`). A
- *  note whose origin can't be read counts as work for the seat: never dropped. */
+/** When a fallback reroute last moved one of the seat's rows to another seat (#5842), later than `after`: the reroute rewrites
+ *  the row's destination in place, so the row's own reads no longer find it under this seat, but the move was a change to
+ *  this seat's work. Read from the reroute's own transition (its actor and its note's `<from> → <to>`), newest first in the
+ *  actor index's own order (transition id, as transitions are appended), stopping at the first one no later than `after`:
+ *  its cost follows the reroutes since then, with no sort. A note whose origin can't be read counts as work for the seat. */
 function reroutedAwayAt(db: Database.Database, addresses: readonly string[], after: string | null): string | null {
   const moves = db.prepare(`SELECT qitem_id, ts, transition_note FROM queue_transitions
-     WHERE actor_session = ? AND substr(transition_note, 1, ?) = ?${after ? " AND ts > ?" : ""} ORDER BY ts DESC`)
-    .iterate(FALLBACK_ACTOR, FALLBACK_NOTE.length, FALLBACK_NOTE, ...(after ? [after] : [])) as IterableIterator<{ qitem_id: string; ts: string; transition_note: string }>;
+     WHERE actor_session = ? AND substr(transition_note, 1, ?) = ? ORDER BY transition_id DESC`)
+    .iterate(FALLBACK_ACTOR, FALLBACK_NOTE.length, FALLBACK_NOTE) as IterableIterator<{ qitem_id: string; ts: string; transition_note: string }>;
+  const bound = after === null ? null : Date.parse(after);
   for (const move of moves) {
+    if (bound !== null && !(Date.parse(move.ts) > bound)) break;
     const origin = FALLBACK_ORIGIN.exec(move.transition_note)?.[1];
     if (origin !== undefined && !addresses.includes(origin)) continue;
     if (!isIdleLeadInformational(db, move.qitem_id)) return move.ts;

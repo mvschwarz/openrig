@@ -273,6 +273,13 @@ describe("idle lead notice: records, lead and delivery on a real database", () =
     expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"], new Date(Date.parse(before!) - 1).toISOString())).not.toBeNull();
     // The new seat has it too, as its own.
     expect(idleLeadLastWorkChangeAt(db, ["dev-other@team"])).not.toBeNull();
+    // Work the seat does after the reroute is the later change, and the reroute read stops before it.
+    await new Promise((r) => setTimeout(r, 5));
+    const later = await queue.create({ sourceSession: "x@team", destinationSession: "dev-impl@team", body: "more work", nudge: false });
+    const laterTs = (db.prepare("SELECT MAX(ts) AS ts FROM queue_transitions WHERE qitem_id = ?").get(later.qitemId) as { ts: string }).ts;
+    expect(idleLeadLastWorkChangeAt(db, ["dev-impl@team"])).toBe(laterTs);
+    db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ?").run(later.qitemId);
+    db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(later.qitemId);
     // A seat the reroute didn't move it from has no history from it.
     expect(idleLeadLastWorkChangeAt(db, ["dev-third@team"])).toBeNull();
     // A reroute whose origin can't be read counts as work for the seat: never dropped.
