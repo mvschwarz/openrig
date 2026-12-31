@@ -51,7 +51,7 @@ import type { PermissionDriftReader } from "../domain/permission-drift-observer.
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 import { nativeIdFromLine } from "../domain/native-record-identity.js";
 import { readStandbyStop, standbyServerEnded } from "../domain/seat-standby.js";
-import { readProcessTableCensus, type ProcessTableCensus } from "../domain/process-table.js";
+import { readProcessTableCensusNow, type ProcessTableCensus } from "../domain/process-table.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -457,7 +457,9 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     // server that has ended: tmux can't be reached, and the process table shows the server the stop recorded is gone.
     // A session that's there, or one tmux couldn't be asked about with no such evidence, keeps the resume in its own pane
     // (an unknown isn't taken for gone).
-    const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensus;
+    // A census begun now, inside the lease after the stop's record is read: a shared one already in flight may have begun
+    // before the stop recorded its server, and would show that server missing.
+    const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensusNow;
     const resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
       const kept = await tmux.probeSession(standby.session).catch(() => null);
       if (kept?.state === "absent") return null;
