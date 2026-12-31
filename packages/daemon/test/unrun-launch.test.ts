@@ -5,7 +5,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
-import { describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { describeFailedLaunchScreen, describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -180,6 +180,25 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
       const said = await describePaneTail(transport, "narrow");
       expect(said).toContain('"export GITHUB_TOKEN=[REDACTED]"');
       for (const piece of ["ghp_", "B".repeat(16)]) expect(said).not.toContain(piece);
+    } finally {
+      try { await f.tm(["kill-server"]); } catch { /* already gone */ }
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  // A successor that didn't become ready, with no launch script left, quotes its pane through the same masked read.
+  it("a successor's failed start quotes its pane masked too, a wrapped credential included", async () => {
+    const f = fixture();
+    const transport = new TmuxAdapter(f.exec);
+    const token = ["ghp", "C".repeat(36)].join("_");
+    try {
+      const rc = path.join(f.root, "narrow-rc");
+      fs.writeFileSync(rc, `PS1='ready$ '\nprintf 'export GITHUB_TOKEN=%s\\n' '${token}'\n`);
+      await f.tm(["new-session", "-d", "-s", "narrow", "-x", "30", "-y", "10", `/bin/bash --noprofile --rcfile ${quote(rc)} -i`]);
+      await f.until("narrow", "ready$");
+      const failed = await describeFailedLaunchScreen(transport, "narrow");
+      expect(failed).toContain('"export GITHUB_TOKEN=[REDACTED]"');
+      for (const piece of ["ghp_", "C".repeat(16)]) expect(failed).not.toContain(piece);
     } finally {
       try { await f.tm(["kill-server"]); } catch { /* already gone */ }
       fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
