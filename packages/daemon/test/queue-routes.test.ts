@@ -1862,6 +1862,59 @@ describe("queue routes", () => {
       });
     });
 
+    // A tag's own text can hold "; added [", so where the record's two lists meet isn't found by the first or last match.
+    it.each([["mission:new"], ["mission:new]; added [x"]])("reads a filing correction's own record as receipt-shaped, like a tag addition's, not as someone's note (adding %s)", async (tag) => {
+      const row = await create();
+      queueRepo.addTags({ qitemId: row.qitemId, actorSession: "a@r", tags: ["mission:old"] });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      const tags = await app.request(`/api/queue/${row.qitemId}/tags`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "a@r" },
+        body: JSON.stringify({ add: [tag], remove: ["mission:old"] }),
+      });
+      expect(tags.status).toBe(200);
+      const note = `tags changed: removed ["mission:old"]; added ${JSON.stringify([tag])}`;
+      const read = (await show(row.qitemId)).notesSinceClaim;
+      expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1, latest: { actorSession: "a@r", excerpt: note } } });
+      expect(read).not.toHaveProperty("latest");
+    });
+
+    // Its lists are found where the removed one's JSON array closes, read once with its strings, not by trying each "; added [":
+    // a long tag holding many of them (with quotes and backslashes) is still read in a few parses, and still read exactly.
+    it("reads a filing correction's record whose tags hold many \"; added [\" in a few parses, and still exactly", async () => {
+      const many = `mission:x${'\\"; added ["y'.repeat(400)}`;
+      const note = `tags changed: removed ${JSON.stringify([many, "slice:a\\b"])}; added ${JSON.stringify([`mission:z; added ["q"]`])}`;
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      const item = queueRepo.getById(row.qitemId)!;
+      const parse = vi.spyOn(JSON, "parse");
+      let read: ReturnType<typeof queueRepo.notesSinceClaim>;
+      let parses: number;
+      try {
+        read = queueRepo.notesSinceClaim(item);
+        // Counted before the spy is restored: restoring it clears its recorded calls.
+        parses = parse.mock.calls.filter(([text]) => typeof text === "string" && text.includes("mission:x")).length;
+      } finally {
+        parse.mockRestore();
+      }
+      expect(read).toMatchObject({ count: 0, ambiguous: { kind: "note-or-receipt", count: 1 } });
+      // The note's own lists are parsed once each; one attempt per embedded "; added [" would be hundreds.
+      expect(parses).toBeGreaterThan(0);
+      expect(parses).toBeLessThanOrEqual(2);
+    });
+
+    it.each([
+      ["a list that never closes", `tags changed: removed ["mission:a"; added ["mission:b"]`],
+      ["text after the added list", `tags changed: removed ["mission:a"]; added ["mission:b"] and more`],
+      ["lists not as the write prints them", `tags changed: removed [ "mission:a" ]; added ["mission:b"]`],
+      ["an empty removed list", `tags changed: removed []; added ["mission:b"]`],
+    ])("reads %s as someone's note, not a filing correction's record", async (_name, note) => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      expect(queueRepo.notesSinceClaim(queueRepo.getById(row.qitemId)!)).toMatchObject({ count: 1 });
+    });
+
     it.each([
       ["relay accepted", "relay-owner-notification-accepted "],
       ["relay failed", "relay-owner-notification-transport-failed "],

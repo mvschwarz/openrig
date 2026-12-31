@@ -7,11 +7,11 @@ import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 function harness(ids: string[], onEvaluate: (id: string, scheduler: () => WatchdogScheduler) => void) {
   const state = new Map(ids.map(id => [id, "active"]));
   const jobs = ids.map(jobId => ({ jobId, policy: "test", specYaml: "", registeredAt: "2026-11-27T00:00:00.000Z",
-    intervalSeconds: 60, scanIntervalSeconds: null, lastEvaluationAt: null, state: "active" }));
+    intervalSeconds: 60, scanIntervalSeconds: null, lastEvaluationAt: null, state: "active", pausedAt: null }));
   const evaluated: string[] = [];
   let scheduler!: WatchdogScheduler;
   scheduler = new WatchdogScheduler({
-    jobsRepo: { listActive: () => jobs, getById: (id: string) => ({ ...jobs.find(j => j.jobId === id)!, state: state.get(id) }) } as never,
+    jobsRepo: { listActive: () => jobs, resumeDuePauses: () => [], getById: (id: string) => ({ ...jobs.find(j => j.jobId === id)!, state: state.get(id) }) } as never,
     policyEngine: { evaluate: async (job: { jobId: string }) => { evaluated.push(job.jobId); onEvaluate(job.jobId, () => scheduler); },
       invalidSpecPassOver: () => null, deliverHeldReminders: async () => {} } as never,
     setTimer: () => 0 as never, clearTimer: () => {},

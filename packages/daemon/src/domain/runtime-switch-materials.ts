@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import nodePath from "node:path";
+import { homedir } from "node:os";
 import type Database from "better-sqlite3";
 import type { AgentSpec, Node, RigSpec, RigSpecPod, RigSpecPodMember, StartupAction } from "./types.js";
 import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "./runtime-adapter.js";
@@ -10,12 +11,16 @@ import { resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
 import { resolveNodeConfig, selectedPluginPaths, RESTORE_POLICY_LEVEL, type ResolutionContext } from "./profile-resolver.js";
 import { claudeConflictTargetPath, filterProtectedProjections, planProjection, projectionConflictWarnings, type ProjectionPlan } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
-import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
+import { isKeptPluginSkill, reconcileSkillLoadout, resolveSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths } from "./seat-skill-storage.js";
 import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
 import { readSeatEffort } from "./seat-effort.js";
+import { reconcileAppOwner } from "./seat-skill-apply.js";
+import { AppAgentStore, appOfOwner, appSkillsOf } from "./studio-app-skills.js";
+import { getOpenRigHome } from "../openrig-compat.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
@@ -85,7 +90,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const { node, runtime } = input;
   const cwd = node.cwd!;
   const warnings: string[] = [];
-  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime }, input.openrigHome);
+  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime }, input.openrigHome);
   const emptyPlan: ProjectionPlan = { runtime, cwd, entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] };
   let plan = emptyPlan;
   let resolvedSpec: RuntimeSwitchMaterials["resolvedSpec"] = null;
@@ -146,7 +151,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   // Saved startup files are runtime-neutral except the seat-skills pointer and a Codex seat's catalog; those are rebuilt
   // for the target. Managed guidance the target projects isn't also delivered as a file (the launch's own rule).
   const sourceSeat = node.runtime === "codex" || node.runtime === "claude-code" || node.runtime === "pi" || node.runtime === "omp-tui"
-    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime: node.runtime }, input.openrigHome) : undefined;
+    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime }, input.openrigHome) : undefined;
   const pointer = seatSkillsPointerStartupFile();
   const projectedGuidance = new Set(plan.entries
     .filter((entry) => entry.category === "guidance" && entry.mergeStrategy === "managed_block").map((entry) => entry.absolutePath));
@@ -160,7 +165,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   }] : [])];
 
   const actions = (input.saved?.startupActions ?? []).map((action) => action.builtin === "session_identity" && IDENTITY_RUNTIME_LINE.test(action.value)
-    ? { ...action, value: action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`) } : action);
+    ? { ...action, value: withSeatNotesPointer(action.value.replace(IDENTITY_RUNTIME_LINE, `- runtime: ${runtime}`),
+      { runtime, rigName: input.rigName, sessionName: input.canonicalSession }) } : action);
   const identity = actions.find((action) => action.builtin === "session_identity");
   const firstTurn: string[] = identity ? [identity.value] : [];
   const notRun: string[] = [];
@@ -216,6 +222,36 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         if (guidance.note) notes.push(guidance.note);
       }
       if (runtime === "claude-code") notes.push(...ensureSeatSkillPlugin(seatSkills));
+      // First, as at a launch, the apps whose agent this seat is (the app skills contract) give the new runtime their skills, with or without
+      // an agent spec, so the seat's own reconcile below (which carries every other owner's copy forward as recorded) meets them as they are now:
+      // the record names the seat, not its runtime, and the target runtime's storage holds only what it had when the seat last ran on it.
+      // An app it held then that the record, once read, no longer names for this seat loses its copy there; a record that can't be read
+      // leaves those copies as they are. An app that fails is tried once more after the seat's own reconcile, which may repair a copy of the
+      // seat's that it carried forward; one that still fails is a note, and the switch goes on.
+      const appRetries: Array<{ appId: string; again: () => ReturnType<typeof reconcileAppOwner>; first: ReturnType<typeof reconcileAppOwner> }> = [];
+      if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
+        const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
+        const base = skillLoadout ?? (() => {
+          const r = resolveSkillLoadout({ catalogRoot: input.resolution?.skillsRoot ?? nodePath.join(input.resolution?.homedir ?? homedir(), ".openrig", "skills"),
+            ...(input.resolution?.systemSkills !== undefined ? { systemSkills: input.resolution.systemSkills } : {}) });
+          return r.ok ? r.loadout : null;
+        })();
+        const studio = process.env.OPENRIG_STUDIO_DIR || nodePath.join(input.openrigHome ?? getOpenRigHome(), "studio");
+        let assigned = new Set<string>(), recordRead = true;
+        try { assigned = new Set(new AppAgentStore(input.db).list().filter((a) => a.rigId === input.node.rigId && a.logicalId === input.node.logicalId).map((a) => a.appId)); }
+        catch { recordRead = false; }
+        let held: string[] = [];
+        try { held = Object.keys((JSON.parse(readFileSync(location.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}).flatMap((o) => appOfOwner(o) ?? []); }
+        catch { /* no record in the target runtime's storage yet */ }
+        // Known-stale owners first (only once the record was read), so a name one held never blocks an app this seat has now.
+        for (const appId of new Set([...held.filter((id) => !assigned.has(id)), ...assigned])) {
+          if (!recordRead) { notes.push(`app_skills_not_projected: ${appId}: the apps' agent record couldn't be read, so its skills here are kept as they were`); continue; }
+          if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
+          const entries = assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [];
+          const again = () => reconcileAppOwner(base, appId, entries, skillRuntime, cwd, location), app = again();
+          if (!app.ok) appRetries.push({ appId, again, first: app });
+        }
+      }
       // A community harness takes no skills or guidance, so there is nothing to project for it, and the note says so.
       if (skillLoadout && isCommunityHarnessRuntime(runtime)) {
         notes.push(`${runtime} is a community harness: it takes no skills, so the seat's skill loadout isn't projected.`);
@@ -234,6 +270,11 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         }
         if (!projection.ok) throw new Error(projection.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
         for (const receipt of projection.receipts.filter(isKeptPluginSkill)) notes.push(`plugin_skill_kept: ${receipt.id} (${receipt.target})`);
+      }
+      const seatReconciled = !!skillLoadout && !isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp";
+      for (const { appId, again, first } of appRetries) {
+        const app = seatReconciled ? again() : first;
+        if (!app.ok) notes.push(`app_skills_not_projected: ${appId}: ${app.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
       }
       const projected = await adapter.project(plan, binding);
       if (projected.failed.length) throw new Error(projected.failed.map((failure) => `${failure.effectiveId}: ${failure.error}`).join("; "));

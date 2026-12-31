@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
+import { declaredSeatOf } from "./compaction-instruction-seat.js";
 import { compactEvidenceSince, type CompactTranscriptEvidence } from "./compact-transcript-evidence.js";
 import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
@@ -14,6 +15,28 @@ import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./window
 import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createRequire } from "node:module";
+
+// The same immutable reading-copy writer used by the Claude hooks. Operational state never moves.
+const contextOutput = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/context-output.cjs") as {
+  saveFullText(base: string, text: string, options: { projectDir: string; reuse: true; fallbackToBase: false }): { fullPath: string | null; saveError: string | null };
+  projectCompactionDir(project: string, options?: { packets: boolean }): string | null;
+};
+
+function restoreReadingCopy(source: string, base: string, project: string | null | undefined, label: string): { filePath: string | null; gap?: string } {
+  if (!project) return { filePath: source };
+  const text = readRegularFileText(source);
+  if (text === null) return { filePath: null, gap: `${label} could not be read at ${source}; its contents are unavailable for this restore. Continue with the other delivered sources and report this named gap.` };
+  const saved = contextOutput.saveFullText(base, text, { projectDir: project, reuse: true, fallbackToBase: false });
+  return saved.fullPath
+    ? { filePath: saved.fullPath }
+    : { filePath: source, gap: `${label} reading copy could not be saved (${saved.saveError}); the original source named here may be blocked by Claude's read policy. If blocked, continue with the other delivered sources and report this named gap.` };
+}
+
+function realOrResolvedPath(value: string): string {
+  try { return fs.realpathSync.native(value); }
+  catch { return path.resolve(value); }
+}
 
 /**
  * Slice 27 — Claude auto-compaction policy enforcer.
@@ -346,24 +369,6 @@ function defaultOpenRigHome(): string {
   return process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig");
 }
 
-/**
- * OPR.0.4.1.09: parse a WELL-FORMED leading frontmatter block for a declared target
- * seat (target_seat / seat / session). Returns null when no well-formed frontmatter
- * exists OR it declares no seat — a generic operator instruction, valid for any seat.
- *
- * rev1-r2 fix (42654c58 blocker): authoritative only inside a leading `---` fence that
- * is BOTH opened AND closed. The body is NEVER scanned. A generic extra with a broken/
- * unclosed `---` fence, or a prose "seat:" line in body text, must default to GENERIC =
- * inject — not be misread as a foreign-seat declaration and silently suppressed in the
- * recovery path. A well-formed frontmatter declaring a DIFFERENT seat still refuses.
- */
-function declaredSeatOf(content: string): string | null {
-  const fm = /^\s*---\s*\n([\s\S]*?)\n---/.exec(content);
-  if (!fm) return null;
-  const m = /^[ \t]*(?:target[_-]?seat|seat|session(?:[_-]?name)?)[ \t]*:[ \t]*["']?([^"'\n#]+?)["']?[ \t]*$/im.exec(fm[1]!);
-  return m ? m[1]!.trim() : null;
-}
-
 function readExtraDeclaredSeat(filePath: string): { exists: boolean; declaredSeat: string | null } {
   try {
     return { exists: true, declaredSeat: declaredSeatOf(fs.readFileSync(filePath, "utf8")) };
@@ -393,6 +398,7 @@ function resolvePostCompactExtra(
   openrigHome: string,
   globalPath: string | null | undefined,
   userHome?: string,
+  launchProjectDir?: string | null,
 ): ResolvedExtra {
   const seatKey = sanitizeSessionKey(sessionName);
   const perSeatPath = path.join(openrigHome, "compaction", "post-compact-extra", `${seatKey}.md`);
@@ -403,7 +409,7 @@ function resolvePostCompactExtra(
     }
     return { filePath: perSeatPath, ignoredWrongSeat: false };
   }
-  const trimmed = postCompactExtraSetting(globalPath, openrigHome, userHome);
+  const trimmed = postCompactExtraSetting(globalPath, openrigHome, userHome, launchProjectDir);
   if (!trimmed) return { filePath: null, ignoredWrongSeat: false };
   const global = readExtraDeclaredSeat(trimmed);
   // Configured-but-absent: keep the path (the operator may populate it before restore;
@@ -418,6 +424,8 @@ function resolvePostCompactExtra(
 export function buildPostCompactRestorePrompt(input: {
   sessionName: string;
   openrigHome: string;
+  /** Registered launch workspace, not the hook's current working directory. */
+  launchProjectDir?: string | null;
   /** This attempt's restore map, when the /compact command could not name it (too long for the budget). */
   attemptMapPath?: string | null;
   /** The compaction instruction, when it was too long for the /compact command. */
@@ -442,6 +450,7 @@ export function buildPostCompactRestorePrompt(input: {
     "restore-pending",
     `${sanitizeSessionKey(input.sessionName)}.json`,
   );
+  const marker = restoreReadingCopy(markerPath, markerPath, input.launchProjectDir, "Pending restore marker");
   // The seat reported a compaction of its own: no managed /compact ran, so no compact summary names this request, and there
   // is no doubt to settle about whether it compacted.
   const own = input.compactedOnItsOwn === true;
@@ -452,7 +461,8 @@ export function buildPostCompactRestorePrompt(input: {
     "Restoration is the current task. Do not wait for a future user request or task assignment before reading the required files.",
     own ? "You compacted on your own after this compaction was requested and before OpenRig sent /compact, so OpenRig sent no /compact and won't send one."
       : "If you did not compact (your earlier context is still present), say so and skip the restore reading.",
-    `First, look for the pending restore marker at ${markerPath}.`,
+    ...(marker.filePath ? [`First, look for the pending restore marker at ${marker.filePath}.${marker.filePath !== markerPath ? ` This is a reading copy of ${markerPath}; the operational marker stays there.` : ""}`] : []),
+    ...(marker.gap ? [marker.gap] : []),
   ];
   if (input.attemptMapPath) pieces.push(`This attempt's restore map is ${input.attemptMapPath}; read it.`);
   else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the source named below.");
@@ -462,6 +472,12 @@ export function buildPostCompactRestorePrompt(input: {
   const claim = input.packetClaim ?? null;
   const refused = claim && "refused" in claim ? claim.refused : null;
   const held = claim && "source" in claim ? claim : null;
+  if (held && input.launchProjectDir) {
+    const relative = path.relative(realOrResolvedPath(input.launchProjectDir), realOrResolvedPath(held.outputDir));
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      pieces.push("The recorded packet is outside the launch project (an explicit root, an older pending packet, or home fallback). Claude's working-directory read block may prevent reading it. If blocked, report that gap and continue with the available restore sources; do not widen access or copy the packet elsewhere.");
+    }
+  }
   // The request names the packet it holds by its path, job and session, so a later compaction rewriting the marker cannot make
   // the hold and the instruction name different packets.
   const heldName = held ? `${held.outputDir} (job ${held.jobId}, session ${held.session})` : "";
@@ -490,17 +506,19 @@ export function buildPostCompactRestorePrompt(input: {
   } else if (input.transcriptPath) {
     pieces.push(`If the marker is missing and you have no restore map, ${transcriptRebuild}`);
   } else if (input.sessionId) {
-    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for session id ${input.sessionId}.`);
+    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${restorePacketSearchRoot(input)}/ for session id ${input.sessionId}.`);
   } else {
-    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for this Claude session.`);
+    pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${restorePacketSearchRoot(input)}/ for this Claude session.`);
   }
   const inlineInstruction = input.postCompactInstruction?.trim();
-  const instructionFilePath = postCompactExtraSetting(input.postCompactInstructionFilePath, input.openrigHome, input.userHome);
+  const instructionFilePath = postCompactExtraSetting(input.postCompactInstructionFilePath, input.openrigHome, input.userHome, input.launchProjectDir);
   if (inlineInstruction) {
     pieces.push(`Operator post-compaction instruction: ${inlineInstruction}`);
   }
   if (instructionFilePath) {
-    pieces.push(`Additional post-compaction instruction file: ${instructionFilePath}. Read it before restoring; it may contain mission-specific reading lists or file paths.`);
+    const extra = restoreReadingCopy(instructionFilePath, `${markerPath}.extra`, input.launchProjectDir, "Additional post-compaction instructions");
+    if (extra.filePath) pieces.push(`Additional post-compaction instruction file: ${extra.filePath}. Read it before restoring; it may contain mission-specific reading lists or file paths.${extra.filePath !== instructionFilePath ? ` Reading copy of ${instructionFilePath}.` : ""}`);
+    if (extra.gap) pieces.push(extra.gap);
   } else if (input.ignoredWrongSeatExtra) {
     // OPR.0.4.1.09: a post-compact extra declaring a DIFFERENT seat was present and
     // refused at the source. Tell the seat NOT to seek it out (it is not its state).
@@ -526,6 +544,13 @@ export function buildPostCompactRestorePrompt(input: {
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
   return pieces.join("\n");
+}
+
+function restorePacketSearchRoot(input: { openrigHome: string; launchProjectDir?: string | null }): string {
+  // Explicit roots are an operator choice. Older pending packets are named by the marker/claim, never relocated.
+  const local = !process.env.OPENRIG_COMPACTION_OUT_ROOT && input.launchProjectDir
+    ? contextOutput.projectCompactionDir(input.launchProjectDir, { packets: true }) : null;
+  return local ?? compactionPacketRoot(input.openrigHome);
 }
 
 function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null, mapFolder?: string | null): string {
@@ -1273,7 +1298,7 @@ export class ClaudeCompactionEnforcer {
   // retired-generation stage → refuse. Injected resolver (atom-B's currentOccupantTenure by session).
   private readonly pendingStageGeneration = new Map<string, string | null>();
   /** Each seat's current attempt record; dirty means the latest journal write must be retried. */
-  private readonly records = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean }>();
+  private readonly records = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean; completionNotified?: true }>();
   /** The order of admissions and operator cancels this process records (admittedOrder, cancelledOrder): each is a clock reading
    *  in microseconds, bumped past the last one, so two in the same millisecond keep the order they happened in. A restart's
    *  scan raises it past every order the journal holds. */
@@ -1310,6 +1335,9 @@ export class ClaudeCompactionEnforcer {
   /** #5053: an unconfirmed attempt found at restart while the seat's occupant couldn't be read. Kept, not
    *  dropped, until a poll reads the occupant: the same one recovers it with the record's own time bounds, another drops it. */
   private readonly deferredUnconfirmed = new Map<string, { file: string; record: CompactionRecord }>();
+  /** A done record whose occupant (or its adoption relation) couldn't be read at restart: its owed watch, uptake check and
+   *  cooldown, recovered by reconcileDeferredUnconfirmed once the relation reads the same, dropped on a known launch. */
+  private readonly deferredDone = new Map<string, { file: string; record: CompactionRecord }>();
   /** The record of the seat's unconfirmed attempt (`unconfirmed`), kept after its late-report watch ends, so a cancel of that
    *  attempt can still stop it. Used only while the seat's receipt names the same attempt. */
   private readonly unconfirmedHolder = new Map<string, { file: string; record: CompactionRecord; dirty?: boolean }>();
@@ -1330,6 +1358,8 @@ export class ClaudeCompactionEnforcer {
   private readonly restartRecoveryWindowMs: number;
   private readonly daemonInstance: string;
   private readonly resolveOccupantGeneration?: (sessionName: string) => string | null;
+  /** Whether two of a seat's generations are the same occupant: only no-launch adoptions between them. */
+  private readonly sameOccupantByAdoption?: (sessionName: string, a: string, b: string) => boolean | null;
   private readonly onPostRestoreComplete?: (receipt: {
     sessionName: string;
     occupantGeneration: string | null;
@@ -1377,6 +1407,8 @@ export class ClaudeCompactionEnforcer {
       /** Which daemon process this is (default: this process). Records another process wrote can be recovered. */
       daemonInstance?: string;
       resolveOccupantGeneration?: (sessionName: string) => string | null;
+      /** SessionRegistry.isSameOccupantForSession: an adopt of the same native occupant keeps its attempts and owed steps. */
+      sameOccupantByAdoption?: (sessionName: string, a: string, b: string) => boolean | null;
       /** #3389: where the seat's own report of its compaction (SessionStart, source compact) is read. Without it the
        *  post-compaction steps follow the accepted /compact at once, as before. */
       compactSignalSince?: CompactSignalSince;
@@ -1423,6 +1455,7 @@ export class ClaudeCompactionEnforcer {
     this.restartRecoveryWindowMs = opts?.restartRecoveryWindowMs ?? RESTART_RECOVERY_WINDOW_MS_DEFAULT;
     this.daemonInstance = opts?.daemonInstance ?? DAEMON_PROCESS_ID;
     this.resolveOccupantGeneration = opts?.resolveOccupantGeneration;
+    this.sameOccupantByAdoption = opts?.sameOccupantByAdoption;
     this.compactSignalSince = opts?.compactSignalSince;
     this.compactSignalWaitMs = opts?.compactSignalWaitMs ?? COMPACT_SIGNAL_WAIT_MS_DEFAULT;
     this.lateCompactSignalWatchMs = opts?.lateCompactSignalWatchMs ?? LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT;
@@ -1452,8 +1485,43 @@ export class ClaudeCompactionEnforcer {
     return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
   }
 
+  /** Whether a recorded generation and another (usually the live one) are the seat's same occupant: equal, or the same
+   *  native process registered again by a no-launch adoption (reconcile, bind, self-attach) with no launch between them.
+   *  An unknown generation (null) on either side, or a ledger that can't be read, is not the same: today's exact answer. */
+  private sameOccupant(session: string, a: string | null | undefined, b: string | null | undefined): boolean {
+    return this.occupantRelation(session, a, b) === "same";
+  }
+
+  /** How a recorded generation relates to another (usually the live one): the same occupant (equal, or continued by a
+   *  no-launch adoption), replaced (a launch between them, positively read), or unknown (either is null, or the ledger
+   *  couldn't be read). Only "replaced" may end or invalidate an attempt's owed work; "unknown" neither delivers it nor
+   *  discards it, so a later read can still decide. Without the ledger reader, unequal generations are replaced, as before. */
+  private occupantRelation(session: string, a: string | null | undefined, b: string | null | undefined): "same" | "replaced" | "unknown" {
+    if (a == null || b == null) return "unknown";
+    if (a === b) return "same";
+    if (!this.sameOccupantByAdoption) return "replaced";
+    try {
+      const same = this.sameOccupantByAdoption(session, a, b);
+      return same === true ? "same" : same === false ? "replaced" : "unknown";
+    } catch { return "unknown"; }
+  }
+
   private liveGeneration(session: string): string | null {
     return this.resolveOccupantGeneration?.(session) ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
+  }
+
+  /** Whether the attempt's occupant and the seat's live one are known generations whose relation can't be read now.
+   *  Reconciliation keeps such an attempt (only a known replacement ends it), and its input still goes: delivered and
+   *  reported, since unknown is not evidence of another occupant. */
+  private occupantUnread(session: string, attempt: PreparationAttempt): boolean {
+    const generation = this.liveGeneration(session);
+    return generation !== null && attempt.occupantGeneration !== null && generation !== attempt.occupantGeneration
+      && this.occupantRelation(session, attempt.occupantGeneration, generation) === "unknown";
+  }
+
+  private reportOccupantUnread(session: string, attempt: PreparationAttempt, stage: "preparation" | "compact"): void {
+    if (this.occupantUnread(session, attempt)) console.warn("[compaction] delivering while the occupant relation can't be read",
+      { sessionName: session, attemptId: attempt.attemptId, stage });
   }
 
   /** #2682: before a fresh automatic preparation after an attempt that ended with its request delivered, for the same
@@ -1471,8 +1539,10 @@ export class ClaudeCompactionEnforcer {
     const ended = this.lastEnded.get(session);
     if (!ended) return null;
     const live = this.liveGeneration(session);
-    // A generation that reads unknown for a moment is not another occupant: the ended attempt is kept (below).
-    if (ended.occupantGeneration === null || (live !== null && live !== ended.occupantGeneration)
+    // A generation, or an adoption relation, that reads unknown for a moment is not another occupant: the ended attempt's
+    // gate is kept, with its idle check (below). Only a known replacement ends it.
+    const relation = live === null ? "unknown" : this.occupantRelation(session, ended.occupantGeneration, live);
+    if (ended.occupantGeneration === null || relation === "replaced"
       || (ended.sessionId && input.sessionId && ended.sessionId !== input.sessionId)
       || this.now() - ended.endedAt >= this.restartRecoveryWindowMs) {
       this.lastEnded.delete(session);
@@ -1820,7 +1890,9 @@ export class ClaudeCompactionEnforcer {
     } finally {
       // The awaited lifecycle has settled: notice work must not inherit its active lease.
       const lastDelivery = record?.record.lastDelivery;
-      if (record?.record.phase === "done") {
+      if (stage === "compliance_prompt" && outcome?.triggered === true && record?.record.phase === "done" && !record.completionNotified) {
+        // Other drains may hold this same holder, or resume after a later stage completed. Claim notice work before awaiting it.
+        record.completionNotified = true;
         // Bookkeeping is best-effort: a storage failure cannot turn delivered input into a failed drain.
         try {
           await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: record.record.attemptId,
@@ -1988,7 +2060,21 @@ export class ClaudeCompactionEnforcer {
         && this.pendingPreCompactPrep.get(input.sessionName) === attempt
         && this.records.get(input.sessionName)?.record.attemptId === attemptId
         && this.pendingStageGeneration.get(input.sessionName) === stageGen
-        && (stageGen == null || liveGen == null || stageGen === liveGen);
+        && (stageGen == null || liveGen == null || this.sameOccupant(input.sessionName, stageGen, liveGen));
+    };
+    // After a stage's send succeeded: the delivery is this attempt's, so only a known replacement or a changed attempt stops its
+    // bookkeeping. An occupant relation that turned unreadable since the write (it read "same" for the write) keeps the
+    // delivered stage, so the next readable poll doesn't send it again. Writes still need isCurrent/isWriteCurrent.
+    const isCurrentAfterSend = () => {
+      const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
+      const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
+        || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
+      return enabled
+        && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
+        && this.pendingPreCompactPrep.get(input.sessionName) === attempt
+        && this.records.get(input.sessionName)?.record.attemptId === attemptId
+        && this.pendingStageGeneration.get(input.sessionName) === stageGen
+        && (stageGen == null || liveGen == null || this.occupantRelation(input.sessionName, stageGen, liveGen) !== "replaced");
     };
     // Check the complete observation before paste. Once pasted, a same-token provenance refresh does not
     // change who owns Enter; conversation, binding, attempt and occupant checks still apply.
@@ -2031,10 +2117,13 @@ export class ClaudeCompactionEnforcer {
     // fail-closed layers when identity is unknown). Only a KNOWN mismatch refuses + drops the ghost.
     if (stageGen != null) {
       const liveGen = this.resolveOccupantGeneration?.(input.sessionName) ?? null;
-      if (liveGen != null && liveGen !== stageGen) {
+      const relation = liveGen != null ? this.occupantRelation(input.sessionName, stageGen, liveGen) : "same";
+      if (relation === "replaced") {
         this.invalidateOccupant(input.sessionName, stageGen); // drop the retired-generation ghost stage
         return { triggered: false, reason: "stale_generation" };
       }
+      // The relation couldn't be read: the stage is neither delivered nor dropped; a later poll reads it again.
+      if (relation === "unknown") return { triggered: false, reason: "occupant_generation_unavailable" };
     }
     const identity = this.observePendingStageIdentity(input);
     if (identity) return identity;
@@ -2063,7 +2152,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactTurnBoundaryPrompt(),
         { ...sendOpts, postCompactTurnBoundary: true },
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!boundary.ok || boundary.outcome === "retained") {
         // Busy/never-idle → no delivery, no advance; the SAME stage retries next tick.
         return { triggered: false, reason: "send_failed" };
@@ -2082,7 +2171,7 @@ export class ClaudeCompactionEnforcer {
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
       if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
-      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
+      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome, input.cwd);
       // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
       // attempt and occupant, so it gets its claim back instead of taking another.
       const packetClaim = claimRestorePacket({
@@ -2096,6 +2185,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactRestorePrompt({
           sessionName: input.sessionName,
           openrigHome: this.openrigHome,
+          launchProjectDir: input.cwd,
           ...this.restoreMapFields(input.sessionName),
           overflowCompactInstruction: this.restoreCarry.get(input.sessionName)?.compactInstruction ?? null,
           compactedOnItsOwn: this.restoreCarry.get(input.sessionName)?.compactedOnItsOwn === true,
@@ -2108,7 +2198,7 @@ export class ClaudeCompactionEnforcer {
         }),
         sendOpts,
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!restore.ok || restore.outcome === "retained") {
         // Restore is exact-once + operator-authorized: if the seat is still busy
         // (mid-compaction/boundary), do NOT advance to restore-sent on an
@@ -2136,7 +2226,7 @@ export class ClaudeCompactionEnforcer {
         buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
         sendOpts,
       );
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       if (!compliance.ok || compliance.outcome === "retained") {
         // Audit cannot overtake restore: only advances once the restore turn is
         // idle and this send delivers; a busy tick retries the SAME stage.
@@ -2146,17 +2236,23 @@ export class ClaudeCompactionEnforcer {
       // The width receipt records post-restore usage. Without a current sample there is none to
       // record, and a stale pre-compact figure would misreport the restore.
       if (input.usedPercentage != null) {
-        await this.onPostRestoreComplete?.({
-          sessionName: input.sessionName,
-          occupantGeneration:
-            this.pendingStageGeneration.get(input.sessionName) ??
-            this.resolveOccupantGeneration?.(input.sessionName) ??
-            null,
-          postRestoreUsedPercentage: input.usedPercentage,
-          saturationBoundPercentage: policy.thresholdPercent,
-        });
+        try {
+          await this.onPostRestoreComplete?.({
+            sessionName: input.sessionName,
+            occupantGeneration:
+              this.pendingStageGeneration.get(input.sessionName) ??
+              this.resolveOccupantGeneration?.(input.sessionName) ??
+              null,
+            postRestoreUsedPercentage: input.usedPercentage,
+            saturationBoundPercentage: policy.thresholdPercent,
+          });
+        } catch (error) {
+          // The audit was delivered; a failed width receipt must not leave it pending for another send.
+          console.warn("[compaction] post-restore width receipt failed", { sessionName: input.sessionName,
+            attemptId, errorClass: error instanceof Error ? error.name : typeof error });
+        }
       }
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
       this.pendingPostCompactRestore.delete(input.sessionName);
       this.pendingStageSince.delete(input.sessionName);
       this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
@@ -2190,10 +2286,12 @@ export class ClaudeCompactionEnforcer {
     if (!this.pendingPostCompactRestore.has(input.sessionName)) return undefined;
     const stageGen = this.pendingStageGeneration.get(input.sessionName);
     const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
-    if (stageGen != null && liveGen != null && liveGen !== stageGen) {
-      this.invalidateOccupant(input.sessionName, stageGen);
+    const relation = stageGen != null && liveGen != null ? this.occupantRelation(input.sessionName, stageGen, liveGen) : "same";
+    if (relation === "replaced") {
+      this.invalidateOccupant(input.sessionName, stageGen!);
       return { triggered: false, reason: "stale_generation" };
     }
+    if (relation === "unknown") return { triggered: false, reason: "occupant_generation_unavailable" };
     const conversation = this.pendingPreCompactPrep.get(input.sessionName)?.sessionId
       ?? this.records.get(input.sessionName)?.record.sessionId;
     if (!contrary && conversation && input.sessionId && input.sessionId !== conversation) {
@@ -2297,6 +2395,11 @@ export class ClaudeCompactionEnforcer {
       this.endLiveConversationEpisode(input.sessionName);
       return { triggered: false, reason: "disabled" };
     }
+    // An operator's cancel read back at restart while the occupant relation couldn't be read is kept deferred, not yet
+    // installed as the cancel's stop (holdCancelledAttempt). Until the relation reads, it holds automatic preparation as that
+    // stop would; an explicit request still goes, and a known replacement releases it (reconcileDeferred).
+    const deferredCancel = this.deferredUnconfirmed.get(input.sessionName);
+    if (deferredCancel && cancelledAfterCompact(deferredCancel.record)) return { triggered: false, reason: "preparation_stopped" };
 
     const now = this.now();
     const postRestoreCooldownUntil = this.postCompactRestoreCooldownUntil.get(input.sessionName);
@@ -2381,8 +2484,10 @@ export class ClaudeCompactionEnforcer {
     if (occupantGeneration === null) return null;
     const now = this.now();
     let episode = this.liveConversation.get(session);
-    // A new occupant at the seat begins its own episode; its predecessor's clock is not its own.
-    if (!episode || episode.occupantGeneration !== occupantGeneration) {
+    // A new occupant at the seat begins its own episode; its predecessor's clock is not its own. A relation that can't be
+    // read is not a new occupant: the episode and its deadline are kept.
+    const relation = episode && episode.occupantGeneration != null ? this.occupantRelation(session, episode.occupantGeneration, occupantGeneration) : "replaced";
+    if (!episode || relation === "replaced") {
       episode = { dueSince: now, occupantGeneration, saved: false, retained: false };
       this.liveConversation.set(session, episode);
     }
@@ -2429,7 +2534,7 @@ export class ClaudeCompactionEnforcer {
       return { reason: "live_conversation_record_unreadable", occupantGeneration: null, dueSince: null, deadlineAt: null, activity: null };
     }
     const episode = this.liveConversation.get(session);
-    if (!episode?.decision || live !== episode.occupantGeneration) return null;
+    if (!episode?.decision || !this.sameOccupant(session, episode.occupantGeneration, live)) return null;
     const iso = (ms: number) => new Date(ms).toISOString();
     const { reason, deadlineAt, activity } = episode.decision;
     return { reason, occupantGeneration: episode.occupantGeneration, dueSince: iso(episode.dueSince), deadlineAt: iso(deadlineAt),
@@ -2677,6 +2782,12 @@ export class ClaudeCompactionEnforcer {
       attempt.afterEnded = ended.endedAt;
       attempt.afterEndedSessionId = ended.sessionId;
     }
+    // A deferred done record's uptake check belongs to the attempt this one supersedes: it's cancelled in memory, so a later
+    // recovery doesn't put it back over this attempt's own. Its late-report watch and cooldown are still recovered.
+    const deferredDone = this.deferredDone.get(input.sessionName);
+    if (deferredDone && deferredDone.record.uptakeCancelledAt === undefined) {
+      this.deferredDone.set(input.sessionName, { ...deferredDone, record: { ...deferredDone.record, uptakeCancelledAt: this.now() } });
+    }
     this.pendingPreCompactPrep.set(input.sessionName, attempt);
     this.stranded.delete(input.sessionName);
     this.unconfirmed.delete(input.sessionName);
@@ -2777,10 +2888,14 @@ export class ClaudeCompactionEnforcer {
         overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
         usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
         preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
-      }), { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, beforeWrite: () => {
+      }), { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate,
+        // OpenRig's own threshold starting a compaction is a wake it decides; a requested (manual) one is the person's.
+        ...(attempt.mode === "automatic" ? { wake: { decider: "compaction", kind: "compaction" as const, subject: attempt.attemptId, evidenceKey: "prep" } } : {}),
+        beforeWrite: () => {
         this.reconcilePreparations();
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
+        this.reportOccupantUnread(input.sessionName, attempt, "preparation");
         this.checkAttemptPolicy(input, attempt);
         // At the write, a retry included: from here a restart reads this prompt as possibly delivered and never resends it.
         if (!marked) { marked = true; this.persist(input.sessionName, attempt.attemptId, { delivery: "pending", sends: attempt.sends }); }
@@ -2831,6 +2946,7 @@ export class ClaudeCompactionEnforcer {
       this.checkAttemptPolicy(input, attempt);
       if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.status !== "waiting" || attempt.controller.signal.aborted)
         throw new DeliveryGuardError(attempt.reason ?? "preparation_stopped", "Compaction preparation ended; no further input is authorized.");
+
       if (!skipMap && !this.mapReady(attempt, true)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
     };
     // Asked before any of /compact is written, never between its paste and its Enter: withholding the Enter then would
@@ -2856,6 +2972,7 @@ export class ClaudeCompactionEnforcer {
     const beforeWrite = () => {
       check();
       if (!pasted) checkNotCompacted();
+      if (!marked) this.reportOccupantUnread(input.sessionName, attempt, "compact");
       if (!marked) {
         marked = true; attempt.compactInFlight = true;
         // #3389: the write's start, before it: a seat that compacts at once reports a time no earlier than this.
@@ -2949,6 +3066,9 @@ export class ClaudeCompactionEnforcer {
     attempt.compact = "submitted_unconfirmed";
     if (attempt.controller.signal.aborted) return { ok: false, reason: attempt.reason };
     attempt.status = "compact-sent";
+    // A /compact that went out ends an older attempt's watch, and replaces an older cancel's stop, as on disk at a restart
+    // (compactSubmittedIn): one held back for an unread relation goes too, so it can't come back later with the older map.
+    this.deferredUnconfirmed.delete(input.sessionName);
     this.owePostCompactRestore(input.sessionName, attempt, carry);
     const awaitingSignal = Boolean(this.compactSignalSince && attempt.compactWriteAt !== undefined);
     const pendingSince = awaitingSignal ? undefined : this.now();
@@ -3005,7 +3125,7 @@ export class ClaudeCompactionEnforcer {
    *  to, read from the transcript it was written into (or the seat's newest one; the conversation check rejects a path
    *  that holds another). Anything it can't tie to them, and a reader that throws, is unknown. */
   private transcriptEvidence(session: string, wait: CompactSignalWait): CompactTranscriptEvidence {
-    if (wait.generation === null || this.liveGeneration(session) !== wait.generation) {
+    if (wait.generation === null || !this.sameOccupant(session, wait.generation, this.liveGeneration(session))) {
       return { state: "unknown", detail: "the seat's occupant is not the one the /compact was written to, or can't be read" };
     }
     if (!wait.sessionId) return { state: "unknown", detail: "no conversation id for this attempt" };
@@ -3104,13 +3224,45 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** #5053: a deferred recovery waits while the occupant can't be read; the same occupant recovers it, another drops it. */
+  /** #3389: a done record's still-owed work after a restart, for its same occupant: its late-report watch (a sequence
+   *  that went ahead without the seat's report owes one more if the report comes late), the operator's authority while
+   *  that watch is kept, the restore uptake check and the post-restore cooldown. */
+  private recoverDone(session: string, newest: { file: string; record: CompactionRecord }): void {
+    const { record } = newest;
+    this.recoverCompactSignal(session, newest, "done", false);
+    // An operator's own request keeps its authority while its watch is kept, as an owed stage does, or a late report
+    // would owe nothing when automatic compaction is off.
+    if (record.mode === "manual" && this.lateCompactSignal.has(session)) this.setManualStage(session, "audit-sent", undefined, record.operatorInitiated);
+    // Not bounded by the restart window: it sends no input, and the notice's id keeps it to one per attempt.
+    this.watchRestoreUptake(session, record);
+    // The post-restore cooldown runs from the audit, as in memory: a restart must not let restore work compact again.
+    if (typeof record.doneAt === "number" && Number.isFinite(record.doneAt)) {
+      const deadline = record.doneAt + this.postCompactRestoreCooldownMs;
+      // A newer restore's cooldown (one that completed while this record waited) is never shortened by an older one.
+      const current = this.postCompactRestoreCooldownUntil.get(session);
+      if (this.now() < deadline) this.postCompactRestoreCooldownUntil.set(session, Math.max(current ?? deadline, deadline));
+    }
+  }
+
   private reconcileDeferredUnconfirmed(session: string): void {
-    const held = this.deferredUnconfirmed.get(session);
-    if (!held) return;
     const live = this.liveGeneration(session);
     if (live === null) return;
+    // A deferred done record's still-owed watch, uptake check and cooldown, recovered once its occupant reads the same.
+    const done = this.deferredDone.get(session);
+    if (done) {
+      const relation = this.occupantRelation(session, done.record.occupantGeneration, live);
+      if (relation !== "unknown") {
+        this.deferredDone.delete(session);
+        if (relation === "same") this.recoverDone(session, done);
+      }
+    }
+    const held = this.deferredUnconfirmed.get(session);
+    if (!held) return;
+    // Consumed only once the relation reads: unknown keeps it for a later poll; a known launch retires it.
+    const relation = this.occupantRelation(session, held.record.occupantGeneration, live);
+    if (relation === "unknown") return;
     this.deferredUnconfirmed.delete(session);
-    if (live !== held.record.occupantGeneration) return;
+    if (relation !== "same") return;
     if (cancelledAfterCompact(held.record)) this.holdCancelledAttempt(session, held.record);
     else this.recoverUnconfirmed(session, held);
   }
@@ -3143,10 +3295,14 @@ export class ClaudeCompactionEnforcer {
     const watch = this.lateCompactSignal.get(session);
     if (!watch) return;
     const live = this.liveGeneration(session);
-    if (this.now() >= watch.until || watch.generation === null || (live !== null && live !== watch.generation)) {
+    // An adopt (the same process registered again) keeps the watch; a launch, an expired watch or no recorded occupant
+    // ends it. A relation the ledger couldn't read keeps it without seeding anything yet.
+    const relation = live !== null && watch.generation !== null ? this.occupantRelation(session, watch.generation, live) : "same";
+    if (this.now() >= watch.until || watch.generation === null || relation === "replaced") {
       this.lateCompactSignal.delete(session);
       return;
     }
+    if (relation === "unknown") return;
     // A preparation under way holds the late sequence back. A later attempt that stopped before sending the seat anything
     // (no preparation request, no /compact) holds nothing back: it goes when this attempt's owed sequence starts.
     const later = this.pendingPreCompactPrep.get(session);
@@ -3209,31 +3365,43 @@ export class ClaudeCompactionEnforcer {
   /** A cancel ends the late-report watch, and the record it was kept under says so, so a restart does not bring it back.
    *  That includes a watch still held after a restart because the occupant couldn't be read yet: it is ended on its own
    *  attempt's record, so neither the occupant reading again nor another restart brings it back. */
-  private endLateCompactSignalWatch(session: string): { file: string; record: CompactionRecord } | undefined {
+  /** `uptakeOnly`: the holder was a deferred done record with no open late watch. Its cancel ended only its uptake check, so
+   *  it is no ended watch and leaves no stopped preparation behind. */
+  private endLateCompactSignalWatch(session: string): { file: string; record: CompactionRecord; uptakeOnly: boolean } | undefined {
     const watch = this.lateCompactSignal.get(session);
     const deferred = this.deferredUnconfirmed.get(session);
+    // A done record kept for a relation that couldn't be read yet is this cancel's holder too: its cancellation is written
+    // through the same record write as any cancel, and a write that fails stays owned for the polls' retry, so a later
+    // restart doesn't arm its uptake check (or its late watch) again.
+    const doneDeferred = this.deferredDone.get(session);
+    const doneHolder: { file: string; record: CompactionRecord; dirty?: boolean } | undefined = doneDeferred
+      ? { file: doneDeferred.file, record: doneDeferred.record } : undefined;
+    const doneWatchOpen = !!doneHolder && doneHolder.record.lateSignalWatchUntil !== undefined && this.now() < doneHolder.record.lateSignalWatchUntil;
     // The seat's unconfirmed attempt whose watch already ended (its deadline passed): still that attempt while the receipt
     // names it and no other occupant holds the seat. Its deadline isn't renewed; the cancel only stops it.
     const receipt = this.unconfirmed.get(session), kept = this.unconfirmedHolder.get(session);
     const live = kept ? this.liveGeneration(session) : null;
     const expired = kept && receipt?.attemptId === kept.record.attemptId && kept.record.occupantGeneration !== null
-      && (live === null || live === kept.record.occupantGeneration) ? kept : undefined;
+      && (live === null || this.sameOccupant(session, kept.record.occupantGeneration, live)) ? kept : undefined;
     this.awaitingCompactSignal.delete(session);
     this.lateCompactSignal.delete(session);
-    this.deferredUnconfirmed.delete(session);
+    this.deferredUnconfirmed.delete(session); this.deferredDone.delete(session);
     this.unconfirmed.delete(session);
     this.unconfirmedHolder.delete(session);
-    const holder: { file: string; record: CompactionRecord; dirty?: boolean } | undefined = watch?.record ?? deferred ?? expired;
+    const holder: { file: string; record: CompactionRecord; dirty?: boolean } | undefined = watch?.record ?? deferred ?? expired ?? doneHolder;
     if (!holder) return undefined;
     const held = this.records.get(session);
     this.records.set(session, holder);
     // One record write: the cancellation and the closed watch go together. The cancel's place in the order is taken now, once.
-    this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined,
-      cancelledOrder: holder.record.cancelledOrder ?? this.nextEventOrder() });
+    // A deferred done record with no open late watch stays done: its cancel ends only its uptake check.
+    if (holder === doneHolder && !doneWatchOpen) this.persistStageFields(session, { uptakeCancelledAt: holder.record.uptakeCancelledAt ?? this.now() });
+    else this.persistStageFields(session, { phase: "ended", reason: "compaction_cancelled", lastDelivery: undefined, lateSignalWatchUntil: undefined,
+      cancelledOrder: holder.record.cancelledOrder ?? this.nextEventOrder(),
+      ...(holder === doneHolder ? { uptakeCancelledAt: holder.record.uptakeCancelledAt ?? this.now() } : {}) });
     if (held) this.records.set(session, held); else this.records.delete(session);
     // A write that failed stays owned for the polls' retry even though this attempt isn't the seat's current record.
     if (holder.dirty && this.records.get(session) !== holder) this.unsavedCancels.set(holder.file, { session, holder });
-    return holder;
+    return { file: holder.file, record: holder.record, uptakeOnly: holder === doneHolder && !doneWatchOpen };
   }
 
   /** Start the uptake check for an attempt that just reached `done`. Only a map that doesn't exist (a --skip-map attempt
@@ -3494,7 +3662,14 @@ export class ClaudeCompactionEnforcer {
       if (attempt.status === "stopped" || attempt.status === "compact-sent") continue;
       const generation = this.resolveOccupantGeneration?.(session)
         ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
-      if (generation !== attempt.occupantGeneration) {
+      // An adoption relation that couldn't be read isn't a replacement: the attempt is kept, and every other check below still
+      // applies to it (the operator's off switch, a stale map, its deadline).
+      // One read of the relation decides it: with both generations known, only a positively read replacement ends the
+      // attempt (unknown keeps it); a generation that can't be read at all still differs, as before.
+      const replaced = generation !== null && attempt.occupantGeneration !== null
+        ? this.occupantRelation(session, attempt.occupantGeneration, generation) === "replaced"
+        : generation !== attempt.occupantGeneration;
+      if (replaced) {
         this.stopPreparation(session, "stale_generation");
         // #3688: only a known, different occupant replaced this attempt's. An unreadable generation closes nothing; the
         // preparing occupant's notice says the state is now unknown.
@@ -3546,7 +3721,8 @@ export class ClaudeCompactionEnforcer {
   /** Start the record for a new attempt, beside its map. */
   private startRecord(sessionName: string, attempt: PreparationAttempt): void {
     const previous = this.records.get(sessionName)?.record;
-    const preparationFailures = attempt.mode === "automatic" && previous?.occupantGeneration === attempt.occupantGeneration
+    const preparationFailures = attempt.mode === "automatic" && (previous?.occupantGeneration === attempt.occupantGeneration
+      || this.sameOccupant(sessionName, previous?.occupantGeneration, attempt.occupantGeneration))
       ? previous?.preparationFailures : undefined;
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
@@ -3657,11 +3833,17 @@ export class ClaudeCompactionEnforcer {
     const { record } = newest;
     // This process's own record (another enforcer in it) is live state, not a predecessor's.
     if (record.daemon === this.daemonInstance) return;
-    const live = this.resolveOccupantGeneration?.(session) ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
+    const seatGeneration = this.resolveOccupantGeneration?.(session) ?? this.sessionTransport.deliveryGuard?.maybeTarget(session)?.occupant ?? null;
+    let live = seatGeneration;
+    // The newest record's relation, read once and used for every decision below: a second read could disagree with the first.
+    // An adoption relation the ledger couldn't read is recovered as an unreadable generation is: every branch below keeps
+    // the owed work deferred for a later read, and nothing is ended as replaced.
+    const relation = live !== null && record.occupantGeneration !== null ? this.occupantRelation(session, record.occupantGeneration, live) : null;
+    if (relation === "unknown") live = null;
     // #3688: a different occupant holds the seat after the restart (a reboot's relaunch mints a new generation without
     // the invalidator), so this attempt's steps, uptake check and preparation are no longer owed, in any phase. Each
     // branch below already ignores a known other occupant's record.
-    if (record.occupantGeneration !== null && live !== null && live !== record.occupantGeneration) {
+    if (relation === "replaced" && live !== null) {
       this.noticeDebtEnded({ sessionName: session, reason: "occupant_replaced", occupantGeneration: record.occupantGeneration,
         observedGeneration: { live, when: "restart" } });
       return;
@@ -3680,31 +3862,22 @@ export class ClaudeCompactionEnforcer {
         return other !== owedWatch!.record && compactSubmittedIn(other) && at !== undefined && (admittedLater(other, owedWatch!.record) ?? at > owedWriteAt);
       });
     if (owedWatch && owedWatch !== newest && !endedByLaterCompact && owedWatch.record.occupantGeneration !== null) {
-      if (live === owedWatch.record.occupantGeneration) this.recoverUnconfirmed(session, owedWatch);
-      else if (live === null) this.deferredUnconfirmed.set(session, owedWatch);
+      // The older watch by its own relation: recovered when the same, deferred when unknown, dropped only when replaced.
+      const watchRelation = this.occupantRelation(session, owedWatch.record.occupantGeneration, seatGeneration);
+      if (watchRelation === "same") this.recoverUnconfirmed(session, owedWatch);
+      else if (watchRelation === "unknown") this.deferredUnconfirmed.set(session, owedWatch);
     }
     if (record.phase === "done") {
-      // #3389: a sequence that went ahead without the seat's report still owes one more if the report comes late.
-      if (record.occupantGeneration !== null && live === record.occupantGeneration) {
-        this.recoverCompactSignal(session, newest, "done", false);
-        // An operator's own request keeps its authority while its watch is kept, as an owed stage does, or a late report
-        // would owe nothing when automatic compaction is off.
-        if (record.mode === "manual" && this.lateCompactSignal.has(session)) this.setManualStage(session, "audit-sent", undefined, record.operatorInitiated);
-        // Not bounded by the restart window: it sends no input, and the notice's id keeps it to one per attempt.
-        this.watchRestoreUptake(session, record);
-        // The post-restore cooldown runs from the audit, as in memory: a restart must not let restore work compact again.
-        if (typeof record.doneAt === "number" && Number.isFinite(record.doneAt)) {
-          const deadline = record.doneAt + this.postCompactRestoreCooldownMs;
-          if (this.now() < deadline) this.postCompactRestoreCooldownUntil.set(session, deadline);
-        }
-      }
+      if (record.occupantGeneration !== null && relation === "same") this.recoverDone(session, newest);
+      // An occupant (or its adoption relation) that can't be read yet: kept for a poll that reads it.
+      else if (record.occupantGeneration !== null && live === null) this.deferredDone.set(session, newest);
       return;
     }
     if (record.phase === "ended") {
       // #5053: an attempt that ended with no compaction boundary keeps its late-report watch and its retry spacing
       // across a restart, as in memory.
       if (record.reason === "no_compact_boundary" && record.occupantGeneration !== null) {
-        if (live === record.occupantGeneration) this.recoverUnconfirmed(session, newest);
+        if (relation === "same") this.recoverUnconfirmed(session, newest);
         // #5053: an occupant that can't be read yet is not a replacement (that returned above): keep the attempt
         // until a poll reads it.
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
@@ -3715,7 +3888,7 @@ export class ClaudeCompactionEnforcer {
       // read. For this occupant it's put back now; one that can't be read yet is held, as above, and another occupant isn't
       // bound by it.
       if (cancelledAfterCompact(record) && record.occupantGeneration !== null) {
-        if (live === record.occupantGeneration) this.holdCancelledAttempt(session, record);
+        if (relation === "same") this.holdCancelledAttempt(session, record);
         else if (live === null) this.deferredUnconfirmed.set(session, newest);
       } else if (cancelStop && cancelStop !== newest && cancelStop.record.occupantGeneration !== null
         // The stop holds unless an attempt admitted after the cancel replaced it: an explicit request that wasn't itself
@@ -3724,10 +3897,12 @@ export class ClaudeCompactionEnforcer {
         // daemon's) falls back to its start against the cancelled record's last write.
         && !seen.some((other) => other !== cancelStop!.record && admittedAfterCancel(other, cancelStop!.record) && (compactSubmittedIn(other)
           || (other.mode === "manual" && other.reason !== "preparation_cancelled" && other.reason !== "compaction_cancelled")))) {
-        if (live === cancelStop.record.occupantGeneration) this.holdCancelledAttempt(session, cancelStop.record);
-        else if (live === null) this.deferredUnconfirmed.set(session, cancelStop);
+        // By the cancel's own relation, as for an older watch: held when the same, deferred when unknown, dropped only when replaced.
+        const cancelRelation = this.occupantRelation(session, cancelStop.record.occupantGeneration, seatGeneration);
+        if (cancelRelation === "same") this.holdCancelledAttempt(session, cancelStop.record);
+        else if (cancelRelation === "unknown") this.deferredUnconfirmed.set(session, cancelStop);
       }
-      if (record.occupantGeneration !== null && live === record.occupantGeneration
+      if (record.occupantGeneration !== null && relation === "same"
         && this.now() - (record.endedAt ?? record.updatedAt) < this.restartRecoveryWindowMs) this.records.set(session, newest);
       // A held map a low sample ended, its seat's report perhaps not readable yet: kept as the stopped attempt it was in memory,
       // within that report's wait, so a poll can still restore it (endOnOwnCompaction). An occupant that reads unknown at this
@@ -3749,12 +3924,12 @@ export class ClaudeCompactionEnforcer {
         && record.mode === "automatic" && (record.delivery === "delivered" || record.delivery === "uncertain")
         // An occupant that reads unknown at this first look keeps the record, inert: the gate compares the generation once
         // it can be read, and a different occupant then discards it.
-        && record.occupantGeneration !== null && (live === null || live === record.occupantGeneration)
+        && record.occupantGeneration !== null && (live === null || relation === "same")
         && this.now() - endedAt < this.restartRecoveryWindowMs) this.lastEnded.set(session, { endedAt, occupantGeneration: record.occupantGeneration, sessionId: record.sessionId ?? null });
       // A replacement that stopped with its request never sent keeps the gate of the attempt it replaced, as in memory and
       // as a replacement still preparing does below.
       else if (record.mode === "automatic" && record.afterEnded !== undefined && record.delivery === "not_sent"
-        && record.occupantGeneration !== null && (live === null || live === record.occupantGeneration)
+        && record.occupantGeneration !== null && (live === null || relation === "same")
         && this.now() - record.afterEnded < this.restartRecoveryWindowMs) {
         this.lastEnded.set(session, { endedAt: record.afterEnded, occupantGeneration: record.occupantGeneration, sessionId: record.afterEndedSessionId ?? null });
       }
@@ -3770,7 +3945,7 @@ export class ClaudeCompactionEnforcer {
       // deadline that matters: it is picked up as it was, however old, and the reconcile below retires its map once it is
       // too old (#2682). One whose context dropped before it was held never comes back held.
       const held = record.prepared === true && record.mode === "automatic" && record.deadlineAt !== null && record.belowSince === undefined;
-      const heldHere = held && record.occupantGeneration !== null && live === record.occupantGeneration;
+      const heldHere = held && record.occupantGeneration !== null && relation === "same";
       if (stale && !heldHere) return;
       this.records.set(session, newest);
       this.pendingPreCompactPrep.set(session, {
@@ -3852,7 +4027,7 @@ export class ClaudeCompactionEnforcer {
     const run = r?.preparationFailures;
     if (!r || !run || run.endedAttempts < PREPARATION_FAILURE_REPORT_AFTER) return null;
     const generation = this.liveGeneration(session);
-    if (generation === null || run.occupantGeneration !== generation) return null;
+    if (generation === null || !this.sameOccupant(session, run.occupantGeneration, generation)) return null;
     return `its own managed compaction ended ${run.endedAttempts} automatic attempts without /compact while its context stayed above the compaction threshold (latest attempt ${run.lastAttemptId})`;
   }
 
@@ -3897,7 +4072,7 @@ export class ClaudeCompactionEnforcer {
     const delivery = r.delivery === "not_sent" || (r.delivery === "pending" && !ended) ? "open"
       : r.delivery === "delivered" && (!ended || r.reason === "preparation_incomplete") ? "open" : "interrupted";
     const interrupted = this.pendingPreCompactPrep.get(input.sessionName)?.cancelled || !policy.enabled || input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent
-      || r.mode !== "automatic" || generation === null || generation !== r.occupantGeneration
+      || r.mode !== "automatic" || generation === null || !this.sameOccupant(input.sessionName, r.occupantGeneration, generation)
       || (r.sessionId && input.sessionId && r.sessionId !== input.sessionId)
       || delivery === "interrupted" || r.prepared || r.belowSince !== undefined || r.compactSending || r.uncertainCompact
       || ["preparation_cancelled", "preparation_replaced", "stale_generation", "disabled", "daemon_restarted",
@@ -3910,7 +4085,7 @@ export class ClaudeCompactionEnforcer {
     const old = r.preparationFailures;
     const run: PreparationFailureRun = old && Number.isSafeInteger(old.endedAttempts) && old.endedAttempts >= 0
       && typeof old.lastAttemptId === "string" && (old.sessionId === null || typeof old.sessionId === "string")
-      && old.occupantGeneration === generation
+      && this.sameOccupant(input.sessionName, old.occupantGeneration, generation)
       && (!old.sessionId || !input.sessionId || old.sessionId === input.sessionId) ? old
       : { occupantGeneration: generation, sessionId: input.sessionId ?? null, endedAttempts: 0, lastAttemptId: "" };
     if (run.lastAttemptId !== r.attemptId) {
@@ -3997,7 +4172,8 @@ export class ClaudeCompactionEnforcer {
     }
     // #5053: an attempt that ended unconfirmed has already left preparation. A cancel of its late watch leaves it stopped as
     // cancelled, as a cancel of a live attempt does, so no automatic preparation follows; an explicit request still replaces it.
-    if (!attempt && endedWatch && !this.pendingPreCompactPrep.has(session)) {
+    // A done attempt whose cancel ended only its uptake check had no watch to end, and stays done.
+    if (!attempt && endedWatch && !endedWatch.uptakeOnly && !this.pendingPreCompactPrep.has(session)) {
       this.pendingPreCompactPrep.set(session, cancelledUnconfirmedAttempt(endedWatch.record, this.now()));
     }
     if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
@@ -4067,7 +4243,7 @@ export class ClaudeCompactionEnforcer {
     this.awaitingCompactSignal.delete(sessionName);
     this.lateCompactSignal.delete(sessionName);
     this.unconfirmed.delete(sessionName);
-    this.deferredUnconfirmed.delete(sessionName);
+    this.deferredUnconfirmed.delete(sessionName); this.deferredDone.delete(sessionName);
     this.restoreCarry.delete(sessionName);
     this.manualCompactionState.delete(sessionName);
     this.pendingStageGeneration.delete(sessionName); // GHOST-STAGE (b): drop the captured queue-time gen

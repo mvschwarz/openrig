@@ -283,8 +283,9 @@ provider reported, not that credits remain or that any were used. `--all-hosts` 
 the check on. It doesn't accept token-probe rows from other machines yet: a machine that serves one reads as
 `unavailable` there with none of its rows, and its `hosts[].usageReason` says the shape isn't recognized.
 
-**Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
-accounts on every machine. Run it only when the person asks for a fresh reading now.
+**Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read on
+every machine of that daemon's own login: its Codex login's usage windows and its Claude login's identity, not each
+seat's account. Run it only when the person asks for a fresh reading now.
 
 **Choose the allowance with the person once, and write its identity into the body.**
 - **The allowance:** its `items[].key` and `items[].provider`, read from one run of the check. Show them the allowance
@@ -408,3 +409,41 @@ selector. YAML `target.session` takes precedence over `--target-session`, so kee
 aligned. If YAML omits the target, the CLI target is the fallback. Put a non-empty
 `message` in YAML: `--message` is a shortcut only for `context-usage-threshold`.
 The first reminder is due after the interval; this example repeats every 600 seconds.
+
+### Pausing a reminder while the team is parked
+
+`rig watchdog stop` is permanent. To keep a reminder but leave it quiet for a while, pause it:
+
+```bash
+rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
+rig watchdog resume <jobId>
+```
+
+A paused job keeps its id, history, target and queue attachments, and it doesn't fire until it is resumed by hand or
+at `--until`. It stays `active` in `rig watchdog list`, with `pausedAt` (and `pausedUntil`) shown. Without `--until` it
+stays paused until you resume it.
+
+When it resumes, its schedule starts again from that moment: it next fires one interval later, and the runs it missed
+while paused are not replayed. Nothing fires at the resume, except that a wake already marked on it (a blocker change on a queue wait) wakes its owner once at the next pass. The answer to `pause` and to `resume` says when it next fires.
+Pausing a paused job again replaces its end time.
+
+`--until` takes a duration from now (`90m`, `12h`, `72h`, the `--wake-after` form), `HH:MM` (its next occurrence in
+the local time of the machine running the command) or an ISO time with an offset (`2026-12-26T09:00:00-05:00`).
+
+To pause every plain reminder that wakes a rig's seats, or one seat, use `--rig` or `--session`:
+
+```bash
+rig watchdog pause --rig my-team --until 72h
+rig watchdog pause --session orch@my-team
+rig watchdog resume --rig my-team
+```
+
+These pause only `periodic-reminder` jobs, whether registered with `rig watchdog register` or declared in the rig
+spec. They leave running, and list with the reason: recovery and delivery jobs (every other policy), queue timers and
+waits (`rig queue block`), a reminder attached to a blocked row, a delivery drain's review reminder, daemon-managed
+jobs and jobs already paused. Pause one of those by its id if you mean to; the answer then says what the job does.
+`--rig` matches a recipient written `member@rig`, so a recipient on another host (`member@rig@host`) isn't matched by `--rig rig`; use
+`--session member@rig@host` or the id. `resume --rig` or `--session` lifts every paused job the same selector would pause (a
+plain reminder paused by its id included) and lists any other paused job that wakes those seats, such as a recovery
+job paused by its id, as still paused, to resume by its id. OpenRig never pauses a job on
+its own.

@@ -1,4 +1,5 @@
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
+import { createScanSlots } from "../domain/scan-slots.js";
 import type Database from "better-sqlite3";
 import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
@@ -50,6 +51,8 @@ import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
 import { runSyncSiteWhenSlow } from "../domain/sync-site-wrap.js";
 import { nativeIdFromLine } from "../domain/native-record-identity.js";
+import { readStandbyStop, standbyServerEnded } from "../domain/seat-standby.js";
+import { readProcessTableCensusNow, type ProcessTableCensus } from "../domain/process-table.js";
 
 
 /** The node inventory's synchronous steps run one at a time, each after a turn of the event loop. They're SQLite work
@@ -430,8 +433,11 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
-  if (node.podId || body.snapshotId !== undefined) {
-    if (body.snapshotId === undefined) {
+  // A seat the idle reaper put to sleep keeps its session with a dead pane (a wake that failed leaves it so). Launching it
+  // is the same resume the wake does, in that pane: a new session would collide with the kept one.
+  const standby = body.snapshotId === undefined && !keepModel ? readStandbyStop(rigRepo.db, node.id) : null;
+  if (node.podId || body.snapshotId !== undefined || standby) {
+    if (body.snapshotId === undefined && !standby) {
       const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
       const firstStart = await instantiator?.launchFirstMaterializedNode(rigId, node.id);
       if (firstStart) {
@@ -444,7 +450,38 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const tmux = getDeps(c).tmuxAdapter;
+    const guard = tmux?.deliveryGuard;
+    const launchOpts = { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) };
+    // Under the seat's lifecycle lease, its kept session is read: a session tmux says is gone (the server answered) can't
+    // be resumed in place, so the seat takes the ordinary launch, as before standby, from its snapshot. So does one on a
+    // server that has ended: tmux can't be reached, and the process table shows the server the stop recorded is gone.
+    // A session that's there, or one tmux couldn't be asked about with no such evidence, keeps the resume in its own pane
+    // (an unknown isn't taken for gone).
+    // A census begun now, inside the lease after the stop's record is read: a shared one already in flight may have begun
+    // before the stop recorded its server, and would show that server missing.
+    const census = (c.get("processCensus" as never) as (() => Promise<ProcessTableCensus | null>) | undefined) ?? readProcessTableCensusNow;
+    // Entered: the lease admitted this request. A wake that changed the seat's occupant while it waited is refused by the
+    // guard before that (guard_target_changed): the standby this launch read is gone, which is the resume's own
+    // standby_changed refusal. Nothing is retried and no ordinary launch runs; errors after admission are left as they are.
+    let entered = false;
+    let resumed: Awaited<ReturnType<typeof restoreOrchestrator.launchSingleNode>> | null = null;
+    try {
+      resumed = standby && guard ? await guard.lifecycle([node.id], async () => {
+        entered = true;
+        const kept = await tmux.probeSession(standby.session).catch(() => null);
+        if (kept?.state === "absent") return null;
+        if (kept?.state === "transport_unavailable" && await standbyServerEnded(standby, census)) return null;
+        return restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { ...launchOpts, requireCurrentOccupant: true, standby });
+      }) : null;
+    } catch (error) {
+      if (!entered && (error as { code?: string }).code === "guard_target_changed") {
+        return c.json({ ok: false, code: "standby_changed",
+          message: "The seat's standby stop changed while this launch waited (a wake resumed it, say), so nothing was launched." }, 409);
+      }
+      throw error;
+    }
+    const result = resumed ?? await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, launchOpts);
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }
@@ -478,7 +515,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
 
   if (!result.ok) {
     const status = result.code === "node_not_found" ? 404
-      : result.code === "already_bound" ? 409
+      : result.code === "already_bound" || result.code === "address_conflict" || result.code === "rename_committed_moves_pending" ? 409
       : result.code === "invalid_session_name" ? 400
       // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry.
       : result.code === "process_limits_unverified" ? 409
@@ -690,6 +727,7 @@ nodesRoutes.delete("/:logicalId", async (c) => {
       : result.code === "fallback_not_running" ? 409
       : result.code === "fallback_in_target" ? 409
       : result.code === "kill_failed" ? 409
+      : result.code === "seat_path_move_pending" ? 409
       : 500;
     return c.json(result, status);
   }
@@ -780,6 +818,7 @@ sessionAdminRoutes.post("/:sessionName/reconcile", terminalAuthGuard(), async (c
       case "node_not_found":
       case "rig_not_found":
         return c.json(outcome, 404);
+      case "rename_committed_moves_pending":
       case "node_mismatch":
         return c.json(outcome, 409);
       default:
@@ -943,13 +982,180 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
 // Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
 const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
 
+/** A record line type a caller may ask to leave out (`omit`): a top-level "type" value. */
+const OMIT_TYPE = /^[a-z][a-z0-9_.-]{0,63}$/, OMIT_MAX = 8;
+/** The marker's own type, so no real record line is taken for one. */
+const OMITTED_MARKER = "openrig.omitted";
+
+/** The byte window both record routes take: `sinceBytes`, an optional exclusive end `untilBytes` that needs it, and an
+ *  optional `omit` (comma-separated line types, which also needs it). Answers a 400 Response for a malformed value. */
+function recordByteWindow(c: Context): { since: number; sinceRaw: string | undefined; until: number | undefined; omit: string[] | undefined; find?: string } | Response {
+  const sinceRaw = c.req.query("sinceBytes");
+  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
+    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
+  }
+  const omitRaw = c.req.query("omit");
+  let omit: string[] | undefined;
+  if (omitRaw !== undefined) {
+    const types = omitRaw.split(",");
+    if (sinceRaw === undefined || types.length > OMIT_MAX || types.some((t) => !OMIT_TYPE.test(t))) {
+      return c.json({ error: "invalid_omit", message: `omit must be 1-${OMIT_MAX} comma-separated record line types (lowercase letters, digits, '.', '_' or '-'), and needs sinceBytes.` }, 400);
+    }
+    omit = [...new Set(types)];
+  }
+  const find = c.req.query("find");
+  if (find !== undefined && (sinceRaw === undefined || !find || find.length > FIND_MAX || /[\r\n]/.test(find) || omit)) {
+    return c.json({ error: "invalid_find", message: `find must be 1-${FIND_MAX} characters with no line break (a record's lines hold none), needs sinceBytes, and can't be combined with omit.` }, 400);
+  }
+  const untilRaw = c.req.query("untilBytes");
+  if (untilRaw === undefined) return { since, sinceRaw, until: undefined, omit, ...(find !== undefined ? { find } : {}) };
+  const until = Number(untilRaw);
+  if (sinceRaw === undefined || untilRaw === "" || !Number.isSafeInteger(until) || until <= since) {
+    return c.json({ error: "invalid_until_bytes", message: "untilBytes must be a safe integer greater than sinceBytes, and needs sinceBytes." }, 400);
+  }
+  return { since, sinceRaw, until, omit, ...(find !== undefined ? { find } : {}) };
+}
+
+/** Leave out the whole lines of `buf` whose top-level type is in `omit`, each replaced by a same-offset marker: one JSON
+ *  line {"type":"openrig.omitted","omittedType":t,"bytes":n}, where n is the left-out line's length in bytes without its
+ *  newline, which is kept. A caller restores record offsets by counting a marker line as n bytes (or by padding it back to
+ *  n). Only lines that start and end inside the served bytes are candidates: the first segment (it may begin mid-line,
+ *  unless the read started at the record's start) and a last segment with no newline are served as they are, and so is
+ *  any line that doesn't parse or whose marker wouldn't be shorter. */
+function omitLines(buf: Buffer, fromRecordStart: boolean, omit: Set<string>): Buffer {
+  const parts: Buffer[] = [];
+  let kept = 0, at = 0;
+  if (!fromRecordStart) { const nl = buf.indexOf(0x0a); if (nl < 0) return buf; at = nl + 1; }
+  const needles = [...omit].map((t) => Buffer.from(`"${t}"`));
+  for (let nl = buf.indexOf(0x0a, at); nl >= 0; at = nl + 1, nl = buf.indexOf(0x0a, at)) {
+    const line = buf.subarray(at, nl);
+    if (!needles.some((n) => line.includes(n))) continue;
+    let type: unknown;
+    try { type = (JSON.parse(line.toString("utf8")) as { type?: unknown })?.type; } catch { continue; }
+    if (typeof type !== "string" || !omit.has(type)) continue;
+    const marker = Buffer.from(JSON.stringify({ type: OMITTED_MARKER, omittedType: type, bytes: line.length }));
+    if (marker.length >= line.length) continue;
+    parts.push(buf.subarray(kept, at), marker); kept = nl;
+  }
+  if (!parts.length) return buf;
+  parts.push(buf.subarray(kept));
+  return Buffer.concat(parts);
+}
+
+/** Find in a record (`find`): the literal is matched in the record's raw bytes, ASCII letters either case, newest first. */
+/** At most two record scans at once on this daemon; a third waits up to 10 s for a slot, then is told the daemon is busy. */
+const findSlots = createScanSlots(2, 10_000);
+const FIND_MAX = 256, FIND_CHUNK = 4 * 1024 * 1024, FIND_HITS = 60, FIND_MS = 2000, FIND_LINE = 256 * 1024, FIND_HEAD = 4096;
+/** At most this many bytes of lines in one find answer (like MAX_SUFFIX_BYTES for reads): a paired machine's slow link carries a step
+ *  in seconds, and the scan goes on from where the budget stopped it. */
+const FIND_BYTES = 4 * 1024 * 1024;
+/** A pattern over a latin1 decoding of the bytes (one char per byte): each byte of the literal as itself, ASCII letters as [xX]. */
+function findPattern(literal: string): RegExp {
+  let src = "";
+  for (const b of Buffer.from(literal, "utf8")) {
+    const ch = String.fromCharCode(b), lo = ch.toLowerCase(), up = ch.toUpperCase();
+    src += /[a-z]/i.test(ch) && b < 0x80 ? `[${lo}${up}]` : `\\x${b.toString(16).padStart(2, "0")}`;
+  }
+  return new RegExp(src, "g");
+}
+type FindHit = { offset: number; bytes: number; line?: string; head?: string; long?: true };
+/** Scan [since, end) of an open record backward, a chunk at a time, yielding to the event loop between chunks: the lines that
+ *  hold the literal, newest first, until `maxHits` lines, `maxMs`, or since. A line of at most FIND_LINE bytes comes back whole;
+ *  a longer one by its offset, size and first FIND_HEAD bytes (long). -> hits, scannedFrom (the line start down to which every
+ *  line was examined: the next scan ends there), done (since reached). `end` must be a line start or the record's end. */
+export async function findInRecord(handle: Pick<import("node:fs/promises").FileHandle, "read">, o: { since: number; end: number; literal: string;
+  maxHits?: number; maxMs?: number; maxBytes?: number; now?: () => number; signal?: AbortSignal }): Promise<{ hits: FindHit[]; scannedFrom: number; done: boolean; scannedAt?: string }> {
+  const pattern = findPattern(o.literal), width = Buffer.byteLength(o.literal), now = o.now ?? Date.now, t0 = now();
+  const maxHits = o.maxHits ?? FIND_HITS, maxMs = o.maxMs ?? FIND_MS, maxBytes = o.maxBytes ?? FIND_BYTES, hits: FindHit[] = [];
+  let sent = 0;
+  const full = () => hits.length >= maxHits || sent >= maxBytes;
+  // What a hit of this many bytes adds to the answer (a long line: its head), and whether it still fits: the budget is checked with the next
+  // hit in it, so an answer never passes maxBytes; the first hit always goes, so a scan always moves on.
+  const cost = (bytes: number) => (bytes <= FIND_LINE ? bytes : FIND_HEAD);
+  const fits = (bytes: number) => hits.length < maxHits && (hits.length === 0 || sent + cost(bytes) <= maxBytes);
+  const keep = (h: FindHit) => { hits.push(h); sent += h.line !== undefined ? h.bytes : FIND_HEAD; };
+  const read = async (from: number, to: number) => { const b = Buffer.alloc(to - from); const { bytesRead } = await handle.read(b, 0, b.length, from); return b.subarray(0, bytesRead); };
+  const hit = async (start: number, stop: number, buf?: Buffer): Promise<FindHit> => {
+    const bytes = stop - start;
+    if (bytes <= FIND_LINE) return { offset: start, bytes, line: (buf ?? await read(start, stop)).toString("utf8") };
+    return { offset: start, bytes, head: (await read(start, start + FIND_HEAD)).toString("utf8"), long: true };
+  };
+  // stop: a hit that doesn't fit the budget ends this scan (the next one starts at it); without it the loop read the same chunk again until
+  // the clock ran out.
+  let e = o.end, chunks = 0, stop = false;
+  while (e > o.since && !full() && !stop) {
+    if (chunks++ && now() - t0 >= maxMs) break;
+    if (o.signal?.aborted) break;   // its reader has gone: no one reads the rest
+    const s = Math.max(o.since, e - FIND_CHUNK), buf = await read(s, e);
+    // The first line start inside the chunk; its last byte is the newline that ends the line before e, which starts no line in it.
+    const nl = s === o.since ? -1 : buf.subarray(0, buf.length - 1).indexOf(0x0a);
+    if (nl < 0 && s > o.since) {
+      // One line longer than a chunk: walk back to its start, looking for the literal in each piece (pieces overlap by its width).
+      let found = pattern.test(buf.toString("latin1")), from = s, start = -1;
+      pattern.lastIndex = 0;
+      while (from > o.since && start < 0) {
+        // Its reader has gone: stop here, unfinished. e is still a line start, so nothing resumes mid-line.
+        if (o.signal?.aborted) return { hits, scannedFrom: Math.max(e, o.since), done: false };
+        const a = Math.max(o.since, from - FIND_CHUNK), piece = await read(a, Math.min(from + width - 1, e));
+        const k = piece.subarray(0, from - a).lastIndexOf(0x0a);
+        if (k >= 0) start = a + k + 1;
+        else if (a === o.since) start = o.since;
+        if (!found) { found = pattern.test(piece.toString("latin1", k >= 0 ? k + 1 : 0)); pattern.lastIndex = 0; }
+        from = a;
+        await new Promise((r) => setImmediate(r));
+      }
+      // A hit that doesn't fit the budget is left for the next scan, which ends at this line's end (e) and so finds it again.
+      if (found && !fits(e - start)) break;
+      if (found) keep(await hit(start, e));
+      e = start;
+      continue;
+    }
+    // Whole lines from the chunk's first line start (or since) to e; the cut line before it is read again with the next chunk.
+    // Where each matching line starts and ends (numbers only: a chunk dense with matches costs no strings), then the newest ones taken.
+    const first = nl < 0 ? 0 : nl + 1, text = buf.toString("latin1", first), found: number[] = [];
+    let lastLine = -1;
+    for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
+      const a = text.lastIndexOf("\n", m.index) + 1;
+      if (a === lastLine) continue;
+      lastLine = a;
+      const z = text.indexOf("\n", m.index), b = z < 0 ? text.length : z;
+      found.push(a, b);
+      pattern.lastIndex = b + 1;
+    }
+    pattern.lastIndex = 0;
+    // Every line in [s + first, e) is examined. At the hit cap or the byte budget, the next scan ends at the line after the newest one
+    // not taken.
+    let next = s === o.since ? o.since : s + first;
+    for (let k = found.length - 2; k >= 0; k -= 2) {
+      const a = found[k]!, b = found[k + 1]!;
+      if (!fits(b - a)) { next = s + first + b + 1; stop = true; break; }
+      keep(await hit(s + first + a, s + first + b, buf.subarray(first + a, first + b)));
+    }
+    e = next;
+    await new Promise((r) => setImmediate(r));
+  }
+  const scannedFrom = Math.max(e, o.since);
+  // When the line the scan stopped at was written, so a page can say how far back it has looked: the first "timestamp" from there on, in
+  // the next 64 KiB (a line with none, a tool result say, takes the next line's).
+  const at = scannedFrom > o.since ? /"timestamp"\s*:\s*"([0-9T:.+\-Z]{10,40})"/.exec((await read(scannedFrom, Math.min(o.end, scannedFrom + 16 * FIND_HEAD))).toString("latin1"))?.[1] : undefined;
+  return { hits, scannedFrom, done: e <= o.since, ...(at && Number.isFinite(Date.parse(at)) ? { scannedAt: at } : {}) };
+}
+
 /** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
  *  routes share. Identity and bytes come from the same open file; appends preserve the identity, and replacing a record at
- *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read. */
+ *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read.
+ *  With `until` (the optional untilBytes), the suffix is [since, min(until, totalBytes)), still capped at MAX_SUFFIX_BYTES;
+ *  the answer then carries `untilBytes`, the exclusive end offset of the bytes served, and `truncated` says the cap left
+ *  out bytes before that bound. A Core without untilBytes ignores the parameter and omits the field, so its presence
+ *  alone tells a caller the bound was honoured. Without `until` the answer is unchanged.
+ *  With `omit`, the same bytes are read (the window and the cap are counted in record bytes), and each whole line of an
+ *  omitted type is served as a same-offset marker (omitLines); the answer then carries `omit`, the types left out, and a
+ *  Core without the option ignores it and omits the field. */
 function serveNativeRecord(c: Context, o: {
   fs: typeof import("node:fs"); path: string; generation: string | null; sessionId: string; runtime: string; since: number; sinceRaw: string | undefined;
-  checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
-}): Response {
+  until?: number; omit?: string[]; find?: string; checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
+}): Response | Promise<Response> {
   const { fs } = o;
   const fd = fs.openSync(o.path, "r");
   try {
@@ -980,16 +1186,49 @@ function serveNativeRecord(c: Context, o: {
     o.assertCurrent?.();
     if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
     if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
-    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
+    const end = o.until === undefined ? totalBytes : Math.min(o.until, totalBytes);
+    if (o.find !== undefined) return findAnswer(c, { ...o, find: o.find, end, totalBytes, generationId, stat });
+    const length = Math.min(end - o.since, MAX_SUFFIX_BYTES);
     const buf = Buffer.alloc(length);
     const read = fs.readSync(fd, buf, 0, length, o.since);
-    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - o.since > read });
+    const served = o.omit ? omitLines(buf.subarray(0, read), o.since === 0, new Set(o.omit)) : buf.subarray(0, read);
+    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: served.toString("utf8"),
+      truncated: end - o.since > read, ...(o.until === undefined ? {} : { untilBytes: o.since + read }), ...(o.omit ? { omit: o.omit } : {}) });
   } finally {
     fs.closeSync(fd);
   }
 }
 
-// GET /api/sessions/:sessionName/generation-record?sinceBytes=N
+/** serveNativeRecord's `find`: scan [since, end) of the same file (checked again by device, inode and birth time once it is open
+ *  for the scan, so a record replaced since its identity read is refused, never scanned). The answer carries the identity, `find`
+ *  (echoed, so a caller can tell a Core that scans from one that served a suffix), the hits, scannedFrom and done. */
+async function findAnswer(c: Context, o: { fs: typeof import("node:fs"); path: string; sessionId: string; runtime: string; since: number;
+  find: string; end: number; totalBytes: number; generationId: string; receipt: Record<string, unknown>; stat: import("node:fs").Stats;
+  assertCurrent?: () => void }): Promise<Response> {
+  // A reader that has gone (its request aborted) leaves the line, and a scan it started stops (createScanSlots, findInRecord).
+  const signal: AbortSignal | undefined = c.req.raw?.signal;
+  const release = await findSlots.take(signal);
+  if (!release) return c.json({ error: "find_busy", message: "This machine is already searching other conversations; try again in a moment." }, 503);
+  let handle: import("node:fs/promises").FileHandle;
+  try { handle = await o.fs.promises.open(o.path, "r"); } catch (err) { release(); throw err; }
+  try {
+    const now = await handle.stat();
+    if (now.dev !== o.stat.dev || now.ino !== o.stat.ino || now.birthtimeMs !== o.stat.birthtimeMs || now.size < o.end) {
+      return c.json({ error: "record_changed", message: "The record changed while it was being searched." }, 409);
+    }
+    // The occupant checked again now the scan starts: the seat may have changed occupant while this waited for a slot, and the file being the
+    // same one says nothing about that (CodeRabbit on #5312). A change throws, refused by the route as at the first check.
+    o.assertCurrent?.();
+    const found = await findInRecord(handle, { since: o.since, end: o.end, literal: o.find, signal });
+    return c.json({ generationId: o.generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes: o.totalBytes, ...o.receipt,
+      find: o.find, hits: found.hits, scannedFrom: found.scannedFrom, done: found.done, ...(found.scannedAt ? { scannedAt: found.scannedAt } : {}) });
+  } finally {
+    try { await handle.close(); } finally { release(); }
+  }
+}
+
+// GET /api/sessions/:sessionName/generation-record?sinceBytes=N[&untilBytes=M]
+// (and generation-record-expected): untilBytes ends the suffix early and comes back as the served end (serveNativeRecord).
 // Mechanics-gate fix (desk ruling d9b3989a): the CONSUMPTION-BY-EFFECT source for `rig walk`.
 // Serves the seat's current-generation append-only conversation record identity plus the suffix
 // from sinceBytes. Claude uses its context sidecar; Codex joins the current bound pane/process
@@ -1039,17 +1278,15 @@ const generationRecord = async (c: Context) => {
   if (!transcriptPath || !sessionId) {
     return c.json({ error: "unsupported_runtime", message: `No current-generation record resolves for '${sessionName}' (${runtime}) — consumption cannot be verified for this seat.` }, 409);
   }
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const byteWindow = recordByteWindow(c);
+  if (byteWindow instanceof Response) return byteWindow;
+  const { since, sinceRaw, until, omit, find } = byteWindow;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
     original?.assertCurrent();
-    return serveNativeRecord(c, {
+    return await serveNativeRecord(c, {
       fs, path: original?.path ?? transcriptPath, generation: original?.generation ?? occupant?.generationUuid ?? null, sessionId, runtime,
-      since, sinceRaw, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
+      since, sinceRaw, until, omit, find, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
       receipt: expected ? { checkedIdentity: expected, identityContract: 1 as const } : {}, assertCurrent: () => original?.assertCurrent(),
     });
   } catch (err) {
@@ -1057,7 +1294,7 @@ const generationRecord = async (c: Context) => {
       : err instanceof DeliveryGuardError ? "record_identity_unverified" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
 };
-// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N
+// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N[&untilBytes=M]
 // An EARLIER native session's record, chosen by the id its native-sessions entry carries for this seat's node: the native id
 // and runtime Core recorded for that session pick the file, never a native id from the caller. The same terminal class,
 // raw bytes and response as generation-record (not a redacted transcript).
@@ -1075,14 +1312,12 @@ const earlierSessionRecord = async (c: Context) => {
   }
   if (ref.record === "absent") return c.json({ error: "record_gone", message: `That session's native record is no longer in the seat's ${ref.runtime} home.` }, 404);
   if (ref.record === "unknown" || ref.record === null) return c.json({ error: "record_unreadable", message: `That session's native record couldn't be looked for in the seat's ${ref.runtime} home.` }, 409);
-  const sinceRaw = c.req.query("sinceBytes");
-  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
-    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
-  }
+  const byteWindow = recordByteWindow(c);
+  if (byteWindow instanceof Response) return byteWindow;
+  const { since, sinceRaw, until, omit, find } = byteWindow;
   try {
-    return serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
-      since, sinceRaw, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
+    return await serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
+      since, sinceRaw, until, omit, find, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
   } catch (err) {
     return c.json({ error: "record_unreadable", message: `That session's record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
