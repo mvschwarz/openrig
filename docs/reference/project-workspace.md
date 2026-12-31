@@ -97,9 +97,9 @@ the catalog reader resolves every entry: relative to `workspace.yaml`'s own dire
 (matching the examples above) or as an absolute path. `rigs` is optional — leave the key
 out entirely rather than writing `rigs: []` when there's no rig to list yet.
 
-`rig workspace doctor` can point out a project folder that's missing a catalog entry
-using this same reader, as a follow-up; it doesn't register anything on its own, and
-neither does `rig scope mission create`.
+`rig workspace doctor` doesn't check for this yet; a project folder missing from the catalog
+isn't reported today. Neither `doctor` nor `rig scope mission create` registers anything on
+its own.
 
 ## Project scope IDs
 

@@ -156,17 +156,45 @@ function appendEntryText(source: string, entry: { id: string; root: string; rigs
  */
 function addRigText(source: string, doc: Document, target: YAMLMap, rigName: string): string | null {
   const rigs = target.get("rigs");
-  if (target.flow || !isSeq(rigs) || !rigs.flow || !rigs.range) return null;
-  const [start, end] = rigs.range;
-  const inside = source.slice(start + 1, end - 1);
-  if (/[\r\n]/.test(inside)) return null;
-  const edited = source.slice(0, start + 1) + (inside.trim() ? inside.trimEnd() + ", " : "") + scalar(rigName) + source.slice(end - 1);
+  if (target.flow) return null;
+  const edited = rigs === undefined
+    ? insertRigsLine(source, target, rigName)
+    : isSeq(rigs) && rigs.flow && rigs.range ? appendToRigsFlow(source, rigs, rigName) : null;
+  if (edited === null) return null;
   const index = (doc.get("projects") as YAMLSeq).items.indexOf(target);
   const before = (doc.toJS() as { projects: Array<Record<string, unknown>> }).projects;
   const after = parseDocument(edited);
   if (!Array.isArray(before) || after.errors.length > 0) return null;
   const expected = before.map((p, i) => (i === index ? { ...p, rigs: [...((p["rigs"] as unknown[]) ?? []), rigName] } : p));
   return JSON.stringify((after.toJS() as { projects?: unknown[] }).projects) === JSON.stringify(expected) ? edited : null;
+}
+
+function appendToRigsFlow(source: string, rigs: YAMLSeq, rigName: string): string | null {
+  const range = rigs.range;
+  if (!range) return null;
+  const [start, end] = range;
+  const inside = source.slice(start + 1, end - 1);
+  if (/[\r\n]/.test(inside)) return null;
+  return source.slice(0, start + 1) + (inside.trim() ? inside.trimEnd() + ", " : "") + scalar(rigName) + source.slice(end - 1);
+}
+
+// No rigs: key on this block-style entry at all - append one as a new line at the entry's own
+// indent, right after its last existing key, rather than refusing (the documented register, then
+// register --rig path never has one yet).
+function insertRigsLine(source: string, target: YAMLMap, rigName: string): string | null {
+  const pairs = target.items;
+  if (pairs.length === 0) return null;
+  const lastPair = pairs[pairs.length - 1]!;
+  const keyRange = isScalar(lastPair.key) ? lastPair.key.range : undefined;
+  if (!keyRange) return null;
+  const valueRange = lastPair.value && typeof lastPair.value === "object" && "range" in lastPair.value
+    ? (lastPair.value as { range?: [number, number, number] }).range : undefined;
+  const pairEnd = valueRange ? valueRange[1] : keyRange[1];
+  const lineStart = source.lastIndexOf("\n", keyRange[0] - 1) + 1;
+  const indent = source.slice(lineStart, keyRange[0]);
+  let insertAt = source.indexOf("\n", pairEnd);
+  if (insertAt === -1) insertAt = source.length;
+  return source.slice(0, insertAt) + `\n${indent}rigs: [${scalar(rigName)}]` + source.slice(insertAt);
 }
 
 function entryString(entry: YAMLMap, key: string): string | undefined {
@@ -211,6 +239,11 @@ function planCatalogRegistration(opts: {
     if (doc.errors.length > 0) {
       return { status: "conflict", detail: `${opts.catalogPath} does not parse (${doc.errors[0]!.message}); nothing was changed. Fix the file, then try again` };
     }
+  } else if (canonical(opts.projectRoot) === canonical(opts.workspaceRoot)) {
+    // The project being registered IS the workspace root: there is only one project here, not a
+    // separate default plus a new one. Starting from an empty list lets the common logic below
+    // add that single entry under its own id.
+    doc = parseDocument(`${CATALOG_HEADER}projects:\n`);
   } else {
     // A workspace with no catalog resolves every rig to the workspace root. Keep that for the user's
     // own rigs: a default entry for the workspace root stays the one unclaimed entry beside the

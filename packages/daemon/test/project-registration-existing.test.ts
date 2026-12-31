@@ -167,4 +167,30 @@ describe("registerExistingProject", () => {
     const after = listProjectFiles();
     expect(after).toEqual(before);
   });
+
+  it("registering the workspace root itself, with no catalog yet, writes one entry (not a default plus a false conflict)", () => {
+    fs.writeFileSync(path.join(workspace, "project.yaml"), "schema: openrig.project/v0alpha1\nid: workspace-own-id\n");
+    const res = registerExistingProject({ dir: workspace, catalogPath, workspaceRoot: workspace });
+    expect(res.status).toBe("registered");
+    expect(res.projectId).toBe("workspace-own-id");
+    const after = fs.readFileSync(catalogPath, "utf-8");
+    const matches = after.match(/id: workspace-own-id/g) ?? [];
+    expect(matches).toHaveLength(1);
+    expect(after).not.toContain("id: default");
+  });
+
+  it("adding a rig to an entry with no rigs key (the documented no-flag-first path) still works", () => {
+    fs.writeFileSync(catalogPath, USER_CATALOG);
+    const first = registerExistingProject({ dir: projectDir, catalogPath, workspaceRoot: workspace });
+    expect(first.status).toBe("registered");
+    const beforeRig = fs.readFileSync(catalogPath, "utf-8");
+    expect(beforeRig).not.toMatch(/standalone-app[\s\S]*rigs:/);
+    const second = registerExistingProject({ dir: projectDir, rigName: "my-rig", catalogPath, workspaceRoot: workspace });
+    expect(second.status).toBe("associated");
+    const after = fs.readFileSync(catalogPath, "utf-8");
+    expect(after).toMatch(/rigs:\s*\[\s*my-rig\s*\]/);
+    // The edit must be a pure addition: everything that was there stays, byte-for-byte,
+    // with only the new rigs: line inserted.
+    expect(after.replace(/\n {4}rigs: \[my-rig\]/, "")).toBe(beforeRig);
+  });
 });

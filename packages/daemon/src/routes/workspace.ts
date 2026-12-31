@@ -28,6 +28,7 @@
 
 import { Hono } from "hono";
 import * as path from "node:path";
+import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import {
   validateWorkspaceFrontmatter,
   type ValidateOpts,
@@ -40,8 +41,9 @@ import {
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { registerExistingProject } from "../domain/workspace/project-registration.js";
 
-export function workspaceRoutes(): Hono {
+export function workspaceRoutes(opts?: { bearerToken?: string | null }): Hono {
   const app = new Hono();
+  app.use("/register", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null }));
 
   app.post("/validate", async (c) => {
     const body = await c.req.json<{
@@ -185,6 +187,12 @@ export function workspaceRoutes(): Hono {
 
     if (!body.dir || typeof body.dir !== "string") {
       return c.json({ error: "dir_required", message: "dir is required" }, 400);
+    }
+    if (body.rigName !== undefined && (typeof body.rigName !== "string" || body.rigName.length === 0)) {
+      return c.json({ error: "invalid_rig_name", message: "rigName must be a non-empty string" }, 400);
+    }
+    if (body.plan !== undefined && typeof body.plan !== "boolean") {
+      return c.json({ error: "invalid_plan", message: "plan must be a boolean" }, 400);
     }
 
     try {

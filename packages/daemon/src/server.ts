@@ -1232,7 +1232,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
-  app.route("/api/workspace", workspaceRoutes());
+  app.route("/api/workspace", workspaceRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/projects", projectsRoutes());
   app.route("/api/views", viewsRoutes());
   app.route("/api/watchdog", watchdogRoutes());
