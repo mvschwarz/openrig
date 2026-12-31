@@ -3036,6 +3036,7 @@ export class SeatLifecycleService {
       return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
     }
     const savedEffort = resolveSeatEffort(node);
+    const couldNotSee: string[] = [];
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
       // The saved permission selection as the Claude mode its next ordinary launch would start in.
@@ -3049,8 +3050,12 @@ export class SeatLifecycleService {
               ?? "floor";
             const flag = claudePostureFlag(process.env, posture, applied.permissionMode, applied.claudeNativeDefault);
             return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag === "" ? CLAUDE_DEFAULT_MODE : flag.replace(/^--permission-mode /, "");
-          } catch { return applied.permissionMode ?? null; }
+          } catch {
+            couldNotSee.push("the saved permission selection for the next managed launch (it could not be resolved)");
+            return applied.permissionMode ?? null;
+          }
         })() },
+      couldNotSee,
       binding: applied,
     };
   }

@@ -114,7 +114,7 @@ export interface RunProgramIo {
  */
 export function renderDaemonTransportError(
   e: unknown,
-  io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
+  io: { out: (l: string) => void; err: (l: string) => void; json: boolean; check?: string },
 ): boolean {
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
@@ -173,23 +173,27 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
+  const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {
     // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
     const { code, outcome, ...rest } = parts;
-    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest, ...(check ? { check } : {}) } }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);
     io.err(`  ${parts.action}`);
+    if (check) io.err(`  To check: ${check}`);
   }
   return true;
 }
 
 /** For a command's own catch around a daemon request: renders a daemon transport error as the shared
  *  path does (a timeout says the outcome is unknown and to check its effect before any retry) and returns
- *  true; returns false for any other error, which the caller reports as before. */
-export function renderCaughtTransportError(e: unknown, json = false): boolean {
-  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json });
+ *  true; returns false for any other error, which the caller reports as before. `check`, when the outcome is unknown, says how
+ *  to check this command's own effect. */
+export function renderCaughtTransportError(e: unknown, json = false, check?: string): boolean {
+  return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json, ...(check ? { check } : {}) });
 }
 
 /** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),

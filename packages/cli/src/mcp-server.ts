@@ -866,6 +866,8 @@ function transportRequestOptions(timeout?: { timeoutMs?: number; signal?: AbortS
 // nothing through OpenRig. An additive one only adds a record, a message or a seat. A destructive one can also change or
 // remove existing state (stop, replace, discard, refresh discovered facts, or end a row's wait), or, for rig_send, types
 // into an agent that may act on it.
+/** The optional host argument, said once per tool: where the call goes, who may name it, and whose write it is. */
+const HOST_ARG = z.string().min(1).optional().describe("A REGISTERED remote host's daemon to act on instead of this one (rig host list; as --host). Needs this daemon's owner (the stdio server, an HTTP owner token or unauthenticated loopback), not a scoped grant. A write there names this server's seat as its sender.");
 const READ_ONLY: ToolAnnotations = { readOnlyHint: true };
 const ADDITIVE: ToolAnnotations = { readOnlyHint: false, destructiveHint: false };
 const DESTRUCTIVE: ToolAnnotations = { readOnlyHint: false, destructiveHint: true };
@@ -975,7 +977,13 @@ function externalTools(external: NonNullable<McpAccess["external"]>): Set<string
  *  registered tool, that each tool's annotations match its effect, and that each route is mounted in the daemon. Tools that
  *  take a rig name also read GET /api/rigs/summary to resolve it. rig_join isn't listed: it's registered only for a
  *  credential that names several seats, and it calls no daemon route (it lists the seats and signs a handle). */
-export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly string[]; effect: "read" | "additive" | "destructive"; access: McpAccessClass }> = [
+export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly string[]; effect: "read" | "additive" | "destructive"; access: McpAccessClass;
+  /** Callable only over authenticated HTTP: the stdio server would always refuse it, so it doesn't list it. */
+  httpOnly?: true;
+  /** In the lean tool profile (rig mcp serve --tool-profile lean): what a person's own assistant uses to hand the team work,
+   *  follow it, read what it returns, answer the team's questions and a seat's permission ask, and message a seat or a rig's
+   *  chat without a seat of its own. */
+  lean?: true }> = [
   { tool: "rig_up", routes: ["POST /api/up"], effect: "destructive", access: "owner" },
   { tool: "rig_down", routes: ["POST /api/down"], effect: "destructive", access: "owner" },
   { tool: "rig_ps", routes: ["GET /api/ps"], effect: "read", access: "work" },
@@ -990,36 +998,61 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_agent_validate", routes: ["POST /api/agents/validate"], effect: "read", access: "owner" },
   { tool: "rig_rig_validate", routes: ["POST /api/rigs/import/validate"], effect: "read", access: "owner" },
   { tool: "rig_rig_nodes", routes: ["GET /api/rigs/:rigId/nodes"], effect: "read", access: "work" },
-  { tool: "rig_send", routes: ["POST /api/transport/send"], effect: "destructive", access: "work" },
+  { tool: "rig_send", routes: ["POST /api/transport/send"], effect: "destructive", access: "work", lean: true },
   { tool: "rig_capture", routes: ["POST /api/transport/capture"], effect: "read", access: "work" },
-  { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work" },
+  { tool: "rig_chatroom_send", routes: ["POST /api/rigs/:rigId/chat/send"], effect: "additive", access: "work", lean: true },
   { tool: "rig_chatroom_watch", routes: ["GET /api/rigs/:rigId/chat/history"], effect: "read", access: "work" },
   { tool: "rig_add", routes: ["POST /api/rigs/:rigId/pods/:podNamespace/members"], effect: "additive", access: "owner" },
   { tool: "rig_network_request", routes: ["GET /api/network/bindings", "POST /api/network/bindings/:id/requests"], effect: "additive", access: "work" },
-  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work" },
-  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work" },
-  { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work" },
+  { tool: "rig_queue_create", routes: ["POST /api/queue/create", "GET /api/queue/:qitemId", "GET /api/attention"], effect: "additive", access: "work", lean: true },
+  { tool: "rig_queue_show", routes: ["GET /api/queue/:qitemId", "GET /api/queue/:qitemId/transitions", "GET /api/queue/list", "GET /api/config/:key", "POST /api/queue/answer-conversations/:conversationId/:action"], effect: "read", access: "work", lean: true },
+  { tool: "rig_queue_list", routes: ["GET /api/queue/list"], effect: "read", access: "work", lean: true },
   { tool: "rig_queue_wait", routes: ["GET /api/queue/wait"], effect: "read", access: "work" },
-  { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
-  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
-  { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work" },
+  { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work", lean: true },
+  { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work", lean: true },
+  { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work", httpOnly: true },
   { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
-  { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work" },
-  { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work" },
+  { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work", lean: true },
+  { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work", lean: true },
   { tool: "rig_slices", routes: ["GET /api/slices"], effect: "read", access: "workspace" },
   { tool: "rig_mission", routes: ["GET /api/missions/:missionId"], effect: "read", access: "workspace" },
   { tool: "rig_context_pack", routes: ["GET /api/context-packs/library/by-ref"], effect: "read", access: "workspace" },
   { tool: "rig_context_get", routes: ["GET /api/context-packs/library/resolve-address"], effect: "read", access: "workspace" },
-  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work" },
+  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work", lean: true },
   { tool: "rig_question_list", routes: ["GET /api/attention", "GET /api/queue/:qitemId"], effect: "read", access: "person" },
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
   { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
-  { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work" },
+  { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work", lean: true },
 ];
+
+/** The stdio server's tool profiles. full lists every tool its connection may use; lean lists only the operations marked
+ *  lean. A profile chooses what's listed, never what's authorized, and it's independent of --front-door, which chooses
+ *  the instructions. Over HTTP the grant decides, and the profile isn't applied. */
+export const MCP_TOOL_PROFILES = ["full", "lean"] as const;
+export type McpToolProfile = typeof MCP_TOOL_PROFILES[number];
+const LEAN_PROFILE_NOTE = "This server lists OpenRig's lean tool set; rig mcp serve --tool-profile full lists every tool.";
+
+/** One MCP tool call as it's counted: no arguments, bodies, callers or ids. */
+export type McpToolCall = { tool: string; profile: string; code: string };
+
+/** How a tool call ended, as counted: "" when it worked, else its own refusal code, or error when it gave none. */
+export function toolCallCode(result: unknown): string {
+  const r = result as { isError?: boolean; structuredContent?: { code?: unknown } } | null;
+  if (!r || r.isError !== true) return "";
+  const code = r.structuredContent?.code;
+  return typeof code === "string" && /^[a-z0-9_.-]{1,64}$/.test(code) ? code : "error";
+}
+
+/** Reports each call to the daemon this server talks to (this machine's, or the one OPENRIG_URL names), which keeps hourly
+ *  counts (GET /api/mcp/tool-calls). Fire and forget: a report that fails is dropped and never slows or fails the call.
+ *  Nothing goes anywhere else. */
+export function toolCallReporter(client: DaemonClient): (call: McpToolCall) => void {
+  return (call) => { void client.post("/api/mcp/tool-calls", call).catch(() => {}); };
+}
 
 /** How a member works its inbox, and asks a person while keeping the work: one versioned text, carried in this server's
  *  instructions and quoted in docs/reference/hosted-members.md. Change it here, bump the version, and update the quote. */
@@ -1090,20 +1123,20 @@ function askWhichAssistant(canList: boolean, frontDoor: boolean): string {
  *  inside 512 characters and approvals/wakes inside 2,048 as conservative placement targets for other clients; this
  *  change does not establish those clients' actual cuts. The front door's own lines come first: its purpose and turn-start
  *  check, then approvals/wakes, answers, assistant selection and seat basics. FRONT_DOOR_MUST_REACH pins that order. */
-export const FRONT_DOOR_WORKFLOW_VERSION = "front-door/v8";
+export const FRONT_DOOR_WORKFLOW_VERSION = "front-door/v9";
 export const FRONT_DOOR_WORKFLOW = [
-  `Front door (${FRONT_DOOR_WORKFLOW_VERSION}). This seat is a person's agent in their own app: you hand their OpenRig team work and bring back what it produced; you aren't a member. While work you handed over is open, start each of your turns by listing your items (rig_queue_list with owned set) and checking that work, whatever the person's message is about: tell them first about any question waiting for them, then answer what they wrote.`,
+  `Front door (${FRONT_DOOR_WORKFLOW_VERSION}). This seat is a person's agent in their app: you hand their OpenRig team work and bring back what it produced; you aren't a member. While work you handed over is open, check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work. List your items (rig_queue_list, destination set to the returnRoute rig_queue_create gave, or owned with a seat), tell them first about any question waiting for them, then answer what they wrote.`,
   "If their app asks before each OpenRig call, tell them once that an approval that lasts for OpenRig's read tools (list and show), such as 'Always allow', where the app offers one, lets these checks run without asking. Where the openrig plugin's hooks run (Claude Code, Codex), tasks to addresses OpenRig issued to this conversation arrive with their recorded sender; otherwise nothing wakes it until the person next writes to you. Offer a wake only where their app has one, such as a Claude Desktop scheduled task that checks your items, and say what it needs. Before they say yes, tell them that Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it. If the app asks before each call, each run waits and shows the person only 'Needs your input', not the team's question, until they approve it or choose an approval that lasts across runs for OpenRig's read tools ('Always allow', or 'Allow for all scheduled runs'), where the app offers one. Don't promise that a wake will reach them by itself: once they've chosen such an approval, say a run can, not that it will.",
-  "Your items are usually the team's questions about work you handed it: the person's to answer, not yours. Show each with the team's draft, and record only what the person tells you. If their message answers that question, record it rather than asking again. An answer covers only its question: a later one, even one like it, goes back to them. Approving a plan, a task or 'go ahead' isn't an answer to the questions that work raises. To record an answer, claim the item (rig_queue_claim), then close it done with closure reason no-follow-on and exactly what the person typed in resolution, with no label, quotation marks or words of your own (rig_queue_update). If the person isn't there, leave it open and tell them it's waiting. Never choose an answer for them unless they told you outright to decide that kind of question: then answer only what's clearly inside it, say in resolution that you decided under their instruction, not that they answered, and tell them. Don't claim an item you can't close that way.",
-  "Never tell the team the person approved something or will answer, unless they said so, and don't send the person to a seat's terminal to answer the team's questions: they come here as items. Before sending to another assistant, list the team's members. If more than one could be the one your person means, ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory. If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway. If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered, so tell them and ask about someone else. Say how it's picked up: a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back. If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again.",
+  "Your items are usually the team's questions about work you handed it: the person's to answer, not yours. Show each with the team's draft, and record only what the person tells you; if their message answers that question, record it rather than asking again. An answer covers only its question: a later one, even one like it, goes back to them. Approving a plan, a task or 'go ahead' answers none of the questions that work raises. To record one, claim the item (rig_queue_claim), then close it done with closure reason no-follow-on and exactly what the person typed in resolution, with no label, quotation marks or words of your own (rig_queue_update). If the person isn't there, leave it open and tell them it's waiting. Never choose an answer for them unless they told you outright to decide that kind of question: then answer only what's clearly inside it, say in resolution that you decided under their instruction, not that they answered, and tell them. Don't claim an item you can't close that way.",
+  "Never tell the team the person approved something or will answer unless they said so, and don't send them to a seat's terminal: the team's questions come here as items. Before sending to another assistant, list the team's members. If more than one could be the one your person means, ask which, by list names (like \"Sam's Claude\") or plain words (like \"the Claude chat agent\"), never an address or a guess from your own history. If it's detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway. If its person has left the team, don't send, even if asked: it would close unanswered; ask about someone else. Say when it's picked up: a running team seat, on its own; a connected assistant, as the list says, else unknown, with no promised time; one sent anyway, when it's back. If your person names one clearly, or says to send anyway, go ahead without asking again.",
 ].join("\n");
 /** The seat's basics for the front door, after its own lines: the shared paragraphs' facts, shortened to fit. The decision
  *  room's rule rides on rig_queue_decide's own description. */
-const FRONT_DOOR_BASICS = "This server acts as the seat OPENRIG_SESSION_NAME names or, over authenticated HTTP, the caller's grant's. The daemon records writes as that seat's. Hand a seat work with rig_queue_create and keep its qitemId; rig_queue_show reads its answer, and names the next item if it was handed off. Items outlive this conversation and server. A seat whose activity is unknown is not idle.";
+const FRONT_DOOR_BASICS = "Writes are recorded as this server's seat: the one OPENRIG_SESSION_NAME names or, over authenticated HTTP, the caller's grant's. Keep each rig_queue_create qitemId: rig_queue_show reads its answer, and names the next item if it was handed off. Items outlive this conversation and server. A seat whose activity is unknown is not idle.";
 const FRONT_DOOR_INSTRUCTIONS = `${FRONT_DOOR_WORKFLOW}\n${FRONT_DOOR_BASICS}`;
 /** The front door's lines that must reach the agent, and the placement budget each must fit inside (see above). */
 export const FRONT_DOOR_MUST_REACH: ReadonlyArray<{ text: string; within: number }> = [
-  { text: "start each of your turns by listing your items (rig_queue_list with owned set)", within: 512 },
+  { text: "check it whenever it could have moved: when the person comes back, asks about it or what's new, or starts related work", within: 512 },
   { text: "tell them once that an approval that lasts for OpenRig's read tools", within: 2048 },
   { text: "Offer a wake only where their app has one", within: 2048 },
   { text: "Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", within: 2048 },
@@ -1141,7 +1174,7 @@ function externalInboxInstructions(tools: ReadonlySet<string>): string {
     ...(tools.has("rig_queue_create") && tools.has("rig_queue_show") ? [RETRY_RULE] : []),
     `Items addressed to your seat are yours${tools.has("rig_queue_list") ? ": rig_queue_list with owned set lists them" : ""}. For each, claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update); the sender reads that answer on the same item. A message is an item too: read it and close it done, with your reply in resolution when it needs one; its sender reads that reply on the same item. Nothing promises to wake you, so check your items again.`,
     ...(tools.has("rig_queue_create") && tools.has("rig_queue_show") ? [
-      "To ask an item's original requester a question, first check tools/list: rig_queue_create must advertise inputSchema.properties.requesterOf. Only then create a question with requesterOf set to the work's qitemId and a stable question qitemId, without destination; block the same work on that question's id with rig_queue_update. If requesterOf isn't advertised, this hub does not support asking the requester: keep the work open, report unsupported, and write no question or name-based fallback. A person address is not a blocker this scoped connection may name.",
+      "This connection can't ask an item's original requester a question: if the work needs one, keep it open, report that asking the requester is unsupported here, and write no question or name-based fallback. A person address is not a blocker this scoped connection may name.",
       "An explicit ask-me-first is the person's decision, never the relay's inference. Carry their actual attributed answer back to the question. Until a person route exists and they answer, keep it unresolved. Resume the same work after reading the question's actual outcome; canceled, denied or failed is not approval. Check held active items as well as new pending ones; the hub may restore in-progress with its original pickup kept.",
     ] : []),
   ].join("\n");
@@ -1172,8 +1205,15 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
   };
 }
 
-function instructionsFor(access: McpAccess | undefined, frontDoor = false): string {
+function instructionsFor(access: McpAccess | undefined, frontDoor = false, lean = false): string {
   if (access?.readOnly) return ["This connection offers read operations only.", ...sharedInstructions(offeredTools(access))].join("\n");
+  if (lean) {
+    // The lean set has no handoff, wait or decision tools, so the member's lines name only what it lists.
+    const has = (tool: string) => MCP_OPERATIONS.some((op) => op.tool === tool && op.lean);
+    const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS
+      : [...sharedInstructions(has), MEMBER_WORKFLOW.replace(", or hand it on (rig_queue_handoff)", "")].join("\n");
+    return `${base}\n${LEAN_PROFILE_NOTE}`;
+  }
   if (!access?.external) {
     const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS : INSTRUCTIONS;
     if (access?.room) return `${base}\n${ROOM_INSTRUCTION}`;
@@ -1372,13 +1412,36 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   seats?: readonly string[];
   /** The credential's secret that rig_join's handles are signed with, so a handle verifies only for the credential that was
    *  given it: an HTTP grant's token digest. Without it, the stdio server uses this home's terminal token. */
-  handleKey?: string } = {}): McpServer {
-  const coreInstructions = instructionsFor(options.access, options.frontDoor === true);
+  handleKey?: string;
+  /** The stdio server's tool profile (rig mcp serve --tool-profile; default full). Not applied over HTTP or to a grant. */
+  toolProfile?: McpToolProfile;
+  /** Told once per tool call: the tool, the profile it was listed under (http over HTTP), and how it ended ("" when it
+   *  worked, else its refusal code, error, or exception). rig mcp serve passes toolCallReporter. */
+  countToolCall?: (call: McpToolCall) => void } = {}): McpServer {
+  const leanProfile = options.toolProfile === "lean" && options.requestSignal === undefined && !options.access;
+  const coreInstructions = instructionsFor(options.access, options.frontDoor === true, leanProfile);
   const introduction = options.instructions?.introduction;
   const server = new McpServer({
     name: "openrig",
     version: CLI_VERSION,
   }, { instructions: introduction ? `${coreInstructions}\n\n${introduction}` : coreInstructions });
+  const countToolCall = options.countToolCall;
+  if (countToolCall) {
+    const profile = options.requestSignal !== undefined ? "http" : leanProfile ? "lean" : "full";
+    const count = (tool: string, code: string) => { try { countToolCall({ tool, profile, code }); } catch { /* counts never fail a call */ } };
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (name: unknown, config: unknown, handler: unknown) =>
+      register(name, config, async (...args: unknown[]) => {
+        try {
+          const result = await (handler as (...a: unknown[]) => Promise<unknown>)(...args);
+          count(String(name), toolCallCode(result));
+          return result;
+        } catch (error) {
+          count(String(name), "exception");
+          throw error;
+        }
+      });
+  }
   server.registerResource("openrig-coordination", "openrig://reference/coordination", { mimeType: "text/plain" }, async uri => ({
     contents: [{ uri: uri.href, mimeType: "text/plain", text: coreInstructions }],
   }));
@@ -1495,7 +1558,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     return `[Unknown sender ${unknownSender}: this app has no OpenRig seat (${why}).${said ? ` Its MCP client says it is ${said}.` : ""}`
       + (kind === "task" ? " There's no return address: it follows this by its task id.]" : " There's no return address.]");
   };
-  const offered = offeredTools(access);
+  /** The HTTP handler passes every request's caller signal; the stdio server has none. A tool or argument only an
+   *  authenticated HTTP caller can use isn't listed on stdio, where it would always be refused. */
+  const overHttp = options.requestSignal !== undefined;
+  const granted = offeredTools(access);
+  const httpOnlyTools = new Set(MCP_OPERATIONS.filter((op) => op.httpOnly).map((op) => op.tool));
+  const leanTools = new Set(MCP_OPERATIONS.filter((op) => op.lean).map((op) => op.tool));
+  const offered = (tool: string): boolean => granted(tool) && (overHttp || !httpOnlyTools.has(tool)) && (!leanProfile || leanTools.has(tool));
+  /** A tool's arguments with its HTTP-only ones (`http`) listed only over HTTP. On stdio the schema is loose instead, so an
+   *  HTTP-only argument a caller still sends reaches the handler and is refused as before, never silently dropped. */
+  const withHttpArgs = <S extends z.ZodRawShape, H extends z.ZodRawShape>(shape: S, http: H) => {
+    const full = z.object({ ...shape, ...http });
+    return (overHttp ? full : z.looseObject(shape)) as unknown as typeof full;
+  };
   const scope = access && !access.owner ? scopeFor(access, seatOf) : null;
   /** A scoped caller's destination given as an agent address: at this machine's own id it's this machine's `x@rig`,
    *  checked and sent as that; at any other location, or with a network id after it, it names another machine or the
@@ -1752,7 +1827,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_down")) server.registerTool(
     "rig_down",
     {
-      description: "Tear down a rig",
+      description: "Tear down a rig, as rig down does: stop its seats, optionally snapshot it first or delete its record after",
       inputSchema: z.object({
         rigId: z.string().describe("Rig name or identifier to tear down"),
         delete: z.boolean().optional().describe("Delete rig record after stopping"),
@@ -1784,7 +1859,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     {
       description: "List rigs and their status. host reads a registered remote host instead of this daemon; it needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.",
       inputSchema: z.object({
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
       annotations: READ_ONLY,
     },
@@ -1805,7 +1880,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_status")) server.registerTool(
     "rig_status",
     {
-      description: "Check daemon health",
+      description: "Check whether this machine's OpenRig daemon is up and healthy (its /healthz)",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
     },
@@ -1823,7 +1898,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_snapshot_create")) server.registerTool(
     "rig_snapshot_create",
     {
-      description: "Create a snapshot for a rig",
+      description: "Save a snapshot of a rig, to restore later with rig_restore",
       inputSchema: z.object({
         rigId: z.string().describe("Rig name or identifier"),
       }),
@@ -1845,7 +1920,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_snapshot_list")) server.registerTool(
     "rig_snapshot_list",
     {
-      description: "List snapshots for a rig",
+      description: "List a rig's snapshots, newest first, for rig_restore",
       inputSchema: z.object({
         rigId: z.string().describe("Rig name or identifier"),
       }),
@@ -1917,7 +1992,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_discover")) server.registerTool(
     "rig_discover",
     {
-      description: "Scan for tmux sessions to discover",
+      description: "Scan this machine's tmux sessions for agents not yet in a rig, as rig discover does; adopt one with rig_bind",
       inputSchema: z.object({}),
       annotations: DESTRUCTIVE,
     },
@@ -1965,7 +2040,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_bundle_inspect")) server.registerTool(
     "rig_bundle_inspect",
     {
-      description: "Inspect a .rigbundle file",
+      description: "Inspect a .rigbundle file without installing it",
       inputSchema: z.object({
         bundlePath: z.string().describe("Path to .rigbundle file"),
       }),
@@ -2063,14 +2138,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_send")) server.registerTool(
     "rig_send",
     {
-      description: "Send a message to an agent's terminal using reliable two-step send. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.",
+      description: "Type a message into an agent's terminal and submit it (reliable two-step send), as rig send does. It informs; work the seat must act on and answer is rig_queue_create.",
       inputSchema: z.object({
         session: z.string().describe("Target session name (e.g. dev-impl@my-rig)"),
         text: z.string().describe("Message text to send"),
         verify: z.boolean().optional().describe("Verify delivery by checking pane content"),
         force: z.boolean().optional().describe("Send even if target appears mid-task"),
         waitForIdleSeconds: z.number().positive().optional().describe("Wait until explicit idle evidence before sending. If the seat is still busy or its activity is unknown when the wait ends, nothing is sent and nothing is kept; separate work belongs in a queue row"),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
       annotations: DESTRUCTIVE,
     },
@@ -2106,13 +2181,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_capture")) server.registerTool(
     "rig_capture",
     {
-      description: "Capture terminal output from an agent session. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.",
+      description: "Read what an agent's terminal shows now (its last lines), as rig capture does.",
       inputSchema: z.object({
         session: z.string().optional().describe("Session name (omit for multi-target with rig/pod)"),
         rig: z.string().optional().describe("Capture all sessions in a rig"),
         pod: z.string().optional().describe("Capture all sessions in a pod"),
         lines: z.number().optional().describe("Number of lines to capture (default: 20)"),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
       annotations: READ_ONLY,
     },
@@ -2311,8 +2386,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     {
       ...worded("rig_queue_create", `Hand a task to another seat as a durable queue item. ${offered("rig_queue_show")
         ? "Returns its qitemId: follow the request and its answer with rig_queue_show. Pass a qitemId you choose, so an uncertain create can be checked: if the call times out or errors after sending, check rig_queue_show with that qitemId first, and retry only with the same id, never a new one."
-        : "Returns its qitemId. Pass a qitemId you choose, and retry an uncertain create (a timeout, or an error after sending) only with that same id, never a new one: check the original destination before retrying, because a retry the receiver cannot match may deliver the work again."} When the seat's roster entry says it takes no requests, the item is still written and requestsAdvisory says so, with the owner's note. To ask for a revision of earlier work, name it in revises: the new item opens with 'Revision of <id>' and records it in its chainOfRecord. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.`, ADDITIVE),
-      inputSchema: z.object({
+        : "Returns its qitemId. Pass a qitemId you choose, and retry an uncertain create (a timeout, or an error after sending) only with that same id, never a new one: check the original destination before retrying, because a retry the receiver cannot match may deliver the work again."} When the seat's roster entry says it takes no requests, the item is still written and requestsAdvisory says so, with the owner's note. To ask for a revision of earlier work, name it in revises: the new item opens with 'Revision of <id>' and records it in its chainOfRecord.`, ADDITIVE),
+      inputSchema: withHttpArgs({
         destination: access?.external
           ? z.string().optional().describe("Destination seat: member@rig, or its name alone as the team shows it (e.g. workshop-lead) within this connection's team; omit to use the connected team's configured receiver")
           : z.string().describe("Destination seat (e.g. dev-impl@my-rig)"),
@@ -2323,11 +2398,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         tier: z.string().optional().describe("Tier (as rig queue create --tier)"),
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
-        answerConversation: z.object({ id: z.string().trim().min(1), position: z.number().int().nonnegative() }).optional().describe("Append this question to your authenticated local HTTP conversation at position 0, then 1, 2, ... . Reuse its qitemId, conversation id and position on retries. Membership is durable; rig_queue_show with conversationId returns the next unconfirmed answer."),
-        lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
         returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address. On a front door with a seat and no such key, auto takes this seat's address too, and so does an omitted route unless the work this seat holds carries a route, which it keeps; the result's returnRouteWhy says which."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
+      }, {
+        answerConversation: z.object({ id: z.string().trim().min(1), position: z.number().int().nonnegative() }).optional().describe("Append this question to your authenticated local HTTP conversation at position 0, then 1, 2, ... . Reuse its qitemId, conversation id and position on retries. Membership is durable; rig_queue_show with conversationId returns the next unconfirmed answer."),
+        lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
       }),
     },
     async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, answerConversation, alert, host, returnRoute }) => {
@@ -2573,15 +2649,16 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_show")) server.registerTool(
     "rig_queue_show",
     {
-      ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant. Conversation mode records confirmations and stop/follow-up intent, and requires a writable grant.", READ_ONLY),
-      inputSchema: z.object({
-        qitemId: z.string().optional().describe("Read one queue item; use either qitemId or conversationId"),
+      ...worded("rig_queue_show", `Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell).${overHttp ? " Conversation mode records confirmations and stop/follow-up intent, and requires a writable grant." : ""}`, READ_ONLY),
+      inputSchema: withHttpArgs({
+        qitemId: z.string().optional().describe(overHttp ? "Read one queue item; use either qitemId or conversationId" : "The queue item to read"),
+        waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
+        host: HOST_ARG,
+      }, {
         conversationId: z.string().trim().min(1).optional().describe("Read the next unconfirmed answer from your ordered answerConversation questions, using the same authenticated local HTTP connection. An answer returns immediately, without waiting for later questions. Retry returns the same answerId unless the question is reopened and answered again; any previously offered id remains confirmable. Other states are not final answers. A positive wait timeout, cancellation and disconnect stop this conversation and arrange all eligible opted-in unconfirmed follow-ups, including answers waiting behind the first question. Graceful daemon shutdown returns interrupted without stopping it; retry the same id after restart. Immediate reads, attention and empty do not stop it. Use a new conversation id for a new call."),
         stop: z.boolean().optional().describe("With conversationId: end this call now and record eligible unheard follow-ups. May include final confirmedAnswerIds and confirmedAttentionIds. A stopped conversation stays stopped; use a new id for a new call."),
         confirmedAnswerIds: z.array(z.string()).optional().describe("With conversationId only: answerIds this client confirms it received/presented. Confirm on the next call, after deduplicating by answerId. Reading alone never consumes or confirms an answer."),
         confirmedAttentionIds: z.array(z.string()).optional().describe("With conversationId only: attentionIds for final non-answers the client acknowledges. This advances past that closed question without treating it as an answer or following a successor. Blocked questions have no attentionId."),
-        waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
     async ({ qitemId, host, waitSeconds, conversationId, confirmedAnswerIds, confirmedAttentionIds, stop }, ctx) => {
@@ -2841,7 +2918,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_list")) server.registerTool(
     "rig_queue_list",
     {
-      ...worded("rig_queue_list", "List queue items. owned: assigned to this seat. mine: this seat is the source or the destination. Without a scope, this seat's rig. Without state, open items only (all adds closed ones); a state filter returns exactly those states, closed ones included. since finds work updated after a time; handedOffFrom finds where a handed-off item went. tags are exact, case-sensitive AND filters; mission and slice add their corresponding exact tags. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", READ_ONLY),
+      ...worded("rig_queue_list", "List queue items. owned: assigned to this seat. mine: this seat is the source or the destination. Without a scope, this seat's rig. Without state, open items only (all adds closed ones); a state filter returns exactly those states, closed ones included. since finds work updated after a time; handedOffFrom finds where a handed-off item went. tags are exact, case-sensitive AND filters; mission and slice add their corresponding exact tags.", READ_ONLY),
       inputSchema: z.object({
         owned: z.boolean().optional().describe("Only items assigned to this seat: its whole inbox (overrides destination)"),
         mine: z.boolean().optional().describe("Items this seat sent or owns"),
@@ -2855,7 +2932,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         since: z.string().optional().describe("Only items updated at or after this ISO-8601 time, e.g. done work since Monday: state done, since 2026-10-19"),
         handedOffFrom: z.string().optional().describe("The items handed off from this qitemId, in any state and any rig"),
         limit: z.number().int().positive().optional().describe("Result limit (default 100)"),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
     },
     async ({ owned, mine: mineAsked, destination, source, state, tags: requestedTags, mission, slice, all, since, handedOffFrom, limit, host }) => {
@@ -2971,7 +3048,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_update")) server.registerTool(
     "rig_queue_update",
     {
-      ...worded("rig_queue_update", "Update a queue item: add a note, block it, close it, or reopen a closed one. To answer a task, close it with state done, a closure reason and the answer in resolution, which the item keeps and its sender reads on this same item; note records why this transition happened. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.", DESTRUCTIVE),
+      ...worded("rig_queue_update", "Update a queue item: add a note, block it, close it, or reopen a closed one. To answer a task, close it with state done, a closure reason and the answer in resolution, which the item keeps and its sender reads on this same item; note records why this transition happened.", DESTRUCTIVE),
       inputSchema: z.object({
         qitemId: z.string().describe("The queue item to update"),
         state: z.string().optional().describe("New state (e.g. in-progress, blocked, done)"),
@@ -2984,7 +3061,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, stored on the item with a state change (a park, a done close; a blank one isn't stored). For a code result, a JSON file of kind openrig.code-result/v1 with repo, base and revision (full commit ids) and paths lets a reader diff it exactly"),
         blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, host:<host>/<qitemId> for a live item on another registered host (the daemon that holds this item, which with host is that host's, reads it through its own host registry, and returns this one to pending when it closes or moves the wait to the successor its handoff made: a live one, or one that was handed off again, whose own successor the next check moves on to; host still names where this item is), or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
         wakeAfterSeconds: z.number().int().positive().optional().describe("Record a timer for this many seconds when blocking. The parkTimerRecorded result reports the timer record. An attached app checks the item itself. Timer delivery still depends on a reachable seat terminal."),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
     },
     async ({ qitemId, state, closureReason, closureTarget, note, resolution, reopen, summary, evidenceRef, blockedOn, wakeAfterSeconds, host }) => {
@@ -3166,7 +3243,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_team")) server.registerTool(
     "rig_team",
     {
-      ...worded("rig_team", "Show a rig's team. For an external grant, omit rigId to use its sole rig or see its granted names to choose from. The answer includes its lead, the rig's one delegates_to root (the seat that delegates to others and that nothing delegates to: the seat to delegate to), and each seat's pod, role, runtime, delegation (reportsTo, delegatesTo) and activity as the daemon reports it. Activity the daemon doesn't know reads unknown, never idle. hostedMembers are the rig's members that live outside a terminal (roster entries marked hosted): their authored capabilities and limits, with no pane and activity unknown. rig.displayName and a member's label, where a roster authors them, are the names the person knows them by. An entry with takesRequests: false is one whose owner says it takes no requests (takesRequestsNote says why): work sent to it is written, and isn't expected to be picked up. An entry's participant.app and participant.kind, where a roster records them, are which client it uses (such as chatgpt or claude-code) and what kind of participant it is, as the service that gave it access recorded them; absent is unknown, and a seat's own kind is its node kind. A network participant's seat (its entry has participant, participantProblem or takesRequests) reads sessionStatus remote and activity unknown: its agent runs elsewhere, so its contact is presence.checkIn, and its pickup is a claim on a row. Where the daemon names no single lead and exactly one roster entry declares lead_of, lead is that entry with declared: true and its team: the team's entry point for new work, not a manager of others' work, and nothing escalates to it.", READ_ONLY),
+      ...worded("rig_team", "Show a rig's team. The answer has its lead, the rig's one delegates_to root (nothing delegates to it: the seat to delegate to), and each seat's pod, role, runtime, delegation (reportsTo, delegatesTo) and activity; activity the daemon doesn't know reads unknown, never idle. For an external grant, omit rigId to use its sole rig or see its granted names to choose from. hostedMembers live outside a terminal (roster entries marked hosted): authored capabilities and limits, no pane, activity unknown. rig.displayName and a member's label are the names the person knows. An entry with takesRequests: false is one whose owner says it takes no requests (takesRequestsNote says why): work sent to it is written but isn't expected to be picked up. participant.app and participant.kind are the client it uses (such as chatgpt or claude-code) and its kind, as the service that gave it access recorded them; absent is unknown, and a seat's own kind is its node kind. A network participant's seat (an entry with participant, participantProblem or takesRequests) reads sessionStatus remote and activity unknown: its agent runs elsewhere, its contact is presence.checkIn, and its pickup is a claim on a row. Where the daemon names no single lead and exactly one roster entry declares lead_of, lead is that entry with declared: true and its team: the team's entry point for new work, not a manager of others' work, and nothing escalates to it.", READ_ONLY),
       inputSchema: z.object({
         rigId: z.string().optional().describe("Rig name or id. A connection from outside the rig (an external grant) usually leaves this out, and the tool finds its team; if it passes one, it must be the granted rig's name, never its id or the team's display name."),
       }),
@@ -3871,7 +3948,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_queue_handoff")) server.registerTool(
     "rig_queue_handoff",
     {
-      description: "Pass a queue item this seat holds on to the next seat in one step: the item closes as handed off and a new item opens for that seat, carrying the work's lineage in chainOfRecord, so whoever follows the work reaches the new item from rig_queue_show. Without body the new item keeps the task's text. If the call times out, check rig_queue_show on this qitemId before retrying: when it reads handed off, its successor is the new item, so don't hand it off again. host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant.",
+      description: "Pass a queue item this seat holds on to the next seat in one step: the item closes as handed off and a new item opens for that seat, carrying the work's lineage in chainOfRecord, so whoever follows the work reaches the new item from rig_queue_show. Without body the new item keeps the task's text. If the call times out, check rig_queue_show on this qitemId before retrying: when it reads handed off, its successor is the new item, so don't hand it off again.",
       inputSchema: z.object({
         qitemId: z.string().describe("The queue item to pass on"),
         to: z.string().describe("The next seat (e.g. qa@my-rig)"),
@@ -3881,7 +3958,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         tags: z.array(z.string()).optional().describe("Tags for the new item (default: the item's own)"),
         priority: z.string().optional().describe("Priority for the new item (default: the item's own)"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, which a new item for a person needs"),
-        host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
+        host: HOST_ARG,
       }),
       annotations: DESTRUCTIVE,
     },

@@ -689,6 +689,22 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(explicit.savedNotApplied).toContainEqual(expect.stringContaining("saved permission selection (plan)"));
   });
 
+  it.each(["getNodePolicyProvenance", "getRigPolicyProvenance"] as const)("reports an unreadable saved permission selection (%s) without changing the restart", async method => {
+    const w = world();
+    const before = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    const fault = vi.spyOn(RigRepository.prototype, method).mockImplementation(() => { throw new Error("injected policy read failure"); });
+    try {
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan).toMatchObject({ ok: true, fingerprint: before.fingerprint, change: before.change, launch: before.launch });
+      expect(plan.couldNotSee).toEqual([
+        "the saved permission selection for the next managed launch (it could not be resolved)", ...before.couldNotSee]);
+      expect(plan.savedNotApplied).toEqual([]);
+      expect(effects(w.calls)).toEqual([]);
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+    } finally { fault.mockRestore(); }
+  });
+
   it("names what it couldn't read", async () => {
     const plan = await world({ versionUnreadable: true, targetCtimeMs: null }).service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan.couldNotSee).toEqual([`the target's version (${CLAUDE} --version)`, `the target file's change time (${CLAUDE})`, "the seat's activity (no evidence)"]);
