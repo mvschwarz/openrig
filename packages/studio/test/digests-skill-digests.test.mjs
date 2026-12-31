@@ -334,10 +334,10 @@ test("setup: the pod's first seat writes unless one is named; the reminder is a 
 
 test("finding Studio: flags, then the environment, then the UI host running here; its folder rule names the editions folder", () => {
   assert.deepEqual(findStudio({ flags: { studio: "/a", config: "/a/c.json" }, env: {}, ps: () => "" }), { dir: "/a", config: "/a/c.json" });
-  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 x\n  40 /usr/bin/node /opt/studio-ui/server/host.mjs --config /etc/studio-ui.json\n" }), { dir: "/opt/studio-ui", config: "/etc/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 x\n  40 /usr/bin/node /opt/studio-ui/server/host.mjs --config /etc/studio-ui.json\n" }), { dir: "/opt/studio-ui", config: "/etc/studio-ui.json", pid: "40" });
   // Started with relative paths: resolved against that process's working folder.
   assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: (pid) => (pid === "77" ? "/home/me/studio-ui" : null), ps: () => " 77 node server/host.mjs --config studio-ui.json\n" }),
-    { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json" });
+    { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json", pid: "77" });
   // Relative, and where it runs can't be read: not picked.
   assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: () => null, ps: () => " 77 node server/host.mjs --config studio-ui.json\n" }), { dir: null, config: null });
   // No Studio running at all (e.g. at 06:30, mid-update): "try again shortly", never a setup question. A running one
@@ -350,23 +350,23 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // that's gone is ignored, and the running Studio is found. An explicit flag is the caller's choice and stays as given.
   const RUN = "  40 /usr/bin/node --import /x/lifecycle.mjs /new/ui/server/host.mjs --config /rt/studio-ui.json\n";
   const gone = (p) => !String(p).startsWith("/old/");
-  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/old/ui", OPENRIG_STUDIO_UI_CONFIG: "/rt/studio-ui.json" }, uid: 1, exists: gone, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json" });
-  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/new/ui" }, uid: 1, exists: () => true, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json" }, "a live setting is used");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/old/ui", OPENRIG_STUDIO_UI_CONFIG: "/rt/studio-ui.json" }, uid: 1, exists: gone, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json", pid: "40" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/new/ui" }, uid: 1, exists: () => true, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json", pid: "40" }, "a live setting is used");
   assert.deepEqual(findStudio({ flags: { studio: "/old/ui", config: "/old/c.json" }, env: {}, exists: gone, ps: () => "" }), { dir: "/old/ui", config: "/old/c.json" }, "a flag is kept as given");
   // A seat Core started names Core's own Studio; a reminder's --config names another Studio (a second Studio beside Core's). Its folder is
   // that running host's, never Core's Studio's code with the second Studio's records.
   const CORE = { OPENRIG_STUDIO_UI_DIR: "/core/ui", OPENRIG_STUDIO_UI_CONFIG: "/core/rt/studio-ui.json" };
   const SECOND = " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n 6 node /second/ui/server/host.mjs --config /second/studio-ui.json\n";
-  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's config finds its own folder");
+  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's config finds its own folder");
   assert.deepEqual(findStudio({ flags: { config: "/core/rt/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/core/ui", config: "/core/rt/studio-ui.json" }, "the environment's own config keeps its folder");
-  assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's folder finds its own config");
+  assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's folder finds its own config");
   // Two of this user's Studios: no guess.
   const two = findStudio({ env: {}, uid: 1, ps: () => " 1 node /a/server/host.mjs --config /a/c.json\n 2 node /b/server/host.mjs --config /b/c.json\n" });
   assert.equal(two.dir, null); assert.match(two.why, /2 Studios/);
   // Two Studios, one of them the one OpenRig itself runs (its config in OpenRig's own Studio folder): that one is this machine's Studio, so
   // a hand run with nothing named works; any other is chosen only by name.
   const beside = " 1 node /opt/cli/studio/server/host.mjs --config /h/.openrig/studio/.runtime/core/studio-ui.json\n 2 node /trial/studio-ui/server/host.mjs --config /trial/studio-ui.json\n";
-  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json", pid: "1" });
   assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_DIR: "/trial" }, uid: 1, ps: () => beside }).dir, null, "a Studio folder set elsewhere: neither is OpenRig's, no guess");
   assert.equal(coreStudioConfig({}, "/home/me"), "/home/me/.openrig/studio/.runtime/core/studio-ui.json");
   // The process list asked for is this user's only (ps -U <uid>), so another user's Studio never appears in it.
@@ -475,6 +475,6 @@ test("Needs you is read on the Studio's own local socket when its config names o
     fs.writeFileSync(cfg, JSON.stringify({ port: 9440 }));
     assert.equal(configOf(cfg, "/home/x").localSocket, undefined, "none named: the default socket, then the port, as before");
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
-    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
+    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\), alone: studioHostsRunning\(\) === 1 \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

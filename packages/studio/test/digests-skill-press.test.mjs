@@ -99,6 +99,26 @@ test("a post or page with a commit id, a test count or a command flag isn't writ
   const dir = tmp();
   const bad = filePage(dir, page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" }, "<article data-story><h2>Today</h2><p>Merged 3f2a9c1e, 40 tests passed.</p></article>"), "front-page", press);
   assert.match(bad.invalid[0], /^The page has a commit id/); assert.equal(fs.existsSync(path.join(dir, DAY)), false, "nothing written");
+  // The band's list of what finished quotes the rows as they are: the records, not the writer's prose, so it isn't refused for them.
+  // A whole front page (a band, a marked story), so it's filed unless the list's words are read as the page's.
+  const band = (list) => `<div data-band><p>SINCE YESTERDAY MORNING · 24 hours · Fri 07:00 to Sat 07:00</p>${list}</div>
+<article data-story data-title="Routing works again" data-summary="Requests reach the right machine again."><h2>Routing works again</h2><p>Routing was fixed.</p></article>`;
+  const listed = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    band('<details class="finished" data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details>')), "front-page", press);
+  assert.equal(listed.invalid, undefined, `the list's words aren't the page's: ${listed.invalid}`);
+  assert.ok(listed.file && fs.existsSync(listed.file), "the page is filed");
+  // The writer may wrap the list in a block of their own: the list inside it is still the records, and the block's own words still checked.
+  const wrapped = (inner) => filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+    band(`<details class="more"><summary>More</summary>${inner}<details data-finished><summary>What finished</summary><ul><li>Fix --host routing at 1a2b3c4d <span class="who">builder</span></li></ul></details></details>`)), "front-page", press);
+  const nested = wrapped("<p>The night's work.</p>");
+  assert.equal(nested.invalid, undefined, `a list inside a block of the writer's is still exempt: ${nested.invalid}`);
+  assert.ok((wrapped("<p>Merged 3f2a9c1e.</p>").invalid ?? []).some((w) => /commit id/.test(w)), "the outer block's own words are still checked");
+  // Only the real mark: "data-finished" as text in a story's own <details> (a quoted value) is the writer's prose, and checked.
+  for (const spoof of ['<details title="data-finished">', "<details class='x' data-title=\"data-finished\">", '<details data-finishedish>']) {
+    const prose = filePage(tmp(), page({ kind: "front-page", date: DAY, author: "lead@demo", title: "Today" },
+      band(`${spoof}<summary>Notes</summary><p>Fix --host routing at 1a2b3c4d</p></details>`)), "front-page", press);
+    assert.ok((prose.invalid ?? []).some((w) => /commit id/.test(w)), `${spoof}: still checked (${prose.invalid})`);
+  }
 });
 
 test("filing a piece writes the next version and never over a published one; Studio's refusal writes nothing", { skip }, () => {
@@ -407,6 +427,46 @@ test("the owner's time zone: --tz, then Studio's owner.timeZone, then the enviro
   assert.equal(zoneOf({ tz: "Not/AZone" }, { timeZone: null }, { OPENRIG_OWNER_TZ: "Asia/Tokyo" }), "Asia/Tokyo", "an unknown zone is skipped, never used");
   assert.equal(dayIn("America/Los_Angeles", new Date("2030-01-14T05:00:00Z")), "2030-01-13", "05:00 UTC is still the evening before in Los Angeles");
   assert.equal(dayIn("Asia/Tokyo", new Date("2030-01-14T20:00:00Z")), "2030-01-15");
+});
+
+// With no owner.timeZone in Studio's config, Studio keeps the zone a person's browser reported in its owner record; the skill reads the
+// same record in the same order, so its day folders and reminders follow the day Home shows.
+test("the owner's zone a browser recorded in Studio: read after the config's own, from the record Studio itself writes", async (t) => {
+  const { configOf, recordedZoneOf, OWNER_RECORD, foldersOf, hostCwd } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
+  const { FILES, createStore } = await import("../server/places/lib/store.mjs");
+  const { recordOwnerZone, zoneOf: studioZone } = await import("../server/places/lib/owner-zone.mjs");
+  assert.equal(OWNER_RECORD, FILES.owner, "one name for the record: Studio's");
+  const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dataDir = path.join(home, "studio", "data", "studio-ui"); fs.mkdirSync(dataDir, { recursive: true });
+  const store = createStore(dataDir, { lease: () => ({ writer: true, owns: () => true, release() {} }) });
+  const cfgFile = (c) => { const f = path.join(home, `cfg-${Math.random().toString(36).slice(2)}.json`); fs.writeFileSync(f, JSON.stringify(c)); return f; };
+  assert.equal(configOf(cfgFile({ dataDir })).timeZone, null, "nothing recorded: none");
+  assert.equal(recordedZoneOf(dataDir), null);
+  assert.equal((await recordOwnerZone({ dataDir, owner: {} }, store, "America/Los_Angeles")).recorded, true);
+  assert.equal(recordedZoneOf(dataDir), "America/Los_Angeles");
+  assert.equal(configOf(cfgFile({ dataDir })).timeZone, "America/Los_Angeles", "dataDir names the folder");
+  assert.equal(configOf(cfgFile({ studioDir: path.join(home, "studio") })).timeZone, "America/Los_Angeles", "or the Studio folder does, as Studio's host reads it");
+  assert.equal(configOf(cfgFile({ dataDir, owner: { timeZone: "Asia/Tokyo" } })).timeZone, "Asia/Tokyo", "the config's own zone wins");
+  assert.equal(studioZone({ dataDir, owner: {} }), configOf(cfgFile({ dataDir })).timeZone, "Studio and the skill agree");
+  assert.equal(zoneOf({ tz: "Europe/Paris" }, configOf(cfgFile({ dataDir })), {}), "Europe/Paris", "--tz still comes first");
+  assert.equal(zoneOf({}, configOf(cfgFile({ dataDir })), { OPENRIG_OWNER_TZ: "Asia/Tokyo" }), "America/Los_Angeles", "the recorded zone before the environment's");
+  // A relative folder is the host's: resolved against the host's working folder (host.mjs resolves it so), never this script's own folder,
+  // which could read another Studio's owner record (CodeRabbit on #5166). The host's folder unknown: unknown, so no recorded zone.
+  const rel = path.relative(home, dataDir);
+  assert.equal(configOf(cfgFile({ dataDir: rel }), os.homedir(), home).timeZone, "America/Los_Angeles", "against the host's folder");
+  assert.equal(configOf(cfgFile({ studioDir: "studio" }), os.homedir(), home).timeZone, "America/Los_Angeles", "a relative Studio folder too");
+  assert.equal(configOf(cfgFile({ dataDir: rel }), os.homedir(), path.join(home, "other")).timeZone, null, "another host's folder: its own record");
+  assert.equal(configOf(cfgFile({ dataDir: rel })).timeZone, null, "the host's folder unknown: never this script's folder");
+  assert.equal(foldersOf(null, cfgFile({ dataDir: rel }), {}, os.homedir(), home).data, dataDir, "the data folder the same way");
+  assert.equal(foldersOf(null, cfgFile({ dataDir: rel })).data, null);
+  assert.equal(foldersOf(null, cfgFile({ dataDir })).data, dataDir, "an absolute one needs no host folder");
+  assert.equal(hostCwd({ pid: "7" }, (pid) => (pid === "7" ? home : null)), home, "the running host's folder, by its pid");
+  assert.equal(hostCwd({ dir: "/a", config: "/a/c.json" }), null, "named by flags or the environment, with no host found: unknown");
+  for (const bad of ["{not json", JSON.stringify({ timeZone: "Mars/Olympus" }), JSON.stringify({ schema: "something.else", timeZone: "Europe/Paris" })]) {
+    fs.writeFileSync(path.join(dataDir, OWNER_RECORD), bad);
+    assert.equal(configOf(cfgFile({ dataDir })).timeZone, null, bad);
+  }
+  store.close();
 });
 
 test("a page painted light with no dark version isn't written (it reads white in a dark Studio); no colours, or both, is", { skip }, () => {

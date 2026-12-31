@@ -199,6 +199,11 @@ describe("P16 — domain-internal safety injections (the recurred class, pinned 
     expect(priv(contextMonitor, "compactionEnforcer")).toBeTruthy();
   });
 
+  it("the managed Claude launch is given the seat rig link, as every other seat launch has it (SeatLaunchEnvironment.seatRigBin)", () => {
+    const claude = priv<object>(contextMonitor, "claudeContextProvisioner");
+    expect(typeof priv<{ seatRigBin?: unknown }>(claude, "claudeManagedLaunch").seatRigBin).toBe("function");
+  });
+
   it.todo("51-08 (graduates at the slice fold): ContextMonitor carries usageSamples + providerWindowSampler — pin flips live when hv/51-08-telemetry lands; asserting now would pin a wiring main does not yet carry");
 
   it("ClassifierLeaseManager.isAlive is attached post-construction (the lease-liveness seam)", () => {
@@ -244,6 +249,35 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
     for (const check of [deliverDeps(), composed.idleGate.at(-1) as SeatCheck, composed.parkedOwner.at(-1) as SeatCheck]) {
       expect(check.isQueueOnlySeat?.(typist)).toBe(true);
       expect(check.isQueueOnlySeat?.("nobody@pin-nowhere")).toBe(false);
+    }
+  });
+
+  it("the parked-owner policy receives a live single-seat diagnosis recheck and dependency-wait reader", async () => {
+    const parkedDeps = composed.parkedOwner.at(-1) as {
+      diagnoseSeat?: (seat: { seatNodeId: string; sessionName: string }) => {
+        seatNodeId?: string;
+        sessionName: string;
+        obligations: { items: Array<{ qitemId: string }>; held: Array<{ qitemId: string }> };
+      };
+      rows?: { readDependencyWait?: (qitemId: string) => unknown };
+    };
+    expect(parkedDeps.diagnoseSeat).toBeTypeOf("function");
+    expect(parkedDeps.rows?.readDependencyWait).toBeTypeOf("function");
+    const recheckSeat = "recheck@pin-rig";
+    const row = await deps.queueRepo!.create({
+      sourceSession: "lead@pin-rig",
+      destinationSession: recheckSeat,
+      summary: "wiring pin recheck row",
+      body: "pin",
+      nudge: false,
+    });
+    try {
+      const diag = parkedDeps.diagnoseSeat!({ seatNodeId: "pin-node", sessionName: recheckSeat });
+      expect(diag.seatNodeId).toBe("pin-node");
+      expect(diag.sessionName).toBe(recheckSeat);
+      expect(diag.obligations.items.map((item) => item.qitemId)).toContain(row.qitemId);
+    } finally {
+      deps.queueRepo!.update({ qitemId: row.qitemId, actorSession: recheckSeat, state: "done", closureReason: "no-follow-on" });
     }
   });
 
