@@ -143,9 +143,10 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr` (the one-command install doesn't take it: to skip Herdr, run
+>   `npm install -g @openrig/cli`, then `rig setup --no-herdr`). Plain `rig setup`, which is what the one-command
+>   install runs unless you give it `--providers`, checks both Claude Code and Codex and may install a missing one;
+>   `rig setup --providers claude` (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks and trust in `~/.codex/config.toml`.
 >   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection

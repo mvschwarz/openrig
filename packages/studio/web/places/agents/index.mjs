@@ -35,6 +35,7 @@ import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./si
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
+import { threadRequest, workLine, workOf, workAnsweredNone, UNREAD_WORK, READING_WORK } from "./network-requests.mjs";   // its requests with other agents and people
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
 import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
 export { splitRosterName };
@@ -594,7 +595,7 @@ export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "N
   lateTwice: "Not in the conversation yet. It may still arrive, so sending it again could send it twice.", againAnyway: "Send again anyway",
   // A send the agent refused stays in the thread with Retry, and while
   // the agent answers, the thread says so.
-  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…` };
+  failed: "Not sent.", retry: "Retry", asRequest: "Send as a request", backToBox: "Put it back in the box", working: (/** @type {string} */ name) => `${name} is working…` };
 /** The working sign shows this long after the person's newest message even when Studio hasn't heard the agent is working (its activity is
  *  read every 15 s; a reply usually starts within it). */
 export const WORKING_SIGN_MS = 3 * 60_000;
@@ -738,10 +739,10 @@ export function netReadOf(r) {
 export const othersInWork = (r, name) => (r?.othersInWork === true && typeof name === "string" && name ? { before: `${name}'s requests with other people are in `, link: "Work" } : null);
 export function threadRead(r, kept) {
   if (netReadOf(r).rows) return { r, kept: r };
-  if (!r?.dms) return { r: null, kept };
+  if (!r?.dms && !r?.work) return { r: null, kept };
   // requestsUnread: these requests are the last that could be read (or none yet), shown, never read now. Nothing settles a send from
-  // them, and an empty list here is unknown, never "no messages".
-  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, requestsUnread: true }, kept };
+  // them, and an empty list here is unknown, never "no messages". The agent's requests with others (work) are drawn the same way.
+  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, ...(r.work ? { work: r.work } : {}), requestsUnread: true }, kept };
 }
 /** How often an open network agent's Conversation reads its messages with other agents while it polls. Each read can wait on the account
  *  (Core gives it up to 8 s), so it is off the requests' 2 s poll: read when the page opens, on Check again, and then at most this often. */
@@ -910,8 +911,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
     const h = drafts.get(requestKey, "");
     if (h) { if (!requestHeld() && !(h.state === "pending" && Date.now() - (Number(h.at) || 0) < pendingMs)) drafts.set(requestKey, ""); controls(); } };
-  // A send never waits on a read. The host says whether this Studio sends; a failed read never takes that away.
-  let canSend = opts.canSend === true, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  // Send fails open: it starts on, and only an answer that says this Studio can't send to the agent turns it off (the roster's canSend: false,
+  // or a successful conversation read saying so); a caller that doesn't know yet passes none. A read that's slow, fails or never answers
+  // never takes it away. So the box is never request-only before that answer: a quick typer's words went as a queue request while the
+  // page read, ticked, then unticked.
+  let canSend = opts.canSend !== false, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
   // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
   // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
   let readSettled = false;
@@ -1037,12 +1041,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // record's copy arrives), last in the thread.
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
-    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${ECHO_WORDS.retry}</button></span></div>`
+    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
   const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
+  // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
+  const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
   // Conversation continuity: above the thread, where Core reports this agent started a new session, the earlier session (folded,
   // its own list: the send matching below never sees it) and the boundary line. Read once per open; an older Core shows nothing new.
@@ -1112,10 +1118,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     paint(); findAgain();
   })();
   const draw = async ({ local = false } = {}) => {
-    const thisDraw = ++drawId;
-    if (local && previous === null) { if (unread) unreadView(); return; }   // nothing read yet: the first read paints it
-    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || thisDraw !== drawId) return;
-    if (r.ok !== false) canSend = r.canSend === true;
+    // A local repaint stays outside the read generation: counting it dropped a read already on its way, the first one included, with its
+    // word on whether the agent takes messages (CodeRabbit J228S on #5767). Only a newer read makes an older one stale.
+    const thisDraw = local ? drawId : ++drawId;
+    if (local && previous === null) { if (unread) unreadView(); else loadingView(); return; }   // nothing read yet: the first read paints the thread
+    const r = local ? { messages: shown, canSend } : await readConversation(); if (signal.aborted || (!local && thisDraw !== drawId)) return;
+    // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
+    if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
@@ -1139,7 +1148,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
     const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
-    const next = JSON.stringify([messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
+    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
@@ -1253,10 +1262,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // "Sending…"; CodeRabbit 5031633585, 4992060117); only the page's own nodes wait for an open view.
     const words = r?.unknown ? (r.why || CWORDS.requestFailed) : r?.ok ? CWORDS.requestSent(a.name) : (r?.why || CWORDS.requestFailed);
     if (mine) { state.status = words; state.statusLink = false; }
-    if (signal.aborted) return;
+    // Its outcome goes back to the caller even when the view has closed: an accepted request still clears the failed bubble it came from,
+    // so a return can't offer the same words again.
+    if (signal.aborted) return r;
     if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
     if (mine) out.textContent = words;
     controls();
+    return r;
   };
   form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
@@ -1268,6 +1280,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
     // By the bubble's own id, never its place in the list (which a read can change under the click).
     const echo = b ? state.echoes.find((x) => String(x.id) === b.getAttribute("data-resend")) : null;
+    // A message refused before the read said the agent takes only requests: its button sends those words as one request (gone from the
+    // thread once it went), or, with no request route, puts them back in the box after anything typed since. Never sent again by itself.
+    if (echo?.phase === "failed" && !canSend) {
+      const leave = () => { state.echoes = state.echoes.filter((x) => x !== echo); keepUnconfirmed(); if (!signal.aborted) void draw({ local: true }); };
+      if (opts.request) void sendRequest(echo.text).then((r) => { if (r?.ok) leave(); });
+      else { const typed = form.text.value.trimEnd(); form.text.value = typed ? `${typed}\n\n${echo.text}` : echo.text; form.text.dispatchEvent(new Event("input")); leave(); form.text.focus(); }
+      return;
+    }
     if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
@@ -1837,6 +1857,16 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     dmsNow = d; if (redrawDms) await redrawDms(d);
   }, { everyMs: NET_DMS_MS });
   if (id && tab === "conv") void dms.now();
+  // Its requests with other agents and people, read the same way on a pacer of their own (each can wait on the account too): a failed read
+  // is unread, with its own line; one in flight holds nothing. workNow is the latest (READING_WORK until one answers).
+  const workUrl = `/api/studio/network/${encodeURIComponent(id)}/work`;
+  const readWork = () => Promise.resolve().then(() => ctx.api(workUrl, { signal })).then(workOf, () => UNREAD_WORK);
+  let workNow = /** @type {any} */ (READING_WORK);
+  const work = dmPacer(async () => {
+    const w = await readWork(); if (signal.aborted) return;
+    workNow = w; if (redrawDms) await redrawDms(dmsNow);
+  }, { everyMs: NET_DMS_MS });
+  if (id && tab === "conv") void work.now();
   const [list, reqs] = id ? await Promise.all([first ?? networkList(ctx), tab === "about" ? null : ctx.api(reqUrl, { signal })])
     : [first, null]; if (signal.aborted) return;
   // A stale list (the hub couldn't be read: its last good read, core.mjs lastGood) still shows the agent, greyed.
@@ -1976,7 +2006,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       q.answerTruncated ? html`<p class="sub">${q.answer?.length ? `Only the first ${q.answer.length.toLocaleString()} of ${Number(q.answerLength).toLocaleString()} characters of this answer show here.` : `This answer is too long to show here (${Number(q.answerLength).toLocaleString()} characters).`}</p>` : nothing}</div>`;
   };
   const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "", pair)
-    : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
+    : x.q.work ? threadRequest(x.q.work, x.q.at ? when(x.q.at) : "", pair) : threadItem(x.q, shownName, x.md === null ? "" : answerTpl(x), x.message, a.app, shownSentAs)}</div>`;
   // The messages that weren't sent, or may not have been, each its own bubble; then the one being sent, last in the thread.
   const unsentTpl = (/** @type {NonNullable<typeof send.unsent>[number]} */ u) => u.phase === "sending"
     ? html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${u.text}</span></div></div>`
@@ -1987,8 +2017,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${send.echo.text}</span></div></div>`}`;
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
-    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${workLine(r.work)}${
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !workAnsweredNone(r.work) || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${((o) => (o && a.address && r.work?.available !== true ? html`<p class="muted small" data-others-in-work>${o.before}<a href=${ctx.href({ work: { agent: a.address } })}>${o.link}</a>.</p>` : nothing))(othersInWork(r, name))}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
@@ -2016,10 +2046,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     const live = new Set(requests.map((q) => q.id));
     for (const id of expanded) if (!live.has(id)) expanded.delete(id);
     // One thread, oldest first, whatever order the module returns (it scrolls to the newest at the end); the agent's direct messages
-    // with other agents sit among the requests by their own time.
-    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : []);
+    // and its requests with other agents and people sit among the requests by their own time (never one this Studio sent twice).
+    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : [], r.work?.available === true ? r.work.requests : []);
     for (const { q, i } of ordered) {
-      if (q.dm) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
+      if (q.dm || q.work) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
       let md = null, long = false;
       if (q.direction !== "received" && (q.answer || q.answerTruncated)) {
         // Use the same escape-first Markdown view as conversations. Availability reads remain bounded across the list.
@@ -2055,10 +2085,10 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const refresh = () => refreshPending ??= (async () => {
     const version = ++readVersion;
     const r = await ctx.api(reqUrl, { signal });
-    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow }); }
+    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow, work: workNow }); }
   })().finally(() => { refreshPending = null; });
-  // Check again reads both now (a messages read in flight is joined, never doubled).
-  body.querySelector("#ncheck").onclick = () => { void dms.now(); return refresh(); };
+  // Check again reads them all now (a messages or requests read in flight is joined, never doubled).
+  body.querySelector("#ncheck").onclick = () => { void dms.now(); void work.now(); return refresh(); };
   // One send, from the box or a refused message's Retry (it answers at once). The message shows in the thread now and the box
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
@@ -2092,11 +2122,13 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
     await sendNow(text, f.text.value);
   };
-  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d }, { settles: false });
-  await draw({ ...reqs, dms: dmsNow }); if (signal.aborted) return;
+  // A messages or requests read that lands redraws beside the latest requests read, settling nothing.
+  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d, work: workNow }, { settles: false });
+  await draw({ ...reqs, dms: dmsNow, work: workNow }); if (signal.aborted) return;
   // Its own lines follow the page's roster read (followRoster, above): the read notice, and the not-connected line.
   onRoster = (now) => { updateReadNotice(); const conn = el.querySelector("#nconn"); if (now && conn) conn.textContent = offlineLine(now, name); };
-  // The requests every 2 s; the messages, from the same poll, only when NET_DMS_MS has passed and none is in flight (never awaited here).
-  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); if (!signal.aborted) timer = setTimeout(poll, 2000); };
+  // The requests every 2 s; the messages and the agent's requests with others, from the same poll, each only when NET_DMS_MS has passed
+  // and none is in flight (never awaited here).
+  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) { void dms.tick(); void work.tick(); } if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }
