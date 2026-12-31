@@ -184,6 +184,23 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     expectStoppedAt(home, "has a daemon.json that can't be parsed", await runAll({ remote_home: home }));
   }, 120_000);
 
+  // A daemon.json that parses but gives no usable endpoint is a broken record too: the command stops on it, even though
+  // the home's config names the port of a daemon that would answer.
+  it.each([
+    { label: "JSON null", record: "null" },
+    { label: "an empty object", record: "{}" },
+    { label: "an out-of-range port", record: "port 65536" },
+  ])("a home whose daemon.json parses but names no usable endpoint ($label), even when its config names a daemon port", async ({ record }) => {
+    const home = path.join(dir, "home with an unusable record");
+    fs.mkdirSync(home);
+    const text = record === "port 65536" ? JSON.stringify({ pid: process.pid, port: 65536, host: "127.0.0.1" }) : record;
+    fs.writeFileSync(path.join(home, "daemon.json"), text);
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { port: selected.port } }));
+    expect(() => JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"))).not.toThrow();
+    loginProfile([selected]);
+    expectStoppedAt(home, "has a daemon.json that names no usable daemon endpoint", await runAll({ remote_home: home }));
+  }, 120_000);
+
   it("a home that records no daemon (no daemon.json, and its config names no daemon port)", async () => {
     const home = path.join(dir, "home without a daemon");
     fs.mkdirSync(home);

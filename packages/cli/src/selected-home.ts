@@ -11,8 +11,8 @@ import { setSelectedEndpoint } from "./selected-endpoint.js";
  *  default address the CLI falls back to without one, which on such a machine is another installation's.
  *
  *  Why the selected home can't name its own daemon, or undefined when it can or no home was selected this way. The home
- *  is OPENRIG_HOME as the ssh entry set it. Its daemon is the one daemon.json records, else a daemon.port in its own
- *  config.json. Reads only that home's files; nothing is contacted. `rig --version` and help need no daemon. When the home
+ *  is OPENRIG_HOME as the ssh entry set it. Its daemon is the one daemon.json records, else, only when it has no
+ *  daemon.json, a daemon.port in its own config.json. Reads only that home's files; nothing is contacted. `rig --version` and help need no daemon. When the home
  *  names its daemon, that endpoint becomes the only one the rest of the command may use (selected-endpoint.ts). */
 export function selectedHomeProblem(args: readonly string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env[REQUIRE_HOME_DAEMON_ENV] !== "1") return undefined;
@@ -44,11 +44,14 @@ export function selectedHomeProblem(args: readonly string[], env: NodeJS.Process
     }
     // A record that is there but broken is the home's own fault: the command stops on it, even when the config names a
     // port, so it never guesses which daemon was meant.
+    let parsed: unknown;
     try {
-      recorded = recordedDaemonUrl(JSON.parse(text));
+      parsed = JSON.parse(text);
     } catch {
       return problem("has a daemon.json that can't be parsed");
     }
+    recorded = recordedDaemonUrl(parsed);
+    if (recorded === undefined) return problem("has a daemon.json that names no usable daemon endpoint");
   }
   if (recorded !== undefined) {
     setSelectedEndpoint(recorded);
