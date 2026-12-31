@@ -1,4 +1,5 @@
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
+import { appSkillsOf } from "./domain/studio-app-skills.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { roleMcpReader } from "./domain/role-mcp.js";
 import { durableNodeExecutable } from "./domain/durable-node-executable.js";
@@ -1796,6 +1797,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
     },
     skillReconciler: reconcileSkillLoadout,
+    // An installed Studio app's skills now (the app skills contract), for the app's owner on a launching seat.
+    appSkills: (appId) => appSkillsOf(process.env.OPENRIG_STUDIO_DIR || getDefaultOpenRigPath("studio"), appId)?.entries ?? null,
   });
   persistedFreshPodLaunch = (rigId, nodeId, launchOpts) => podInstantiator.launchPersistedFresh(rigId, nodeId, launchOpts);
   persistedFreshPodLaunchAvailable = (rigId, nodeId) => podInstantiator.canLaunchPersistedFresh(rigId, nodeId);
