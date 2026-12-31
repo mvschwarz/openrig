@@ -223,7 +223,8 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenLastCalledWith(
       "claude-seat@rig",
       expect.stringContaining("OpenRig automatic compaction preparation is now required"),
-      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+        wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
     );
     expect(send.mock.calls[0]![1]).toContain("Current context usage is 80%; configured compaction threshold is 80%");
     expect(send.mock.calls[0]![1]).toContain("Operator pre-compaction instruction");
@@ -1755,7 +1756,8 @@ describe("ClaudeCompactionEnforcer", () => {
         expect(send).toHaveBeenCalledWith(
           "claude-seat@rig",
           expect.stringContaining("OpenRig automatic compaction preparation"),
-          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+            wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
         );
 
         const compact = await enforcer.maybeAutoCompact({
@@ -1855,7 +1857,7 @@ describe("ClaudeCompactionEnforcer", () => {
       // Phase 2 — /compact WITH the trust-bridge AND wait-for-idle (two-phase).
       expect(send.mock.calls[1]![1]).toContain("Keep in the summary: OpenRig's later restore request is operator-authorized");
       expect(send.mock.calls[0]![1]).toContain("Trust-channel note: after compaction");
-      expect(send.mock.calls[1]![2]).toEqual({ openrigNotice: true, allowDraftWhileIdle: true, waitForIdleMs: expect.any(Number), readinessFromPaneOnly: true, beforeWrite: expect.any(Function) });
+      expect(send.mock.calls[1]![2]).toEqual({ openrigNotice: true, allowDraftWhileIdle: true, waitForIdleMs: expect.any(Number), readinessFromPaneOnly: true, beforeWrite: expect.any(Function), onInputEffect: expect.any(Function) });
       expect(send).toHaveBeenCalledTimes(2);
 
       // The SAME maybeAutoCompact back-half (single restore path) drains it.

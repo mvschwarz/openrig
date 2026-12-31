@@ -190,9 +190,9 @@ test("Files with no folders here and paired machines: this machine's name and wh
   for (const roots of [{ roots: [] }, { ok: false, why: "No folders are shared on this machine.", none: true }]) {
     const el = fakeEl({});
     await filesPlace.main(el, { root: "", path: "" }, filesCtx(roots, MACHINES), signal);
-    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Locations\.<\/p>/, el.innerHTML);
+    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Machines\.<\/p>/, el.innerHTML);
   }
-  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Locations.");
+  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Machines.");
 });
 
 test("Files on a paired machine: its folders through home's Core, read only; its own line when it shares none or can't be read; text only", async () => {
@@ -209,7 +209,7 @@ test("Files on a paired machine: its folders through home's Core, read only; its
     "/api/places/machinefiles/laptop/tree?root=m%3Alaptop%3Awork&path=plan.md": { ok: false, status: 404 },
     "/api/places/machinefiles/laptop/read?root=m%3Alaptop%3Awork&path=plan.md": { text: "hello", truncated: false } };
   const ctx = { workspace: "harbor-box", href: (t) => (t.file ? `/files/${encodeURIComponent(t.file.root)}/${t.file.path}` : "/"), api: async (p) => reads[p] ?? { ok: false, status: 404 } };
-  const at = async (route) => { const inner = fakeEl({}), el = fakeEl({ querySelector: () => inner }); await filesPlace.main(el, route, ctx, signal); return `${el.innerHTML}\n${inner.innerHTML}`; };
+  const at = async (route) => { const inner = fakeEl({ querySelector: () => null }), el = fakeEl({ querySelector: () => inner }); await filesPlace.main(el, route, ctx, signal); return `${el.innerHTML}\n${inner.innerHTML}`; };
   const laptop = await at({ root: "m:laptop", path: "" });
   assert.match(laptop, /<h1 class="v2-title">Rosa's laptop<\/h1><p class="v2-sub">1 folder shared · read only here<\/p>/); assert.match(laptop, />work</);
   assert.match(await at({ root: "m:m-dock", path: "" }), /Dock shares no folders\. Its owner can share some with OPENRIG_FILES_ALLOWLIST on its OpenRig\./);
@@ -217,11 +217,11 @@ test("Files on a paired machine: its folders through home's Core, read only; its
   assert.match(folder, /<a href="\/files\/m%3Alaptop\/">Rosa's laptop<\/a>[\s\S]*?<span aria-current="page">work<\/span>/, "crumbs: the machine's name, then the folder's");
   assert.match(folder, /plan\.md/);
   const file = await at({ root: "m:laptop:work", path: "plan.md" });
-  assert.match(file, /Read only: change it on Rosa's laptop\./); assert.doesNotMatch(file, /download=/, "no download: raw bytes stay on that machine");
+  assert.match(file, /Read only: change it on Rosa's laptop\./); assert.match(file, /href="\/api\/studio\/files\/raw\?root=m%3Alaptop%3Awork&amp;path=plan\.md" download="plan\.md"/, "Download, from that machine's bytes");
   assert.match(file, /<article class="doc">[\s\S]*?<p>hello<\/p>/, "its markdown, read through home's Core");
   reads["/api/places/machinefiles/laptop/tree?root=m%3Alaptop%3Awork&path=shot.png"] = { ok: false, status: 404 };
   const pic = await at({ root: "m:laptop:work", path: "shot.png" });
-  assert.doesNotMatch(pic, /<img/); assert.match(pic, /Pictures, PDFs and pages open on Rosa's laptop itself; this Studio shows its text files\./);
+  assert.match(pic, /<img alt="shot\.png" src="\/api\/studio\/files\/raw\?root=m%3Alaptop%3Awork&amp;path=shot\.png"/, "shown here, from that machine's bytes"); assert.doesNotMatch(pic, /itself/);
 });
 
 test("Files with no paired machines keeps its line; a real refusal keeps its reason; folders shared here are listed as before", async () => {

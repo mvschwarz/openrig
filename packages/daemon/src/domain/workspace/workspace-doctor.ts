@@ -294,7 +294,7 @@ export function checkDaemonWorkspace(opts: CheckDaemonWorkspaceInput): DoctorChe
     status: "fail",
     message: `daemon resolved workspace root '${normDaemon}' but caller expected '${normExpected}'`,
     fixHint:
-      "restart the daemon (`rig daemon restart`) in a shell where OPENRIG_WORKSPACE_ROOT matches the expected workspace, or unset OPENRIG_WORKSPACE_ROOT to fall through to config + default",
+      "restart the daemon (`rig daemon stop`, then `rig daemon start`) in a shell where OPENRIG_WORKSPACE_ROOT matches the expected workspace, or unset OPENRIG_WORKSPACE_ROOT to fall through to config + default",
     evidence: { daemonResolvedRoot: normDaemon, expectedRoot: normExpected },
   };
 }
@@ -350,7 +350,7 @@ export function checkDaemonReload(opts: CheckDaemonReloadInput): DoctorCheck {
       check: "daemon_reload_needed",
       status: "warn",
       message: `config file mtime ${stat.mtime.toISOString()} is newer than daemon start ${daemonStartTime.toISOString()}`,
-      fixHint: "run `rig daemon restart` to pick up the latest config",
+      fixHint: "run `rig daemon stop`, then `rig daemon start`, to pick up the latest config",
       evidence: {
         configFilePath,
         configMtime: stat.mtime.toISOString(),
@@ -454,7 +454,11 @@ export function checkOptionalSliceDocs(opts: CheckSliceDocsInput): DoctorCheck {
 
 // The SDLC convention sections a slice SPEC (or legacy node file) must carry.
 // SSOT: docs/reference/sdlc-conventions.md.
+// A slice written in Studio's shape carries `## Requirements` (numbered R promises, each with its Observable check) in place of the older
+// pair, `## Mini-requirements` and `## Proof contract`; either shape passes.
 const SDLC_CONVENTION_SECTIONS = ["## Intent", "## Mini-requirements", "## Proof contract"] as const;
+const REQUIREMENTS_SECTION = "## Requirements";
+const hasSection = (text: string, section: string): boolean => new RegExp(`^${section.replace("## ", "##\\s+")}\\s*$`, "m").test(text);
 
 interface SliceMissingSections {
   mission: string;
@@ -467,8 +471,8 @@ interface SliceMissingSections {
  * Check #8 — SDLC convention sections (OPR.0.4.4.23).
  *
  * Walks each mission's slices and reports work-node files missing any of the
- * convention sections (`## Intent` / `## Mini-requirements` /
- * `## Proof contract`). Warn-only (advisory /
+ * convention sections (`## Intent` and `## Requirements`, or the older
+ * `## Mini-requirements` / `## Proof contract` pair). Warn-only (advisory /
  * fail-open — the deep per-slice audit is `rig scope audit`; this row is
  * the workspace-level pointer). Slices with no work-node file are check #6's
  * concern, not double-reported here.
@@ -514,9 +518,13 @@ export function checkSdlcConventionSections(opts: CheckSliceDocsInput): DoctorCh
         continue; // no work-node file = check #6's finding, not a section finding
       }
       slicesChecked++;
-      const missing = SDLC_CONVENTION_SECTIONS.filter(
-        (section) => !new RegExp(`^${section.replace("## ", "##\\s+")}\\s*$`, "m").test(readme),
-      );
+      const missing: string[] = hasSection(readme, REQUIREMENTS_SECTION)
+        ? (hasSection(readme, "## Intent") ? [] : ["## Intent"])
+        : SDLC_CONVENTION_SECTIONS.filter((section) => !hasSection(readme, section));
+      // Neither shape: name the current one, not the older pair.
+      if (!hasSection(readme, REQUIREMENTS_SECTION) && missing.includes("## Mini-requirements") && missing.includes("## Proof contract")) {
+        missing.splice(0, missing.length, ...missing.filter((m) => m !== "## Mini-requirements" && m !== "## Proof contract"), REQUIREMENTS_SECTION);
+      }
       if (missing.length > 0) {
         offenders.push({ mission, slice, path: slicePath, missing: [...missing] });
       }
@@ -536,7 +544,7 @@ export function checkSdlcConventionSections(opts: CheckSliceDocsInput): DoctorCh
     status: "warn",
     message: `${offenders.length} slice work-node file${offenders.length === 1 ? " is" : "s are"} missing SDLC convention sections (Intent / Mini-requirements / Proof contract)`,
     fixHint:
-      "add the missing sections per docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md) (rig scope slice create scaffolds them); run rig scope audit <mission> for per-slice findings — advisory only, nothing is blocked",
+      "add the missing sections per docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md) (rig scope slice create scaffolds them); run rig scope audit --mission <mission> for per-slice findings — advisory only, nothing is blocked",
     evidence: { missionsRoot, slicesChecked, offenders },
   };
 }

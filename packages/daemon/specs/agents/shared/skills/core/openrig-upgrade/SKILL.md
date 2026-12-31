@@ -254,33 +254,37 @@ host in front of you.
 ### A daemon that systemd or launchd runs
 
 When a service manager runs the daemon entry itself (a systemd user unit or a
-launchd agent, as in
+launchd agent: `rig daemon startup on` registers one, as in
 `rig context get reference/getting-started.md#run-the-daemon-under-a-supervisor`),
-stop and start it through that manager in steps 6 and 7. The commands below use
-that section's sample names; use the host's own.
+steps 6 and 7 go through that manager. `rig daemon status` names the unit or agent
+(`Starts at login: …`), says whether it matches this install, and names a daemon
+started by hand beside it.
 
-- **First, check the unit keeps seats running:** systemd `KillMode=process`, or
-  launchd `AbandonProcessGroup` true, as the samples set. Without it, stopping the
-  unit ends every seat. Stop and hand back to the person rather than changing the
-  unit yourself.
-- **Stop:** `systemctl --user stop openrig-daemon`, or
-  `launchctl bootout gui/$(id -u)/local.openrig.daemon`. Then verify the listener
-  and process are gone, as in step 6. `rig daemon stop` finds a daemon that
-  records itself and stops it, but a unit with `Restart=always`, or a job whose
-  `KeepAlive` is `true`, starts it again as soon as it exits. A daemon that doesn't
-  record itself (one from 0.7.26 or earlier) has no record for `rig daemon stop` to
-  read. It stops one it can identify by its `daemon.log`, refuses one it can't
-  (`Daemon state is missing`), and reports `No daemon target recorded` when nothing
-  answers on the port it checks, which can be another port than the unit's.
+- **First, check the unit keeps seats running.** On Linux, the seats' tmux server
+  must run outside the unit: `systemctl --user status <unit>` lists the unit's
+  processes, and `tmux` must not be among them (the daemon starts it in a user
+  scope of its own), unless the unit sets `KillMode=process`. On macOS, the agent
+  sets `AbandonProcessGroup` true. A unit or agent from `rig daemon startup on` or
+  `--print` has both. Without it, stopping the unit ends every seat. Stop and hand
+  back to the person rather than changing the unit yourself.
+- **Stop:** `rig daemon stop`. When the manager runs the daemon, it stops it through
+  the manager (`systemctl --user stop <unit>`, or `launchctl bootout`), so the
+  manager doesn't start it again, and checks the shutdown receipt. A unit under
+  another name that status reads as unknown is stopped directly; a unit with
+  `Restart=always`, or a job whose `KeepAlive` is `true`, then starts it again, so
+  stop that one through its manager yourself. Then verify the listener and process
+  are gone, as in step 6.
 - **Back up the database the unit's environment names** (`OPENRIG_DB`, default
   `$OPENRIG_HOME/openrig.sqlite`), which `rig config get db.path` doesn't read.
-- **Start:** `systemctl --user start openrig-daemon`, or
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
-  Not `rig daemon start`: a daemon it starts holds the port, and the unit's next
-  start exits 69. The samples run the entry inside the global npm install, so the
-  install updates what the unit runs: install after the stop and before this
-  start, so the old daemon never runs over replaced files. Check the unit's entry
-  path if it names another one.
+- **Start:** `rig daemon start`. When the registration matches this install, it
+  starts the daemon through the manager, with the environment
+  `rig daemon startup on` recorded. The unit runs the entry inside the install that
+  wrote it, so a global npm install updates what it runs: install after the stop
+  and before this start, so the old daemon never runs over replaced files. When the
+  install moved (a new `node` path, for one), status says the registration doesn't
+  match, and the start runs the daemon by hand and says so. Hand the person
+  `rig daemon startup on` to run from their own shell: it records that shell's
+  environment, and a seat's is narrower than the daemon's.
 
 ## Stop and hand back when
 
