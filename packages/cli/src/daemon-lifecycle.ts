@@ -2602,12 +2602,15 @@ async function readHealthEvidence(
 /** The build one recorded daemon reports, read from its own /healthz (its record's host and port), never the daemon an
  *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read;
  *  undefined when it doesn't answer or reports no build. */
-export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<DaemonBuild | undefined> {
+export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<
+  { build: DaemonBuild } | { unread: "unreachable" | "no_stamp" }> {
   try {
     const res = await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`, STATUS_PROBE_DEADLINE_MS);
-    if (!res.ok || !res.json) return undefined;
-    return readDaemonBuild(await res.json());
-  } catch { return undefined; }
+    if (!res.ok || !res.json) return { unread: "unreachable" };
+    const build = readDaemonBuild(await res.json());
+    // It answered, with no version stamp the CLI can read (an unstamped or older daemon, or one it doesn't recognize).
+    return build ? { build } : { unread: "no_stamp" };
+  } catch { return { unread: "unreachable" }; }
 }
 
 /** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */

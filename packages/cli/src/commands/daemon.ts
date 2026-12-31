@@ -329,12 +329,16 @@ async function waitForKernel(host: string | undefined, port: number, timeoutMs: 
  *  it returns true when the caller should go on to wait for the kernel's own state, which then decides the outcome. */
 /** When a start finds this home's daemon already running and it runs an older version than this install (an upgrade not yet
  *  finished), the lines `rig daemon status` prints for it: which version runs, and how to finish the upgrade. Nothing when
- *  it runs this version or a newer one, or its version can't be read. */
+ *  it runs this version or a newer one; one line saying so when its version can't be read. */
 async function olderDaemonLines(deps: LifecycleDeps, running: DaemonState): Promise<string[]> {
   try {
     // The recorded daemon that blocked this start, read at its own address: never the one an OPENRIG_URL names.
-    const version = await readRecordedDaemonBuild(deps, running);
-    if (!version) return [];
+    const read = await readRecordedDaemonBuild(deps, running);
+    // Its version can't be read: said in one line, with no upgrade advice; the start's result is unchanged.
+    if ("unread" in read) return [read.unread === "no_stamp"
+      ? "  Version: the recorded daemon's /healthz carried no version stamp; no upgrade advice was added."
+      : "  Version: the recorded daemon's version couldn't be read from its /healthz; no upgrade advice was added."];
+    const version = read.build;
     const order = compareSemver(CLI_SEMVER, version.semver);
     if (order === null || order <= 0) return [];
     let registration: StartupRegistration | undefined;

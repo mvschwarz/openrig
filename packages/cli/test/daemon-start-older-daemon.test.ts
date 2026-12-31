@@ -87,10 +87,28 @@ describe("rig daemon start finds this home's daemon already running", () => {
   it.each([
     ["the same version", stamped(CLI_SEMVER)],
     ["a newer version", stamped("999.0.0")],
-    ["no version reported", null],
   ] as const)("%s: only that it runs, as before", async (_case, version) => {
     const message = await startError(deps(version));
     expect(message).toMatch(/Daemon already running \(pid 4242 on port 7433\)/);
     expect(message).not.toContain("Version:");
+  });
+
+  // The recorded daemon's version can't be read: the start says so in one line and adds no upgrade advice, and the
+  // already-running result stands. A health answer with no version stamp is said as that, not as an unreachable daemon.
+  it("its version can't be read from its /healthz: one line saying so, and no upgrade advice", async () => {
+    const d = deps(stamped("0.0.1"));
+    // The running check needs only the answer; the version read needs its body, which here can't be parsed.
+    d.fetch = vi.fn(async () => ({ ok: true, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } })) as LifecycleDeps["fetch"];
+    const message = await startError(d);
+    expect(message).toMatch(/Daemon already running \(pid 4242 on port 7433\)/);
+    expect(message).toContain("  Version: the recorded daemon's version couldn't be read from its /healthz; no upgrade advice was added.");
+    expect(message).not.toContain("Finish the upgrade");
+  });
+
+  it("its /healthz answers with no version stamp: the stamp is said to be unavailable, and no upgrade advice", async () => {
+    const message = await startError(deps(null));
+    expect(message).toMatch(/Daemon already running \(pid 4242 on port 7433\)/);
+    expect(message).toContain("  Version: the recorded daemon's /healthz carried no version stamp; no upgrade advice was added.");
+    expect(message).not.toContain("Finish the upgrade");
   });
 });
