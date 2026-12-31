@@ -118,19 +118,16 @@ export function clip(s) {
 }
 
 /** The citing sentence for one citation: words the citing agent itself wrote on the row that name the decision (its title or id), one
- *  sentence, else null (the page then says it was cited on this work). Only words whose author is known to be that agent: its own notes
- *  (`rig queue update --note`), newest first, then the row's resolution when that agent closed it. Never the row's body, summary or
- *  answers: a lead's body can name the decision, and it would read as the agent's words under the agent's name. */
+ *  sentence, else null (the page then says it was cited on this work). Only its own notes (`rig queue update --note`), newest first: their
+ *  author is recorded. Never the row's body, summary, answers or resolution: a lead's body can name the decision, a later note can carry a
+ *  closed state, and a resolution can keep earlier closers' words, so none of them is proof the agent wrote it. */
 export async function sentenceFor(daemon, cite, d) {
   const r = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}`);
   if (r.status !== 200) return null;
   const tr = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}/transitions`);
   const list = Array.isArray(tr.body) ? tr.body : [];
   const notes = list.filter((x) => x?.actorSession === cite.agent && typeof x.transitionNote === "string").map((x) => x.transitionNote).reverse();
-  // The resolution is the closer's: the newest transition into the row's present state, when that state is a closed one.
-  const closer = ["done", "failed", "canceled", "refused"].includes(r.body?.state) ? [...list].reverse().find((x) => x?.state === r.body.state)?.actorSession : undefined;
-  const texts = [...notes, ...(closer === cite.agent && typeof r.body?.resolution === "string" ? [r.body.resolution] : [])];
-  for (const t of texts) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim());
+  for (const t of notes) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim());
   return null;
 }
 

@@ -34,9 +34,9 @@ export function fakeCore() {
     // The lead's body names the decision too: it's the lead's words, so it's never shown as the citing agent's.
     [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Move the importer tests over, per Importer database: SQLite.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z",
       notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-build@greystone", text: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress" }] }],
-    // Closed by its agent: the resolution is that agent's words.
-    [REVIEW, { qitemId: REVIEW, summary: "README", body: "Update the README.", resolution: "README now says no database setup is needed, per Importer database: SQLite.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z",
-      notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-review@greystone", state: "done" }] }],
+    // Closed by its agent with a note: the note is that agent's words.
+    [REVIEW, { qitemId: REVIEW, summary: "README", body: "Update the README.", resolution: "Done.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z",
+      notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-review@greystone", text: "README now says no database setup is needed, per Importer database: SQLite.", state: "done" }] }],
     [DONE_ROW, { qitemId: DONE_ROW, summary: "old", state: "done", destinationSession: "x@greystone", sourceSession: "y@greystone", tags: [] }]]);
   const stream = [], actions = [], posts = [];
   let seq = 0;
@@ -431,6 +431,23 @@ test("cited in: only the citing agent's own words are its sentence, never the le
   const by = Object.fromEntries(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]));
   assert.equal(by["dev-ci@greystone"], "The job uses SQLite, per Importer database: SQLite.", "its own note, not the lead's body or a later note by others");
   assert.equal(by["dev-docs@greystone"] ?? null, null, "no words of its own: no sentence, so the page shows its neutral line");
+});
+
+// A resolution isn't proof of who wrote it: a later note keeps the row's closed state under its own author, and a reopened row's resolution
+// keeps the earlier closer's words ahead of the new outcome.
+test("cited in: a lead's resolution is never the citing agent's sentence, after the agent's own closed-state note or after a reopen it closed", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const NOTED = "qitem-20261123050000-cdcdcdcd", REOPENED = "qitem-20261123050001-efefefef";
+  core.rows.set(NOTED, { qitemId: NOTED, summary: "Fixtures", body: "Fix the fixtures.", resolution: "Closed per Importer database: SQLite.", state: "done", destinationSession: "dev-fx@greystone", sourceSession: "lead@greystone", tags: [],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "lead@greystone", state: "done" }, { by: "dev-fx@greystone", text: "Read the result.", state: "done" }] });
+  core.rows.set(REOPENED, { qitemId: REOPENED, summary: "Seeds", body: "Seed the data.", resolution: "Closed per Importer database: SQLite.\nReopened and finished: seeded.", state: "done", destinationSession: "dev-seed@greystone", sourceSession: "lead@greystone", tags: [],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "lead@greystone", state: "done" }, { by: "lead@greystone", text: "reopened", state: "pending" },
+      { by: "dev-seed@greystone", text: "Seeded it.", state: "done" }] });
+  core.cite(id, "dev-fx@greystone", NOTED); core.cite(id, "dev-seed@greystone", REOPENED);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  const by = Object.fromEntries(one.body.decision.citedIn.map((c) => [c.agent, c.sentence ?? null]));
+  assert.deepEqual(by, { "dev-fx@greystone": null, "dev-seed@greystone": null }, "neither gets the lead's resolution: the page shows its neutral line");
 });
 
 // In a walk, one agent that cited again on the same row filled Cited in with the same line 50 times, and pushed the other agents' citations
