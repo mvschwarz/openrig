@@ -10,14 +10,20 @@
 // not an answer.
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
+import { connectMcpHub, HubError, shownHubUrl, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
 import { closeEndedNetworkInstructions } from "./network-instructions.js";
+import { parseHumanQuestions, type HumanQuestion } from "@openrig/work-rules/human-questions";
+import { filesWait, networkFileLines, networkInboundRoot, networkSendRoot, readNetworkSendFile, receiveNetworkFiles, stageNetworkSendFile, type NetworkSendFile } from "./network-files.js";
+import type { AllowlistRoot } from "../files/path-safety.js";
+import { hubDeadline } from "./hub-deadline.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -30,6 +36,8 @@ export interface NetworkRequestDeps {
   hubTimeoutMs?: number;
   /** The enrollments' lists, sent again for a seat renamed since its enrollment last listed it, as the connector's pass does. */
   installations?: Pick<NetworkInstallationStore, "resync">;
+  /** The daemon's shared roots (files.allowlist): the only places a request's file is read from. None, no file goes. */
+  filesAllowlist?: () => AllowlistRoot[];
 }
 
 export type NetworkRequestState = "sent" | "unknown" | "refused";
@@ -39,8 +47,15 @@ export interface NetworkRequestResult {
   hubQitemId: string;
   /** The ordinary seat-owned continuation, when this request created one. */
   continuationQitemId?: string;
+  /** The item that continuation goes on as, when it was handed on (a carry hands a released one to the seat the binding moved
+   *  to): the waiting task to resume from now. */
+  continuationSuccessorQitemId?: string;
   peer: string;
+  /** Whether the hub has the request (sent), may have it (unknown), or refused it: about the hub item, not about an answer. */
   state: NetworkRequestState;
+  /** The request's local item's state as recorded here now (done, failed or canceled once it has closed), or null when it's
+   *  gone: its recorded outcome, read beside `state`. */
+  localState: string | null;
   message: string;
   /** The hub's own answer to a refused call, as it came, for diagnosis; `message` is the explanation to show. */
   hubDetail?: string;
@@ -55,6 +70,9 @@ interface RequestRow {
   requester_local_qitem_id?: string | null;
   requester_hub_qitem_id?: string | null;
   remote_wait?: string | null;
+  /** A request to the seat's own person (askPerson): its questions with options and its caller's tags (JSON), as recorded; NULL on any other request. */
+  human_questions?: string | null;
+  forward_tags?: string | null;
 }
 
 const HUB_TIMEOUT_MS = 30_000;
@@ -63,6 +81,20 @@ const REQUEST_LIMIT = 50;
 /** The states a hub item ends in. A handed-off one ends at its successor, which is followed while it can be read. */
 const HUB_FINAL = new Set(["done", "canceled", "denied", "failed"]);
 const LOCAL_CLOSED = new Set(["done", "canceled", "denied", "failed", "handed-off"]);
+/** How many local handoffs a local item's chain is followed through, for its result and its turn to report. */
+export const FINAL_ITEM_HOPS = 20;
+
+/** The item a local item ends at, following local handoffs: a successor names the item it came from. Null when a
+ *  handed-off item has no one successor here (handed to another host, or the record is gone): its outcome is unknown. */
+export function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
+  let current = start;
+  for (let hop = 0; hop < FINAL_ITEM_HOPS && current.state === "handed-off"; hop++) {
+    const next = repo.list({ handedOffFrom: current.qitemId, limit: 2 });
+    if (next.length !== 1) return null;
+    current = next[0]!;
+  }
+  return current.state === "handed-off" ? null : current;
+}
 /** The closure reasons a local done close takes from the hub's. Any other reads as no-follow-on, with the hub's reason in
  *  the note: escalation and handed_off_to need a closure target here, which a hub item can't give. */
 const CLOSURE_REASONS = new Set(["no-follow-on", "canceled", "denied"]);
@@ -241,9 +273,8 @@ function hubRefusal(error: unknown): unknown {
 async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeoutMs">, binding: NetworkBinding, token: string,
   use: (hub: HubSession) => Promise<T>): Promise<T> {
   const timeoutMs = deps.hubTimeoutMs ?? HUB_TIMEOUT_MS;
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  timer.unref?.();
+  // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts).
+  const deadline = hubDeadline(timeoutMs);
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -252,7 +283,7 @@ async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeout
     if (deadline.signal.aborted) throw new HubError("unavailable", `The hub didn't answer within ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}.`);
     throw error;
   } finally {
-    clearTimeout(timer);
+    deadline.end();
     await hub?.end();
   }
 }
@@ -274,6 +305,35 @@ const text = (value: unknown): string => (typeof value === "string" ? value.trim
  *  person's own seat and writes as a notice. It names no agent, so there's no connection to pin: it goes to the hub as given,
  *  on the first create and on every retry. */
 const personNotice = (peer: string): boolean => peer.startsWith("person:");
+/** A request to this seat's own person (askPerson): created with no destination, so the hub routes it to the person the
+ *  seat belongs to and puts it in their Needs you, where only that person's answer closes it. Its peer text is this, which
+ *  has a space, so no agent's address is ever it. */
+export const ASK_PERSON_PEER = "your person";
+// By its peer text, and only with no pinned connection and no requester relation, which a question to the person never has:
+// a request pinned to a connection stays that connection's, whatever text its caller gave its peer. An erased one (its
+// questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
+const askingPerson = (receipt: Pick<RequestRow, "peer" | "peer_connection" | "requester_hub_qitem_id">): boolean =>
+  receipt.peer === ASK_PERSON_PEER && !receipt.peer_connection && !receipt.requester_hub_qitem_id;
+/** A tag a request to your person carries to the hub: lowercase words, a colon, then a value (`piece:garden-post`,
+ *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */
+const FORWARD_TAG = /^[a-z][a-z0-9-]{0,39}:[A-Za-z0-9._:/-]{1,200}$/;
+const MAX_FORWARD_TAGS = 8;
+export function askPersonTags(value: unknown): { ok: true; tags: string[] } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, tags: [] };
+  if (!Array.isArray(value)) return { ok: false, error: "tags must be a list of tags." };
+  const tags = [...new Set(value)];
+  if (tags.length > MAX_FORWARD_TAGS) return { ok: false, error: `Give at most ${MAX_FORWARD_TAGS} tags.` };
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !FORWARD_TAG.test(tag) || tag.startsWith("network-") || tag.startsWith("openrig:")) {
+      return { ok: false, error: `${JSON.stringify(tag)} isn't a tag a request to your person can carry: lowercase words, a colon, then a value, and not network- or openrig:.` };
+    }
+  }
+  return { ok: true, tags: tags as string[] };
+}
+const parsedJson = <T>(value: string | null | undefined): T | undefined => {
+  if (typeof value !== "string") return undefined;
+  try { return JSON.parse(value) as T; } catch { return undefined; }
+};
 
 /** The agent a peer's address or short name names on this binding's network, from the hub's team read: the member with
  *  exactly that address, else the one member whose address starts with what was given and an "@". A caller that chose the
@@ -309,26 +369,25 @@ function onThisNetwork(peer: string, binding: NetworkBinding, requester: boolean
   if (parts.length < 4) return peer;
   if (parts.length === 4 && parts.every((part) => part !== "") && parts[3] === binding.networkId) return parts.slice(0, 3).join("@");
   if (parts.length > 4) throw new NetworkBindingError("invalid_peer", `'${peer}' isn't an agent's address: pod-seat@rig@location, with @<network> after it only to name the network.`);
-  throw new NetworkBindingError("crossing_networks", `${peer} names the network ${parts[3]}, but ${binding.hubSeat} is on ${binding.networkId}: crossing networks isn't supported yet. Nothing was sent.`, 409);
+  const retired = retiredNetworkWords(parts.slice(0, 3).join("@"), parts[3]!, binding.hubSeat, binding.networkId);
+  throw new NetworkBindingError("crossing_networks", retired
+    ?? `${peer} names the network ${parts[3]}, but ${binding.hubSeat} is on ${binding.networkId}: crossing networks isn't supported yet. Nothing was sent.`, 409);
+}
+
+/** Before 0.8.2 a network was named `n-<its id or handle>` after a seat's name. That form is retired, with no alias: an address
+ *  names a network by its id alone. One that still uses it is refused, as before, in words that say it's the old form rather
+ *  than another network, and that name the sender's own network. Null for any other network part. */
+export function retiredNetworkWords(seat: string, network: string, sender: string, own: string | null): string | null {
+  if (!network.startsWith("n-")) return null;
+  return `'${seat}@${network}' names its network the old way (@n-…), which OpenRig no longer reads: an address names a network by its id alone, `
+    + `@<network id>. ${own ? `${sender} is on ${own}: use ${seat}@${own}, or ${seat} alone.` : `${sender}'s network id isn't known here yet: use ${seat}.`}`
+    + " Nothing was sent.";
 }
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 const capitalized = (words: string): string => words.charAt(0).toUpperCase() + words.slice(1);
 
-/** A hub URL as queue text and whoami show it. A query string or a fragment can carry a credential the person pasted, so
- *  both are hidden there, as rig network status hides them; the full URL stays only in the binding, the connection and
- *  the receipt. A URL with only a query reads as it always has, so request items recorded before still match. */
-export function shownHubUrl(hubUrl: string): string {
-  try {
-    const url = new URL(hubUrl);
-    const hidden = [url.search && "query", url.hash && "fragment"].filter(Boolean).join(" and ");
-    if (!hidden) return hubUrl;
-    url.search = "";
-    url.hash = "";
-    return `${url.toString()} (${hidden} hidden)`;
-  } catch {
-    return hubUrl;
-  }
-}
+/** A hub URL as queue text and whoami show it (hub-client.ts, where a first contact's reason uses it too). */
+export { shownHubUrl };
 
 /** How a hub URL was shown before fragments were hidden: the query hidden, a fragment left in. Request items recorded
  *  then carry it in their head, and still read back; nothing new is written this way. */
@@ -353,7 +412,8 @@ const summaryLead = (peer: string): string => `To ${peer} via network hub`;
 
 /** What a create sends: the request's body and summary, read from its local item. Null when that text is gone (the item
  *  was erased) or isn't the request the receipt names; such a request is never sent. */
-function requestPayload(local: QueueItem, receipt: RequestRow): { body: string; summary: string | null } | null {
+type RequestPayload = { body: string; summary: string | null; humanQuestions?: HumanQuestion[]; tags?: string[] };
+function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload | null {
   const foot = requestFoot(receipt.local_qitem_id), all = local.body ?? "";
   // Today's head, or the one written before fragments were hidden (the same text for a URL without a fragment).
   const head = [requestHead(receipt), requestHead(receipt, priorShownHubUrl)].find((h) => all.startsWith(h));
@@ -361,13 +421,44 @@ function requestPayload(local: QueueItem, receipt: RequestRow): { body: string; 
   const body = all.slice(head.length, all.length - foot.length);
   if (sha256(body) !== receipt.body_sha256) return null;
   const lead = `${summaryLead(receipt.peer)}: `;
-  return { body, summary: local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null };
+  const summary = local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null;
+  if (!askingPerson(receipt)) return { body, summary };
+  // A request to your person goes with the questions and tags it was recorded with, or not at all (an erased one has neither).
+  const recorded = parsedJson<unknown>(receipt.human_questions);
+  const questions = recorded === undefined || recorded === null ? { ok: true as const, questions: [] as HumanQuestion[] } : parseHumanQuestions(recorded);
+  const tags = askPersonTags(parsedJson(receipt.forward_tags) ?? []);
+  if (!questions.ok || !tags.ok || receipt.forward_tags == null) return null;
+  return { body, summary, ...(questions.questions.length ? { humanQuestions: questions.questions } : {}), tags: tags.tags };
+}
+
+/** Where a request's file may be read from: the daemon's shared roots, and its own folder of files given as bytes. */
+/** Where a request's file may be read from. `scope`: the roots a scoped caller's grant names (the close's rule, the request's
+ *  x-openrig-file-roots), only those; null, a writer with no root grant: every shared root, and this binding's own folders.
+ *  Bytes given in the call are the caller's own, kept in the daemon's folder: they're read only from there. */
+function sendRoots(deps: Pick<NetworkRequestDeps, "filesAllowlist" | "home">, bindingId: string, scope: string[] | null = null, given = false): AllowlistRoot[] {
+  if (given) return [networkSendRoot(deps.home)];
+  const shared = deps.filesAllowlist?.() ?? [];
+  return scope ? shared.filter((root) => scope.includes(root.name)) : [...shared, networkSendRoot(deps.home), networkInboundRoot(deps.home, bindingId)];
+}
+
+/** The tag that records a request's file by its sha256 (its path is the local item's evidenceRef). */
+const REQUEST_FILE_TAG = "network-request-file:";
+const requestFileTag = (local: Pick<QueueItem, "tags"> | null | undefined): string | null => local?.tags?.find((t) => t.startsWith(REQUEST_FILE_TAG)) ?? null;
+/** What became of a request's file at its create, from the hub's own answer: it went (the hub kept it), or why it didn't. */
+function requestFileWords(name: string, read: NetworkSendFile | null, sha: string, created: Partial<HubCloseResult>): string {
+  const said = name.replace(/\s+/g, " ");
+  if (!read || "skipped" in read) return `${said} didn't go with the request: ${read && "skipped" in read ? read.skipped : "it couldn't be read"} now. The request went without it.`;
+  if (read.sha256 !== sha) return `${said} didn't go with the request: it changed after the request was recorded. The request went without it.`;
+  const refused = created.attachmentsRefused?.find((r) => r.name === read.name) ?? created.attachmentsRefused?.[0];
+  if (refused) return `${said} didn't go with the request: ${refused.message.replace(/\.$/, "")}. The request went without it.`;
+  const kept = created.attachments?.find((f) => f.name === read.name) ?? created.attachments?.[0];
+  return kept ? `${said} went with the request (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).` : `${said} went to the hub with the request; the hub didn't say whether it kept it.`;
 }
 
 /** A hub item that was handed on there: handed off, or closed done by a handoff-and-complete. Its answer is its successor's. */
 const handedOn = (item: HubItem): boolean => item.state === "handed-off" || (item.state === "done" && item.closureReason === "handed_off_to");
 
-type CreateOutcome = { kind: "created"; item: HubItem } | { kind: "found"; item: HubItem } | { kind: "refused"; error: HubError }
+type CreateOutcome = { kind: "created"; item: HubItem & Partial<HubCloseResult>; fileWords?: string } | { kind: "found"; item: HubItem } | { kind: "refused"; error: HubError }
   | { kind: "unknown"; error: HubError };
 
 /** A requester question is confirmed only with the hub's persisted relation, including on same-id readback. */
@@ -381,13 +472,15 @@ function confirmedQuestion(receipt: RequestRow, item: HubItem, kind: "created" |
 /** Create the request on the hub under its derived id. A refusal with the hub's own code, or the hub holding a different
  *  request under that id, is definite; anything else (a timeout, a lost connection, an answer that can't be read) leaves
  *  the outcome unknown. A revoked credential is thrown, for the caller to handle. */
-async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body: string; summary: string | null }): Promise<CreateOutcome> {
+async function createOnHub(hub: HubSession, receipt: RequestRow, payload: RequestPayload, attachments: HubAttachmentInput[] = []): Promise<CreateOutcome> {
   // Every create of a request goes to the connection its peer was pinned to when it was recorded, never to the address
   // again: a name freed and taken by someone else since never receives it (reachOnHub holds one with no connection).
   try {
-    const route = receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
+    const route = askingPerson(receipt) ? { askPerson: true as const, humanQuestions: payload.humanQuestions, tags: payload.tags }
+      : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
       : { destination: personNotice(receipt.peer) ? receipt.peer : receipt.peer_connection! };
-    const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary });
+    const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary,
+      ...(attachments.length ? { attachments } : {}) });
     if (created.createWarning) return { kind: "refused", error: new HubError("refused", "The hub already holds a different request under this id.", created.createWarning) };
     return confirmedQuestion(receipt, created, "created");
   } catch (error) {
@@ -407,37 +500,53 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: { body
   }
 }
 
-/** What stops a create just before it starts: the binding no longer active, the local item closed or erased here, or a
- *  request recorded before requests were pinned to their recipient's connection, which is held (`legacyHeld`). */
-type CreateStop = "binding" | "closed" | "erased" | "requester" | "held";
+/** What stops a create just before it starts: the binding no longer active, the local item closed or erased here, a
+ *  request recorded before requests were pinned to their recipient's connection, which is held (`legacyHeld`), or a seat
+ *  held by its name now (`seat_held`, with why): a separate hold, which keeps the request recorded for the rename. */
+type CreateStop = "binding" | "closed" | "erased" | "requester" | "held" | "seat_held";
 
 /** A request recorded before the address change whose create the hub never confirmed, and whose saved hub id the hub
  *  answers it doesn't have: its recipient can't be told from whoever holds its old peer name now, so it's held, out of the
  *  network flow, and never created from that name. The words offer only what works: a new, separate request under a new id,
- *  and the queue's own cancel-and-replace to retire this one here. The receipt keeps the first 500 characters (legacyHeldNoted). */
+ *  and the queue's own cancel-and-replace to retire this one here. The receipt keeps them whole (noteHeld); one held before
+ *  kept their first 500 characters (legacyHeldNoted). */
 /** How the held words begin, in this wording and every earlier one: a request already held is told by this, so a change of
  *  wording never sends a held request back to the hub. */
 const LEGACY_HELD_LEAD = "This request was recorded before the address change";
 const legacyHeld = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => `${LEGACY_HELD_LEAD}. No confirmation was recorded and the network has no item under its saved id, so its recipient can't be confirmed (that doesn't prove no one got it), and it isn't sent again. To send the work now, make a new, separate request with a new id to a current full address (its retries keep that id): rig network request ${receipt.binding_id} <pod-seat@rig@location> --id <new-request-id> --body-file <file>. That doesn't release a wait on this request. To retire this one here, keeping its history: rig queue update ${receipt.local_qitem_id} --state canceled --closure-reason superseded --closure-target <new-request-id> (nothing on the network is canceled).`;
-/** The held words as the receipt keeps them (noteError keeps 500 characters), so they're noted once in this wording. */
+/** The held words as a receipt held before kept them (their first 500 characters), so they're noted once in this wording. */
 const legacyHeldNoted = (receipt: Pick<RequestRow, "binding_id" | "local_qitem_id">) => legacyHeld(receipt).slice(0, 500);
 /** A request recorded before the address change that is held already, in any wording of its held words. */
 const isLegacyHeld = (receipt: RequestRow) => isLegacy(receipt) && (receipt.last_error?.startsWith(LEGACY_HELD_LEAD) ?? false);
 /** A request recorded before the address change whose hub item couldn't be read: whether it got there is unknown, and
  *  it's read again by the same id. Never called unsent, and never sent again. */
 const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
-const isLegacy = (receipt: RequestRow) => !receipt.requester_hub_qitem_id && !receipt.peer_connection && !personNotice(receipt.peer);
+const isLegacy = (receipt: RequestRow) => !receipt.requester_hub_qitem_id && !receipt.peer_connection && !personNotice(receipt.peer)
+  && !askingPerson(receipt);
 /** What an unknown read of a request says: for one recorded before requests were pinned, that it's checked again by the
  *  same id (or, confirmed earlier and not found now, that its confirmation stands); for any other, the hub's words. */
 const legacyWords = (receipt: RequestRow, error: HubError): string => !isLegacy(receipt) ? error.message
   : receipt.hub_created_at && error.code === "qitem_not_found" ? error.message : `${LEGACY_UNKNOWN} (${error.message})`;
-type BeforeCreate = { kind: "ready"; payload: { body: string; summary: string | null } } | { kind: "stopped"; stop: CreateStop };
+/** Why a seat on an account's network is held by its name now (it breaks the network's rule, as networkLocalOf reads Core's
+ *  records), or undefined. Read where a request is recorded and right before its create, not only once before the hub is
+ *  asked: another request here can change the seat's session name meanwhile. */
+function heldByName(db: Database.Database, binding: Pick<NetworkBinding, "installationId" | "nodeId">): NetworkBindingError | undefined {
+  if (!binding.installationId) return undefined;
+  const named = networkLocalOf(db, binding.nodeId, true);
+  return named.ok ? undefined : new NetworkBindingError("held", named.message, 409);
+}
+type RequestFile = { ref: string; sha256: string };
+type BeforeCreate = { kind: "ready"; payload: RequestPayload & { file: RequestFile | null } } | { kind: "stopped"; stop: CreateStop; why?: string };
 
 /** Read right before a remote create, never from a copy taken before an await: the binding the create goes through and the
  *  local item, with the request's payload from that item as it is now. A close, erasure or disconnect here meanwhile
  *  stops the create. */
 function beforeCreate(deps: NetworkRequestDeps, bindingId: string, receipt: RequestRow, live: () => boolean): BeforeCreate {
-  if (!live() || deps.bindings.get(bindingId)?.state !== "active") return { kind: "stopped", stop: "binding" };
+  const binding = deps.bindings.get(bindingId);
+  if (!live() || !binding || binding.state !== "active") return { kind: "stopped", stop: "binding" };
+  // The seat's name too: it can change while the hub is asked (a stopped seat attached or bound again under another name).
+  const held = heldByName(deps.db, binding);
+  if (held) return { kind: "stopped", stop: "seat_held", why: held.message };
   const local = deps.queueRepo.getById(receipt.local_qitem_id);
   if (local && LOCAL_CLOSED.has(local.state)) return { kind: "stopped", stop: "closed" };
   if (receipt.requester_local_qitem_id) {
@@ -447,10 +556,12 @@ function beforeCreate(deps: NetworkRequestDeps, bindingId: string, receipt: Requ
     }
   }
   const payload = local ? requestPayload(local, receipt) : null;
-  return payload ? { kind: "ready", payload } : { kind: "stopped", stop: "erased" };
+  const tag = requestFileTag(local);
+  const file = tag && local?.evidenceRef ? { ref: local.evidenceRef, sha256: tag.slice(REQUEST_FILE_TAG.length) } : null;
+  return payload ? { kind: "ready", payload: { ...payload, file } } : { kind: "stopped", stop: "erased" };
 }
 
-type Reached = CreateOutcome | { kind: "stopped"; stop: CreateStop };
+type Reached = CreateOutcome | { kind: "stopped"; stop: CreateStop; why?: string };
 
 /** A request recorded before requests were pinned to their recipient's connection: read by its stored hub id and nothing
  *  else, so nothing is ever created for it from its old peer name. Found, it goes on as that hub item (its recipient
@@ -491,9 +602,28 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   if (receipt.requester_hub_qitem_id && !await hub.offers("rig_queue_create", "requesterOf")) {
     return { kind: "unknown", error: new HubError("unavailable", "This hub no longer advertises requester questions; no create or name-based fallback was sent.") };
   }
+  // A hub that stopped taking questions would drop the choices it doesn't know: a retry of a question to your person sends
+  // nothing then, as its first send would have refused.
+  if (askingPerson(receipt) && !await hub.offers("rig_queue_create", "humanQuestions")) {
+    return { kind: "unknown", error: new HubError("unavailable", "This hub no longer takes a question to your person; nothing was sent.") };
+  }
   const ready = beforeCreate(deps, bindingId, receipt, live);
   if (ready.kind === "stopped") return ready;
-  return createOnHub(hub, receipt, ready.payload);
+  // The request's file, read again now from where it was recorded: only the bytes it was recorded with go, the bytes its caller's
+  // own roots allowed when the request was made (so no wider read here can send anything else). Gone or changed, the request
+  // doesn't go without it: it's refused here, and nothing is sent.
+  const file = ready.payload.file, read = file ? readNetworkSendFile(file.ref, sendRoots(deps, bindingId), "this OpenRig", "a request") : null;
+  if (file && (!read || "skipped" in read || read.sha256 !== file.sha256)) {
+    const why = read && !("skipped" in read) ? "it changed after it was checked" : `it can't be read now: ${read && "skipped" in read ? read.skipped : "it's missing"}`;
+    return { kind: "refused", error: new HubError("refused", `${path.basename(file.ref)} didn't go with this request: ${why}. Nothing was sent; send the request again with the file as it is now.`, "file_changed") };
+  }
+  const attachments = read && !("skipped" in read) ? [{ name: read.name, data: read.data }] : [];
+  const created = await createOnHub(hub, receipt, ready.payload, attachments);
+  if (file && created.kind === "created") {
+    const words = requestFileWords(path.basename(file.ref), read, file.sha256, created.item);
+    if (words) { created.fileWords = words; writeLocal(deps, receipt, deps.now ?? (() => new Date()), () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words })); }
+  }
+  return created;
 }
 
 /** Why a create didn't start, on the receipt. A close or erasure here settles the request; an ended binding leaves it open
@@ -502,12 +632,10 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
   if (stop === "requester") refuse(deps, receipt, new HubError("refused", "The original work is no longer active for this seat; no requester question was sent.", "requester_unreachable"), now);
   else if (stop === "closed") settle(deps, receipt, "local_closed", now);
   else if (stop === "erased") settle(deps, receipt, "unknown", now, "The request's text is gone here, so it can't be sent.");
-  else if (stop === "held") {
-    // Said once on the request itself, and kept open for the person: it's never created from its old peer name.
-    const words = legacyHeld(receipt);
-    if (receipt.last_error !== legacyHeldNoted(receipt) && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) noteError(deps, receipt, words);
-  }
-  else noteError(deps, receipt, "The binding wasn't active at the create, so nothing was sent through it.");
+  // Said once, and kept open for the person: it's never created from its old peer name.
+  else if (stop === "held") noteHeld(deps, receipt, now);
+  // A seat held by its name: the pass that finds it held says so on its binding, and the request waits for the rename.
+  else if (stop === "binding") noteError(deps, receipt, "The binding wasn't active at the create, so nothing was sent through it.");
 }
 
 /** Send a request to a peer through the binding's hub. It's recorded first, as an item from the seat to OpenRig under
@@ -517,9 +645,24 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
  *  item closed or erased here since it was recorded starts no peer work. */
 export async function originateNetworkRequest(deps: NetworkRequestDeps, binding: NetworkBinding,
   input: { peer?: unknown; requesterOf?: unknown; requestId: unknown; body: unknown; summary?: unknown;
+    /** Ask this seat's own person instead of an agent: true, or left out. Optional `humanQuestions` (1-4, the queue's own
+     *  shape) are buttons on that person's Needs you, and optional `tags` (askPersonTags) go with it to the hub. */
+    askPerson?: unknown; humanQuestions?: unknown; tags?: unknown;
     /** The connection of the agent the caller chose as the peer (a team read's member `connection`): the request goes to
      *  that agent, whatever its address is now. */
     peerConnection?: unknown;
+    /** One file to send with the request: an absolute path inside the daemon's shared roots (network-files.ts). It's read and
+     *  checked before anything is recorded; a file that can't go refuses the request, and nothing is sent. */
+    file?: unknown;
+    /** Or the file's bytes, for a caller with no path to give (Studio's pasted picture): [{ name, mimeType?, data }], one file as
+     *  base64. They're kept in the daemon's own state (network-files.ts stageNetworkSendFile) and go as a file path would. */
+    attachments?: unknown;
+    /** The roots a scoped caller's grant may read (the route's x-openrig-file-roots, as a close's evidence takes it): a file is
+     *  read only from those. null or absent: a writer with no root grant. */
+    fileRoots?: string[] | null;
+    /** A literal false files the request without the bound seat's continuation: for a caller that reads the request's own outcome
+     *  itself, so no seat holds a parked resume item for work it never asked for. Any other value, or none, keeps the default. */
+    continuation?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
     caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags">;
     /** The caller's own check of a new request, run again inside the local commit that records it, before anything is
@@ -531,7 +674,32 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
   }
   const requesterLocal = text(input.requesterOf) || null;
-  let peer = text(input.peer) || (requesterLocal ? `requester of ${requesterLocal}` : "");
+  if (input.askPerson !== undefined && input.askPerson !== null && typeof input.askPerson !== "boolean") {
+    throw new NetworkBindingError("invalid_request_route", "askPerson is true, for a request to your person, or left out.");
+  }
+  const askPerson = input.askPerson === true;
+  if (askPerson && (text(input.peer) || input.requesterOf !== undefined || (input.peerConnection !== undefined && input.peerConnection !== null))) {
+    // askPerson comes only in the request route's body (no command has a flag for it), so this names that body's own fields.
+    throw new NetworkBindingError("invalid_request_route", "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.");
+  }
+  // Questions with buttons are for a person to choose from: the hub shows them on the person's Needs you card. An agent
+  // reads a request's body, so they're taken only with a request to your person.
+  let questions: HumanQuestion[] | null = null;
+  if (input.humanQuestions !== undefined && input.humanQuestions !== null) {
+    if (!askPerson) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to your person (askPerson). They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
+    const parsed = parseHumanQuestions(input.humanQuestions);
+    if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", `${parsed.error} Nothing was recorded.`);
+    questions = parsed.questions;
+  }
+  let forwardTags: string[] = [];
+  if (askPerson) {
+    const tagged = askPersonTags(input.tags);
+    if (!tagged.ok) throw new NetworkBindingError("invalid_tags", `${tagged.error} Nothing was recorded.`);
+    forwardTags = tagged.tags;
+  } else if (input.tags !== undefined) {
+    throw new NetworkBindingError("invalid_request_route", "Tags go to the hub only with a request to your person (askPerson).");
+  }
+  let peer = askPerson ? ASK_PERSON_PEER : text(input.peer) || (requesterLocal ? `requester of ${requesterLocal}` : "");
   const requestId = text(input.requestId);
   const body = typeof input.body === "string" ? input.body : "";
   const summary = text(input.summary) || null;
@@ -539,6 +707,23 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
   if (!body.trim()) throw new NetworkBindingError("invalid_body", "The request needs a body: what to do and what to return.");
+  if (input.file !== undefined && input.file !== null && !text(input.file)) throw new NetworkBindingError("invalid_file", "--file needs the absolute path of one file.");
+  const given = input.attachments === undefined || input.attachments === null ? null : input.attachments;
+  if (given !== null && text(input.file)) throw new NetworkBindingError("invalid_file", "Send a file by its path or by its bytes, not both.");
+  if (given !== null && (!Array.isArray(given) || given.length !== 1)) throw new NetworkBindingError("invalid_file", "A request carries one file: attachments holds exactly one { name, mimeType, data }.");
+  // Bytes given are kept in the daemon's own state first, so the request names a file there as it would one in a shared root.
+  const fileRef = given ? stageNetworkSendFile(deps.home, (given as unknown[])[0]) : text(input.file) || null;
+  // The file is read now, before the hub or the local queue: one that can't go stops the request here, so the seat fixes it
+  // and sends again, rather than its peer getting the request without what it was meant to carry.
+  const fileRead = fileRef ? readNetworkSendFile(fileRef, sendRoots(deps, binding.id, input.fileRoots ?? null, !!given), "this OpenRig", "a request", given ? null : input.fileRoots ?? null) : null;
+  if (fileRead && "skipped" in fileRead) {
+    // Bytes kept for this call that can't go are taken away again: no request can hold them under this name.
+    if (given && fileRef) { try { fs.unlinkSync(fileRef); fs.rmdirSync(path.dirname(fileRef)); } catch { /* the refusal is what matters */ } }
+    throw new NetworkBindingError("file_not_sent", `${fileRead.name.replace(/\s+/g, " ")} can't go with this request: ${fileRead.skipped}. Nothing was sent.`, 400);
+  }
+  const fileTag = fileRead && !("skipped" in fileRead) ? `${REQUEST_FILE_TAG}${fileRead.sha256}` : null;
+  // Only a literal false skips it; any other value, or none, keeps the default.
+  const parkContinuation = input.continuation !== false;
   let token = usableToken(deps, binding);
   // A seat on an account's network whose name breaks the network's rule is held there, as the connector's pass holds it: its
   // binding, connection and work are kept, and no new request goes out through it under its old address until its seat is
@@ -583,6 +768,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   // A request recorded already keeps the hub id it was recorded under, which an earlier derivation may have made: every
   // word about it names that stored id, never one derived again.
   let hubId = networkHubRequestId(binding, requestId);
+  /** A request recorded here that isn't sent or read while its seat is held by its name. */
+  const heldRecorded = (why: string) => `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
+    + `while this seat is held: ${why} Once this binding is carried to the new seat, the connector's next pass `
+    + `checks hub item ${hubId} and creates it under the same id if it's missing. Retry only with the same --id.`;
   const bodySha = sha256(body);
   const reused = () => new NetworkBindingError("request_id_reused",
     `${requestId} already names another request or item here. Use a new id for a new request; the same id retries only the same request.`, 409);
@@ -597,13 +786,21 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   const reply = (receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult => {
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
+    // A released wait a carry handed to the seat its binding moved to goes on there as its successor (network-connector.ts
+    // carryHeldBinding): that's the one to resume from, named beside the original.
+    const next = wait?.state === "handed-off" ? finalItem(deps.queueRepo, wait) : null;
     const hint = !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
       : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
         ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
+      : wait.state === "handed-off" ? (!next ? ` Continuation ${wait.qitemId} was handed on, and where it went can't be read here: rig queue show ${wait.qitemId}.`
+        : LOCAL_CLOSED.has(next.state) ? ` Continuation ${wait.qitemId} was handed on to ${next.qitemId}, which is ${next.state} for ${next.destinationSession} and was not reopened.`
+        : ` Continuation ${wait.qitemId} was handed on to ${next.qitemId}, now ${next.state} for ${next.destinationSession}: resume from ${next.qitemId}.`)
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
+    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint),
+      localState: deps.queueRepo.getById(receipt.local_qitem_id)?.state ?? null,
+      ...(wait ? { continuationQitemId: wait.qitemId } : {}), ...(next ? { continuationSuccessorQitemId: next.qitemId } : {}) };
   };
   // The recipient a caller chose by its connection (Studio does, from an earlier team read). A retry that names none is the
   // same request; one that names another connection than the request was pinned to isn't.
@@ -623,11 +820,27 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         }
       } catch (error) { throw hubRefusal(error); }
     }
+    if (askPerson) {
+      // An older hub may drop arguments it doesn't know, which would leave a question with no choices: asked first.
+      try {
+        if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "humanQuestions"))) {
+          throw new NetworkBindingError("ask_person_unsupported", "This network's hub doesn't take a question to your person, so nothing was recorded or sent.", 409);
+        }
+      } catch (error) { throw hubRefusal(error); }
+    }
+    // A hub keeps only the arguments its create lists, so one whose create doesn't list attachments would drop the file without a
+    // word. The request's file goes only where the create takes one; elsewhere nothing is recorded, as for a file that can't be read.
+    if (fileRead) {
+      let takes: boolean;
+      try { takes = await withHub(deps, binding, token, (hub) => hub.offers("rig_queue_create", "attachments")); }
+      catch (error) { throw hubRefusal(error); }
+      if (!takes) throw new NetworkBindingError("file_not_sent", `${fileRead.name.replace(/\s+/g, " ")} can't go with this request: this network's hub doesn't take a file with a request yet. Nothing was sent.`, 409);
+    }
     // The peer is pinned to its connection before anything is recorded, through the hub's team read: an address or a short
     // name resolves there to exactly one agent, or nothing is recorded. Every create for this request goes to that
     // connection, so the hub never guesses at create time. A lookup that fails records nothing.
     let peerConnection: string | null = null;
-    if (!requesterLocal && !personNotice(peer)) {
+    if (!requesterLocal && !personNotice(peer) && !askPerson) {
       try {
         peerConnection = (await withHub(deps, binding, token, (hub) => pinPeer(hub, peer, chosenConnection))).connection;
       } catch (error) {
@@ -664,6 +877,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       if (raced) return { existing: raced, events };
       // What may have changed for the caller while the hub was asked is checked where the request is recorded.
       try { input.beforeRecord?.(); } catch (error) { callerRefusal = error; throw error; }
+      // So is the seat's name: one held by it now gets the hold's words, as it would have before the hub was asked.
+      const heldNow = heldByName(deps.db, binding);
+      if (heldNow) { callerRefusal = heldNow; throw heldNow; }
       let requesterHub: string | null = null;
       let firstWaitVersion: string | undefined;
       let firstWaitPrior: string | undefined;
@@ -687,7 +903,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       const priorLocalBody = `${requestHead(request, priorShownHubUrl)}${body}${requestFoot(requestId)}`;
       let local = deps.queueRepo.getById(requestId);
       // Keep create()'s source/destination/body absorption rules when repairing an item written before this atomic path.
-      if (local && (local.sourceSession !== source || local.destinationSession !== OPENRIG_SENDER
+      if (local && (local.sourceSession !== source || local.destinationSession !== OPENRIG_SENDER || requestFileTag(local) !== fileTag
         || (local.body !== localBody && local.body !== priorLocalBody) || LOCAL_CLOSED.has(local.state))) throw reused();
       if (!local) {
         // createWithinTransaction doesn't perform create()'s late-answer delivery reservation check.
@@ -704,8 +920,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
           body: localBody,
           // The pinned connection rides beside the address, so a reader can follow the recipient, not its name.
+          // The request's file: its path, read again at the create (a retry included), and its sha256, so only those bytes go.
+          ...(fileRef && fileTag ? { evidenceRef: fileRef } : {}),
           tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, ...(peerConnection ? [`network-peer-connection:${peerConnection}`] : []),
-            `network-hub-item:${hubId}`, "network-direction:outbound",
+            `network-hub-item:${hubId}`, "network-direction:outbound", ...(fileTag ? [fileTag] : []),
             ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
           nudge: false,
         });
@@ -721,13 +939,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
           `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
         ].join("\n\n");
-        const previous = deps.queueRepo.getById(waitId);
+        // Without a continuation, none is looked for or made.
+        const previous = parkContinuation ? deps.queueRepo.getById(waitId) : null;
         // The wait is this request's by its tags: the hub item (derived from the connection), the request and its body. Its
         // text names the participant's address for display, which a rename moves, so the text isn't compared.
         if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
           || !previous.tags?.includes(`network-request-hub:${hubId}`) || !previous.tags.includes(`network-request:${requestId}`)
           || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
-        if (!previous) {
+        if (!previous && parkContinuation) {
           const waiting = deps.queueRepo.createWithinTransaction({
             qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
             summary: `Resume network request ${requestId}`, body: waitBody,
@@ -745,9 +964,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: requestId, actorSession: session, state: "blocked", blockedOn: blocker,
           transitionNote: `Waiting on ${peer}'s answer through the network hub (hub item ${hubId}).` }).persistedEvents);
       }
-      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, binding.connectionId, peer, peerConnection, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub);
+      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id, human_questions, forward_tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, binding.connectionId, peer, peerConnection, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub,
+          askPerson && questions ? JSON.stringify(questions) : null, askPerson ? JSON.stringify(forwardTags) : null);
       if (requesterLocal) {
         const work = deps.queueRepo.getById(requesterLocal);
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
@@ -791,7 +1011,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
+    // A request to your person is the same one only with the same questions and tags.
+    const sameAsk = (existing.human_questions ?? null) === (askPerson && questions ? JSON.stringify(questions) : null)
+      && (existing.forward_tags ?? null) === (askPerson ? JSON.stringify(forwardTags) : null);
     if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId || !sameRecipient || existing.body_sha256 !== bodySha
+      || !sameAsk || requestFileTag(deps.queueRepo.getById(requestId)) !== fileTag
       || (chosenConnection !== undefined && existing.peer_connection !== null && existing.peer_connection !== chosenConnection)) throw reused();
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
     if (existing.hub_created_at) {
@@ -820,10 +1044,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   // held (a new request was refused above). One recorded before requests were pinned is only ever read by its saved id, never
   // created (legacyRead), and one already held that way stays held whatever the seat's name, so each gets its own words.
   if (held) {
-    return reply(receipt, "unknown", !isLegacy(receipt)
-      ? `${requestId} is recorded here, and whether the hub has hub item ${hubId} is unknown. It isn't sent or read `
-        + `while this seat is held: ${held.message} Once this binding is carried to the new seat, the connector's next pass `
-        + `checks hub item ${hubId} and creates it under the same id if it's missing. Retry only with the same --id.`
+    return reply(receipt, "unknown", !isLegacy(receipt) ? heldRecorded(held.message)
       : isLegacyHeld(receipt)
         ? `${legacyHeld(receipt)} A new request from this seat is refused while it's held: ${held.message}`
         : `${requestId} isn't read while this seat is held: ${held.message} ${LEGACY_UNKNOWN}`);
@@ -852,6 +1073,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     stopBeforeCreate(deps, receipt, outcome.stop, now);
     if (outcome.stop === "requester") return reply(receipt, "refused", "The original work is no longer active for this seat; no requester question was sent.");
     if (outcome.stop === "held") return reply(receipt, "unknown", legacyHeld(receipt));
+    if (outcome.stop === "seat_held") return reply(receipt, "unknown", heldRecorded(outcome.why ?? ""));
     return reply(receipt, "unknown", outcome.stop === "binding"
       ? `${binding.id} wasn't active when ${requestId} was to be created on the hub, so nothing was sent. ${capitalized(pickedUpBy(deps.bindings.get(binding.id) ?? binding))}.`
       : `${requestId} was ${outcome.stop === "closed" ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
@@ -874,7 +1096,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(outcome.item.destinationConnection, requestId);
   }
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+    + `${outcome.kind === "created" && outcome.fileWords ? `${outcome.fileWords} ` : ""}Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
 }
 
 /** Whether `from` is the item `to`, or one `to` came from through local handoffs (its handed_off_from, followed up to 20 hops). */
@@ -887,7 +1109,7 @@ function handedOnTo(queueRepo: QueueRepository, from: string, to: string): boole
   return false;
 }
 
-function result(receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult {
+function result(receipt: RequestRow, state: NetworkRequestState, message: string): Omit<NetworkRequestResult, "localState"> {
   return { localQitemId: receipt.local_qitem_id, hubQitemId: receipt.hub_qitem_id, peer: receipt.peer, state, message };
 }
 
@@ -899,6 +1121,30 @@ function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, 
 
 function noteError(deps: NetworkRequestDeps, receipt: RequestRow, message: string): void {
   deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(message.slice(0, 500), receipt.local_qitem_id);
+}
+
+/** A held request's words (legacyHeld), each said once and whole: on the request itself, and on its waiting task, the seat's
+ *  own item, which stays blocked on the request, so the seat's owner finds them where the seat waits. Nothing is sent or
+ *  replayed: the person chooses a new request, or retires this one, which releases the task. The receipt then keeps the
+ *  words whole, which marks both said. One held before kept only their first 500 characters (legacyHeldNoted): its request
+ *  has its note already, and its waiting task gets one at the next pass. */
+function noteHeld(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date): void {
+  const words = legacyHeld(receipt);
+  if (receipt.last_error === words) return;
+  if (receipt.last_error !== legacyHeldNoted(receipt) && !writeLocal(deps, receipt, now,
+    () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words }))) return;
+  const wait = continuation(deps, receipt);
+  if (wait && !LOCAL_CLOSED.has(wait.state)) {
+    try {
+      deps.queueRepo.update({ qitemId: wait.qitemId, actorSession: OPENRIG_SENDER, transitionNote: `The request this task waits on, ${receipt.local_qitem_id}, `
+        + `is held, so no answer will release this task: ${words} Retiring ${receipt.local_qitem_id} here releases this task.` });
+    } catch (error) {
+      // A task closed or moved meanwhile needs no note.
+      if (!(error instanceof QueueRepositoryError)) throw error;
+    }
+  }
+  deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(words, receipt.local_qitem_id);
+  receipt.last_error = words;
 }
 
 /** Only the hub's explicit wait travels. Arbitrary notes and question text never enter the receipt. */
@@ -1076,14 +1322,18 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     // Someone here closed it first: that disposition stands, and the hub item is left as it is. A held one closed here
     // settles the same way, which frees it from the line.
     if (LOCAL_CLOSED.has(local.state)) { settle(deps, receipt, "local_closed", now); continue; }
-    // Held until the person acts: out of the network flow, never shown or created again.
-    if (isLegacyHeld(receipt)) continue;
+    // Held until the person acts: out of the network flow, never shown or created again. One held in these words before they
+    // were kept whole has its waiting task told now; one held in an earlier wording keeps it.
+    if (isLegacyHeld(receipt)) {
+      if (receipt.last_error === legacyHeldNoted(receipt)) noteHeld(deps, receipt, now);
+      continue;
+    }
     // Only a confirmed not-found means a create never landed. Any other refusal of the show (out of scope after a lost
     // reply, say) is recorded, and the request is neither created again nor closed on it.
     const reached = await reachOnHub(deps, hub, binding.id, receipt, true, live);
     if (reached.kind === "stopped") {
       stopBeforeCreate(deps, receipt, reached.stop, now);
-      if (reached.stop === "binding") break;
+      if (reached.stop === "binding" || reached.stop === "seat_held") break;
       continue;
     }
     if (reached.kind === "refused") { refuse(deps, receipt, reached.error, now); continue; }
@@ -1100,7 +1350,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A request recorded before requests were pinned, which the hub holds: the hub's record says who it went to.
-    if (!receipt.peer_connection && !receipt.requester_hub_qitem_id && !personNotice(receipt.peer) && shown.destinationConnection) {
+    if (isLegacy(receipt) && shown.destinationConnection) {
       deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(shown.destinationConnection, receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.
@@ -1133,11 +1383,28 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       : end.closureReason && CLOSURE_REASONS.has(end.closureReason) ? end.closureReason : "no-follow-on";
     const named = state === "done" && end.closureReason && end.closureReason !== closureReason ? `; closed there as ${end.closureReason}` : "";
     const answeredBy = end.destinationSession || receipt.peer, endItem = end;
+    // Every file on the request's hops, saved here for the seat to open (network-files.ts) and named with the answer, except the one
+    // this request sent itself (by its sha256): a file a middle hop sent with its hand-on reads as that hop's request's, and it's still
+    // news here.
+    const sentSha = requestFileTag(local)?.slice(REQUEST_FILE_TAG.length) ?? null;
+    const answerFiles = (end.attachments ?? []).filter((f) => !sentSha || f.sha256 !== sentSha);
+    let fileLines: string[] = [];
+    if (answerFiles.length) {
+      const received = await receiveNetworkFiles(hub, deps.home, { bindingId: binding.id, hubQitemId: end.qitemId }, answerFiles);
+      // A file the hub didn't answer for: this answer waits for a later pass (filesWait), and the other requests' answers go on.
+      if (filesWait(`${binding.id}\0${end.qitemId}`, received, now().getTime())) {
+        noteError(deps, receipt, `A file of the answer couldn't be read from the hub now (${received.failed.find((f) => f.transient)!.error}); the answer comes on a later pass.`);
+        continue;
+      }
+      fileLines = networkFileLines(received, "Files with the answer (saved on this machine: open them from these paths):");
+    }
+    if (!live()) return null;
+    const resolution = [endItem.resolution || "Closed without a stated result.", ...(fileLines.length ? ["", ...fileLines] : [])].join("\n");
     const disposition = state === "failed" ? "Failed" : closureReason === "canceled" ? "Canceled"
       : closureReason === "denied" ? "Refused" : "Answered";
     if (writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, expectState: local.state,
       state, ...(state === "done" ? { closureReason } : {}),
-      summary: `${disposition}: ${local.summary || local.qitemId}`, resolution: endItem.resolution || "Closed without a stated result.",
+      summary: `${disposition}: ${local.summary || local.qitemId}`, resolution,
       transitionNote: `${disposition} ${disposition === "Failed" ? "at" : "by"} ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
       settle(deps, receipt, end.state, now);
     }

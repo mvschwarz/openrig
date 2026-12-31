@@ -14,14 +14,14 @@ const card = (o: Record<string, unknown> = {}) => ({ qitemId: "q", title: "A car
 const read = (cards: unknown[], extra: Record<string, unknown> = {}) => ({ ok: true, since: "2026-12-20T00:00:00.000Z", cards, truncated: false,
   counts: { cards: cards.length, answered: 0, open: 0, stale: 0, more: 0, fewer: 0, later: 0, declined: 0, "already-done": 0 }, ...extra });
 
-function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signals?: Record<string, unknown>; jobs?: unknown; operator?: string | null; registered?: string[][] } = {}) {
+function fakeRig(o: { people?: unknown[]; notes?: Record<string, unknown>; signals?: Record<string, unknown>; jobs?: unknown; stops?: "fail"; operator?: string | null; registered?: string[][] } = {}) {
   return (args: string[]) => {
     const a = args.join(" ");
     if (a === "gateway participants --json") return { participants: o.people ?? [] };
     if (a.startsWith("gateway human notes show ")) return o.notes?.[args[4]!] ?? { ok: true, text: "", revision: "", bytes: 0, last: null, history: [] };
     if (a.startsWith("gateway human signals ")) return o.signals?.[args[3]!] ?? read([]);
     if (a === "watchdog list --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return (Array.isArray(o.jobs) ? o.jobs : []).filter((j) => (j as { state?: string }).state === "active"); }
-    if (a === "watchdog list --all --json --full") { if (o.jobs === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
+    if (a === "watchdog list --all --json --full") { if (o.jobs === "fail" || o.stops === "fail") throw new Error("daemon down"); return o.jobs ?? []; }
     if (a === "config get agents.operator_session --json") return { value: o.operator ?? null, source: "default" };
     if (args[0] === "watchdog" && args[1] === "register") { o.registered?.push(args); return { jobId: "job-1" }; }
     throw new Error(`unexpected rig ${a}`);
@@ -53,6 +53,13 @@ describe("needs-notes: who's due", () => {
     expect(isDue(read([card({ answer: { words: "ok" }, createdAt: "2026-12-10T00:00:00.000Z" })]), { last: null }, NOW)).toMatchObject({ due: true });
     expect(isDue(read([]), { last: { at: "2026-01-01T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false, why: "nothing new" });
   });
+
+  // A read cut at its limit holds the oldest cards: none of them counting says nothing of the cards past the cut, so it isn't "nothing new".
+  it("a read cut at its limit with no signal in what it holds is due, to read on past the cut", () => {
+    const cut = { ...read(Array.from({ length: 3 }, () => card({}))), truncated: true };
+    expect(isDue(cut, { last: { at: "2026-12-26T00:00:00.000Z" } }, NOW)).toMatchObject({ due: true, signals: 0, why: expect.stringMatching(/limit/) });
+    expect(isDue({ ...cut, truncated: false }, { last: { at: "2026-12-26T00:00:00.000Z" } }, NOW)).toMatchObject({ due: false, why: "nothing new" });
+  });
 });
 
 describe("needs-notes: gather", () => {
@@ -72,6 +79,65 @@ describe("needs-notes: gather", () => {
     expect(text).toContain(`- "README edit" (decision from dev-build@lab, project:shop): chose "Merge it"; after 40s; fewer like this: "README edits never need me"`);
     expect(text).toContain(`- "Old ask" (update from dev-build@lab): left open over a week`);
     expect(text).toContain(`rig gateway human notes set maya --distill --file <notes> --archive-file <archive> --expect "abc123" --reason "<one sentence>"`);
+  });
+
+  // The save carries where the read ended, so the next read starts there and nothing in between is skipped; a read cut at its limit says
+  // the rest come next time.
+  it("the save command carries the read's through (--observed); a read past its limit says to gather again", () => {
+    const many = Array.from({ length: 10 }, (_, n) => card({ title: `Card ${n}`, answer: { choices: ["Yes"] } }));
+    const signals = { maya: read(many, { readAt: "2026-12-26T12:00:00.000Z", through: "2026-12-24T09:00:00.000Z", truncated: true }) };
+    const notes = { maya: { ok: true, text: "- x\n", revision: "abc123", bytes: 4, last: null, history: [] } };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain(`--expect "abc123" --observed "2026-12-24T09:00:00.000Z" --reason`);
+    expect(text).toContain("these are the oldest, up to 2026-12-24T09:00:00.000Z; the rest come in the next gather");
+    expect(text).toContain("Then gather again: this person has more cards to read.");
+  });
+
+  it("a read cut inside one moment: the save command carries its last card too (--observed-after)", () => {
+    const many = Array.from({ length: 10 }, (_, n) => card({ title: `Card ${n}`, answer: { choices: ["Yes"] } }));
+    const signals = { maya: read(many, { readAt: "2026-12-26T12:00:00.000Z", through: "2026-12-24T09:00:00.000Z", throughAfter: "q-0499", truncated: true }) };
+    const notes = { maya: { ok: true, text: "- x\n", revision: "abc123", bytes: 4, last: null, history: [] } };
+    const text = gatherText(gather(fakeRig({ people: [maya], notes, signals }), { now: NOW }));
+    expect(text).toContain(`--observed "2026-12-24T09:00:00.000Z" --observed-after "q-0499" --reason`);
+  });
+
+  it("someone else's answer or close on the person's card is said as such, never as what they did", () => {
+    expect(cardLine(card({ answeredBySomeoneElse: true, closed: { state: "done", as: null, at: "x", by: "someone else" } }))).toMatch(/: someone else answered it$/);
+    expect(cardLine(card({ closed: { state: "done", as: "no-follow-on", at: "x", by: "someone else" } }))).toMatch(/: someone else closed it \(no-follow-on\)$/);
+  });
+
+  // A distill saved with no --observed marks everything up to the save as read, so a save command after an unread signals read would skip,
+  // for good, cards nobody looked at. Its notes unread, it would expect no revision. Either way: no save command, and gather again.
+  it("prints no save command for a person whose signals or notes couldn't be read, even with --all; it says to gather again", () => {
+    const fail = (what: "signals" | "notes") => { const base = fakeRig({ people: [maya] });
+      return (args: string[]) => { if (args.join(" ").startsWith(what === "signals" ? "gateway human signals " : "gateway human notes show ")) throw new Error("daemon busy"); return base(args); }; };
+    for (const what of ["signals", "notes"] as const) {
+      const text = gatherText(gather(fail(what), { now: NOW }), { all: true });
+      expect(text).toContain(`${what} unreadable: daemon busy`);
+      expect(text).not.toContain("rig gateway human notes set");
+      expect(text).toContain("couldn't be read, so don't save a distill for them now: gather again");
+    }
+  });
+
+  // A failed read is unknown, never "not due" or "done": the default output names the person and says to gather again.
+  it("without --all, a person whose read failed is named as unread with the retry, never 'Not due', and the run isn't 'done'", () => {
+    const base = fakeRig({ people: [maya, { id: "rosa", kind: "person", displayName: "Rosa" }] });
+    const run = (args: string[]) => { if (args.join(" ") === "gateway human signals maya --json") throw new Error("daemon busy"); return base(args); };
+    const text = gatherText(gather(run, { now: NOW }));
+    expect(text).not.toContain("You're done");
+    expect(text).not.toMatch(/Not due:[^\n]*maya/);
+    expect(text).toContain("Couldn't read: maya (signals unreadable: daemon busy). Don't save a distill for them now: gather again in a few minutes.");
+    expect(text).toContain("Not due: rosa (nothing new).");
+    expect(text).not.toContain("rig gateway human notes set");
+  });
+
+  // A cut read's rest waits for no week: the saved card cursor makes the person due again as soon as one signal is there.
+  it("a person whose last read was cut at its limit is due with any signal left, however recent the look", () => {
+    const one = read([card({ signals: [{ signal: "more", at: "2026-12-26T11:00:00.000Z" }] })]);
+    const looked = { last: { at: "2026-12-26T11:30:00.000Z" }, observedAt: "2026-12-26T11:30:00.000Z" };
+    expect(isDue(one, looked, NOW)).toMatchObject({ due: false });
+    expect(isDue(one, { ...looked, observedAfter: "q-0499" }, NOW)).toMatchObject({ due: true, why: "1 new signal, the rest of a read cut at its limit" });
+    expect(isDue(read([]), { ...looked, observedAfter: "q-0499" }, NOW)).toMatchObject({ due: false, why: "nothing new" });
   });
 
   it("says nobody is due when nobody is, and names why for each", () => {
@@ -154,6 +220,13 @@ describe("needs-notes: the daily reminder", () => {
     expect(ensureReminder(fakeRig({ jobs, registered }), { specDir: "/s", write })).toEqual({ ok: true, existing: true, jobId: "job-9", target: "operator-agent@kernel" });
     expect(ensureReminder(fakeRig({ jobs: "fail", registered }), { specDir: "/s", write })).toMatchObject({ ok: false });
     expect(registered).toHaveLength(2);
+  });
+
+  it("Studio's check (unlessStopped) registers nothing when the stopped reminders can't be read: a person may have stopped it", () => {
+    const registered: string[][] = [];
+    expect(ensureReminder(fakeRig({ jobs: [], stops: "fail", registered }), { specDir: "/s", write: () => {}, unlessStopped: true }))
+      .toMatchObject({ ok: false, why: expect.stringMatching(/stopped reminders couldn't be read/) });
+    expect(registered).toHaveLength(0);
   });
 
   it("Studio's check (unlessStopped) leaves it off when a person stopped the last one; by hand it registers again", () => {

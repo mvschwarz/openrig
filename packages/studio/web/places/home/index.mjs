@@ -25,7 +25,7 @@ import { olderFront, olderJournal, olderPost, olderWelcome } from "./older.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
 import { parseStreams, streamsHref, streamsMain, SWORDS } from "./streams.mjs";
 import { nextSignin, providersUsed } from "../accounts/index.mjs";
-import { FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
+import { treeName, FWORDS, parseFind, findParams, finding, findOnly, carry, seatsOf, authorQuery, findUrl, findBarTpl, findSpineTpl, resultsTpl, stepperTpl, needsCount } from "./find.mjs";
 
 /** The frame's sandbox: links may move this page on a click and open new tabs; never scripts, never Studio's origin (press-read.mjs). */
 export const FRAME_SANDBOX = "allow-top-navigation-by-user-activation allow-popups allow-popups-to-escape-sandbox";
@@ -100,19 +100,24 @@ export const PWORDS = Object.freeze({
 export const WWORDS = Object.freeze({
   heading: "Welcome to your Studio",
   row: "Welcome",
+  // What Studio is, the one way to start, and where things are: the first thing a person sees.
+  intro: "Your team of agents works here. Ask it for things, answer what it asks you, and read what it did.",
   line: (/** @type {string} */ lead) => `${lead} leads your team. Tell it what you want built, fixed or figured out, and it gets the team on it.`,
   talk: (/** @type {string} */ lead) => `Talk to ${lead} →`,
   // Each starts the lead's Conversation with it filled in.
   asks: Object.freeze(["Build a page that lists this week's classes", "Find out why sign-up fails on phones", "Tell me what changed in this project this week"]),
-  noLead: "This machine has no team lead set up yet.",
+  noLead: "No agent is set as this team's lead yet. Any agent takes requests in its Conversation.",
+  toAgents: "Open your agents →",
+  today: "Today's front page",
   how: "How it works",
-  places: Object.freeze([
-    ["Needs you", "questions your team asks you, and anything waiting at a prompt."],
-    ["Work", "what each agent is doing, and what's done."],
-    ["Files", "what they made. A page opens as a page."],
+  // The places as cards: [icon, name, what it's for, where it goes].
+  cards: Object.freeze([
+    ["needs-you", "Needs you", "Questions your team asks you, and anything waiting on you.", "needs"],
+    ["agents", "Agents", "Your team, where each agent is and what it's doing. Talk to any of them.", "agents"],
+    ["work", "Work", "What's being worked on, what's done and what's stuck.", "work"],
+    ["files", "Files", "What your team made. A page opens as a page.", "files"],
   ]),
-  press: (/** @type {string} */ lead) => `each evening ${lead} posts what the team did, and each morning a front page sums up the day, here on Home.`,
-  pressNoLead: "each evening your team's lead posts what the team did, and each morning a front page sums up the day, here on Home.",
+  pressCard: "Your team posts what it did, and each morning a front page sums up the last 24 hours. It's all here on Home, by day.",
 });
 
 // Home before the Press exists: it opens on what the team did and made, with one way to ask, instead of
@@ -141,6 +146,8 @@ export const TWORDS = Object.freeze({
   open: "Open",
   nothing: "Nothing finished yet. Ask your team for something above, and what it makes and finishes shows here.",
   nothingYet: "Nothing finished yet. What your team makes and finishes shows here.",
+  // An empty Home, while no workstream exists yet: the product term, taught once where it first shows.
+  streamsTeach: "A workstream gathers the posts about one line of work into a daily journal. Ask your Advisor to start one.",
   cantRead: "What your team did couldn't be read just now.",
   needsNone: "Nothing needs you right now.",
   // The lead can't run until its sign-in is done: one plain sentence and the one link, never "ready" above a box that can't be answered.
@@ -252,9 +259,9 @@ export function machinesTodayTpl(m, now = Date.now()) {
  * checking: it still couldn't be read after CHECKING_AFTER_MS, so the lead's line says the page is checking. noShell: the person has no terminal
  * here (the host's noShell), so no step is a command: the restart is what happens on its own, never "rig daemon stop / start", and a
  * sign-in is on Studio's Sign-ins page, never "claude auth login", "codex login" or "rig config get provider.selected".
- * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, checking?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean }} o
+ * @param {{ name: string, lead: string, talk: string, askTo?: string, leadUp?: boolean | null, askReading?: boolean, checking?: boolean, noShell?: boolean, apps: any[] | null, done: any[] | null, needs: number | string | null, foot: any, ctx: any, now?: number, signin?: string, signinSure?: boolean, missed?: any, tour?: any, machines?: any, blocked?: boolean, signinOk?: boolean, providers?: string[] | null, signedIn?: string[], kernelStarting?: boolean, kernelFailed?: boolean, streamsNone?: boolean }} o
  */
-export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, checking = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false }) {
+export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {boolean | null} */ (true), askReading = false, checking = false, noShell = false, apps, done, needs, foot, ctx, now = Date.now(), signin = "", signinSure = true, missed = /** @type {any} */ (nothing), machines = /** @type {any} */ (null), blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]), kernelStarting = false, kernelFailed = false, streamsNone = false }) {
   const W = /@kernel$/.test(String(lead ?? "")) ? { ...TWORDS, ...TWORDS.kernel } : TWORDS;
   const allToday = !!done?.length && done.every((/** @type {any} */ i) => isToday(i.at, now));
   const rows = [...(apps ?? []).map((/** @type {any} */ a) => html`<li data-today-app=${a.id}><span>${TWORDS.made(a.name)}</span> <a class="or-link" href=${ctx.href({ app: a.id })}>${TWORDS.open}</a></li>`),
@@ -298,6 +305,7 @@ export function todayTpl({ name, lead, talk, askTo = lead, leadUp = /** @type {b
     : askReading ? (checking ? html`<p class="press-welcome-line" data-today-checking>${TWORDS.checking}</p>` : nothing) : kernelStarting ? html`<p class="press-welcome-line" data-today-starting>${TWORDS.starting}</p>` : html`<p>${TWORDS.noLead}</p>`}
     <p class="press-today-needs" data-today-needs>${needs === null ? nothing : needs === 0 ? TWORDS.needsNone : html`<a class="or-link" href=${needsLink}>${TWORDS.needsSome(needs)}</a>`}</p>
     <section class="press-today-done"><h3>${allToday || !done?.length ? TWORDS.today : TWORDS.lately}</h3>${list}</section>${machinesTodayTpl(machines, now)}
+    ${streamsNone ? html`<p class="v2-none" data-today-streams>${TWORDS.streamsTeach}</p>` : nothing}
     <div class="press-today-foot">${foot}</div></div>`;
 }
 
@@ -502,18 +510,35 @@ export function missedTpl(p, ctx, name = (s) => s.split("@")[0], now = Date.now(
     return html`<p class="press-missed" role="status" data-press-missed=${m.piece}>${MISSED_WORDS.line(missedPiece(m, now), m.ended !== false)}: ${why} ${to}</p>`;
   })}`;
 }
+/** The owner's day's front page ({ title, link }), for the Welcome's "Today's front page", or null. @param {any} p */
+export function latestFront(p) {
+  for (const g of p?.groups ?? []) for (const d of g?.days ?? []) {
+    if (d?.date !== p?.today) continue;
+    const f = d?.day?.front; if (f?.title && f?.link) return { title: f.title, link: f.link };
+  }
+  return null;
+}
 export const pressOff = (/** @type {any} */ p) => !!(p?.off?.posts?.length && (p.off.front || !p.schedule?.front) && !p.schedule?.post);
 /** "The Press is off for this team." with Turn it on where this Studio makes changes. */
+/** A Welcome card's icon: the kit's own SVG for a fixed place name (sized up in home.css). */
+const wic = (/** @type {string} */ name) => trusted(icon(name, { size: 14 }));
 /**
- * Home's Welcome. Before the first post it carries the Press's own line (when the first post and front page come, or that the Press is off,
- * with Turn it on); after it, only what the Welcome says. @param {{ lead: string, leadName: string, under: any, ctx: any }} o
+ * Home's Welcome, in the Press's look: what Studio is, today's front page when there is one, the one way to start, then the places as
+ * cards. Before the first post it carries the Press's own line (when the first post and front page come, or that the Press is off, with
+ * Turn it on); after it, only what the Welcome says.
+ * @param {{ lead: string, leadName: string, under: any, ctx: any, front?: { title: string, link: string } | null }} o
  */
-export function welcomeTpl({ lead, leadName, under, ctx }) {
+export function welcomeTpl({ lead, leadName, under, ctx, front = null }) {
   const talk = lead ? ctx.href({ agent: lead, tab: "conv" }) : "";
-  return html`<div class="press-page press-welcome" data-welcome><h2>${WWORDS.heading}</h2>${lead ? html`<p class="press-welcome-line">${WWORDS.line(leadName)}</p>
+  const to = (/** @type {string} */ where) => (where === "needs" ? ctx.href({ needs: {} }) : `/${where}`);
+  return html`<div class="press-page press-welcome" data-welcome><h2>${WWORDS.heading}</h2><p class="press-welcome-intro">${WWORDS.intro}</p>
+    ${front ? html`<a class="press-welcome-today" href=${front.link} data-welcome-today><span class="press-welcome-k">${WWORDS.today}</span><b>${front.title}</b></a>` : nothing}
+    <div class="press-welcome-start">${lead ? html`<p class="press-welcome-line">${WWORDS.line(leadName)}</p>
     <p><a class="or-btn primary" href=${talk} data-welcome-talk>${WWORDS.talk(leadName)}</a></p>
-    <ul class="press-welcome-asks">${WWORDS.asks.map((x) => html`<li><a class="or-link" href=${talk} data-welcome-ask=${x}>“${x}”</a></li>`)}</ul>` : html`<p>${WWORDS.noLead}</p>`}${under}
-    <details class="press-welcome-how"><summary>${WWORDS.how}</summary><ul>${WWORDS.places.map(([k, v]) => html`<li><b>${k}:</b> ${v}</li>`)}<li><b>The Press:</b> ${lead ? WWORDS.press(leadName) : WWORDS.pressNoLead}</li></ul></details></div>`;
+    <ul class="press-welcome-asks">${WWORDS.asks.map((x) => html`<li><a class="or-link" href=${talk} data-welcome-ask=${x}>“${x}”</a></li>`)}</ul>`
+      : html`<p class="press-welcome-line">${WWORDS.noLead}</p><p><a class="or-btn" href="/agents" data-welcome-agents>${WWORDS.toAgents}</a></p>`}</div>${under}
+    <ul class="press-welcome-cards" aria-label=${WWORDS.how}>${WWORDS.cards.map(([i, k, v, where]) => html`<li><a href=${to(where)} data-welcome-place=${where}><span class="press-welcome-ic" aria-hidden="true">${wic(i)}</span><b>${k}</b><span>${v}</span></a></li>`)}
+      <li class="press-welcome-press"><span class="press-welcome-ic" aria-hidden="true">${wic("home")}</span><b>The Press</b><span>${WWORDS.pressCard}</span></li></ul></div>`;
 }
 const offTpl = (/** @type {any} */ p) => html`<p class="press-off">${PWORDS.off}${p.off?.canTurnOn ? html` <button class="or-link" type="button" data-press-on>${PWORDS.turnOn}</button><span class="v2-none" data-press-on-why role="status"></span>` : nothing}</p>`;
 const ic = (/** @type {string} */ name) => trusted(`<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`);
@@ -553,7 +578,7 @@ export function spineTpl(p, r, ctx, agents, find = nothing) {
     for (const j of day.journals) {
       const key = `j:${day.date}/${j.piece.slug}`, has = j.posts.length > 0;
       const o = open(key, isCur(j.piece) || j.posts.some((/** @type {any} */ x) => isCur(x.piece)));
-      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: j.piece.link, current: isCur(j.piece), icon: ic("app-library"), label: j.piece.name, count: count(j.posts.length) }));
+      out.push(row({ level: lv, key, toggle: has, isOpen: o, href: j.piece.link, current: isCur(j.piece), icon: ic("app-library"), label: treeName(j.piece.name), count: count(j.posts.length) }));
       if (has && o) for (const x of j.posts) out.push(postRow(x.piece, lv + 1, x.alsoIn, j.piece.slug));
     }
     // A Studio with only posts (one team, a self-hosted Core): the posts sit in the day itself.
@@ -601,7 +626,7 @@ export function drillTpl(p, r, agents) {
   const one = (/** @type {number} */ lv, /** @type {string} */ href, /** @type {any} */ i, /** @type {any} */ label, /** @type {any} */ n = null) => html`<div class="or-tree-row" data-level=${lv}><a class="or-tree-item" href=${href}>${i}<span class="or-tree-label">${label}</span>${n !== null ? html`<span class="or-tree-count">${n}</span>` : nothing}${chev}</a></div>`;
   const pieces = (/** @type {any} */ day) => [
     day.front ? one(0, day.front.link, ic("document"), PWORDS.frontPage) : nothing,
-    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), j.piece.name, j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author, authors)}</span>`))]),
+    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), treeName(j.piece.name), j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author, authors)}</span>`))]),
     day.other.length && (day.front || day.journals.length) ? html`<div class="or-tree-row" data-level="0"><span class="or-tree-spacer"></span><span class="or-tree-label">${PWORDS.otherPosts}</span><span class="or-tree-count">${day.other.length}</span></div>` : nothing,
     ...day.other.map((/** @type {any} */ x) => one(day.front || day.journals.length ? 1 : 0, x.link, mark(x.author), html`${x.title}<span class="or-tree-sub"> · ${authorName(agents, x.author, authors)}</span>`)),
     ...day.broken.map((/** @type {any} */ b) => one(0, homeHref({ date: day.date, broken: b.rel }), ic("failed"), html`${fileOf(b.rel)}<span class="or-tree-sub"> · ${PWORDS.cantRead}</span>`)),
@@ -893,7 +918,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const needsTpl = needs ? html`<p class="press-needs">${needs}${away ? html` <a class="lnk" href="/accounts">${PWORDS.signins} →</a>` : nothing}</p>` : nothing;
       const under = !p.empty ? nothing : pressOff(p) ? html`${offTpl(p)}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`
         : html`<p>${due || PWORDS.firstLine}</p>${needsTpl}${p.why ? html`<p class="v2-none">${p.why}</p>` : nothing}`;
-      if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx }), root); return; }
+      if (!p.empty) { render(welcomeTpl({ lead, leadName: lead ? nameOf(lead) : "", under, ctx, front: latestFront(p) }), root); return; }
       // Before the first piece: Today, drawn at once and filled as its three reads come back.
       // Home's Ask goes to the kernel's Advisor once the agents answer lists it (askTargetOf), else the lead.
       let askTo = lead, leadUp = /** @type {boolean | null} */ (null), askReading = true;
@@ -905,9 +930,13 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       let readinessKnown = false;   // an agents answer has read Core's readiness (not the host's kernelUnknown, and not a failed read)
       const readingSince = Date.now(), checking = () => !readinessKnown && Date.now() - readingSince >= CHECKING_AFTER_MS;
       let blocked = false, signinOk = false, providers = /** @type {string[] | null} */ ([]), signedIn = /** @type {string[]} */ ([]);   // Core's team couldn't start for want of a sign-in (kernelBlocked), and whether Sign-ins works here
+      let streamsNone = false;   // no workstream yet, read as such (an unread list says nothing): Home's one teaching line
       let machines = /** @type {any} */ (null);   // the other machines' lines: drawn when their read answers, never holding Today up
       Promise.resolve(ctx.api("/api/places/fleetwork/today")).catch(() => null).then((m) => { if (signal.aborted || !m) return; machines = m; drawToday(); });
-      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed }), root); };
+      // The workstreams list is a hint (the one teaching line), read on its own like the other machines: the lead's readiness and the Ask box
+      // never wait for it (a paired machine's Press may refresh first). The line appears when it answers.
+      Promise.resolve(ctx.api("/api/places/needs/workstreams")).catch(() => null).then((ws) => { if (signal.aborted) return; streamsNone = Array.isArray(ws?.streams) && ws?.known !== false && ws.streams.length === 0; if (streamsNone) drawToday(); });
+      const drawToday = () => { if (!signal.aborted) render(todayTpl({ name: String(ctx.workspace ?? ""), lead, talk: talkTo(), askTo, leadUp, askReading, checking: askReading && checking(), noShell: typeof ctx.has === "function" && ctx.has("noShell"), apps, done, needs: needsN, foot, ctx, signin, signinSure, missed: missedTpl(p, ctx, nameOf), machines, blocked, signinOk, providers, signedIn, kernelStarting, kernelFailed, streamsNone}), root); };
       drawToday();
       const [ar, wr, nb, si, ro] = await Promise.all([ctx.api("/api/studio/apps").catch(() => null), ctx.api("/api/places/work/latest").catch(() => null), ctx.api("/api/places/needs/badge").catch(() => null),
         Promise.resolve(ctx.api("/api/signin")).catch(() => null), Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null)]);
@@ -1026,7 +1055,8 @@ const home = /** @satisfies {import("../../types").Place} */ ({
     if (route.read) read(ctx, "/api/places/needs/badge").then((b) => { if (signal.aborted) return; needs = needsCount(b); draw(); });
     if (d?.ok !== false && typeof d?.text === "string" && !d.broken) {
       // The post's own path rides its Studio links, so the page they open offers "← Back to <title> · <day>" (web/shell/back.mjs).
-      const h = await markdown(d.text, { ctx, signal, studioLinks: true, back: d.kind === "post" && d.date && d.slug ? `/home/${d.date}/posts/${d.slug}` : null }).catch(() => ""); if (signal.aborted) return;
+      // pathLinks: a server path in a post reads as its project's name, never the path
+      const h = await markdown(d.text, { ctx, signal, studioLinks: true, pathLinks: true, back: d.kind === "post" && d.date && d.slug ? `/home/${d.date}/posts/${d.slug}` : null }).catch(() => ""); if (signal.aborted) return;
       body = trusted(h); draw();
     }
   },

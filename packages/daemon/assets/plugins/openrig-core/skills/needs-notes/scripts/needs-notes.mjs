@@ -45,11 +45,15 @@ export function ownLines(n) {
 const lastLook = (notes) => [notes?.last?.at, notes?.observedAt].map((t) => (typeof t === "string" ? Date.parse(t) : NaN)).filter(Number.isFinite).sort((a, b) => b - a)[0] ?? null;
 
 /** Whether a distill is due: DUE_SIGNALS or more new signals, or a week since the notes were last looked at (since the oldest card,
- *  before the first distill) with at least one. */
+ *  before the first distill) with at least one, or any left of a read cut at its limit (the notes keep its card cursor, observedAfter,
+ *  until a distill saves the rest), or a read cut at its limit now with none in what it holds (the cards past the cut aren't read yet). */
 export function isDue(read, notes, now = Date.now()) {
   const n = signalCount(read);
   if (n >= DUE_SIGNALS) return { due: true, signals: n, why: `${n} new signals` };
-  if (n === 0) return { due: false, signals: 0, why: "nothing new" };
+  // A read cut at its limit holds the oldest cards: with no signal among them, the newer ones past the cut are still unread, so it's due
+  // (a distill that keeps the notes as they are moves the read on past the cut), never "nothing new".
+  if (n === 0) return read?.truncated ? { due: true, signals: 0, why: "no signals in the cards read so far, and more past the read's limit" } : { due: false, signals: 0, why: "nothing new" };
+  if (typeof notes?.observedAfter === "string" && notes.observedAfter) return { due: true, signals: n, why: `${n} new signal${n === 1 ? "" : "s"}, the rest of a read cut at its limit` };
   const last = lastLook(notes);
   const oldest = Math.min(...(read.cards ?? []).map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
   const from = last ?? (Number.isFinite(oldest) ? oldest : now);
@@ -84,7 +88,9 @@ export function cardLine(c) {
   // A Decline or Already done is recorded as an answer too; how fast it came says nothing about wanting more of these.
   const turnedAway = (c.signals ?? []).some((s) => s.signal === "declined" || s.signal === "already-done");
   if (c.answeredAfterSeconds !== undefined && c.answer && !turnedAway) did.push(`after ${c.answeredAfterSeconds < 120 ? `${c.answeredAfterSeconds}s` : `${Math.round(c.answeredAfterSeconds / 60)} min`}`);
-  if (!c.answer && c.closed) did.push(c.closed.as === "dismissed" ? "dismissed it" : `closed (${c.closed.as ?? c.closed.state})${c.acts?.length ? ` by ${c.acts.join(", ")}` : ""}`);
+  // Someone else answering or closing their card says nothing about what they want: said as such, never as what they did.
+  if (c.answeredBySomeoneElse) did.push("someone else answered it");
+  if (!c.answer && c.closed && !c.answeredBySomeoneElse) did.push(c.closed.by === "someone else" ? `someone else closed it (${c.closed.as ?? c.closed.state})` : c.closed.as === "dismissed" ? "dismissed it" : `closed (${c.closed.as ?? c.closed.state})${c.acts?.length ? ` by ${c.acts.join(", ")}` : ""}`);
   if (c.open) did.push(c.stale ? "left open over a week" : "still open");
   for (const s of c.signals ?? []) did.push(`${s.signal === "more" ? "more like this" : s.signal === "fewer" ? "fewer like this" : s.signal === "already-done" ? "already done" : s.signal}${s.words ? `: ${q(s.words)}` : ""}`);
   return `- ${q(c.title)} (${c.kind ?? "card"} from ${c.asker}${area ? `, ${area}` : ""}): ${did.join("; ") || "nothing yet"}`;
@@ -96,11 +102,16 @@ export function gatherText(result, { all = false } = {}) {
   if (!result.people.length) return "No people are registered, so there are no notes to keep.";
   const out = [];
   const due = result.people.filter((p) => p.due || all);
-  const rest = result.people.filter((p) => !(p.due || all));
-  if (!due.length) out.push("Nobody is due a distill. You're done.");
+  // A read that failed is unknown, never "not due": named apart with the retry, and the run is never "done" while one did.
+  const unread = result.people.filter((p) => !(p.due || all) && p.error);
+  const rest = result.people.filter((p) => !(p.due || all) && !p.error);
+  if (!due.length && !unread.length) out.push("Nobody is due a distill. You're done.");
   for (const p of due) {
     const n = p.notes ?? {};
     out.push(`# ${p.name} (${p.person}): ${p.due ? `due, ${p.why}` : `not due (${p.why})`}`, "");
+    // Unread notes or signals: no save command. A distill with no --observed marks everything up to the save as read, so it would skip,
+    // for good, cards nobody looked at; unread notes give it no revision to expect.
+    if (p.error || !p.read || !p.notes) { out.push("Their notes or signals couldn't be read, so don't save a distill for them now: gather again in a few minutes.", ""); continue; }
     out.push(n.text ? `Their notes now (revision ${n.revision}, ${n.bytes} bytes${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}):` : n.revision ? `Their notes are empty now (revision ${n.revision}${n.last ? `; last changed ${n.last.at} by ${n.last.by}, ${n.last.kind}` : ""}).` : "They have no notes yet (revision \"\": pass --expect \"\").");
     if (n.text) out.push("", n.text.trimEnd(), "");
     // Their own words win, however many versions ago they wrote them (Core keeps their last own edit apart from the history).
@@ -111,10 +122,16 @@ export function gatherText(result, { all = false } = {}) {
     if (policy.length) out.push("Their own policy (it wins over any note):", ...policy, "");
     const r = p.read ?? {};
     const sig = SIGNAL_KINDS.filter((k) => r.counts?.[k]).map((k) => `${k} ${r.counts[k]}`).join(", ");
-    out.push(`What they did since ${r.since ?? "the last change"}: ${r.counts?.cards ?? 0} cards, ${r.counts?.answered ?? 0} answered, ${r.counts?.stale ?? 0} left open a week${sig ? `; ${sig}` : ""}${r.truncated ? " (only the newest shown)" : ""}`);
+    out.push(`What they did since ${r.since ?? "the last change"}: ${r.counts?.cards ?? 0} cards, ${r.counts?.answered ?? 0} answered, ${r.counts?.stale ?? 0} left open a week${sig ? `; ${sig}` : ""}${r.truncated ? ` (too many for one read: these are the oldest, up to ${r.through}; the rest come in the next gather)` : ""}`);
     for (const c of r.cards ?? []) out.push(cardLine(c));
-    out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")} --reason "<one sentence>"`, "");
+    // --observed is where this read ends: the next read starts there, so nothing after it (a card past the limit, or one answered while
+    // you write) is skipped.
+    // A read cut inside one moment also names its last card (--observed-after), so the next read goes on from it.
+    const through = r.through ?? r.readAt, after = through && r.throughAfter ? ` --observed-after ${q(r.throughAfter)}` : "";
+    out.push("", `Then: rig gateway human notes set ${p.person} --distill --file <notes> --archive-file <archive> --expect ${q(n.revision ?? "")}${through ? ` --observed ${q(through)}${after}` : ""} --reason "<one sentence>"`, "");
+    if (r.truncated) out.push("Then gather again: this person has more cards to read.", "");
   }
+  if (unread.length) out.push(`Couldn't read: ${unread.map((p) => `${p.person} (${p.error})`).join(", ")}. Don't save a distill for them now: gather again in a few minutes.`);
   if (rest.length) out.push(`Not due: ${rest.map((p) => `${p.person} (${p.why})`).join(", ")}.`);
   return out.join("\n");
 }
@@ -137,10 +154,11 @@ export function activeReminders(run = rig) {
 }
 
 /** Whether a person turned the reminder off: the newest stopped needs-notes reminder was stopped with no reason (Core records
- *  operator_stopped; this script never stops one), as Studio's Press duties read a stop. { jobId } or null; null too when unreadable. */
+ *  operator_stopped; this script never stops one), as Studio's Press duties read a stop. { jobId } or null; { unreadable: true } when the
+ *  list can't be read (then nobody knows, and it's never taken as "not stopped"). */
 export function stoppedByPerson(run = rig) {
-  let jobs; try { const d = run(["watchdog", "list", "--all", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return null; }
-  if (!Array.isArray(jobs)) return null;
+  let jobs; try { const d = run(["watchdog", "list", "--all", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return { unreadable: true }; }
+  if (!Array.isArray(jobs)) return { unreadable: true };
   const newest = jobs.filter((j) => j?.policy === "periodic-reminder" && j?.state !== "active" && REMINDER_SPEC.test(String(j.specYaml ?? "")))
     .sort((a, b) => (Date.parse(b.registeredAt) || 0) - (Date.parse(a.registeredAt) || 0))[0];
   return newest?.terminalReason === "operator_stopped" ? { jobId: newest.jobId } : null;
@@ -153,7 +171,11 @@ export function ensureReminder(run = rig, { target = null, by = null, unlessStop
   const active = activeReminders(run);
   if (active === null) return { ok: false, why: "the watchdog list couldn't be read, so nothing was registered" };
   if (active.length) return { ok: true, existing: true, jobId: active[0].jobId, target: active[0].target };
-  if (unlessStopped) { const off = stoppedByPerson(run); if (off) return { ok: true, existing: false, optedOut: true, jobId: off.jobId, target: null }; }
+  if (unlessStopped) {
+    const off = stoppedByPerson(run);
+    if (off?.unreadable) return { ok: false, why: "the stopped reminders couldn't be read, so nothing was registered (a person may have stopped it); try again" };
+    if (off) return { ok: true, existing: false, optedOut: true, jobId: off.jobId, target: null };
+  }
   let to = target;
   if (!to) { try { const v = run(["config", "get", "agents.operator_session", "--json"]); to = typeof v === "string" ? v : (v?.value ?? null); } catch { to = null; } }
   to = to || OPERATOR;

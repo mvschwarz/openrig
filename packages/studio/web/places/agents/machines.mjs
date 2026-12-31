@@ -321,7 +321,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
       const r = await Promise.resolve(ctx.api(`/api/places/machineask/${encodeURIComponent(machine)}`, { method: "POST", body: { seat, text } })).catch(() => null);
       const o = askOutcome(r);
       return o === "sent" ? { ok: true } : { ok: false, unknown: o === "unknown", why: o === "refused" ? r.why : o === "unknown" ? SWORDS.unknown(a.name) : SWORDS.failed }; } };
-    return ui.conversation(slot, { ...a, id: route.agent, seat }, route, ctx, signal, { canSend: false, api: pairedConversationApi(ctx, who, { onSession }), request });
+    // No canSend: whether this Studio can type to it is known only once its conversation read says (the composer fails open until then).
+    return ui.conversation(slot, { ...a, id: route.agent, seat }, route, ctx, signal, { api: pairedConversationApi(ctx, who, { onSession }), request });
   }
   if (tab === "work") return drawSeatWork(el.querySelector("[data-seat-work-slot]"), who, ctx, signal);
 }

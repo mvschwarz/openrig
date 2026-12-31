@@ -32,6 +32,8 @@ export interface PlaceCtx {
   readonly person?: string | null;
   readonly lead: string | null;
   readonly workspace: string;
+  /** The workspace as configured: the key for what this browser keeps per workspace. Never shown. */
+  readonly workspaceKey?: string;
   /** What this Studio has set up (network): a place skips a read the Studio can't answer. */
   has?(capability: string): boolean;
   store: PlaceStore;
@@ -62,6 +64,9 @@ export interface Place {
   badge?(ctx: PlaceCtx, signal: AbortSignal): Promise<number | string | null | undefined>;
   /** The one drawer: the peek kinds this place draws (?peek=<kind>:<ref>); Files draws 'file'. */
   peekKinds?: string[];
+  /** Of those, the kinds that sit beside the page rather than over it (an agent's chat beside an app): the sidebar folds for their room
+   *  while one is open, and only its ✕ or Esc closes it, never a click on the page. */
+  sideBySide?: string[];
   /** Draw a peek's body; for a kind, return its head ({ kind, name, filesHref?, fullHref? }), which the shell draws. */
   peek?(el: HTMLElement, target: any, ctx: PlaceCtx, signal: AbortSignal): Promise<PeekHead | unknown> | PeekHead | unknown;
   [extra: string]: unknown;
@@ -97,6 +102,9 @@ export interface Item {
   /** Core's permission ask: "<agent> asks to run:" and its command, drawn as code on the card. */
   permission?: { lead: string; command: string };
   network?: { from: string | null; fromId?: string; to?: string | null; toId?: string };
+  /** Whoever asked has left (a network agent removed from its network, say): the server's words for the card's note. A Decline then tells
+   *  nobody, and there's no one to ask. */
+  senderGone?: { note: string };
   body: string | null;
   evidence: string | null;
   state: string;
@@ -120,10 +128,12 @@ export interface Item {
     questions: { id: string; question: string; options: { id: string; label: string; recommended: boolean }[] }[] | null;
     answers: Record<string, unknown> | null;
     detail: string | null;
-    recorded: { text: string; at: string | null; by: Who; provenance: string | null; reply: string | null; via?: string } | null;
+    recorded: { text: string; at: string | null; by: Who | null; provenance: string | null; reply: string | null; via?: string; networkName?: string } | null;
   };
   delegatedDecision: { applicationId: unknown; by: Who; at: string | null; reason: string | null; choices: { question: string; chosen: string; options: { id: string; label: string }[] }[] } | null;
   revision: string | null;
+  /** The ask as the person reads it apart from its answers (items.mjs askShape): a step's tick sends the one it drew. */
+  shape?: string;
   urgency: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -147,4 +157,5 @@ export interface Agent {
   [extra: string]: unknown;
 }
 /** The drawer's head for a peek kind: 'KIND · name', then Open in Files (only when Files can open it) or Open full. */
-export type PeekHead = { kind?: string; name?: string; filesHref?: string; fullHref?: string };
+/** back: what the drawer goes back to (an app's name), shown as "‹ <name>" in place of ✕ where the drawer is a sheet over the page (a phone). */
+export type PeekHead = { kind?: string; name?: string; filesHref?: string; fullHref?: string; back?: string };

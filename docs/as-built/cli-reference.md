@@ -21,9 +21,9 @@ The inventory below comes from the actual Commander tree returned by
 [`createProgram()`](../../packages/cli/src/index.ts), not a grep of command
 strings or an installed CLI from a different commit.
 
-There are **96 top-level registrations**, **508 registered command objects**
+There are **96 top-level registrations**, **509 registered command objects**
 below `rig` (including groups and the hidden `restore apply` and `exec connector` commands), and
-**1,792 explicitly registered option objects**, including the root version
+**1,797 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
 `99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
@@ -164,6 +164,8 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon start` | — | `--port <port>`<br>`--host <host>`<br>`--db <path>`<br>`--allow-db-conflict`<br>`--no-kernel`<br>`--wait-for-kernel`<br>`--wait-for-kernel-ms <ms>` |
 | `rig daemon stop` | — | — |
 | `rig daemon status` | — | — |
+| `rig daemon restart` | — | — |
+| `rig daemon startup` | `[on\|off]` | `--print` |
 | `rig daemon logs` | — | `--follow` |
 
 ### status
@@ -172,8 +174,10 @@ Root: `rig`; declared option: `-V, --version`.
 |---|---|---|
 | `rig status` | — | `--json` |
 
-`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs` and `cmux`.
-`daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
+`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs`, `cmux` and `version`.
+`version.installed` is the installed OpenRig as `rig --version` prints it, `version.daemon` the running daemon's in the
+same form, from the build stamp its `/healthz` reports (`null` when it reported none, or none that is a semantic version, or wasn't read), and `version.same`
+whether they're the same build (`null` when that can't be told). `daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
@@ -187,7 +191,24 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
-address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning.
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. Its `Version:`
+line names the running daemon's version beside the installed one. When the daemon is older and a restart from here would
+replace it (it runs on this machine, and `OPENRIG_URL` doesn't name another daemon than this home's, which
+`rig daemon restart` refuses), it says the daemon hasn't been restarted since the upgrade and how to finish it:
+`rig daemon restart` when nothing is registered to start the daemon at login or the registration matches this install,
+`rig daemon startup on` when it doesn't match, and when that couldn't be read, `rig daemon restart` and then
+`rig daemon startup on` if the daemon still runs the older version. A newer daemon is named as newer, with no restart
+advice; it adds that a restart would start the older one only when nothing is registered or the registration matches this
+install. A daemon that reports no version, or one that isn't a semantic version, reads `unknown`; a stopped one shows the
+installed version only. `rig daemon status`
+ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
+whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
+OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;
+`rig daemon startup off` removes it and starts the daemon as `rig daemon start` does; `rig daemon startup --print` prints
+the unit or agent and writes and loads nothing, with `on` or `off` too. `rig destroy` removes this home's registration and
+its private file before it removes the state. Once it's on, `rig daemon start`, `stop` and `restart` (and the starts
+`rig up`, `rig start` and `rig context` make) go through the manager; `rig daemon restart` is a stop then a start without
+one (see [Run the daemon under a supervisor](../reference/getting-started.md#run-the-daemon-under-a-supervisor)).
 
 ### snapshot
 
@@ -195,6 +216,7 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 |---|---|---|
 | `rig snapshot <rig>` | — | `--intended-seats <ids>` |
 | `rig snapshot list <rig>` | — | — |
+| `rig snapshot prune <rig>` | — | `--keep <n>` (required)<br>`--apply`<br>`--json` |
 
 ### restore
 
@@ -296,8 +318,12 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 | `rig package validate <path>` | — | — |
 | `rig package plan <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>` |
 | `rig package install <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>`<br>`--allow-merge` |
-| `rig package rollback <installId>` | — | — |
+| `rig package rollback <installId>` | — | `--discard-edits` |
 | `rig package list` | — | — |
+
+`rig package rollback` checks the whole install first. When a file was edited since the install it stops, names the file and
+changes nothing; `--discard-edits` rolls back even so and names the files whose edits it threw away. A missing backup always
+stops it.
 
 `rig package plan` and `rig package install` end with an "Outside the usual folder (installed as named):" list when a
 skill or agent export lands outside its kind's usual folder but still inside the target, such as a name containing `..`
@@ -507,7 +533,8 @@ do not establish connectivity to a live peer.
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig mcp` | — | — |
-| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--tool-profile <profile>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp calls` | — | `--since <hour>`<br>`--json` |
 | `rig mcp token` | — | — |
 | `rig mcp token add <name>` | — | `--seat <session>` **required**<br>`--rig <name...>`<br>`--root <name...>`<br>`--workspace`<br>`--owner`<br>`--allow <object:actions>` (repeatable)<br>`--person <entity_id>`<br>`--seats <sessions...>` |
 | `rig mcp token list` | — | `--json` |
@@ -620,7 +647,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue create` | — | `--source <session>`<br>`--destination <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--body-context <ref>`<br>`--mission <id>`<br>`--slice <id>`<br>`--gate <role>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--expires-at <iso>`<br>`--blocked-on <blocker>`<br>`--wake-after <duration>`<br>`--id <qitemId>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--human-intent <intent>`<br>`--alert`<br>`--human-detail-file <path>`<br>`--reply-to <qitemId>`<br>`--human-questions-file <path>`<br>`--evidence-ref <path>`<br>`--host <id>`<br>`--return-route <route>`<br>`--no-nudge`<br>`--verify`<br>`--full`<br>`--json` |
 | `rig queue claim <qitemId>` | — | `--destination <session>`<br>`--full`<br>`--json` |
 | `rig queue unclaim <qitemId>` | — | `--destination <session>`<br>`--reason <text>`<br>`--reason-file <path>`<br>`--full`<br>`--json` |
-| `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
+| `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--resolution-file <path>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
 | `rig queue relay-answer <qitemId>` | — | `--attributed-to <person>` **required**<br>`--channel <channel>` **required**<br>`--text <text>`<br>`--text-file <path>`<br>`--question-id <id>`<br>`--option-id <id>`<br>`--answered-at <iso>`<br>`--json` |
 | `rig queue tag <qitemId>` | — | `--add <tag>` **required** (repeatable)<br>`--json` |
 | `rig queue block <qitemId>` | — | `--on <blocker>` **required**<br>`--actor <session>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--continuation <text>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--host <id>`<br>`--full`<br>`--json` |
@@ -739,6 +766,8 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 | `rig watchdog` | — | — |
 | `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
 | `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--json` |
+| `rig watchdog pause [jobId]` | — | `--until <when>`<br>`--rig <rig>`<br>`--session <seat>`<br>`--reason <text>`<br>`--json` |
+| `rig watchdog resume [jobId]` | — | `--rig <rig>`<br>`--session <seat>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
 | `rig watchdog stop <jobId>` | — | `--reason <text>`<br>`--json` |
@@ -835,6 +864,7 @@ Only Claude and Codex tenures can be woken.
 | `rig context reconstruction view <revision>` | — | `--store <absolute-path>`<br>`--store-map <file>`<br>`--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--cwd <path>`<br>`--item <id>`<br>`--category <name>`<br>`--tag <name>`<br>`--check-sources`<br>`--max-bytes <bytes>`<br>`--json` |
 | `rig context work-install` | — | `--project <id>`<br>`--mission <id>`<br>`--slice <id>`<br>`--deliver`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--topology <ids>`<br>`--apply-skills`<br>`--json` |
 | `rig context trace` | — | `--rig <rig>` **required**<br>`--pod <pod>`<br>`--seat <seat>`<br>`--name <file>` **required**<br>`--json` |
+| `rig context craft-refresh` | — | `--rig <rig>` **required**<br>`--spec <name-or-id>` **required**<br>`--replace <path>`<br>`--expect-current <sha256>`<br>`--expect-default <sha256>`<br>`--json` |
 | `rig context compose` | — | `--out <ref>` **required**<br>`--from <files...>` **required** |
 | `rig context list` | — | `--json` |
 | `rig context show <name-or-ref>` | — | `--json` |
@@ -848,6 +878,46 @@ Only Claude and Codex tenures can be woken.
 | `rig context source inspect <ref>` | — | `--json` |
 | `rig context source update <ref>` | — | `--json` |
 | `rig context rm <ref>` | — | `--json` |
+
+#### Preview and replace shipped craft files
+
+Run `rig context craft-refresh --rig my-team --spec factory` on the daemon host to compare
+the installed built-in spec's craft defaults with `topology.root`. Choose the built-in spec
+explicitly; OpenRig does not infer a template from a custom rig. The preview changes nothing.
+Each file starts with **same**, **different**, or **missing**. A difference may be older text
+or a local edit; without an earlier baseline, OpenRig cannot tell. Full current and chosen
+bytes follow as JSON-escaped text and base64, with their byte counts and SHA-256 values.
+
+The starting topology and spec folders are resolved once, so linked starting folders work.
+The preview displays canonical (resolved) destinations; use that spelling with `--replace`.
+Symbolic links below either starting folder remain refused. Shipped source files may be
+hard-linked; the writable target and backup must each have only one link.
+
+To replace one existing file, copy its exact destination and both hashes from the preview:
+
+```sh
+rig context craft-refresh --rig my-team --spec factory --replace /exact/destination/CRAFT.md --expect-current CURRENT_SHA256 --expect-default DEFAULT_SHA256
+```
+
+Only shipped `CRAFT.md` files at instance, rig and seat levels, and rig-level
+`ORCHESTRATION-CRAFT.md`, can be selected. Missing files cannot be replaced. Unsafe links and changed
+bytes refuse the operation; no whole-tree replacement, merge or restart occurs. The command
+moves the actual target to a random backup name and checks those moved bytes before publishing
+complete staged text at the free target name. A late edit is preserved; if another file takes
+the name, both paths are retained and named for inspection. On drives without hard links, an
+exclusive copy is used and readers may briefly see incomplete copy content. Restoration always uses an
+exclusive copy (or recreates a moved symlink); the real original remains at the named backup.
+An unsuccessful temporary-file cleanup adds its path to the receipt or refusal without hiding the outcome;
+remove that temporary file before the next preview.
+POSIX owner and
+permission bits are retained; a target owned by another user is refused before moving it.
+On Windows, the new file inherits the folder's permissions rather than copying the original custom ACL.
+If interrupted after moving the original, preview reports **Missing** and keeps the backup;
+a later rig-up or rematerialization can refill the missing default through the copy-if-absent installer.
+This protects ordinary saves, not another program with the same filesystem rights swapping
+parent folders during the operation. Before recovery, preserve any newer target and inspect
+the named backup; `--json` returns the same exact-byte preview and receipt.
+Earned files such as `LEARNED.md`, `CULTURE.md` and checkpoints are never selected.
 
 ### plugin
 
@@ -987,6 +1057,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | `rig auth status` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth list` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth save <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
+| `rig auth login <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>`<br>`--timeout <seconds>` |
 | `rig auth switch <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth sign-out` | — | `--runtime <runtime>`<br>`--profile <profile>`<br>`--codex-home <dir>`<br>`--json` |
 | `rig auth validate <profile>` | — | `--runtime <runtime>` |
@@ -1001,10 +1072,10 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig provider` | — | — |
-| `rig provider status` | — | `--json`<br>`--refresh`<br>`--provider <p>`<br>`--claude-token-file <path>`<br>`--credential-label <label>`<br>`--all-hosts`<br>`--hosts <ids>`<br>`--host <id>` |
+| `rig provider status` | — | `--rig <rig>`<br>`--json`<br>`--refresh`<br>`--provider <p>`<br>`--claude-token-file <path>`<br>`--credential-label <label>`<br>`--all-hosts`<br>`--hosts <ids>`<br>`--host <id>` |
 | `rig provider accounts` | — | `--json`<br>`--provider <p>`<br>`--account <a>` |
 | `rig provider bindings` | — | `--json`<br>`--provider <p>`<br>`--account <a>` |
-| `rig provider signals` | — | `--json`<br>`--provider <p>`<br>`--account <a>` |
+| `rig provider signals` | — | `--json`<br>`--provider <p>`<br>`--account <a>`<br>`--rig <rig>` |
 | `rig provider precheck` | — | `--seat <s>` **required**<br>`--to-account <a>`<br>`--token-file <path>`<br>`--api-key-file <path>`<br>`--stored-login`<br>`--json` |
 | `rig provider switch` | — | `--seat <s>` **required**<br>`--to-account <a>`<br>`--token-file <path>`<br>`--api-key-file <path>`<br>`--stored-login`<br>`--force-unsafe`<br>`--clear-account-home`<br>`--account-home <path>`<br>`--reason <text>`<br>`--model <id>`<br>`--codex-config-profile <name>`<br>`--dry-run`<br>`--json` |
 | `rig provider moves` | — | `--seat <seat>`<br>`--limit <n>`<br>`--json` |
@@ -1293,7 +1364,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-permissions-to <seat>` | — | `--to <person>`<br>`--clear`<br>`--deny`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat decide-permission <request>` | — | `--option <id>` **required**<br>`--reason <text>`<br>`--person-said <words>`<br>`--relay`<br>`--json` |
 | `rig seat effort <seat>` | — | `--json` |
-| `rig seat set-model <seat>` | — | `--model <id>` **required**<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-model <seat>` | — | `--model <id>` or `--clear` (exactly one)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-runtime <seat>` | — | `--runtime <runtime>`<br>`--reason <text>`<br>`--model <id>`<br>`--effort <level>`<br>`--codex-config-profile <name>`<br>`--clear-account-home`<br>`--account-home <path>`<br>`--token-file <path>`<br>`--account-label <label>`<br>`--permission-mode <mode>`<br>`--confirm-timeout <seconds>`<br>`--dry-run`<br>`--confirm <switch-id>`<br>`--note <text>`<br>`--recover`<br>`--json` |
 | `rig seat set-launch-wrapper <seat>` | — | `--argv-file <path>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-cwd <seat>` | — | `--cwd <directory>` **required**<br>`--reason <text>` **required**<br>`--expected-node-id <id>`<br>`--expected-cwd <directory>`<br>`--operator <address>`<br>`--json` |
@@ -1420,7 +1491,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
-| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--json` |
+| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--file <path>`<br>`--json` |
 
 ### startup-proof
 

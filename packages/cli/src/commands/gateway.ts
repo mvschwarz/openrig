@@ -435,9 +435,11 @@ Examples:
     .option("--reason <words>", "The change in plain words, as the person will read it (\"I'll stop bringing you …\")")
     .option("--expect <revision>", "The revision you read; refused if the notes changed since")
     .option("--archive-file <path>", "Observations or retired principles to keep in the archive with this change")
+    .option("--observed <time>", "With --distill: where the signals you reviewed end (the signals read's \"through\"); the next read starts there")
+    .option("--observed-after <card>", "With --observed, when that read was cut at its limit: its last card (the read's \"throughAfter\"); the next read goes on from it")
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .option("--json", "The daemon's answer as JSON")
-    .action(async (entityId: string, opts: { file: string; distill?: boolean; reason?: string; expect?: string; archiveFile?: string; actor?: string; json?: boolean }) => {
+    .action(async (entityId: string, opts: { file: string; distill?: boolean; reason?: string; expect?: string; archiveFile?: string; observed?: string; observedAfter?: string; actor?: string; json?: boolean }) => {
       let text: string; let archive: string | undefined;
       try {
         text = readFileSync(opts.file, "utf8");
@@ -445,7 +447,8 @@ Examples:
       } catch (err) { console.error(`refused: ${(err as Error).message}`); process.exitCode = 1; return; }
       // --expect "" (notes not written yet) is an expectation too: refused if someone wrote them meanwhile.
       await daemonCall("put", notesPath(entityId), { text, ...(opts.distill ? { kind: "distill" } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
-        ...(archive !== undefined ? { archive } : {}), ...actorBody(opts) }, opts.json, (d) => {
+        ...(archive !== undefined ? { archive } : {}), ...(opts.observed ? { observed: opts.observed } : {}),
+        ...(opts.observed && opts.observedAfter ? { observedAfter: opts.observedAfter } : {}), ...actorBody(opts) }, opts.json, (d) => {
         console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${toldWords(entityId, d.told)}`
           : `${entityId} notes: unchanged (revision ${d.revision})`);
       });
@@ -465,9 +468,11 @@ Examples:
     .command("signals <entityId>")
     .description("What a person did with their cards: answers, closes, and their signals (more or fewer like this, Later, Declined, Already done). Read by the distill of their notes; titles and their own words, never a card's body")
     .option("--since <time>", "From this time (ISO). Default: since their notes last changed, else the last 30 days")
+    .option("--after <card>", "With --since: go on after this card (a read's \"throughAfter\"), for a read that was cut at its limit")
     .option("--json", "The daemon's answer as JSON")
-    .action(async (entityId: string, opts: { since?: string; json?: boolean }) => {
-      await daemonCall("get", `/api/gateway/human/${encodeURIComponent(entityId)}/signals${opts.since ? `?since=${encodeURIComponent(opts.since)}` : ""}`, undefined, opts.json, (d) => {
+    .action(async (entityId: string, opts: { since?: string; after?: string; json?: boolean }) => {
+      const q = opts.since ? `?since=${encodeURIComponent(opts.since)}${opts.after ? `&after=${encodeURIComponent(opts.after)}` : ""}` : "";
+      await daemonCall("get", `/api/gateway/human/${encodeURIComponent(entityId)}/signals${q}`, undefined, opts.json, (d) => {
         const n = d.counts ?? {};
         const sig = ["more", "fewer", "later", "declined", "already-done"].filter((k) => n[k]).map((k) => `${k} ${n[k]}`).join(", ");
         console.log(`${entityId} since ${d.since}: ${n.cards} cards, ${n.answered} answered, ${n.open} open${n.stale ? ` (${n.stale} stale)` : ""}${sig ? `; ${sig}` : ""}${d.truncated ? "; more than shown" : ""}`);
@@ -774,7 +779,8 @@ Removing a connector binding (binding.<n> unset):
       const { removeParticipantEntry } = await import("@openrig/daemon/gateway-human-registry");
       const side = removeParticipantEntry(entityId, undefined, { kind: "person" });
       console.log(JSON.stringify({ ok: true, removed: res.removed, archivedPath: res.archivedPath, ...(res.orphanRecordPath ? { orphanRecordPath: res.orphanRecordPath } : {}),
-        participantFile: side.ok ? { path: side.path } : { error: side.error } }));
+        ...(res.notesLeft ? { notesLeft: res.notesLeft } : {}), participantFile: side.ok ? { path: side.path } : { error: side.error } }));
+      if (res.notesLeft) console.error(`warning: ${res.notesLeft.error}`);
     });
 
   // ── Participants beyond people (0.7.3): shared channels, organizations, groups, readable policy and the default. All of

@@ -24,20 +24,31 @@ export const NOTES_HISTORY_KEEP = 10;
 /** The person's own edit, a hand edit by someone else (a teammate, an agent), the Operator's distill, or an undo. */
 export type NotesChangeKind = "person" | "edit" | "distill" | "undo";
 export interface NotesChange { revision: string; at: string; by: string; kind: NotesChangeKind; reason: string }
-export interface NotesVersion extends NotesChange { text: string }
+/** An earlier version: its text, and the person's own-edit record as it stood then, so Undo puts both back together. */
+export interface NotesVersion extends NotesChange { text: string; own?: OwnEdit | null }
 
 /** The person's last own edit, kept past the earlier versions: their words win over any distill. */
 export interface OwnEdit { revision: string; at: string; text: string }
-interface HistoryFile { version: 1; current: NotesChange | null; earlier: NotesVersion[]; observedAt?: string | null; own?: OwnEdit | null }
+/** history.json is the one place a change is committed: the current change carries its text, so its revision and its text are written
+ *  together, in one atomic write. notes.md is written from it after, for anyone reading the file; a read takes the text from here.
+ *  (A history from before this carries no text: the file's text is the notes then.) */
+interface HistoryFile { version: 1; current: (NotesChange & { text?: string }) | null; earlier: NotesVersion[]; observedAt?: string | null;
+  /** The end of the signals the last distill reviewed (the signals read's `through`): the next default read starts there. */
+  observedThrough?: string | null;
+  /** With observedThrough, when that read was cut at its limit: the last card it held, so the next read goes on from it. */
+  observedAfter?: string | null; own?: OwnEdit | null }
 
 export type ReadPersonNotesResult =
   | { ok: true; personId: string; exists: boolean; text: string; revision: string; bytes: number; last: NotesChange | null; history: NotesVersion[];
-      /** When a distill last looked, changed or not: the next signals start there. */ observedAt: string | null; own: OwnEdit | null; path: string; archivePath: string }
+      /** When a distill last looked, changed or not. */ observedAt: string | null;
+      /** The end of the signals that distill reviewed, when it said: the next default signals read starts there. */ observedThrough: string | null;
+      /** With observedThrough, the last card of a read cut at its limit: the next default read goes on from it. */ observedAfter: string | null;
+      own: OwnEdit | null; path: string; archivePath: string }
   | { ok: false; code: "bad_id" | "unreadable"; error: string };
 
 export type WritePersonNotesResult =
   | { ok: true; changed: boolean; revision: string; previous: string }
-  | { ok: false; code: "bad_id" | "stale" | "too_long" | "nothing_to_undo" | "unreadable" | "write_failed"; error: string };
+  | { ok: false; code: "bad_id" | "bad_request" | "stale" | "too_long" | "nothing_to_undo" | "unreadable" | "write_failed"; error: string };
 
 /** Notes with no recorded change (written by hand into the file): their text's hash; none at all: "". */
 export const notesRevision = (text: string): string => (text ? createHash("sha256").update(text).digest("hex").slice(0, 16) : "");
@@ -70,20 +81,38 @@ export function readPersonNotes(personId: string, home: string = getOpenRigHome(
   const paths = personNotesPaths(personId, home);
   const history = readHistory(paths.history);
   if (typeof history === "string") return { ok: false, code: "unreadable", error: history };
-  let text = "";
-  const exists = existsSync(paths.notes);
-  if (exists) {
+  const committed = typeof history.current?.text === "string" ? history.current.text : null;
+  let text = committed ?? "";
+  const exists = committed !== null || existsSync(paths.notes);
+  if (committed === null && existsSync(paths.notes)) {
     try { text = readFileSync(paths.notes, "utf8"); } catch (err) { return { ok: false, code: "unreadable", error: `can't read ${paths.notes}: ${(err as Error).message}` }; }
   }
-  return { ok: true, personId, exists, text, revision: history.current?.revision ?? notesRevision(text), bytes: Buffer.byteLength(text), last: history.current,
-    history: history.earlier, observedAt: history.observedAt ?? null, own: history.own ?? null, path: paths.notes, archivePath: paths.archive };
+  const last = history.current ? (({ text: _t, ...change }) => change)(history.current) : null;
+  return { ok: true, personId, exists, text, revision: history.current?.revision ?? notesRevision(text), bytes: Buffer.byteLength(text), last,
+    history: history.earlier, observedAt: history.observedAt ?? null, observedThrough: history.observedThrough ?? null,
+    observedAfter: history.observedThrough ? history.observedAfter ?? null : null, own: history.own ?? null,
+    path: paths.notes, archivePath: paths.archive };
 }
 
-function appendArchive(path: string, lines: string[]) {
-  mkdirSync(dirname(path), { recursive: true });
-  const fresh = !existsSync(path);
-  appendFileSync(path, (fresh ? "# Needs you notes: archive\n\nDated observations and retired principles, newest last. Never deleted.\n" : "") + "\n" + lines.join("\n") + "\n", { mode: 0o600 });
-  chmodSync(path, 0o600);
+/** Append to the archive, before the change it records is committed: a failed append leaves the notes as they were, so the same change
+ *  can be made again. (A commit that then fails leaves its archive entry behind; the archive only ever grows.) */
+function appendArchive(path: string, lines: string[]): { ok: true } | { ok: false; error: string } {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const fresh = !existsSync(path);
+    appendFileSync(path, (fresh ? "# Needs you notes: archive\n\nDated observations and retired principles, newest last. Never deleted.\n" : "") + "\n" + lines.join("\n") + "\n", { mode: 0o600 });
+    chmodSync(path, 0o600);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `can't add to the notes archive at ${path}: ${(err as Error).message}; nothing was changed` };
+  }
+}
+
+/** notes.md from the committed text. Best effort: a failed write here leaves the change committed (a read takes the text from the
+ *  history), and the next change writes the file again. */
+function project(path: string, text: string) {
+  try { if (existsSync(path) && readFileSync(path, "utf8") === text) return; } catch { /* rewrite it */ }
+  atomicWrite(path, text);
 }
 
 export interface WritePersonNotesInput {
@@ -97,41 +126,60 @@ export interface WritePersonNotesInput {
   expect?: string;
   /** Observations or retired principles to keep in the archive with this change. */
   archive?: string;
+  /** A distill's end of the signals it reviewed (the signals read's `through`). */
+  observed?: string;
+  /** With `observed`, when that read was cut at its limit: its last card (the read's `throughAfter`). */
+  observedAfter?: string;
 }
 
 function commit(personId: string, home: string, text: string, change: Omit<NotesChange, "revision" | "at">, expect: string | undefined,
   archiveLines: (rev: string, at: string) => string[], unchangedLines?: ((rev: string, at: string) => string[] | null) | null,
-  ownAfter?: (now: Extract<ReadPersonNotesResult, { ok: true }>) => OwnEdit | null | undefined): WritePersonNotesResult {
+  ownAfter?: (now: Extract<ReadPersonNotesResult, { ok: true }>) => OwnEdit | null | undefined, observed?: string, observedAfter?: string): WritePersonNotesResult {
   const now = readPersonNotes(personId, home);
   if (!now.ok) return now;
   if (expect !== undefined && expect !== now.revision) return { ok: false, code: "stale", error: "the notes changed since they were read; read them again" };
   const paths = personNotesPaths(personId, home);
   const at = new Date().toISOString();
-  const kept: Pick<HistoryFile, "observedAt" | "own"> = { observedAt: now.observedAt, own: now.own };
+  // A distill's look: when it looked, and the end of the signals it reviewed (only that far: anything after its read is still new).
+  // Where the reviewed read ended, never later than the save itself: a future time (a hand-run save) would make the next reads skip
+  // everything before it. Compared as times, never as text: a five-digit year's "+020000-…" sorts before "2026-…".
+  // A read cut inside one moment also names its last card, kept only with the end it belongs to.
+  const looked: Pick<HistoryFile, "observedAt" | "observedThrough" | "observedAfter"> = change.kind === "distill"
+    ? { observedAt: at, observedThrough: observed && Date.parse(observed) < Date.parse(at) ? observed : at,
+      observedAfter: observed && Date.parse(observed) <= Date.parse(at) && observedAfter ? observedAfter : null }
+    : { observedAt: now.observedAt, observedThrough: now.observedThrough, observedAfter: now.observedAfter };
+  const current = now.last ? { ...now.last, ...(now.exists ? { text: now.text } : {}) } : null;
   if (text === now.text) {
     // The notes stay as they are; observations that came with them still go in the archive (the skill: nothing worth a line yet). A
-    // distill has still looked: the next signals start from this look, so the same cards don't make the person due again tomorrow.
+    // distill has still looked: the next signals start from the end of what it reviewed, so the same cards don't make the person due
+    // again tomorrow. The archive first: a failed append changes nothing, so the distill can be saved again.
+    const lines = unchangedLines?.(now.revision, at);
+    if (lines?.length) { const a = appendArchive(paths.archive, lines); if (!a.ok) return { ok: false, code: "write_failed", error: a.error }; }
     if (change.kind === "distill") {
-      const wrote = atomicWrite(paths.history, JSON.stringify({ version: 1, current: now.last, earlier: now.history, ...kept, observedAt: at } satisfies HistoryFile, null, 2) + "\n");
+      const wrote = atomicWrite(paths.history, JSON.stringify({ version: 1, current, earlier: now.history, own: now.own, ...looked } satisfies HistoryFile, null, 2) + "\n");
       if (!wrote.ok) return { ok: false, code: "write_failed", error: wrote.error };
     }
-    const lines = unchangedLines?.(now.revision, at);
-    if (lines?.length) appendArchive(paths.archive, lines);
+    if (now.last) project(paths.notes, now.text);
     return { ok: true, changed: false, revision: now.revision, previous: now.revision };
+  }
+  // A changed text keeps the budget unless it's the person's own words (an unchanged one never is refused: the person's own notes,
+  // however long, can still take a distill's observations above).
+  if (change.kind !== "person" && change.kind !== "undo" && Buffer.byteLength(text) > NOTES_MAX_BYTES) {
+    return { ok: false, code: "too_long", error: `the notes are ${Buffer.byteLength(text)} bytes; a distill keeps them under ${NOTES_MAX_BYTES} (aim for ${NOTES_TARGET_BYTES})` };
   }
   const revision = changeId(text, at, change.by, now.revision);
   const earlier = now.exists || now.last
-    ? [...now.history, { ...(now.last ?? { revision: now.revision, at, by: "unknown", kind: "person" as const, reason: "" }), revision: now.revision, text: now.text }]
+    ? [...now.history, { ...(now.last ?? { revision: now.revision, at, by: "unknown", kind: "person" as const, reason: "" }), revision: now.revision, text: now.text, own: now.own }]
     : now.history;
   const after = ownAfter?.(now);
   const own = change.kind === "person" ? { revision, at, text } : after !== undefined ? after : now.own;
-  const history: HistoryFile = { version: 1, current: { revision, at, ...change }, earlier: earlier.slice(-NOTES_HISTORY_KEEP),
-    observedAt: change.kind === "distill" ? at : now.observedAt, own };
+  const history: HistoryFile = { version: 1, current: { revision, at, ...change, text }, earlier: earlier.slice(-NOTES_HISTORY_KEEP), ...looked, own };
+  // The archive, then the commit (the history, with the text), then notes.md from it.
+  const archived = appendArchive(paths.archive, archiveLines(revision, at));
+  if (!archived.ok) return { ok: false, code: "write_failed", error: archived.error };
   const wroteHistory = atomicWrite(paths.history, JSON.stringify(history, null, 2) + "\n");
   if (!wroteHistory.ok) return { ok: false, code: "write_failed", error: wroteHistory.error };
-  const wrote = atomicWrite(paths.notes, text);
-  if (!wrote.ok) return { ok: false, code: "write_failed", error: wrote.error };
-  appendArchive(paths.archive, archiveLines(revision, at));
+  project(paths.notes, text);
   return { ok: true, changed: true, revision, previous: now.revision };
 }
 
@@ -139,19 +187,20 @@ function commit(personId: string, home: string, text: string, change: Omit<Notes
 export function writePersonNotes(personId: string, input: WritePersonNotesInput, home: string = getOpenRigHome()): WritePersonNotesResult {
   if (badId(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   const text = String(input.text ?? "");
-  if (input.kind !== "person" && Buffer.byteLength(text) > NOTES_MAX_BYTES) {
-    return { ok: false, code: "too_long", error: `the notes are ${Buffer.byteLength(text)} bytes; a distill keeps them under ${NOTES_MAX_BYTES} (aim for ${NOTES_TARGET_BYTES})` };
-  }
+  const observed = typeof input.observed === "string" && Number.isFinite(Date.parse(input.observed)) ? new Date(input.observed).toISOString() : undefined;
+  const observedAfter = observed && typeof input.observedAfter === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(input.observedAfter) ? input.observedAfter : undefined;
   const reason = oneLine(input.reason);
   return commit(personId, home, text, { by: oneLine(input.by) || "unknown", kind: input.kind, reason }, input.expect, (rev, at) => [
     `## ${at} · ${input.kind === "distill" ? "distilled" : "edited"} by ${oneLine(input.by) || "unknown"} · ${rev}`,
     ...(reason ? [reason] : []),
     ...(input.archive?.trim() ? ["", input.archive.trim()] : []),
-  ], (rev, at) => input.archive?.trim() ? [`## ${at} · observed by ${oneLine(input.by) || "unknown"} · ${rev || "(no notes)"} (notes unchanged)`, "", input.archive.trim()] : null);
+  ], (rev, at) => input.archive?.trim() ? [`## ${at} · observed by ${oneLine(input.by) || "unknown"} · ${rev || "(no notes)"} (notes unchanged)`, "", input.archive.trim()] : null,
+  undefined, observed, observedAfter);
 }
 
-/** Undo one change: only the current one (`of` is its id), back to the version before it, kept as a new version. Undoing the person's
- *  own edit takes it back as their last own words too: the latest own edit still in the history, else none. */
+/** Undo one change: only the current one (`of` is its id), back to the version before it, kept as a new version, with the person's
+ *  own-edit record as it stood then. (A version from before versions kept that record: undoing the person's own edit takes their
+ *  last own words back to the latest own edit still in the history, else none.) */
 export function undoPersonNotes(personId: string, input: { of: string; by: string; nameOf?: (session: string) => string }, home: string = getOpenRigHome()): WritePersonNotesResult {
   if (badId(personId)) return { ok: false, code: "bad_id", error: `"${personId}" isn't a person id` };
   const now = readPersonNotes(personId, home);
@@ -169,6 +218,7 @@ export function undoPersonNotes(personId: string, input: { of: string; by: strin
     `## ${at} · Undone by ${oneLine(input.by) || "unknown"} · ${was.revision} → ${rev || "(empty)"}`,
     `Undid the ${was.kind} by ${was.by} at ${was.at}${was.reason ? `: ${was.reason}` : ""}`,
   ], null, (n) => {
+    if (before && "own" in before) return before.own ?? null;
     if (was.kind !== "person") return undefined;
     const last = [...n.history].reverse().find((h) => h.kind === "person");
     return last ? { revision: last.revision, at: last.at, text: last.text } : null;

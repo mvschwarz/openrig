@@ -18,6 +18,22 @@ const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 export const itemKey = (id, machine = null) => (machine && machine !== "local" ? `${machine}/${id}` : id);
 const STREAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
+/** What the person reads on an ask apart from its answers: its title, words, kind, questions, detail and addressee, as a short fingerprint
+ *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
+ *  current revision only while this is the one the person saw (CodeRabbit A1 on #5538); otherwise the tick keeps Core's revision check. */
+export function askShape(row) {
+  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538). And the agents' relays on the ask:
+  // Core's revision covers them but the answers the page draws don't hold them, so a relay beside a step newly done would otherwise go
+  // unseen (CodeRabbit on #5538). Only the relays: a person's own direct answers and corrections are in the answers, compared by seen.
+  const relays = Array.isArray(row?.relayedAnswers?.relays) && row.relayedAnswers.relays.length ? row.relayedAnswers.relays : null;
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null,
+    ...(relays ? [relays] : [])]);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return "a1:" + (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
 
 /** Cut text by code points (never inside a surrogate pair). */
 export const cut = (s, n) => { const a = Array.from(String(s ?? "")); return a.length > n ? a.slice(0, n - 1).join("") + "…" : a.join(""); };
@@ -257,6 +273,8 @@ export function dropConnectorFooter(body, id) {
 const NET_TO = /^(?:(?:Answered|Failed|Canceled|Refused): )?To (\S+@\S+) via network hub(?:: ([\s\S]*))?$/;
 const OUT_HEAD = /^To \S+ through the network hub [^\n]*\(hub item [^)\n]*\)\.\n\n?/;
 const OUT_FOOT = /\n*---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it\. Read it with rig queue show \S+\.\s*$/;
+/** OpenRig's own sender address (Core's OPENRIG_SENDER, pane-envelope.ts): the rows and asks OpenRig itself files. */
+export const OPENRIG_SENDER = "daemon@kernel";
 export const outboundRow = (row) => row?.destinationSession === "daemon@kernel" && Array.isArray(row?.tags) && row.tags.includes("network-direction:outbound");
 /** The connection Core's row records for its network agent: the requester's on an incoming item, the pinned recipient's on a request
  *  this Studio sent; null on a row from before Core tagged it. */
@@ -372,6 +390,9 @@ export const systemRow = (row) => {
     // title named both: "Stuck sweep: unclaimed-backlog on <seat>, for its delegation parent <parent> (<n> row…)".
     || (backlog[1].includes("=>") && summary.startsWith(`Stuck sweep: unclaimed-backlog on ${backlog[1].split("=>")[0]}, for its delegation parent ${backlog[1].split("=>").slice(1).join("=>")} (`));
 };
+/** A relay this Studio's mirror wrote from a network copy's answer (needs-notify mirrorPass, channel "network-request"): given on the network,
+ *  by the one person the network lists (the mirror files there only then). @param {any} a */
+const mirrorRelay = (a) => a?.kind === "relayed-answer" && a.channel === "network-request";
 /**
  * @param {any} row a Core queue row
  * @param {{ who?: Parameters<typeof classify>[1], refs?: (id: string, tags: string[]) => any, layer?: (id: string, row: any) => string }} [opts]
@@ -447,6 +468,8 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
         text: lastAnswer.text, at: typeof lastAnswer.at === "string" ? lastAnswer.at : null,
         by: classify(lastAnswer.by, who), provenance: lastAnswer.recordedIdentity?.provenance ?? null,
         reply: typeof lastAnswer.qitemId === "string" && ID.test(lastAnswer.qitemId) ? lastAnswer.qitemId : null,   // its own reply row
+        // An answer this Studio's mirror brought back from the network's Needs you (channel "network-request"): said as given on the network.
+        ...(mirrorRelay(lastAnswer) ? { via: "network" } : {}),
       } : null,
     },
     delegatedDecision: delegated && typeof delegated.decidedBy === "string" ? {
@@ -455,6 +478,7 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       choices: Array.isArray(delegated.choices) ? delegated.choices.map((q) => ({ question: q.question, chosen: q.chosen, options: q.options })) : [],
     } : null,
     revision: typeof row.decisionRevision === "string" && row.decisionRevision ? row.decisionRevision : null,
+    shape: askShape(row),
     urgency: typeof row.priority === "string" && row.priority !== "routine" ? row.priority : null,
     createdAt: typeof row.tsCreated === "string" ? row.tsCreated : null,
     updatedAt: typeof row.tsUpdated === "string" ? row.tsUpdated : null,
@@ -466,6 +490,9 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       ? { notesChange: { person: String(row.destinationSession).slice(0, -"@external".length), revision: notesRevisionOf(tags) } } : {}),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
+    // A context repair OpenRig asks about (Core's context-repair:<id> tag): an action with its own record and undo, so its Accept is
+    // no team Decision, and only its options mean anything.
+    ...(tags.some((t) => /^context-repair:[0-9a-f]{16}$/.test(t)) ? { contextRepair: tags.find((t) => /^context-repair:[0-9a-f]{16}$/.test(t)).slice(15) } : {}),
     layer: layer(row.qitemId, row),
   };
 }

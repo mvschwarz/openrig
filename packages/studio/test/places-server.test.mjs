@@ -259,7 +259,10 @@ test("a question Core already holds an answer for isn't sent again", async () =>
   assert.deepEqual(d.posts.filter((x) => x.p === "/api/mission-control/action").map((x) => x.body.questionId), ["q2"], "only the unanswered question");
   const d2 = fakeDaemon(); d2.rows.set(ASK, { ...d2.rows.get(ASK), humanAnswers: { q1: "yes" } });
   const again = await call(needs, { method: "POST", p: "answer", body: { viewKey: "maya", id: ASK, revision: "dr1-a", choices: { q1: "yes" }, operationId: "op-again0001" }, d: d2, cfg });
-  assert.equal(again.body.outcome, "already"); assert.equal(d2.posts.length, 0);
+  // Every question answered and the ask still open: its set hasn't gone back to its asker (a return that didn't finish, or a re-asked
+  // park). The same answer goes to Core once, which finishes it; Core, not Studio, knows whether the set was returned.
+  assert.equal(again.body.ok, true, JSON.stringify(again.body));
+  assert.deepEqual(d2.posts.filter((x) => x.p === "/api/mission-control/action").map((x) => [x.body.questionId, x.body.optionId]), [["q1", "yes"]]);
 });
 
 // The guided tour's welcome (featuredUntil) no longer holds Home: on the Press a welcome edition is the lead's post on its day, and Home opens by
@@ -356,4 +359,18 @@ test("what a person does with their own cards teaches their notes: Later, a Decl
   await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer" }, viewer: otherPerson, d, cfg });
   await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer" }, viewer: visitor, d, cfg });
   assert.equal(signals().length, n);
+});
+
+test("a context repair OpenRig's context check asks about teaches no notes: its Later and Decline send no signal, and its pair is refused", async () => {
+  const cfg = cfgOf();
+  const d = fakeDaemon();
+  d.rows.set(ASK, { ...d.rows.get(ASK), tags: ["context-repair:0123456789abcdef"] });
+  const signals = () => d.posts.filter((x) => x.body?.verb === "feedback").length;
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "later" }, d, cfg })).body.ok, true, "Later still works");
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "current" }, d, cfg })).body.ok, true);
+  assert.equal((await call(needs, { method: "POST", p: "layer", body: { viewKey: "maya", id: ASK, layer: "withdrawn", reason: "Not now" }, d, cfg })).body.ok, true, "Decline still works");
+  assert.equal(signals(), 0, "no signal to the person's notes");
+  const fewer = await call(needs, { method: "POST", p: "feedback", body: { viewKey: "maya", id: ASK, signal: "fewer" }, d, cfg });
+  assert.equal(fewer.code, 409); assert.equal(fewer.body.outcome, "refused"); assert.match(fewer.body.why, /context check/);
+  assert.equal(signals(), 0);
 });

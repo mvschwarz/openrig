@@ -77,6 +77,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("opt-in seat scope stop", () => {
+  it.each([false, true])("reports an older daemon's missing scope outcome (json=%s)", async json => {
+    const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture" } }, [])).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes", ...(json ? ["--json"] : []),
+    ]));
+    expect(exitCode).toBe(2);
+    expect([...logs, ...errors].join("\n")).toContain("did not report scope cleanup");
+    if (json) expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "scope_cleanup_unreported", sessionName: "worker@fixture" });
+  });
+  it("forwards the flag and prints the separate scope result", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true,
+      sessionName: "worker@fixture", seat: { logicalId: "worker", rigName: "fixture" },
+      scopeStop: { state: "stopped", message: "Scope stopped" } } }, calls)).parseAsync([
+      "node", "rig", "seat", "stop", "worker@fixture", "--reason", "test", "--stop-scopes",
+    ]));
+    expect(calls).toEqual([{ path: "/api/seat/stop/worker%40fixture", body: { reason: "test", operator: undefined, stopScopes: true } }]);
+    expect(logs.join("\n")).toContain("Scope stopped");
+    expect(exitCode).toBeUndefined();
+  });
+});
+
 describe("terminal interaction policy", () => {
   it("records the explicit preset and actor exceptions without changing native permissions", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
@@ -123,6 +146,33 @@ describe("#729 startup warnings", () => {
       expect(warn).not.toHaveBeenCalled();
     } else expect(warn).toHaveBeenCalledWith(`Warning: ${warning}`);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("startup-file refusal after a partial stop", () => {
+  it.each(["none", "detach_attempted", "detached", "kill_attempted"])("prints stop progress %s in plain words and preserves JSON", async stopPhase => {
+    const partialEffect = stopPhase !== "none";
+    const data = { ok: false, code: "startup_file_missing", message: "The required startup file is missing.", partialEffect, stopPhase };
+    for (const json of [false, true]) {
+      const calls: Array<{ path: string; body: unknown }> = [];
+      const { logs, errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, calls)).parseAsync([
+        "node", "rig", "seat", "launch", "dev@fixture", "--fresh", "--stop", "--reason", "requested", ...(json ? ["--json"] : []),
+      ]));
+      expect(exitCode).toBe(1);
+      expect(calls).toHaveLength(1);
+      if (json) {
+        expect(JSON.parse(logs.join("\n"))).toEqual(data);
+        expect(errors).toEqual([]);
+      } else {
+        const text = errors.join("\n");
+        expect(text).toContain(data.message);
+        if (partialEffect) expect(text).toContain(`Stop progress: ${stopPhase.replaceAll("_", " ")}; terminal changes may have occurred.`);
+        else expect(text).not.toMatch(/Stop phase:|Stop progress:/);
+        expect(text).not.toContain("partial effect:");
+        if (partialEffect) expect(text).toContain("Detached clients may need their terminal view reopened");
+        else expect(text).not.toContain("terminal view reopened");
+      }
+    }
   });
 });
 
@@ -529,16 +579,97 @@ describe("rig seat set-model", () => {
     expect(logs.join("\n")).toContain("fable -> claude-fable-5");
   });
 
-  it("requires --model and --reason (commander rejects before any request)", async () => {
+  it("waits as long as a restart can: a set asked while a restart holds the seat is saved after it", async () => {
+    const post = vi.fn(async (_path: string, _body: unknown, _opts?: { timeoutMs?: number }) => ({ status: 200,
+      data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: "m", changed: true } }));
+    const deps: StatusDeps = { lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({ get: vi.fn(), post }) as unknown as ReturnType<StatusDeps["clientFactory"]> };
+    await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--model", "m", "--reason", "x"]);
+    });
+    expect(post.mock.calls[0]?.[2]).toEqual({ timeoutMs: 120_000 });
+  });
+
+  it("a set still waiting past that deadline reads as an unknown outcome: it may still be saved, and asking again is safe", async () => {
+    const post = vi.fn(async () => { throw new DaemonTimeoutError("timed out after 120000ms"); });
+    const deps = { ...makeDeps({ status: 200, data: {} }, []), clientFactory: () => ({ post }) as never };
+    const { logs, exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "set-model", "dev.impl", "--model", "m", "--reason", "x", "--json",
+    ]).then(() => {}));
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "set_model_outcome_unknown", status: "unknown",
+      message: expect.stringContaining("may still be saved"), guidance: expect.stringContaining("safe") });
+    expect(exitCode).toBe(1);
+  });
+
+  it("requires --reason (commander rejects before any request)", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: {} }, calls);
-    await expect(
-      makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev-impl@seat-rig", "--reason", "x"]),
-    ).rejects.toThrow(/--model/);
     await expect(
       makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev-impl@seat-rig", "--model", "m"]),
     ).rejects.toThrow(/--reason/);
     expect(calls).toHaveLength(0);
+  });
+
+  it("requires exactly one of --model or --clear, before any request", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: {} }, calls);
+    for (const extra of [[], ["--model", "claude-fable-5", "--clear"]]) {
+      const { errors, exitCode } = await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--reason", "x", ...extra]);
+      });
+      expect(exitCode).toBe(1);
+      expect(errors.join("\n")).toContain("Pass exactly one of --model <id> or --clear.");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("--clear posts clear, says the saved model is gone and that nothing was restarted", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const effect = "Cleared: the seat has no saved model now. The running process is unchanged; nothing was restarted.";
+    const deps = makeDeps({
+      status: 200,
+      data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: "claude-fable-5", to: null, changed: true, effect },
+    }, calls);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "follow the spec"]);
+    });
+    expect(calls[0]).toEqual({ path: "/api/seat/set-model/dev.impl", body: { clear: true, reason: "follow the spec" } });
+    expect(exitCode).toBeUndefined();
+    const out = logs.join("\n");
+    expect(out).toContain("Model for dev.impl@seat-rig: claude-fable-5 -> none (cleared) (audited).");
+    expect(out).toContain(effect);
+    expect(out).not.toContain("composes the new model");
+  });
+
+  it("--clear on a seat with no saved model says the clear is recorded, so a restore doesn't bring back a snapshot's model", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const effect = "Cleared: the seat has no saved model now. The running process is unchanged; nothing was restarted.";
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false, recorded: true, effect } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "x"]);
+    });
+    const out = logs.join("\n");
+    expect(out).toContain("Model for dev.impl@seat-rig: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.");
+    expect(out).toContain(effect);
+    expect(out).not.toContain("no change recorded");
+  });
+
+  it("--clear against a daemon that records nothing for an empty seat still reports the no-op", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: null, to: null, changed: false } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--clear", "--reason", "x"]);
+    });
+    expect(logs.join("\n")).toContain("Model for dev.impl@seat-rig: none saved already — no change recorded.");
+  });
+
+  it("saves the word default as a model name, posting it as --model", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "seat-rig" }, from: "fable", to: "default", changed: true } }, calls);
+    await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-model", "dev.impl", "--model", "default", "--reason", "x"]);
+    });
+    expect(calls[0]!.body).toEqual({ model: "default", reason: "x" });
   });
 
   it("prints the daemon's refusal (message + guidance) and exits 1 on 4xx", async () => {
@@ -1183,6 +1314,20 @@ describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
       "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
     expect(calls).toEqual([{ path: "/api/seat/restart-plan/dev%40r", body: {} }]);
     expect(output.logs.join("\n")).toContain("Target version: 2.1.300. Read now.");
+  });
+
+  it("prints the model the restart carries and why on its own line, not as kept, and names a saved model not applied once", async () => {
+    const base = plan().launch as Record<string, unknown>;
+    const saved = "Carries the saved model sonnet (the running launch had no --model).";
+    const carried = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan({ launch: { ...base, model: "sonnet", modelSource: "saved", modelNote: saved } }) }], []))
+      .parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    const text = carried.logs.join("\n");
+    expect(text).toContain("Kept: cwd /work; effort (no flag); permissions auto.");
+    expect(text).toContain(`Model: ${saved}`);
+    const kept = "The running --model opus is kept; the saved model sonnet isn't applied.";
+    const notApplied = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan({ launch: { ...base, modelSource: "captured", modelNote: kept },
+      savedNotApplied: [kept] }) }], [])).parseAsync(["node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    expect(notApplied.logs.filter((line) => line.includes(kept))).toEqual([`Model: ${kept}`]);
   });
 });
 

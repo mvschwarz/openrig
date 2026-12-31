@@ -585,6 +585,42 @@ describe("Codex runtime adapter", () => {
     expect(tmux.sendKeys).toHaveBeenCalledWith("r01-qa", ["Enter"]);
   });
 
+  // The startup check runs before each file Codex types: a file it holds gets neither its text nor its Enter.
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), undefined, beforeTyping);
+
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
+  });
+
+  // The same check runs before a file goes through the orchestrator's interactive send (native Windows).
+  it("awaits the startup check before handing a send_text file to the interactive send, and hands on nothing it holds", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/first.md": "first", "/rig/second.md": "second" }), sleep: async () => {} });
+    const file = (name: string): ResolvedStartupFile => ({ path: name, absolutePath: `/rig/${name}`, ownerRoot: "/rig",
+      deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] });
+    const calls: string[] = [];
+    const beforeTyping = vi.fn<() => Promise<void>>()
+      .mockImplementationOnce(async () => { calls.push("check"); })
+      .mockImplementationOnce(async () => { calls.push("check"); throw new Error("held: the agent exited"); });
+    const sendInteractiveText = vi.fn<(text: string) => Promise<void>>(async (text) => { calls.push(`send ${text}`); });
+
+    const result = await adapter.deliverStartup([file("first.md"), file("second.md")], makeBinding(), sendInteractiveText, beforeTyping);
+
+    expect(calls).toEqual(["check", "send first", "check"]);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
+  });
+
   // OPR.0.3.3.16 - a >100KB send_text startup pack must still travel through the
   // sendText -> sleep -> sendKeys(["Enter"]) sequence unchanged. The large-payload
   // buffer mechanics live in TmuxAdapter; the adapter hands the full content to
@@ -3854,6 +3890,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
     });
     expect("launchShell" in (commandCalls[0]!.target as Record<string, unknown>)).toBe(false);
@@ -3888,6 +3925,7 @@ describe("CodexRuntimeAdapter launch_wrapper", () => {
       nodeId: "n1",
       generation: "gen-2",
       runtime: "codex",
+      prereviewWindowSeconds: 0,
       launchWrapper: wrapper,
       launchShell: "/bin/bash",
     });

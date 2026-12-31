@@ -1,10 +1,24 @@
+# The pane's shell (-TargetPid) can outlive Codex (-WatchPid) and read any keys left in the console.
+# -WatchStartedAt is the start time of the Codex OpenRig found, as the Windows census read it.
 param([Parameter(Mandatory=$true)][int]$TargetPid,
+      [int]$WatchPid = 0,
+      [string]$WatchStartedAt,
       [string]$PayloadFile,
       [ValidateSet('bracketed','codex','codex-clear')][string]$Mode = 'bracketed')
 $ErrorActionPreference = 'Stop'
+$failureCode = 2 # No write attempted.
 $phase = 'read'
+function Test-Reader { try { $p = Get-Process -Id $readerPid; -not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks -eq $readerBirth } catch { $false } }
 try {
   $birth = (Get-Process -Id $TargetPid).StartTime.ToUniversalTime().Ticks
+  $readerPid = if ($WatchPid) { $WatchPid } else { $TargetPid }
+  $readerBirth = (Get-Process -Id $readerPid).StartTime.ToUniversalTime().Ticks
+  if ($WatchPid) {
+    # Windows may have given Codex's PID to another process. The census reads to the microsecond (10 ticks), PowerShell
+    # to the tick. A missing start time fails here too.
+    $found = [DateTimeOffset]::Parse($WatchStartedAt, [Globalization.CultureInfo]::InvariantCulture).UtcTicks
+    if (($readerBirth - $readerBirth % 10) -ne ($found - $found % 10)) { $phase = 'exited'; throw 'Reader changed' }
+  }
   $text = if ($Mode -eq 'codex-clear') { [char]21 } else { [IO.File]::ReadAllText($PayloadFile, [Text.Encoding]::UTF8) }
   $phase = 'compile'
   Add-Type -TypeDefinition @'
@@ -25,6 +39,7 @@ public static class OpenRigConsoleInput {
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   public static extern bool WriteConsoleInputW(IntPtr handle, InputRecord[] records, uint count, out uint written);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetNumberOfConsoleInputEvents(IntPtr handle, out uint count);
   public static void Write(IntPtr handle, string text, bool codex) {
     for (int start=0; start<text.Length; start+=2048) {
       int count=Math.Min(2048, text.Length-start);
@@ -58,11 +73,30 @@ public static class OpenRigConsoleInput {
     $phase = 'write'
     $codex = $Mode -ne 'bracketed'
     $payload = if ($codex) { $text } else { [char]27 + '[200~' + $text + [char]27 + '[201~' }
+    if ($Mode -eq 'codex' -and -not (Test-Reader)) { $phase = 'exited'; throw 'Target exited' }
+    $failureCode = 1
     [OpenRigConsoleInput]::Write($handle, $payload, $codex)
+    if ($Mode -eq 'codex') {
+      # Codex can treat Enter during a paste as a newline. Wait for an empty queue before the quiet period.
+      $phase = 'drain'
+      $left = [uint32]0
+      $fewest = [uint32]::MaxValue
+      $reading = [Diagnostics.Stopwatch]::StartNew()
+      $progress = 0
+      while ($true) {
+        if (-not [OpenRigConsoleInput]::GetNumberOfConsoleInputEvents($handle, [ref]$left)) { throw 'Input count unavailable' }
+        if ($left -eq 0) { break }
+        if (-not (Test-Reader)) { $phase = 'exited'; throw 'Target exited' }
+        if ($left -lt $fewest) { $fewest = $left; $progress = $reading.ElapsedMilliseconds }
+        if ($reading.ElapsedMilliseconds - $progress -gt 6000) { throw 'Target stopped reading' }
+        Start-Sleep -Milliseconds 20
+      }
+    }
     if ($codex) { Start-Sleep -Milliseconds 250 }
+    if ($Mode -eq 'codex' -and -not (Test-Reader)) { $phase = 'exited'; throw 'Target exited' }
   } finally { [OpenRigConsoleInput]::CloseHandle($handle) | Out-Null; [OpenRigConsoleInput]::FreeConsole() | Out-Null }
 } catch {
   # Diagnostics must never echo payload, credentials or launcher arguments.
   [Console]::Error.WriteLine("Windows console delivery failed at $phase; no successful delivery receipt.")
-  exit 1
+  exit $failureCode
 }

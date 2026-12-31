@@ -19,14 +19,16 @@ node <this skill's folder>/scripts/needs-notes.mjs gather
 ```
 
 For each person it says whether a distill is due: 10 or more new signals (one per card) since their notes were last looked at, or a week
-with at least one. A distill that keeps the notes as they are still counts as a look.
+with at least one, or any signal left of a read cut at its limit (the rest is due at once). A distill that keeps the notes as they are
+still counts as a look.
 For each one due, it prints their notes now (with the revision you'll need), their own policy, and what they did with each card since then:
 - their answer and how fast;
 - Later, Declined with their reason, Already done;
 - "more like this" and "fewer like this", with any words they gave;
 - cards left open a week (a weak "didn't need this").
 
-`gather <person>` shows one person, due or not; `--json` gives the same as data. Nobody due: you're done.
+`gather <person>` shows one person, due or not; `--json` gives the same as data. Nobody due and every read worked: you're done. A
+person whose notes or signals couldn't be read is named as such: save nothing for them, and gather again in a few minutes.
 
 ## 2. Rewrite their notes
 
@@ -62,13 +64,17 @@ Put the observations you didn't turn into principles, and any retired lines with
 ## 3. Save it, and tell them in one sentence
 
 ```bash
-rig gateway human notes set <person> --distill --file <notes file> --archive-file <archive file> --expect <revision> --reason "<one sentence>"
+rig gateway human notes set <person> --distill --file <notes file> --archive-file <archive file> --expect <revision> --observed <through> [--observed-after <card>] --reason "<one sentence>"
 ```
 
 - `--distill` records it as a distill; without it, a change is a hand edit by whoever made it.
 - If it says they weren't told (the update to them couldn't be filed), tell them another way.
 
 - `--expect` is the revision gather printed: if the person edited their notes meanwhile, it's refused; gather again and start from theirs.
+- `--observed` is where the signals you read end (gather prints it): the next read starts there, so a card that came in while you
+  wrote, or one past a read's limit, is still read next time. Gather says when one person has more cards than one read holds: save,
+  then gather again. When gather prints `--observed-after`, keep it: it's the last card of a read cut at its limit, and the next read
+  goes on from it.
 - `--reason` is what the person reads in Needs you, as an update with Undo: what changes for them, in their terms. For example:
   "I'll group routine build updates into one at the end of the day: you acknowledged 5 of 5 without replying."
 - The daemon keeps the last 10 versions, so the person (or you, at their word) can undo it:

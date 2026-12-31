@@ -205,6 +205,212 @@ test("a change the person couldn't be told of says so, and tells the one who mad
   assert.equal(doneWords({ ok: true, told: null }, "Maya", BRING_WORDS.undone), BRING_WORDS.undone);
 });
 
+test("Edit and Undo only where a change can be made: a Studio with writes off offers neither", async () => {
+  assert.equal((await run("GET", "/notes")).body.canEdit, true);
+  assert.equal((await run("GET", "/notes", { writes: false })).body.canEdit, false);
+});
+
+test("a change sent with no answer back says it may have gone through, never that it wasn't saved; a refusal still says so", async () => {
+  const lost = await run("POST", "/notes/save", { daemon: core({ put: { status: 0, body: null } }), body: { person: "maya", text: "- New\n", expect: "abc123" } });
+  assert.equal(lost.code, 502); assert.equal(lost.body.unconfirmed, true); assert.equal(lost.body.why, NOTES_WORDS.unconfirmedSave);
+  const lostUndo = await run("POST", "/notes/undo", { daemon: core({ undo: { status: 0, body: null } }), body: { person: "maya", of: "abc123" } });
+  assert.equal(lostUndo.body.why, NOTES_WORDS.unconfirmedUndo);
+  const refused = await run("POST", "/notes/save", { daemon: core({ put: { status: 503, body: { ok: false, error: "write_failed" } } }), body: { person: "maya", text: "- New\n", expect: "abc123" } });
+  assert.equal(refused.body.why, NOTES_WORDS.failed); assert.equal(refused.body.unconfirmed, undefined);
+});
+
+test("a save refused because the notes changed shows the newer notes, and the next save waits for the person's choice", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/people/notes.mjs");
+  const newer = { ...page().notes, text: "- Someone else's newer line\n", revision: "zzz999" };
+  let reads = 0; const posts = [];
+  const ctx = { href: () => "/people/you/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+    if (o?.method === "POST") { posts.push(o.body); return posts.length === 1 ? { ok: false, stale: true, why: NOTES_WORDS.stale } : { ok: true, changed: true, revision: "new000", told: null }; }
+    reads++; return reads === 1 ? page() : page({ notes: newer });
+  } };
+  let typed = "- My own words\n", onClick = /** @type {any} */ (null);
+  const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: typed, focus() {} } : null; return r; };
+  await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+  const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+  await press("bringEdit");
+  await press("bringSave");
+  assert.equal(posts[0].expect, "abc123", "saved from the version the edit started from");
+  const h = el.innerHTML.replace(/&#39;/g, "'");
+  assert.match(h, /data-bring-newer>[\s\S]*Someone else's newer line/, "the newer notes are shown");
+  assert.match(h, /<button class="btn pri sm" type="button" data-bring-save disabled/, "no save until the person chooses");
+  assert.match(h, /data-bring-said>Your notes changed since you opened them/);
+  await press("bringKeepMine");
+  assert.doesNotMatch(el.innerHTML, /data-bring-newer/);
+  await press("bringSave");
+  assert.deepEqual(posts[1], { person: "maya", text: "- My own words\n", expect: "zzz999" }, "saved over the newer version on purpose, from it");
+});
+
+test("a save that went through whose read-back fails says both: saved, and that the notes couldn't be read again", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/people/notes.mjs");
+  let reads = 0;
+  const ctx = { href: () => "/people/you/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+    if (o?.method === "POST") return { ok: true, changed: true, revision: "new000", told: null };
+    reads++; return reads === 1 ? page() : { ok: false, why: "Studio couldn't read the notes." };
+  } };
+  let onClick = /** @type {any} */ (null);
+  const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: "- My own words\n", focus() {} } : null; return r; };
+  await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+  const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+  await press("bringEdit");
+  await press("bringSave");
+  const h = el.innerHTML.replace(/&#39;/g, "'");
+  assert.match(h, /data-bring-said>[^<]*Saved/, "the save is still said");
+  assert.ok(h.includes(BRING_WORDS.readBackFailed), "and that the notes couldn't be read back");
+  assert.doesNotMatch(h, /role="alert">Studio couldn't read the notes/, "the read error doesn't replace the page");
+});
+
+test("writes off: the reason under the notes says changing notes is turned off, never that Studio doesn't know who you are", async () => {
+  const r = await run("GET", "/notes", { writes: false });
+  assert.equal(r.body.writesOff, true); assert.equal(r.body.canEdit, false);
+  assert.equal((await run("GET", "/notes")).body.writesOff, undefined);
+  const h = toHtml(bringTpl(r.body, st())).replace(/&#39;/g, "'");
+  assert.ok(h.includes(BRING_WORDS.readOnlyWrites)); assert.ok(!h.includes("doesn't know who you are"));
+  const other = toHtml(bringTpl((await run("GET", "/notes/rosa", { writes: false })).body, st())).replace(/&#39;/g, "'");
+  assert.ok(other.includes(BRING_WORDS.readOnlyWritesOf("Rosa")));
+});
+
+test("a save Core never answered that did land says Saved. and leaves Edit; one that didn't keeps the words and says it couldn't tell", async () => {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/people/notes.mjs");
+  for (const landed of [true, false]) {
+    let reads = 0;
+    const ctx = { href: () => "/people/you/notes", api: async (/** @type {string} */ _u, /** @type {any} */ o) => {
+      if (o?.method === "POST") return { ok: false, unconfirmed: true, why: NOTES_WORDS.unconfirmedSave };
+      reads++; return reads === 1 || !landed ? page() : page({ notes: { ...page().notes, text: "- My own words\n", revision: "lan000" } });
+    } };
+    let onClick = /** @type {any} */ (null);
+    const el = fakeEl({}); const make = el.ownerDocument.createElement;
+    el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { if (t === "click") onClick = fn; };
+      r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? { value: "- My own words\n", focus() {} } : null; return r; };
+    await bringMain(el, { notes: true }, ctx, new AbortController().signal);
+    const press = async (/** @type {string} */ key) => { onClick({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+    await press("bringEdit"); await press("bringSave");
+    const h = el.innerHTML.replace(/&#39;/g, "'");
+    if (landed) {
+      assert.match(h, /data-bring-said>Saved\.</); assert.doesNotMatch(h, /data-bring-newer|data-bring-text/, "out of Edit, no newer-notes card");
+    } else {
+      assert.match(h, /data-bring-said>Studio couldn't tell whether that was saved/); assert.match(h, /data-bring-text/, "still editing, words kept");
+    }
+  }
+});
+
+// The people list, an edit while Save is out, the busy guard, an uncertain save, and a draft across
+// Studio's update Reload.
+test("the notes page lists no routing-only person (the config's hiddenPeople), yet their notes still open by address", async () => {
+  const viewer = { entityId: "maya", name: "Maya", hiddenPeople: ["rosa"] };
+  const r = await run("GET", "/notes", { viewer });
+  assert.deepEqual(r.body.people.map((/** @type {any} */ p) => p.id), ["maya"]);
+  const direct = await run("GET", "/notes/rosa", { viewer });
+  assert.equal(direct.code, 200); assert.equal(direct.body.person.id, "rosa");
+});
+
+/** The value a drawn template binds to the notes box (`.value=${…}`), or undefined when it draws no box. @param {any} v @returns {any} */
+function boxBinding(v) {
+  if (Array.isArray(v)) { for (const x of v) { const b = boxBinding(x); if (b !== undefined) return b; } return undefined; }
+  if (!v || typeof v !== "object" || !Array.isArray(v.strings) || !Array.isArray(v.values)) return undefined;
+  for (let i = 0; i < v.values.length; i++) {
+    // In the box's own tag (other bindings may split it): the text since its opening, with no ">" yet, ends in ".value=".
+    if (/<textarea data-bring-text[^>]*\.value=$/.test(v.strings.slice(0, i + 1).join("\u0000"))) return v.values[i];
+    const b = boxBinding(v.values[i]); if (b !== undefined) return b;
+  }
+  return undefined;
+}
+
+/** The page run in the fake DOM: its click and input handlers, the box (its value set from the page's own .value binding when that
+ *  changes, as lit sets it; `typed` is what the person typed before), and a fake sessionStorage. */
+async function livePage(/** @type {any} */ api, { typed = "- My own words\n", storage = new Map() } = {}) {
+  const { fakeEl } = await import("./browser/tpl-string.mjs");
+  const { bringMain } = await import("../web/places/people/notes.mjs");
+  const box = { value: typed, focus() {} };
+  /** @type {Record<string, any>} */ const on = {};
+  const el = fakeEl({}); const make = el.ownerDocument.createElement;
+  let bound = /** @type {any} */ (undefined);
+  el.ownerDocument.createElement = () => { const r = make(); r.addEventListener = (/** @type {string} */ t, /** @type {any} */ fn) => { on[t] = fn; };
+    r.querySelector = (/** @type {string} */ s) => s === "[data-bring-text]" ? box : null;
+    const drawIt = r._$litPart$._$AI; r._$litPart$._$AI = (/** @type {any} */ v) => { drawIt(v); const b = boxBinding(v); if (b !== undefined && b !== bound) box.value = b; bound = b; };
+    return r; };
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (/** @type {string} */ k) => storage.get(k) ?? null,
+    setItem: (/** @type {string} */ k, /** @type {string} */ v) => { storage.set(k, v); }, removeItem: (/** @type {string} */ k) => { storage.delete(k); } } });
+  const done = () => { if (prev) Object.defineProperty(globalThis, "sessionStorage", prev); else delete (/** @type {any} */ (globalThis)).sessionStorage; };
+  await bringMain(el, { notes: true }, { href: () => "/people/you/notes", api }, new AbortController().signal);
+  const press = async (/** @type {string} */ key) => { on.click({ target: { closest: () => ({ dataset: { [key]: "" } }) } }); await new Promise((ok) => setTimeout(ok, 20)); };
+  const type = (/** @type {string} */ v) => { box.value = v; on.input?.({ target: Object.assign(box, { matches: (/** @type {string} */ s) => s === "[data-bring-text]" }) }); };
+  return { el, box, press, type, storage, done, html: () => el.innerHTML.replace(/&#39;/g, "'") };
+}
+
+test("while Save is out the box is read-only and Save stays busy until the notes are read back", async () => {
+  /** @type {(v: any) => void} */ let answer = () => {}; /** @type {(v: any) => void} */ let reread = () => {}; let reads = 0;
+  const p = await livePage(async (/** @type {string} */ _u, /** @type {any} */ o) => o?.method === "POST" ? new Promise((ok) => { answer = ok; })
+    : ++reads === 1 ? page() : new Promise((ok) => { reread = ok; }));
+  try {
+    await p.press("bringEdit"); await p.press("bringSave");
+    assert.match(p.html(), /<textarea data-bring-text[^>]* readonly/, "the box can't change under the save");
+    answer({ ok: true, changed: true, revision: "def456", told: null }); await new Promise((ok) => setTimeout(ok, 20));
+    assert.match(p.html(), /data-bring-undo="abc123" disabled|data-bring-save disabled/, "still busy while the notes are read back");
+    reread(page({ notes: { ...page().notes, text: "- My own words\n", revision: "def456" } })); await new Promise((ok) => setTimeout(ok, 20));
+    assert.doesNotMatch(p.html(), / disabled/, "free once the read is back");
+  } finally { p.done(); }
+});
+
+test("an unanswered save counts as saved only when the notes now hold exactly those words, and on someone else's says their being told is unknown", async () => {
+  for (const [stored, mine, expect] of /** @type {const} */ ([["- My own words", true, "keeps"], ["- My own words\n", true, "saved"], ["- My own words\n", false, "unknown"]])) {
+    let reads = 0;
+    const p = await livePage(async (/** @type {string} */ _u, /** @type {any} */ o) => o?.method === "POST" ? { ok: false, unconfirmed: true, why: NOTES_WORDS.unconfirmedSave }
+      : page({ ...(mine ? {} : { me: { id: "rosa", name: "Rosa" } }), notes: { ...page().notes, ...(++reads > 1 ? { text: stored, revision: "lan000" } : {}) } }));
+    try {
+      await p.press("bringEdit"); p.type("- My own words\n"); await p.press("bringSave");
+      const h = p.html();
+      if (expect === "keeps") { assert.match(h, /data-bring-said>Studio couldn't tell whether that was saved/); assert.match(h, /data-bring-text/); }
+      else if (expect === "saved") assert.match(h, /data-bring-said>Saved\.</);
+      else { assert.ok(h.includes(`data-bring-said>${BRING_WORDS.toldUnknown("Maya")}<`), h.slice(0, 400)); assert.doesNotMatch(h, /data-bring-text/); }
+    } finally { p.done(); }
+  }
+  assert.equal(BRING_WORDS.toldUnknown("Maya"), "Saved, but Studio couldn't confirm Maya was told. Tell them yourself if they should know.");
+});
+
+test("what's typed in the notes, and the version it started from, come back after Studio's update Reload; a save or Cancel drops them", async () => {
+  const storage = new Map();
+  const first = await livePage(async () => page(), { storage });
+  try { await first.press("bringEdit"); first.type("- Typed before the reload\n"); } finally { first.done(); }
+  assert.equal(storage.size, 1, "kept in this tab");
+  let reads = 0; const posts = /** @type {any[]} */ ([]);
+  // Nothing typed this time: the box holds only what the page binds to it.
+  const again = await livePage(async (/** @type {string} */ _u, /** @type {any} */ o) => o?.method === "POST" ? (posts.push(o.body), { ok: true, changed: true, revision: "def456", told: null })
+    : ++reads === 1 ? page({ notes: { ...page().notes, text: "- Someone's newer line\n", revision: "zzz999" } }) : page(), { storage, typed: "" });
+  try {
+    const h = again.html();
+    assert.match(h, /<textarea data-bring-text/, "back in Edit");
+    assert.equal(again.box.value, "- Typed before the reload\n", "the box shows the draft, never the saved notes");
+    assert.match(h, /data-bring-newer/, "from the version it started on: the newer notes are shown first");
+    await again.press("bringKeepMine"); await again.press("bringSave");
+    assert.deepEqual(posts[0], { person: "maya", text: "- Typed before the reload\n", expect: "zzz999" }, "the draft, saved over the newer notes on purpose");
+    assert.equal(storage.size, 0, "saved: nothing kept");
+  } finally { again.done(); }
+  const third = await livePage(async () => page(), { storage });
+  try { await third.press("bringEdit"); third.type("- Second thoughts\n"); await third.press("bringCancel"); assert.equal(storage.size, 0, "Cancel drops it"); } finally { third.done(); }
+});
+
+test("a save reads back the person it changed, by address, even if another tab now views as someone else", async () => {
+  const urls = /** @type {string[]} */ ([]);
+  const p = await livePage(async (/** @type {string} */ u, /** @type {any} */ o) => { if (o?.method === "POST") return { ok: true, changed: true, revision: "def456", told: null };
+    urls.push(u); return urls.length === 1 ? page() : page({ person: { id: "rosa", name: "Rosa" } }); });
+  try {
+    await p.press("bringEdit"); await p.press("bringSave");
+    assert.deepEqual(urls, ["/api/places/people/notes", "/api/places/people/notes/maya"]);
+  } finally { p.done(); }
+});
+
 // One place for the notes: Settings' server answers no notes route any more; People's does.
 test("Settings answers no notes route; People's server does", async () => {
   let out = null;

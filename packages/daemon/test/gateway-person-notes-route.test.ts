@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -165,5 +165,119 @@ describe("/api/gateway/human/:id/notes", () => {
       const none = await withDb.request("/human/nobody/signals");
       expect(none.status).toBe(404); expect((await none.json()).message).toMatch(/^"nobody" isn't a person here/);
     } finally { db.close(); }
+  });
+  // Whose words are protected as the person's own (and whose change tells nobody) is decided by the transport, not by a claim.
+  it("the person's own edit needs the person named by the transport; claimed in the body, or from an unknown origin, it's an edit in their name, and they're told", async () => {
+    const claimed = await app.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "- claimed\n", actor: "maya@external" }) });
+    expect(await claimed.json()).toMatchObject({ ok: true, changed: true, kind: "edit", told: "qitem-1" });
+    expect(created[0]).toMatchObject({ destinationSession: "maya@external", humanIntent: "update" });
+    expect(String(created[0]!.body)).toMatch(/couldn't confirm came from you/);
+    let n = await (await app.request("/human/maya/notes")).json();
+    expect(n.last).toMatchObject({ kind: "edit", by: "maya@external" }); expect(n.own).toBeNull();
+    const unknown = await app.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "maya@external", "x-openrig-origin-unknown": "true" }, body: JSON.stringify({ text: "- unknown origin\n" }) });
+    expect(await unknown.json()).toMatchObject({ ok: true, kind: "edit", told: "qitem-2" });
+    const own = await as("maya@external", { text: "- mine\n" });
+    expect(await own.json()).toMatchObject({ ok: true, kind: "person", told: null });
+    n = await (await app.request("/human/maya/notes")).json();
+    expect(n.own).toMatchObject({ text: "- mine\n" }); expect(created).toHaveLength(2);
+  });
+
+  it("a write without the notes' text is refused, never taken as empty notes; an explicit empty text clears them", async () => {
+    await as("maya@external", { text: "- keep me\n" });
+    for (const body of [{}, { text: null }, { text: 3 }]) {
+      const r = await as("maya@external", body);
+      expect(r.status).toBe(400); expect((await r.json()).error).toBe("bad_request");
+    }
+    const junk = await app.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "maya@external" }, body: "{not json" });
+    expect(junk.status).toBe(400);
+    expect((await (await app.request("/human/maya/notes")).json()).text).toBe("- keep me\n");
+    expect(await (await as("maya@external", { text: "" })).json()).toMatchObject({ ok: true, changed: true });
+    expect((await (await app.request("/human/maya/notes")).json()).text).toBe("");
+  });
+
+  it("the next signals read starts where the distill's review ended (its observed), not when it was saved: a card answered meanwhile is read", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const insert = db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+        VALUES (?, ?, ?, 'dev-build@lab', 'maya@external', 'pending', 'routine', 'BODY', ?, 'update')`);
+      const t0 = new Date(Date.now() - 3600_000).toISOString();
+      insert.run("q-first", t0, t0, "Read before the save");
+      const withDb = new Hono();
+      withDb.use("*", async (c, next) => { c.set("db" as never, db as never); await next(); });
+      withDb.route("/", gatewayRoutes({ home }));
+      const read = await (await withDb.request("/human/maya/signals")).json();
+      expect(read.through).toBe(read.readAt);
+      // A card comes in after the read, before the save.
+      await new Promise((r) => setTimeout(r, 20));
+      const between = new Date().toISOString();
+      insert.run("q-between", between, between, "Came in while the distill was written");
+      await new Promise((r) => setTimeout(r, 20));
+      const saved = await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- x\n", kind: "distill", reason: "r", expect: "", observed: read.through }) });
+      expect((await saved.json()).ok).toBe(true);
+      expect((await (await withDb.request("/human/maya/notes")).json()).observedThrough).toBe(read.through);
+      expect((await (await withDb.request("/human/maya/signals")).json()).cards.map((c: { title: string }) => c.title)).toEqual(["Came in while the distill was written"]);
+    } finally { db.close(); }
+  });
+
+  // More than a read's limit arriving at one moment (CodeRabbit on #5602): the distill saves the read's end with its last card, and each
+  // next default read goes on from there, so every card is reached and none is read twice; asking with since and after does the same.
+  it("a read cut inside one moment: the distill saves its last card too, and the next default read goes on from it", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const insert = db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body, summary, human_intent)
+        VALUES (?, ?, ?, 'dev-build@lab', 'maya@external', 'done', 'routine', 'BODY', ?, 'update')`);
+      const t0 = new Date(Date.now() - 3600_000).toISOString();
+      for (let n = 0; n < 700; n++) insert.run(`q-tie-${String(n).padStart(4, "0")}`, t0, t0, `Tie ${n}`);
+      const withDb = new Hono();
+      withDb.use("*", async (c, next) => { c.set("db" as never, db as never); await next(); });
+      withDb.route("/", gatewayRoutes({ home }));
+      const seen: string[] = [];
+      let read = await (await withDb.request("/human/maya/signals")).json();
+      seen.push(...read.cards.map((c: { title: string }) => c.title));
+      expect(read.truncated).toBe(true);
+      expect(read.through).toBe(t0);
+      expect(read.throughAfter).toBe("q-tie-0499");
+      // Asked by hand with since and after: the rest.
+      const asked = await (await withDb.request(`/human/maya/signals?since=${encodeURIComponent(read.through)}&after=${read.throughAfter}`)).json();
+      expect(asked.cards).toHaveLength(200);
+      const saved = await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- x\n", kind: "distill", reason: "r", expect: "", observed: read.through, observedAfter: read.throughAfter }) });
+      expect((await saved.json()).ok).toBe(true);
+      expect(await (await withDb.request("/human/maya/notes")).json()).toMatchObject({ observedThrough: t0, observedAfter: "q-tie-0499" });
+      read = await (await withDb.request("/human/maya/signals")).json();
+      seen.push(...read.cards.map((c: { title: string }) => c.title));
+      expect(read.truncated).toBe(false);
+      expect(seen).toHaveLength(700);
+      expect(new Set(seen).size).toBe(700);
+      // A hand edit keeps the saved end and its card; the next distill without a card clears it.
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- y\n", reason: "r" }) });
+      expect((await (await withDb.request("/human/maya/notes")).json()).observedAfter).toBe("q-tie-0499");
+      await withDb.request("/human/maya/notes", { method: "PUT", headers: { "content-type": "application/json", "x-openrig-session": "operator-agent@kernel" },
+        body: JSON.stringify({ text: "- z\n", kind: "distill", reason: "r", observed: read.through }) });
+      expect((await (await withDb.request("/human/maya/notes")).json()).observedAfter).toBe(null);
+    } finally { db.close(); }
+  });
+
+  // A person registry that's there but can't be read (its fragments' folder can't be listed) throws from the read; these routes say
+  // it can't be read, with the path and the fix, like the gateway's other routes, never an unhandled error. Skipped for uid 0.
+  it.skipIf(process.getuid?.() === 0)("notes and signals answer 503 with the fix when the person registry can't be read", async () => {
+    const withDb = new Hono();
+    withDb.use("*", async (c, next) => { c.set("db" as never, {} as never); await next(); });
+    withDb.route("/", gatewayRoutes({ home }));
+    const folder = join(home, "gateway", "humans");
+    chmodSync(folder, 0o300);
+    const [notes, signals] = await (async () => {
+      try { return [await app.request("/human/maya/notes"), await withDb.request("/human/maya/signals")]; } finally { chmodSync(folder, 0o755); }
+    })();
+    for (const [what, r] of [["notes", notes], ["signals", signals]] as const) {
+      expect(r.status, what).toBe(503);
+      const body = await r.json() as { error: string; message: string };
+      expect(body.error, what).toBe("human_registry_unavailable");
+      expect(body.message, what).toContain(`can't read the person registry at ${folder} (EACCES)`);
+    }
   });
 });

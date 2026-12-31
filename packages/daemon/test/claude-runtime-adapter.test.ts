@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -14,10 +14,16 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { resolveReadinessTimeoutMs } from "../src/domain/readiness-timeout.js";
 import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.js";
+import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
+
+// Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.
+beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
@@ -222,8 +228,9 @@ describe("automatic new-team Auto availability", () => {
       expect(sent.args.slice(-2)).toEqual(["--resume", token]);
       const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
       expect(settings.custom).toBe("kept");
-      expect(sent.packetRoot).toEqual(expect.any(String));
-      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(sent.packetRoot).toBeUndefined();
+      // Both an explicit runner root and the ordinary home default keep their grant without a launch override.
+      expect(settings.permissions.allow).toContain(`Read(/${compactionPacketRoot(stateDir)}/${token}-*/restore-instructions.md)`);
       expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
       expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
       expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
@@ -426,6 +433,68 @@ it("the pod-aware managed continuation retains custom options and the current re
   await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude", claudeLaunch: launch }, { name: "seat", resumeToken: "same" });
   expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ continuationConfigDir: launch.configDir }), "auto");
   expect(command).toHaveBeenCalledWith([...launch.args, "--permission-mode", "auto", "--resume", "same"], { OPENRIG_RESUME_LAUNCH: "same" });
+});
+
+// The pod-aware resume of captured arguments carries the model the one continuation rule picks (resolveContinuationModel),
+// and its notes say which evidence decided it, only when those arguments were what it sent.
+describe("a pod-aware continuation of captured arguments carries the model the continuation rule picks", () => {
+  async function continueWith(running: string[], extra: Partial<NodeBinding> = {}, opts: { resumeToken?: string } = { resumeToken: "same" }) {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "private-launch");
+    const prepare = vi.fn(async () => ({ command, assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", claudeExecutable: "/native/claude",
+      claudeLaunch: { args: running, configDir: null, warnings: [] }, ...extra }, { name: "seat", ...opts });
+    return { sent: command.mock.calls[0]![0], warnings: (result as { warnings?: string[] }).warnings ?? [] };
+  }
+
+  it("keeps the running --model over a differing saved model, and says the saved one isn't applied", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json", "--model", "opus"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "opus", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("The running --model opus is kept; the saved model sonnet isn't applied.");
+  });
+
+  it("carries the saved model when the running launch had no --model", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"], { model: "sonnet" });
+    expect(sent).toEqual(["--settings", "/custom rules.json", "--model", "sonnet", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the saved model sonnet (the running launch had no --model).");
+  });
+
+  it("carries no --model when the running launch had none and none is saved, and doesn't call that kept", async () => {
+    const { sent, warnings } = await continueWith(["--settings", "/custom rules.json"]);
+    expect(sent).not.toContain("--model");
+    expect(warnings).toContain("No --model is carried: no model is saved, so Claude's own resume choice applies.");
+    expect(warnings.join(" ")).not.toMatch(/--model\S* is kept|no --model flag/);
+  });
+
+  it("a model kept for this launch replaces the running --model", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus", "--settings", "/custom rules.json"],
+      { model: "fable", claudeLaunch: { args: ["--model", "opus", "--settings", "/custom rules.json"], configDir: null, warnings: [], keepModel: "fable" } });
+    expect(sent).toEqual(["--model", "fable", "--settings", "/custom rules.json", "--permission-mode", "auto", "--resume", "same"]);
+    expect(warnings).toContain("Carries the model fable kept for this launch, in place of the running --model opus.");
+  });
+
+  it("a fresh launch is unchanged: it sends the saved model and no continuation notes", async () => {
+    const { sent, warnings } = await continueWith(["--model", "opus"], { model: "sonnet" }, {});
+    expect(sent).not.toContain("opus");
+    expect(sent[sent.indexOf("--model") + 1]).toBe("sonnet");
+    expect(warnings.join(" ")).not.toMatch(/is kept|replaces the running|Carries|No --model is carried/);
+  });
+
+  it("a resume that sends its ordinary arguments carries the saved model and no notes about the captured ones", async () => {
+    // A classic resume without the running Claude's executable sends the seat's ordinary command, not the captured one.
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {} });
+    vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+    const result = await adapter.launchHarness({ ...makeBinding(), launchPosture: "floor", model: "sonnet",
+      claudeLaunch: { args: ["--model", "opus", "--dangerously-skip-permissions"], warnings: [] } }, { name: "seat", resumeToken: "same" });
+    const typed = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(typed).toContain("--model 'sonnet'");
+    expect(typed).not.toContain("opus");
+    expect(((result as { warnings?: string[] }).warnings ?? []).join(" ")).not.toMatch(/running --model|is kept|replaces the running/);
+  });
 });
 
 it.each([
@@ -1584,9 +1653,11 @@ describe("Claude Code runtime adapter", () => {
     // `launchScript.readAt`, when given: the launch goes as a staged script (sendShellCommand, as in production), which the
     // pane's shell reads before the nth capture (never, when undefined); the tmux adapter says whether it's still unread,
     // and gives the exact line it typed to run the script (`typed`), which the pane shows once the shell reads it.
-    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number } } = {}) => {
+    const run = async (opts: { screen?: (read: number) => string; rows?: (read: number) => typeof occupied; paneCommand?: string; command?: (read: number) => string; readinessTimeoutMs?: number; autoDrive?: boolean; launchScript?: { readAt?: number }; windows?: boolean; listsPane?: boolean } = {}) => {
       let reads = 0;
-      const tmux = mockTmux();
+      const tmux = Object.assign(mockTmux(), opts.windows ? { isNativeWindows: true } : {});
+      // The session's one pane, so readiness's process proof can run (and pin what it finds).
+      if (opts.listsPane) vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
       const staged = opts.launchScript;
       if (staged) {
         tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
@@ -2031,6 +2102,82 @@ describe("Claude Code runtime adapter", () => {
       const otherClaude = { ...claude, command: "claude --permission-mode acceptEdits --resume some-other-session --name other" };
       const booting = [{ ...pane, tpgid: 11 }, launchScript];
 
+      // "slow" turns red when a resume keeps asking a console that takes 15 s to fail.
+      it.each(["unavailable", "timeout", "slow", "one good read"])(
+        "keeps a slow Windows resume behind a child's label when the console read fails (%s)", async failure => {
+        const executablePath = "C:\\bin\\claude.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("git");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        if (failure !== "unavailable") vi.mocked(tmux.capturePaneContent).mockResolvedValue("Restored conversation\n❯\n  ⏵⏵ bypass permissions on");
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [
+            { pid: pane.pid, ppid: 1, command: "pwsh.exe", platform: "win32", startedAt: "2026-01-01T00:00:00Z" },
+            { pid: claude.pid, ppid: pane.pid, platform: "win32", executablePath, executableName: "claude.exe",
+              command: executablePath + " --resume abc-123", startedAt: "2026-01-01T00:00:01Z" },
+          ] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        let goodReads = failure === "one good read" ? 1 : 0;
+        const occupant = vi.spyOn(adapter as unknown as { paneOccupant: (...args: unknown[]) => Promise<string> }, "paneOccupant");
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => {
+          if (failure === "timeout") throw new Error("console timed out");
+          if (failure === "slow") clock += 15_000;
+          // The one good read shows this launch's own Claude under its drawn screen, as the quick window ends.
+          return occupant.mock.calls.length > 0 && goodReads-- > 0 ? [pane.pid, claude.pid] : null;
+        });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false, recovery: "attention_required" });
+          expect(tmux.capturePaneContent).toHaveBeenCalledTimes(31);
+          expect(consoleRead).toHaveBeenCalledWith(pane.pid);
+          if (failure === "slow") expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
+      // Red when the check for a return to the shell keeps asking a console that took 15 s to fail.
+      it("asks a slow failing console once while it checks for a return to a Windows shell", async () => {
+        const shellPath = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("pwsh");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [{ pid: pane.pid, ppid: 1, platform: "win32", executablePath: shellPath, executableName: "pwsh.exe",
+            command: `"${shellPath}" -NoLogo`, startedAt: "2026-01-01T00:00:00Z" }] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false, recovery: "attention_required" });
+          expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
+      // Red when the resume wait's Codex checks ask a console that took 15 s to fail again.
+      it("asks a slow failing console once while it checks for a Codex under a Windows shell", async () => {
+        const shellPath = "C:\\Program Files\\PowerShell\\7\\pwsh.exe", codexPath = "C:\\bin\\codex.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("pwsh");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [{ pid: pane.pid, ppid: 1, platform: "win32", executablePath: shellPath, executableName: "pwsh.exe",
+            command: `"${shellPath}" -NoLogo`, startedAt: "2026-01-01T00:00:00Z" },
+          { pid: 13, ppid: pane.pid, platform: "win32", executablePath: codexPath, executableName: "codex.exe",
+            command: `"${codexPath}" resume some-codex-session`, startedAt: "2026-01-01T00:00:01Z" }] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false });
+          expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
       it("a stable Codex under the shell is not waited for", async () => {
         const { result, reads } = await run({ rows: () => [...booting, codex] });
         expect(result).toEqual(timedOut);
@@ -2075,6 +2222,31 @@ describe("Claude Code runtime adapter", () => {
               screen: (read) => (read < 20 ? "" : trust) });
             expect(result).toEqual(timedOut);
             expect(tmux.sendKeys).toHaveBeenCalledTimes(1); // the launch command's own Enter, none for the prompt
+          });
+
+        // The first poll's headerless screen pins Claude 12 for this launch on readiness's first sample; its second sample
+        // finds no Claude, so the resume goes on. The pane then shows only the launch script until the prompt is drawn (read
+        // 20), so the check before the key is the first to see the Claude at the prompt. A Claude naming this launch's
+        // conversation is this launch's occupant, the pinned process or a changed one (the treatment before #5577): both are
+        // answered. A different conversation's Claude and a Codex still aren't (the test above).
+        // Red (no Enter, a timeout) when a changed process with the same conversation is taken as another.
+        it.each([["the Claude this launch pinned is answered", 12, true], ["a changed process naming the same conversation is answered too", 13, true]] as const)(
+          "%s", async (_label, atPrompt, answered) => {
+            const headerless = "Restored conversation\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+            let listings = 0;
+            // `read` counts screen reads made so far: above 20, the prompt is on screen.
+            const { result, tmux } = await run({ autoDrive: true, listsPane: true,
+              rows: (read) => (++listings === 1 ? occupied : listings === 2 || read <= 20 ? booting : [...booting, { ...claude, pid: atPrompt }]),
+              screen: (read) => (read === 0 ? headerless : read < 20 ? "" : read < 23 ? trust : tui) });
+            expect(listings).toBeGreaterThan(2);
+            if (answered) {
+              expect(result).toMatchObject({ ok: true });
+              expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toContain("Enter");
+            } else {
+              // The timed-out result, with the process this launch pinned.
+              expect(result).toEqual({ ...timedOut, launchedProcess: { pid: 12, startedAt } });
+              expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+            }
           });
 
         it("with nothing seen under the pane (an occupant the wait hasn't checked) is not answered either", async () => {
@@ -2126,6 +2298,27 @@ describe("Claude Code runtime adapter", () => {
           expect(driven.result).toEqual(plain.result);
           expect(driven.reads).toBe(plain.reads);
           expect(driven.tmux.sendKeys).toHaveBeenCalledTimes(1);
+        });
+
+        // The occupant check can take seconds on native Windows (a console read, up to 15 s). Red when the key comes from the
+        // screen read before it: here Enter, sent to a prompt whose focus has moved to "No, exit".
+        const focusMoves = (windows: boolean) => {
+          const onNo = "Accessing workspace:\n/fixture\n  1. Yes, I trust this folder\n❯ 2. No, exit";
+          let moved = false;
+          return run({ autoDrive: true, windows, rows: (read) => { if (read === 21) moved = true; return occupied; },
+            screen: (read) => (read < 20 ? "" : !moved ? trust : read < 25 ? onNo : tui) });
+        };
+        it("on native Windows, takes no key from a screen that changed while the occupant was checked", async () => {
+          const { result, tmux } = await focusMoves(true);
+          expect(result).toMatchObject({ ok: true });
+          // After the launch command's own Enter: only the fresh screen's Down.
+          expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toEqual(["Down"]);
+        });
+        // Red when macOS and Linux read the screen again too: they send keys as on main, from the screen read before the check.
+        it("on macOS and Linux, takes the key from the screen read before the occupant check, as on main", async () => {
+          const { result, tmux } = await focusMoves(false);
+          expect(result).toMatchObject({ ok: true });
+          expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toEqual(["Enter", "Down"]);
         });
 
         it("in the quick window is answered as before, whoever holds the pane", async () => {
