@@ -8,6 +8,7 @@ import * as outboxHandler from "../src/domain/outbox-handler.js";
 import { STANDBY_WAKE_HELD_TAG } from "../src/domain/standby-send.js";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
+import { DeliveryGuardError } from "../src/domain/seat-delivery-guard.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // After a failed wake (a live case): the seat's old pane is dead and its kept messages wait. None is lost into
@@ -192,17 +193,25 @@ describe("rig launch of a seat whose wake failed", () => {
     hidden: { rows: [], permissionHiddenPids: [4242] },
     unreadable: null,
   } as const;
-  async function launchWith(kept: "present" | "absent" | "transport_unavailable" | "throws", table: keyof typeof tables = "serverRuns") {
+  /** `lease`: the lifecycle lease refuses this request before its callback (as the guard does when the seat's occupant
+   *  changed while it waited), or the standby restore throws after admission. */
+  async function launchWith(kept: "present" | "absent" | "transport_unavailable" | "throws", table: keyof typeof tables = "serverRuns",
+    lease?: { refuses?: string; restoreThrows?: string }) {
     const launches: Array<Record<string, unknown>> = [];
     const leased: string[][] = [];
     const probed: string[] = [];
     const app = new Hono();
     app.use("*", async (c, next) => {
       c.set("rigRepo" as never, { db, getRig: () => ({ rig: { id: "rig", name: "team" }, nodes: [{ id: "worker", logicalId: "work.worker", podId: "pod-work" }] }) } as never);
-      c.set("tmuxAdapter" as never, { deliveryGuard: { lifecycle: async <T>(ids: string[], fn: () => Promise<T>) => { leased.push(ids); return fn(); } },
+      c.set("tmuxAdapter" as never, { deliveryGuard: { lifecycle: async <T>(ids: string[], fn: () => Promise<T>) => {
+          leased.push(ids);
+          if (lease?.refuses) throw new DeliveryGuardError(lease.refuses, "Input target/occupant changed; no input written.");
+          return fn();
+        } },
         probeSession: async (name: string) => { probed.push(name); if (kept === "throws") throw new Error("tmux failed"); return kept === "transport_unavailable" ? { state: kept, cause: "no server" } : { state: kept }; } } as never);
       c.set("restoreOrchestrator" as never, { launchSingleNode: vi.fn(async (_rig: string, logicalId: string, opts: Record<string, unknown>) => {
         launches.push(opts);
+        if (lease?.restoreThrows) throw new DeliveryGuardError(lease.restoreThrows, "The restore's own guard refused.");
         return { ok: true, launched: [{ nodeId: "worker", logicalId, status: "resumed" }], alreadyRunning: [], failedTargets: [], unmatchedIds: [] };
       }) } as never);
       c.set("podInstantiator" as never, { launchFirstMaterializedNode: async () => undefined } as never);
@@ -211,7 +220,8 @@ describe("rig launch of a seat whose wake failed", () => {
     });
     app.route("/api/rigs/:rigId/nodes", nodesRoutes);
     const response = await app.request("/api/rigs/rig/nodes/work.worker/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    return { status: response.status, launches, leased, probed };
+    const body = await response.json().catch(() => null) as { code?: string } | null;
+    return { status: response.status, launches, leased, probed, body };
   }
 
   it("3: resumes it in its own kept pane, as the wake does, rather than colliding with that session", async () => {
@@ -240,6 +250,25 @@ describe("rig launch of a seat whose wake failed", () => {
     expect(launches[0]).toMatchObject({ standby: expect.objectContaining({ nodeId: "worker" }) });
   });
 
+  it("3e: a wake that changed the seat's occupant while the launch waited for its lease: standby_changed, and neither launch runs", async () => {
+    const { status, body, launches, probed } = await launchWith("present", "serverRuns", { refuses: "guard_target_changed" });
+    expect(status).toBe(409);
+    expect(body).toMatchObject({ ok: false, code: "standby_changed" });
+    expect(probed).toEqual([]);
+    expect(launches).toEqual([]);
+  });
+
+  it("3f: another refusal of the lease keeps its own answer, and an error after admission isn't taken for a changed standby", async () => {
+    const refused = await launchWith("present", "serverRuns", { refuses: "typing_guard_enabled" });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({ code: "typing_guard_enabled" });
+    expect(refused.launches).toEqual([]);
+    const after = await launchWith("present", "serverRuns", { restoreThrows: "guard_target_changed" });
+    expect(after.status).toBe(409);
+    expect(after.body).toMatchObject({ code: "guard_target_changed" });
+    expect(after.launches).toHaveLength(1);   // the resume itself, once; no ordinary launch after it
+  });
+
   it.each(["serverGone", "pidReused"] as const)("3d: a reaped seat whose tmux server has ended (unreachable, and the process table shows it %s) takes the ordinary launch", async table => {
     const { status, launches } = await launchWith("transport_unavailable", table);
     expect(status).toBe(201);
@@ -249,7 +278,7 @@ describe("rig launch of a seat whose wake failed", () => {
 });
 
 describe("what a launch says about messages waiting for the seat", () => {
-  it("7: kept messages are counted whether still kept or already being typed, and said to be typed in the order sent; other held ones keep their line", async () => {
+  it("7: kept messages are counted whether still kept or already being typed, and said to be next to be typed, in the order sent; other held ones keep their line", async () => {
     const db = cloneAllMigrationsTestDb(); const outbox = new OutboxHandler(db);
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
     db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker','rig','worker','claude-code','/tmp')").run();
@@ -260,12 +289,23 @@ describe("what a launch says about messages waiting for the seat", () => {
     expect(outbox.reopenHeld("w1")).toBe(true);
     expect(outbox.claimForDelivery("w1")).toBe(true);
     const notice = (outboxHandler as { launchHeldMessagesNotice?: (...args: unknown[]) => string | null }).launchHeldMessagesNotice;
-    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept will be typed in the order sent.");
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept.");
     outbox.retain({ outboxId: "draft-held", senderSession: "lead@team", destinationSession: SEAT, body: "held" }, OLD, false, { coalesce: false });
-    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept will be typed in the order sent. "
+    expect(notice?.(db, "worker", SEAT)).toBe("3 messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept. "
       + `1 held message was kept for this seat and not delivered: read it with rig seat held-messages ${SEAT}.`);
     // A handover or runtime switch replays nothing, so its line is unchanged.
     expect(outboxHandler.heldMessagesNotice(db, "worker", SEAT)).toBe(`3 held messages were kept for this seat and not delivered: read them with rig seat held-messages ${SEAT}.`);
+    db.close();
+  });
+});
+
+describe("what a launch says about one kept message", () => {
+  it("7b: one kept message has its own line", async () => {
+    const db = cloneAllMigrationsTestDb(); const outbox = new OutboxHandler(db);
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker','rig','worker','claude-code','/tmp')").run();
+    outbox.retain({ outboxId: "w1", senderSession: "lead@team", destinationSession: SEAT, body: "w1", tags: [STANDBY_WAKE_HELD_TAG] }, OLD, false, { coalesce: false });
+    expect(outboxHandler.launchHeldMessagesNotice(db, "worker", SEAT)).toBe("1 message kept while this seat slept is next to be typed; if it isn't typed, it stays kept.");
     db.close();
   });
 });
