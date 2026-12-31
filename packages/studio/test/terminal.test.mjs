@@ -33,11 +33,18 @@ test("the page's own socket for a running agent reaches Core's terminal for THAT
   assert.match(req, /Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==/);
 });
 
-test("refused: another site's page, no Origin, an agent that isn't running, an unknown agent, a socket turned off", async (t) => {
+// An agent that quit to its shell is still a pane: its socket opens, and Core's terminal socket decides what typing does there (Talk:
+// view-only, said beside the terminal; Full terminal: as is). Refusing it here read "Couldn't connect" on a quit agent's tab.
+test("a listed agent that isn't running still opens: Core says it quit, and Full terminal can type into its shell", async (t) => {
+  const w = await world(t);
+  assert.match(await w.up("/api/studio/agents/dev-qa%40team/terminal/ws"), /101/);
+  assert.match(w.seen.at(-1), /^GET \/api\/terminal\/dev-qa%40team HTTP\/1\.1/);
+});
+
+test("refused: another site's page, no Origin, an unknown agent, a socket turned off", async (t) => {
   const w = await world(t);
   assert.match(await w.up("/api/studio/agents/lead%40team/terminal/ws", { Origin: "https://evil.example" }), /403/);
   assert.match(await w.up("/api/studio/agents/lead%40team/terminal/ws", { Origin: null }), /403/);
-  assert.match(await w.up("/api/studio/agents/dev-qa%40team/terminal/ws"), /404/);
   assert.match(await w.up("/api/studio/agents/nobody%40team/terminal/ws"), /404/);
   assert.equal(w.seen.length, 0, "nothing reached Core");
   const off = await world(t, { terminalWs: false });
@@ -49,4 +56,10 @@ test("typing: named keys go by tmux name, everything else as literal text", () =
   assert.deepEqual(frameFor("\x03"), { type: "keys", keys: ["C-c"] });
   assert.deepEqual(frameFor("\x1b[A"), { type: "keys", keys: ["Up"] });
   assert.deepEqual(frameFor("ls -la"), { type: "text", text: "ls -la" });
+  // Every other Ctrl-letter by name: as text Core pastes it, and Claude Code reads a pasted \x15 as nothing (Ctrl-U never cleared the line).
+  assert.deepEqual(frameFor("\x15"), { type: "keys", keys: ["C-u"] });
+  assert.deepEqual(frameFor("\x17"), { type: "keys", keys: ["C-w"] });
+  assert.deepEqual(frameFor("\x01"), { type: "keys", keys: ["C-a"] });
+  assert.deepEqual(frameFor("\t"), { type: "keys", keys: ["Tab"] }, "named keys keep their names");
+  assert.deepEqual(frameFor("\x15x"), { type: "text", text: "\x15x" }, "only a key alone");
 });

@@ -414,7 +414,8 @@ window.harness.run = async () => {
     c.abort(); _forgetRestarts(); main().replaceChildren();
     c = new AbortController();
     await place.main(main(), { agent: "desk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
-    check("a Studio that offers a shell: an agent dropped to its shell gets no stopped line (unchanged)", !$("#main [data-stopped]"));
+    // Talk: an agent that dropped to its shell reads Stopped with Restart in place on every Studio, not only where none offers a shell.
+    check("a Studio that offers a shell: an agent dropped to its shell reads stopped too, with Restart in place", !!$("#main [data-stopped]") && !!$("#main [data-restart-here]"));
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team");
   }

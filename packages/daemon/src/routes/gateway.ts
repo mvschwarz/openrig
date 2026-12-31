@@ -9,12 +9,12 @@
 
 import { connectionsProjection } from "../domain/gateway/connections-projection.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import path from "node:path";
 import type { QueueRepository } from "../domain/queue-repository.js";
-import { loadConfig, saveConfig } from "../domain/gateway/slack/config.js";
+import { loadConfig, readConfig, saveConfig, type SlackConnectorConfig } from "../domain/gateway/slack/config.js";
 import { SeenStore } from "../domain/gateway/slack/state-store.js";
 import { makeQueuePorts, seedBacklogAsHistory } from "../domain/gateway/slack/queue-access.js";
 import { postOpenAsks } from "../domain/gateway/slack/open-asks.js";
@@ -62,6 +62,15 @@ interface SubsystemHandle {
 
 /** A notes or signals request for someone the registry doesn't have, in words the CLI prints as they are. */
 const notFoundWords = (entityId: string) => `"${entityId}" isn't a person here. See who is with: rig gateway human list`;
+
+/** The saved Slack config for a write, or a refusal that says what's wrong with the file. */
+function loadSlackConfig(c: Context, home: string): SlackConnectorConfig {
+  try {
+    return loadConfig(home);
+  } catch (e) {
+    throw new HTTPException(503, { res: c.json({ error: "slack_config_unreadable", message: (e as Error).message }, 503) });
+  }
+}
 
 export function gatewayRoutes(opts: {
   home?: string;
@@ -206,30 +215,33 @@ export function gatewayRoutes(opts: {
   // configured bot token, which never leaves the daemon. Listing needs a resolvable token, not inbound delivery.
   for (const kind of ["channels", "users"] as const) {
     app.get(`/slack/${kind}`, async (c) => {
-      const cfg = loadConfig(opts.home ?? OPENRIG_HOME);
+      const { cfg, problem } = readConfig(opts.home ?? OPENRIG_HOME);
+      const configProblem = problem ? { configProblem: problem } : {};
       const token = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined, ...(opts.slack?.env ? { env: opts.slack.env } : {}) });
       if (!token) {
-        return c.json({ error: "slack_not_configured", message: "No Slack bot token is configured. Run rig slack setup, or set SLACK_BOT_TOKEN." }, 503);
+        return c.json({ error: "slack_not_configured", message: problem
+          ? `${problem.message}. Without it, no Slack bot token is configured. Fix the file, or set SLACK_BOT_TOKEN.`
+          : "No Slack bot token is configured. Run rig slack setup, or set SLACK_BOT_TOKEN.", ...configProblem }, 503);
       }
       const limit = Number.parseInt(c.req.query("limit") ?? "", 10);
       const page = { cursor: c.req.query("cursor") || undefined, limit: Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 100 };
       const result = kind === "channels"
         ? await listPublicChannels(token, page, opts.slack?.fetchImpl)
         : await listUsers(token, page, opts.slack?.fetchImpl);
-      if (result.ok) return c.json({ ok: true, [kind]: result.items, nextCursor: result.nextCursor });
+      if (result.ok) return c.json({ ok: true, [kind]: result.items, nextCursor: result.nextCursor, ...configProblem });
       const r = result.result;
       if (r.error === "missing_scope") {
         const needed = typeof r.json.needed === "string" ? r.json.needed : null;
         return c.json({ error: "slack_missing_scope", needed,
-          message: `The Slack app lacks ${needed ?? "a scope"} for this list. Add it to the app and reinstall it.` }, 403);
+          message: `The Slack app lacks ${needed ?? "a scope"} for this list. Add it to the app and reinstall it.`, ...configProblem }, 403);
       }
       if (r.status === 429 || r.error === "ratelimited") {
         if (r.retryAfterSeconds) c.header("Retry-After", String(r.retryAfterSeconds));
-        return c.json({ error: "slack_rate_limited", retryAfterSeconds: r.retryAfterSeconds ?? null }, 429);
+        return c.json({ error: "slack_rate_limited", retryAfterSeconds: r.retryAfterSeconds ?? null, ...configProblem }, 429);
       }
       // A transport failure's message can quote the request, Authorization header included, so it never goes back.
-      if (r.status === 0) return c.json({ error: "slack_unreachable", message: "Slack couldn't be reached with the configured bot token. Check the token and the network." }, 502);
-      return c.json({ error: "slack_error", slackError: r.error ?? null }, 502);
+      if (r.status === 0) return c.json({ error: "slack_unreachable", message: "Slack couldn't be reached with the configured bot token. Check the token and the network.", ...configProblem }, 502);
+      return c.json({ error: "slack_error", slackError: r.error ?? null, ...configProblem }, 502);
     });
   }
 
@@ -246,10 +258,10 @@ export function gatewayRoutes(opts: {
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
     const human = registry.entities.find((candidate) => candidate.entityId === entityId);
     if (!human) return c.json({ error: "human_not_found", entityId }, 404);
-    const cfg = loadConfig(home);
+    const { cfg, problem } = readConfig(home);
     const botToken = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined });
     const readiness = await resolveHumanDeliveryReadiness(
-      { human, config: cfg, gatewayState, botToken, home },
+      { human, config: cfg, configProblem: problem, gatewayState, botToken, home },
       { entities: registry.entities },
     );
     return c.json({ ok: true, readiness });
@@ -515,8 +527,9 @@ export function gatewayRoutes(opts: {
     const home = opts.home ?? OPENRIG_HOME;
     const status = subsystem.status();
     const outboundReady = (status.connector as { outboundReady?: unknown } | undefined)?.outboundReady === true;
-    if (!loadConfig(home).enabled || status.state !== "active" || !outboundReady) {
-      return c.json({ error: "slack_not_posting", message: loadConfig(home).enabled
+    const { cfg, problem } = readConfig(home);
+    if (!cfg.enabled || status.state !== "active" || !outboundReady) {
+      return c.json({ error: "slack_not_posting", message: problem ? `${problem.message}, so no ask was shown. Fix the file first, then run this again.` : cfg.enabled
         ? "Slack is enabled here but can't post yet (rig slack status says why), so no ask was shown."
         : "Slack isn't enabled on this machine, so no ask was shown. Run rig slack enable first, then this." }, 409);
     }
@@ -532,10 +545,12 @@ export function gatewayRoutes(opts: {
       before: { enabled: true, active: true },
       run: async () => {
         const value = await postOpenAsks({
-          queueRepo, home, loadHumanRegistry: () => registry, minimumLevelThatPosts: loadConfig(home).minimumLevelThatPosts,
+          queueRepo, home, loadHumanRegistry: () => registry, minimumLevelThatPosts: cfg.minimumLevelThatPosts,
           dispatch: (op, ref, payload, o) => subsystem.dispatch!(op, ref, payload, o), actor: actor.session, waitMs: waitSeconds * 1000,
         });
-        return { value, after: { enabled: loadConfig(home).enabled, active: subsystem.status().state === "active" },
+        // The posts are out by now: a file that broke meanwhile can't turn them into a failure.
+        const enabledNow = (() => { try { return loadConfig(home).enabled; } catch { return undefined; } })();
+        return { value, after: { enabled: enabledNow, active: subsystem.status().state === "active" },
           effect: value.asks.some((a) => a.reshown) ? "applied" as const : "no-op" as const };
       },
     }, home));
@@ -557,7 +572,7 @@ export function gatewayRoutes(opts: {
     if (!subsystem || (operation === "enable" && !queueRepo)) return c.json({ error: "gateway_admin_unavailable" }, 503);
     const home = opts.home ?? OPENRIG_HOME;
     const pending = adminTail.then(async () => {
-      const cfg = loadConfig(home);
+      const cfg = loadSlackConfig(c, home);
       const enabled = operation === "enable";
       const state = () => ({ enabled: loadConfig(home).enabled, active: subsystem.status().state === "active" });
       return runChannelOperation({
