@@ -10,7 +10,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { startTmuxTranscriptCapture } from "./transcript-capture.js";
 import { deriveResumeToken, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeLaunchedAgentProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import {
   observeSolePane,
   paneObservationVerdict,
@@ -72,6 +72,18 @@ export interface ReconcileSessionResult {
   continuity: "unverified";
   /** Absent for the binding-only missing-pane repair, which does not capture. */
   resumeMetadata?: ReconcileResumeMetadata;
+  /** For a seat OpenRig has launched before: whether the live process is the one its launch started, so the session keeps
+   *  that launch's ownership (origin `launched`, with its launch records), or why it couldn't be shown, so it's claimed. */
+  launchOwnership?: LaunchOwnership;
+}
+
+/** Whether a reconciled seat kept the ownership of OpenRig's own launch: kept, from the launched session whose recorded launch
+ *  process is the live one; or not, with what was missing or disagreed. */
+export type LaunchOwnership = { kept: true; launchedSessionId: string } | { kept: false; why: string };
+
+export interface LaunchOwnershipRepairResult extends ReconcileSessionResult {
+  mode: "repair-launch-ownership";
+  launchOwnership: { kept: true; launchedSessionId: string };
 }
 
 export interface MissingPaneRepairResult extends ReconcileSessionResult {
@@ -80,7 +92,7 @@ export interface MissingPaneRepairResult extends ReconcileSessionResult {
 }
 
 export type ReconcileSessionOutcome =
-  | { ok: true; result: ReconcileSessionResult | MissingPaneRepairResult }
+  | { ok: true; result: ReconcileSessionResult | MissingPaneRepairResult | LaunchOwnershipRepairResult }
   | { ok: false; code: string; message: string };
 
 export interface ReconcileSessionOptions {
@@ -91,6 +103,9 @@ export interface ReconcileSessionOptions {
   logicalId?: string;
   /** Explicit binding-only recovery; never enters adoption or capture housekeeping. */
   repairMissingPane?: boolean;
+  /** Give a running session that a no-launch reconcile registered as claimed back the ownership of OpenRig's launch, when
+   *  the live process is proven to be the one that launch started. Nothing else changes. */
+  repairLaunchOwnership?: boolean;
 }
 
 interface ClaimServiceDeps {
@@ -460,6 +475,37 @@ export class ClaimService {
     }
   }
 
+  /** Whether the live agent in `target` is the process OpenRig's own launch started for this node: read twice alike (pid and
+   *  start time), it's the launch process recorded on one of the node's `launched` sessions, and by the occupant ledger that
+   *  launch still occupies the seat, with only no-launch adoptions since (isOccupantContinuedByAdoption). Anything missing or
+   *  different is said, and isn't proof. */
+  private async provenLaunch(nodeId: string, runtime: string | null, target: string):
+    Promise<{ launchedSessionId: string; process: { pid: number; startedAt: string } } | { missing: string }> {
+    if (!this.tmuxAdapter) return { missing: "tmux isn't available to read the live process" };
+    if (runtime !== "claude-code" && runtime !== "codex") {
+      return { missing: `OpenRig records a launch's process only for Claude Code and Codex seats, and this seat's runtime is ${runtime ?? "unknown"}` };
+    }
+    const process = await observeLaunchedAgentProcess({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+    if (!process) return { missing: `the live ${runtime} process and its start time couldn't be read the same way twice` };
+    const launched = this.launchStillOccupying(nodeId, process);
+    return "missing" in launched ? launched : { launchedSessionId: launched.launchedSessionId, process };
+  }
+
+  /** The ledger half of provenLaunch, read again at commit: the launched session that recorded this process, while that launch
+   *  still occupies the seat. */
+  private launchStillOccupying(nodeId: string, process: { pid: number; startedAt: string }): { launchedSessionId: string } | { missing: string } {
+    let launched: { id: string; createdAt: string; generation: string | null } | null = null;
+    try { launched = this.sessionRegistry.launchedRowOfProcess(nodeId, process); } catch { launched = null; }
+    if (!launched) {
+      return { missing: `no launch OpenRig recorded for this seat names the live process (pid ${process.pid}, started ${process.startedAt}), `
+        + "so it isn't shown to be one OpenRig started (it may have been started by hand, or launched before OpenRig recorded its launches' processes)" };
+    }
+    let continued = false;
+    try { continued = this.sessionRegistry.launchContinuedByAdoption(nodeId, launched); } catch { continued = false; }
+    if (!continued) return { missing: "the seat's occupant ledger doesn't show that launch still occupying it (a later launch replaced it, or its tenure can't be tied to it)" };
+    return { launchedSessionId: launched.id };
+  }
+
   /** Whether the pane's own process tree shows the node's runtime, whatever `pane_current_command` says. */
   private async runtimeProvenInPane(runtime: string, target: string): Promise<boolean> {
     if (!this.tmuxAdapter) return false;
@@ -496,6 +542,7 @@ export class ClaimService {
       return { ok: false, code: "session_not_found", message: "sessionName is required." };
     }
     if (opts.repairMissingPane) return this.repairMissingPane({ ...opts, sessionName });
+    if (opts.repairLaunchOwnership) return this.repairLaunchOwnership({ ...opts, sessionName });
 
     // 1. Resolve the persisted node for this canonical session name. The
     // session-name mapping is the daemon's own history (bindings + session
@@ -604,6 +651,22 @@ export class ClaimService {
       projectionDrift.push(`cwd unverified: node declares "${nodeRow.cwd}"; the live pane's cwd is not provable without injecting input`);
     }
 
+    // 3b. A seat OpenRig has launched: whether the live process is the one that launch started. When it is, the session keeps
+    // the launch's ownership (stop, restore and teardown go on treating it as OpenRig's) instead of becoming claimed.
+    let launchOwnership: LaunchOwnership | undefined;
+    let launchProof: { launchedSessionId: string; process: { pid: number; startedAt: string } } | null = null;
+    if (this.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND origin = 'launched' LIMIT 1").get(nodeRow.id)) {
+      // Proven only in the pane the binding will name. Without that pane's own observation the binding keeps its stored pane,
+      // which the session's active pane needn't be, so the launch isn't kept on another pane's process.
+      if (!paneObservation.ok) {
+        launchOwnership = { kept: false, why: `the seat's pane couldn't be read (${paneObservation.detail}), so the launch's process can't be proven in the pane its binding keeps` };
+      } else {
+        const proof = await this.provenLaunch(nodeRow.id, nodeRow.runtime, paneObservation.pane);
+        if ("missing" in proof) launchOwnership = { kept: false, why: proof.missing };
+        else launchProof = proof;
+      }
+    }
+
     // 4. The DB portion of bind, reconcile-shaped: supersede stale session
     // rows for THIS node, upsert the binding to the live session, register a
     // fresh claimed-session row (status running), emit node.reconciled — one tx.
@@ -620,6 +683,18 @@ export class ClaimService {
         const session = this.sessionRegistry.registerClaimedSession(nodeRow!.id, sessionName);
         this.persistPaneBinding(nodeRow!.id, sessionName, paneObservation, session.id);
         sessionId = session.id;
+        // The proof's ledger half again at commit: a launch since the process was read means it's no longer that launch's seat.
+        if (launchProof) {
+          const still = this.launchStillOccupying(nodeRow!.id, launchProof.process);
+          if ("missing" in still || still.launchedSessionId !== launchProof.launchedSessionId) {
+            launchOwnership = { kept: false, why: "missing" in still ? still.missing : "the seat's launch records changed while it was reconciled" };
+          } else {
+            // The launch's origin and records now; its conversation's resume metadata only after this adoption's own capture
+            // below, and only where that capture (or a hook since) found none, so a newer token isn't covered by an older one.
+            this.sessionRegistry.restoreLaunchedOrigin(session.id, launchProof.launchedSessionId, { resume: false });
+            launchOwnership = { kept: true, launchedSessionId: launchProof.launchedSessionId };
+          }
+        }
         persistedEvent = this.eventBus.persistWithinTransaction({
           type: "node.reconciled",
           rigId: nodeRow!.rig_id,
@@ -656,6 +731,11 @@ export class ClaimService {
         rigId: nodeRow.rig_id, nodeId: nodeRow.id, sessionId, sessionName,
         runtime: nodeRow.runtime,
       });
+      // A kept launch: the launched row's conversation metadata, where this adoption found no token of its own.
+      if (launchOwnership?.kept) {
+        try { this.sessionRegistry.carryLaunchedResume(sessionId, launchOwnership.launchedSessionId); }
+        catch { /* best-effort: resume metadata is then reported as below */ }
+      }
       const expectedType = resumeTypeForRuntime(nodeRow.runtime);
       let status: ReconcileResumeMetadata["status"] = expectedType ? "unknown" : "not_applicable";
       if (expectedType) {
@@ -684,6 +764,7 @@ export class ClaimService {
           projectionDrift,
           continuity: "unverified",
           resumeMetadata,
+          ...(launchOwnership ? { launchOwnership } : {}),
         },
       };
     } catch (err) {
@@ -761,6 +842,57 @@ export class ClaimService {
     } catch (error) {
       return { ok: false, code: error instanceof DeliveryGuardError ? error.code : "reconcile_error", message: (error as Error).message };
     } finally { if (timer) clearTimeout(timer); }
+  }
+
+  /** A running session a no-launch reconcile (or another adoption) registered as claimed, while its live process is the one
+   *  OpenRig's own launch started (provenLaunch): it takes back that launch's ownership and records (restoreLaunchedOrigin).
+   *  Its name, binding, tenure, resume metadata and current work are kept; nothing is launched, stopped or typed. Anything
+   *  missing or different leaves the record as it is and says what. A session that was never OpenRig's launch stays claimed. */
+  private async repairLaunchOwnership(opts: ReconcileSessionOptions): Promise<ReconcileSessionOutcome> {
+    const { sessionName } = opts;
+    const tmux = this.tmuxAdapter, guard = tmux?.deliveryGuard;
+    if (!tmux || !guard) return { ok: false, code: "reconcile_error", message: "The launch-ownership repair requires the managed tmux delivery guard." };
+    const deadline = performance.now() + 10_000;
+    const refuse = (code: string, message: string): never => { throw new DeliveryGuardError(code, message); };
+    try {
+      const expected = guard.target(sessionName);
+      const owner = this.db.prepare("SELECT rig_id, runtime FROM nodes WHERE id=?").get(expected.nodeId) as { rig_id: string; runtime: string | null } | undefined;
+      const rig = owner && this.rigRepo.getRig(owner.rig_id);
+      const node = rig?.nodes.find(n => n.id === expected.nodeId);
+      if (!rig || !node || !owner) return refuse("node_not_found", "The current managed node no longer exists.");
+      if ((opts.rigId && opts.rigId !== rig.rig.id) || (opts.logicalId && opts.logicalId !== node.logicalId)) {
+        return refuse("node_mismatch", "The supplied rig/node does not match the current managed session.");
+      }
+      const current = () => this.db.prepare(`SELECT s.id AS sessionId, s.session_name AS registeredName, s.status, s.origin,
+        b.tmux_session AS boundSession, b.tmux_pane AS pane FROM sessions s LEFT JOIN bindings b ON b.node_id = s.node_id
+        WHERE s.node_id=? ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1`).get(expected.nodeId) as {
+          sessionId: string; registeredName: string; status: string; origin: string; boundSession: string | null; pane: string | null;
+        } | undefined;
+      const before = current();
+      if (!before || before.registeredName !== sessionName || before.status !== "running" || before.origin !== "claimed") {
+        return refuse("repair_not_applicable", `Repair applies to a running session registered as claimed; ${sessionName}'s current session is `
+          + `${before ? `${before.status} and ${before.origin}` : "not recorded"}. Nothing was changed.`);
+      }
+      const proof = await this.provenLaunch(node.id, owner.runtime, before.pane ?? sessionName);
+      if ("missing" in proof) {
+        return refuse("launch_unproven", `${sessionName} stays claimed: ${proof.missing}. Nothing was changed.`);
+      }
+      this.db.transaction(() => guard.reconcileBinding(expected, () => {
+        if (performance.now() >= deadline) return refuse("repair_timed_out", "The repair deadline expired before commit; nothing was changed.");
+        if (JSON.stringify(guard.maybeTarget(sessionName)) !== JSON.stringify(expected)
+          || JSON.stringify(current()) !== JSON.stringify(before)) return refuse("guard_target_changed", "The seat's session or binding changed during the check; nothing was changed.");
+        const still = this.launchStillOccupying(node.id, proof.process);
+        if ("missing" in still || still.launchedSessionId !== proof.launchedSessionId) {
+          return refuse("launch_unproven", `${sessionName} stays claimed: ${"missing" in still ? still.missing : "the seat's launch records changed during the check"}. Nothing was changed.`);
+        }
+        this.sessionRegistry.restoreLaunchedOrigin(before.sessionId, proof.launchedSessionId);
+      })).immediate();
+      return { ok: true, result: { mode: "repair-launch-ownership", launchOwnership: { kept: true, launchedSessionId: proof.launchedSessionId },
+        rigId: rig.rig.id, rigName: rig.rig.name, nodeId: node.id, logicalId: node.logicalId,
+        sessionName, sessionId: before.sessionId, projectionDrift: [], continuity: "unverified" } };
+    } catch (error) {
+      return { ok: false, code: error instanceof DeliveryGuardError ? error.code : "reconcile_error", message: (error as Error).message };
+    }
   }
 
   /** The session name a managed node is EXPECTED to live at — pod-aware nodes

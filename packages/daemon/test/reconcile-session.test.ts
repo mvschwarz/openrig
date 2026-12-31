@@ -629,3 +629,307 @@ describe("POST /api/sessions/:sessionName/reconcile (OPR.0.3.4.3)", () => {
     expect(setup.sessionRegistry.getBindingForNode(node.id)).toBeNull();
   });
 });
+
+// A seat OpenRig launched keeps that launch's ownership through a no-launch reconcile when its live process is the one the
+// launch started (the same pid and start time OpenRig recorded at launch), so stop, restore and teardown still treat it as
+// OpenRig's. A different process, a later launch, or a seat OpenRig never launched is claimed as before, and the result
+// says why. The repair gives a session an earlier reconcile claimed back that ownership on the same proof.
+describe("a seat OpenRig launched keeps that launch's ownership through reconcile", () => {
+  const sessionName = "worker@owned";
+  const started = "Sat Jan  1 12:00:00 2000";
+  const shell: NativeProcessRow = { pid: 900, ppid: 1, pgid: 900, tpgid: 901, executableName: "zsh", command: "-zsh", startedAt: started };
+  const claude = (startedAt = started): NativeProcessRow => ({ pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "claude",
+    command: "claude --name worker", startedAt });
+  const codex = (token: string): NativeProcessRow => ({ pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "codex",
+    command: `codex resume ${token}`, argv: ["codex", "resume", token], startedAt: started });
+  let db: Database.Database;
+  let setup: ReturnType<typeof createTestApp>;
+  let spy: ReturnType<typeof spyTmux>;
+  let rows: NativeProcessRow[];
+  let service: ClaimService;
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    spy = spyTmux({ getPanePid: vi.fn(async () => 900), getPaneCommand: vi.fn(async () => "claude"),
+      probeSession: vi.fn(async () => ({ state: "present" })),
+      listSessions: vi.fn(async () => [{ name: sessionName, windows: 1, created: "123", attached: false }]),
+      listPanes: vi.fn(async () => [{ id: "%1" }]) });
+    setup = createTestApp(db, { tmux: spy.adapter, transcriptStore: new TranscriptStore({ enabled: false }) });
+    rows = [shell, claude()];
+    service = new ClaimService({ db, rigRepo: setup.rigRepo, sessionRegistry: setup.sessionRegistry, discoveryRepo: setup.discoveryRepo,
+      eventBus: setup.eventBus, tmuxAdapter: spy.adapter, transcriptStore: new TranscriptStore({ enabled: false }), listProcesses: async () => rows });
+  });
+  afterEach(() => { vi.restoreAllMocks(); db.close(); });
+
+  /** A seat OpenRig launched: its session row is `launched`, with the launch's records and the conversation's resume token. */
+  function launched(runtime: "claude-code" | "codex" = "claude-code") {
+    const rig = setup.rigRepo.createRig("owned");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime, cwd: "/work/repo", podId: null });
+    const session = setup.sessionRegistry.registerSession(node.id, sessionName);
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%1" });
+    setup.sessionRegistry.recordLaunchedCwd(session.id, "/work/repo");
+    const token = runtime === "codex" ? "0198b1f0-0000-7000-8000-000000000009" : "33333333-3333-4333-8333-333333333333";
+    setup.sessionRegistry.updateResumeToken(session.id, runtime === "codex" ? "codex_id" : "claude_id", token, "hook");
+    if (runtime === "claude-code") {
+      db.prepare("UPDATE sessions SET claude_launch = ? WHERE id = ?").run(JSON.stringify({ pid: 901, startedAt: started, launcher: "/usr/bin/claude",
+        launcherHow: "named by the launch", executable: "/usr/bin/claude", version: "2.1.358", by: "startup", recordedAt: "2000-01-01T12:00:01Z" }), session.id);
+    } else {
+      setup.sessionRegistry.recordCodexResumeLaunchAnchor(session.id, token, { pid: 901, startedAt: started });
+      rows = [shell, codex(token)];
+    }
+    return { rig, node, session, token };
+  }
+  // The node's newest row by insertion (one test moves a row's created_at ahead).
+  const current = (nodeId: string) => db.prepare("SELECT * FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(nodeId) as Record<string, unknown>;
+
+  // Proven only in the pane the binding names: when the seat's pane can't be read as its only pane, the binding keeps its stored
+  // pane, which the active pane needn't be, so the launch isn't kept on that process.
+  it("keeps no launch ownership when the binding's pane can't be read", async () => {
+    const { node } = launched();
+    spy.adapter.listPanes = vi.fn(async () => [{ id: "%1" }, { id: "%2" }]) as never;
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("so the launch's process can't be proven in the pane its binding keeps");
+    expect(current(node.id)).toMatchObject({ origin: "claimed" });
+  });
+
+  // A Claude a person started in the seat's pane, which a hook adopted for the launch fence (#3766), is the seat's process,
+  // but not one OpenRig launched: it doesn't keep the launch's ownership. The same record without that mark does.
+  it.each([[true, false], [false, true]] as const)("a resume-launch process marked adopted=%s: launch kept=%s", async (adopted, kept) => {
+    const { session } = launched();
+    db.prepare("UPDATE sessions SET claude_launch = NULL, resume_launch_process = ? WHERE id = ?")
+      .run(JSON.stringify({ pid: 901, startedAt: started, ...(adopted ? { adopted: true } : {}) }), session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept });
+  });
+
+  it.each(["claude-code", "codex"] as const)("a %s seat whose live process is the one OpenRig launched stays launched, with its launch records and resume token", async (runtime) => {
+    const { node, session, token } = launched(runtime);
+    const before = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+    const row = current(node.id);
+    expect(row.id).not.toBe(session.id);
+    expect(row).toMatchObject({ origin: "launched", status: "running", session_name: sessionName, launched_cwd: "/work/repo", resume_token: token });
+    if (runtime === "claude-code") expect(JSON.parse(String(row.claude_launch))).toMatchObject({ pid: 901, startedAt: started });
+    else expect(JSON.parse(String(row.resume_rotated_process))).toMatchObject({ pid: 901, startedAt: started });
+    // The same occupant, continued by adoption: no launch, so no new launch key.
+    expect(setup.sessionRegistry.currentOccupantTenure(node.id)!.kind).toBe("adopt");
+    expect(setup.sessionRegistry.isOccupantContinuedByAdoption(node.id, before.generationUuid)).toBe(true);
+    for (const method of ["createSession", "killSession", "sendText", "sendKeys"]) expect(spy.calls[method] ?? []).toEqual([]);
+  });
+
+  // A fresh Codex launch (and a successor) records the process it started in `launch_process`: the same proof holds.
+  it("a fresh Codex seat, proven by the process its launch recorded, stays launched", async () => {
+    const rig = setup.rigRepo.createRig("owned");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime: "codex", cwd: "/work/repo", podId: null });
+    const session = setup.sessionRegistry.registerSession(node.id, sessionName);
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%1" });
+    setup.sessionRegistry.recordLaunchProcess(session.id, { pid: 901, startedAt: started });
+    rows = [shell, { ...codex("unused"), command: "codex -C /work/repo", argv: ["codex", "-C", "/work/repo"] }];
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+    expect(current(node.id)).toMatchObject({ origin: "launched" });
+    expect(JSON.parse(String(current(node.id).launch_process))).toEqual({ pid: 901, startedAt: started });
+  });
+
+  it("a different process in the pane (the same name, started later) is claimed, and the result says why", async () => {
+    const { node } = launched();
+    rows = [shell, claude("Sat Jan  1 13:30:00 2000")];
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.result.launchOwnership as { why: string }).why).toContain("no launch OpenRig recorded for this seat names the live process (pid 901, started Sat Jan  1 13:30:00 2000)");
+    expect(current(node.id)).toMatchObject({ origin: "claimed", claude_launch: null });
+  });
+
+  it("a later launch in the occupant ledger means the recorded launch no longer occupies the seat: claimed", async () => {
+    const { node } = launched();
+    // A later launch that recorded no process (a successor), while the pane's process still matches the earlier launch's record.
+    // In the same second as the launch: the launch's own recorded generation ties it, not the clock.
+    const later = setup.sessionRegistry.registerClaimedSession(node.id, sessionName, "handover", setup.sessionRegistry.reserveOccupantGeneration());
+    db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(later.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("occupant ledger doesn't show that launch still occupying it");
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A launched row written before its generation was recorded is tied to its tenure by time only when exactly one launch tenure
+  // was minted in its registration's second or the next: a registration that crosses a second still ties; a second launch in the
+  // same second can't be told apart, so it isn't proof.
+  it("a row from before the generation was recorded: tied across a second, not when two launches share it", async () => {
+    const { node, session } = launched();
+    const tenure = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL, created_at = datetime(?, '-1 second') WHERE id = ?").run(tenure.bootAt, session.id);
+    const kept = await service.reconcileSession({ sessionName });
+    expect(kept.ok && kept.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+  });
+
+  it("a row from before the generation was recorded, with a second launch tenure in its second, isn't proof", async () => {
+    const { node, session } = launched();
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    const other = setup.sessionRegistry.mintOccupantTenure(node.id, "handover");
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?").run(session.id, other.generationUuid);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A tenure marked unknown (its mint failed) means the ledger can't show what occupies the seat: not proof.
+  it("a launched row whose tenure is marked unknown isn't proof: claimed", async () => {
+    const { node, session } = launched();
+    db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect((result.ok ? result.result.launchOwnership as { why: string } : { why: "" }).why).toContain("occupant ledger doesn't show that launch still occupying it");
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A legacy row (no recorded generation) whose own mint left no tenure: the only launch tenure in its window is a later row's,
+  // and it isn't this row's to borrow.
+  it("a legacy row doesn't borrow a later launch's tenure in its time window: claimed", async () => {
+    const { node, session } = launched();
+    const own = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    db.prepare("DELETE FROM occupant_tenures WHERE generation_uuid = ?").run(own.generationUuid);
+    const later = setup.sessionRegistry.registerSession(node.id, sessionName);
+    db.prepare("UPDATE sessions SET status = 'exited', created_at = datetime((SELECT created_at FROM sessions WHERE id = ?), '+1 second') WHERE id = ?").run(session.id, later.id);
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?")
+      .run(later.id, setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A legacy row's window can't credit a later claimed handover's tenure (a handover successor is registered claimed with a
+  // `handover` tenure, and a discovered one stays claimed): that row's own generation accounts for it; with none recorded, the
+  // tie is unknown.
+  it.each([true, false])("a legacy row doesn't borrow a later claimed handover's tenure (its generation recorded: %s): claimed", async (recorded) => {
+    const { node, session } = launched();
+    const own = setup.sessionRegistry.currentOccupantTenure(node.id)!;
+    db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(session.id);
+    db.prepare("DELETE FROM occupant_tenures WHERE generation_uuid = ?").run(own.generationUuid);
+    const handover = setup.sessionRegistry.registerClaimedSession(node.id, sessionName, "handover", setup.sessionRegistry.reserveOccupantGeneration());
+    db.prepare("UPDATE sessions SET status = 'exited', created_at = datetime((SELECT created_at FROM sessions WHERE id = ?), '+1 second') WHERE id = ?").run(session.id, handover.id);
+    db.prepare("UPDATE occupant_tenures SET boot_at = (SELECT created_at FROM sessions WHERE id = ?) WHERE generation_uuid = ?")
+      .run(handover.id, setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid);
+    if (!recorded) db.prepare("UPDATE sessions SET occupant_generation = NULL WHERE id = ?").run(handover.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // A tenure mark that can't be read on a migrated schema (not one known to predate the mark) isn't proof.
+  it("a tenure mark that can't be read isn't proof: claimed", async () => {
+    const { node } = launched();
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("occupant_tenure_unknown = 1 AND rowid")) throw new Error("database disk image is malformed");
+      return prepare(sql);
+    }) as typeof db.prepare);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: false });
+    expect(current(node.id).origin).toBe("claimed");
+  });
+
+  // The adoption's own capture reads the live conversation first: a newer token it finds isn't covered by the launch's older one.
+  it("a newer conversation the adoption captures is kept; the launch's older token isn't copied over it", async () => {
+    const { node } = launched();
+    const newer = "44444444-4444-4444-8444-444444444444";
+    service = new ClaimService({ db, rigRepo: setup.rigRepo, sessionRegistry: setup.sessionRegistry, discoveryRepo: setup.discoveryRepo,
+      eventBus: setup.eventBus, tmuxAdapter: spy.adapter, transcriptStore: new TranscriptStore({ enabled: false }), listProcesses: async () => rows,
+      contextUsageStore: { readSidecar: () => ({ ok: true, data: { session_id: newer } }) } as never });
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toMatchObject({ kept: true });
+    expect(current(node.id)).toMatchObject({ origin: "launched", resume_token: newer });
+  });
+
+  // A proven Codex resume's anchor ends at its first /clear (the token moves); the rotation it leaves names the same process.
+  it("a Codex resume after its first /clear, proven by the rotation of the same process, stays launched", async () => {
+    const { node, session, token } = launched("codex");
+    const next = "0198b1f0-0000-7000-8000-00000000000a";
+    db.prepare("UPDATE sessions SET resume_token = ?, resume_provenance = 'hook', resume_rotated_from = ? WHERE id = ?").run(next, token, session.id);
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toEqual({ kept: true, launchedSessionId: session.id });
+    expect(current(node.id).origin).toBe("launched");
+  });
+
+  it("a seat OpenRig never launched is claimed as before, with nothing said about launch ownership", async () => {
+    const rig = setup.rigRepo.createRig("owned");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", podId: null });
+    const adopted = setup.sessionRegistry.registerClaimedSession(node.id, sessionName);
+    setup.sessionRegistry.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%1" });
+    const result = await service.reconcileSession({ sessionName });
+    expect(result.ok && result.result.launchOwnership).toBeUndefined();
+    expect(current(node.id)).toMatchObject({ origin: "claimed" });
+    expect(current(node.id).id).not.toBe(adopted.id);
+  });
+
+  describe("the repair, for a session an earlier reconcile claimed", () => {
+    let guard: SeatDeliveryGuard;
+    beforeEach(() => {
+      guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+      (spy.adapter as { deliveryGuard?: SeatDeliveryGuard }).deliveryGuard = guard;
+    });
+    /** The record as an earlier reconcile left it: the launched row superseded, a claimed row with a token the person attested. */
+    function claimedByEarlierReconcile() {
+      const seat = launched();
+      setup.sessionRegistry.markSuperseded(seat.session.id);
+      const claimed = setup.sessionRegistry.registerClaimedSession(seat.node.id, sessionName);
+      setup.sessionRegistry.updateBinding(seat.node.id, { tmuxSession: sessionName, tmuxPane: "%1" });
+      setup.sessionRegistry.updateResumeToken(claimed.id, "claude_id", seat.token, "operator");
+      return { ...seat, claimed };
+    }
+    function stored() {
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[];
+      return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()]));
+    }
+
+    it("gives the same session back the launch's ownership and records, keeping its own token, binding and tenure", async () => {
+      const { node, session, claimed, token } = claimedByEarlierReconcile();
+      const tenure = setup.sessionRegistry.currentOccupantTenure(node.id);
+      const binding = db.prepare("SELECT * FROM bindings WHERE node_id = ?").get(node.id);
+      const result = await service.reconcileSession({ sessionName, repairLaunchOwnership: true });
+      expect(result).toMatchObject({ ok: true, result: { mode: "repair-launch-ownership", sessionId: claimed.id,
+        launchOwnership: { kept: true, launchedSessionId: session.id } } });
+      expect(current(node.id)).toMatchObject({ id: claimed.id, origin: "launched", status: "running", launched_cwd: "/work/repo",
+        resume_token: token, resume_provenance: "operator" });
+      expect(JSON.parse(String(current(node.id).claude_launch))).toMatchObject({ pid: 901, startedAt: started });
+      expect(setup.sessionRegistry.currentOccupantTenure(node.id)).toEqual(tenure);
+      expect(db.prepare("SELECT * FROM bindings WHERE node_id = ?").get(node.id)).toEqual(binding);
+      for (const method of ["createSession", "killSession", "sendText", "sendKeys"]) expect(spy.calls[method] ?? []).toEqual([]);
+    });
+
+    it("without the proof, changes nothing and says what's missing", async () => {
+      claimedByEarlierReconcile();
+      rows = [shell, claude("Sat Jan  1 13:30:00 2000")];
+      const before = stored();
+      const result = await service.reconcileSession({ sessionName, repairLaunchOwnership: true });
+      expect(result).toMatchObject({ ok: false, code: "launch_unproven" });
+      expect((result as { message: string }).message).toMatch(/^worker@owned stays claimed: no launch OpenRig recorded for this seat names the live process/);
+      expect(stored()).toEqual(before);
+    });
+
+    it("a claimed record whose own tenure is marked unknown isn't repaired, and nothing changes", async () => {
+      const { claimed } = claimedByEarlierReconcile();
+      db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE id = ?").run(claimed.id);
+      const before = stored();
+      const result = await service.reconcileSession({ sessionName, repairLaunchOwnership: true });
+      expect(result).toMatchObject({ ok: false, code: "launch_unproven" });
+      expect(stored()).toEqual(before);
+    });
+
+    it("doesn't apply to a session that isn't claimed, and changes nothing", async () => {
+      launched();
+      const before = stored();
+      expect(await service.reconcileSession({ sessionName, repairLaunchOwnership: true })).toMatchObject({ ok: false, code: "repair_not_applicable" });
+      expect(stored()).toEqual(before);
+    });
+  });
+});

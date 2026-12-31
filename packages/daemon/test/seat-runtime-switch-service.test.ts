@@ -2909,6 +2909,22 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toHaveLength(1);
     });
 
+    // The successor this switch launched records its process, so a later no-launch reconcile can prove the seat's live process
+    // is still this launch's (and keep its ownership).
+    it("records the successor's process on its launched row", async () => {
+      const started = "Tue Oct 20 05:00:01 2026";
+      Object.assign(fakeTmux, { getPanePid: vi.fn(async () => 900) });
+      const svc = service({ listProcesses: async () => [
+        { pid: 900, ppid: 1, pgid: 900, tpgid: 901, executableName: "zsh", command: "-zsh", startedAt: started },
+        { pid: 901, ppid: 900, pgid: 901, tpgid: 901, executableName: "claude", command: "claude --name worker", startedAt: started }] as never });
+      confirmsAfterEnter(svc, 1);
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit" })).toMatchObject({ ok: true, changed: true });
+      const row = db.prepare("SELECT origin, launch_process FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1").get(nodeId) as
+        { origin: string; launch_process: string | null };
+      expect(row.origin).toBe("launched");
+      expect(JSON.parse(row.launch_process!)).toEqual({ pid: 901, startedAt: started });
+    });
+
     it("leaves a Codex successor's handover as it was: no look and one Enter", async () => {
       db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
       const svc = service();

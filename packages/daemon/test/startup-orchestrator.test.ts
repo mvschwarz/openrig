@@ -1607,6 +1607,17 @@ describe("StartupOrchestrator", () => {
     expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain("readiness for an assignment");
   });
 
+  // A Codex launch the harness stopped for attention (a sign-in prompt, say) keeps its process, so it's recorded as on the
+  // ready path: a later no-launch reconcile can prove the seat's live process is still this launch's.
+  it("records a Codex launch's process when the harness stops it for attention", async () => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({ runtime: "codex", launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Codex needs sign-in" })) });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    const row = db.prepare("SELECT launch_process FROM sessions WHERE id = ?").get(seed.sessionId) as { launch_process: string | null };
+    expect(JSON.parse(row.launch_process!)).toEqual({ pid: 4242, startedAt: "Sat Jan  1 12:00:00 2000" });
+  });
+
   it("persists the authored context before a native gate and exposes only the matching continuation", async () => {
     const seed = seedSession(); const orch = createOrchestrator();
     const action = makeAction({ type: "send_text", value: "configured role and durable queue instructions" });
@@ -4536,6 +4547,27 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
       ready = true;
     } });
     expect(JSON.parse(row.resume_launch_process!)).toEqual({ token: TOKEN, pid: 4242, startedAt: FRESH });
+  });
+
+  // A launch that stops at a prompt (here a folder-trust question) with its Claude running: the completion observation doesn't
+  // run, so the record that didn't complete at the send is taken again at that return, as on the ready path.
+  it("a fresh launch stopped at a prompt still records the Claude it started", async () => {
+    db = createFullTestDb();
+    sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    let ready = false;
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => (ready ? namedClaude() : []) as never });
+    const adapter = mockAdapter({ launchHarness: vi.fn(async () => ({ ok: true, resumeToken: TOKEN, resumeType: "claude_id" })),
+      checkReady: vi.fn(async () => { ready = true; return { ready: false, code: "trust_gate", reason: "Claude asks whether to trust this folder" }; }) });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+    expect(sessions.claudeLaunch(session.id)).toMatchObject({ pid: 4242, startedAt: FRESH });
   });
 
   it("a launch recorded before readiness isn't observed again after it", async () => {

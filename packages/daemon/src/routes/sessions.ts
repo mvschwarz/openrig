@@ -827,8 +827,9 @@ sessionAdminRoutes.post("/:sessionName/reconcile", terminalAuthGuard(), async (c
   return c.json(outcome, 200);
 });
 
-// Deliberately separate from /reconcile: old daemons must return 404, never adopt.
-sessionAdminRoutes.post("/:sessionName/repair-missing-pane", terminalAuthGuard(), async (c) => {
+// Deliberately separate from /reconcile: old daemons must return 404, never adopt. Each repair changes only its own record:
+// the missing pane binding, or a proven launch's ownership of a session registered as claimed.
+const repairRoute = (repair: "missing-pane" | "launch-ownership") => async (c: Context) => {
   const body: unknown = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return c.json({ error: "Supply a JSON object with optional rigId and logicalId." }, 400);
@@ -843,9 +844,10 @@ sessionAdminRoutes.post("/:sessionName/repair-missing-pane", terminalAuthGuard()
   if (!!rigId !== !!logicalId) return c.json({ error: "rigId and logicalId must be provided together (or both omitted)." }, 400);
   const claimService = c.get("claimService" as never) as ClaimService | undefined;
   const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
-  if (!claimService || !instantiator) return c.json({ error: "Missing-pane repair is unavailable on this daemon." }, 503);
+  if (!claimService || !instantiator) return c.json({ error: `The ${repair === "missing-pane" ? "missing-pane" : "launch-ownership"} repair is unavailable on this daemon.` }, 503);
   const result = await convergeOp({ instantiator, claimService }, rigId ?? "", {
-    kind: "reconcile_session", sessionName: c.req.param("sessionName")!, rigId, logicalId, repairMissingPane: true,
+    kind: "reconcile_session", sessionName: c.req.param("sessionName")!, rigId, logicalId,
+    ...(repair === "missing-pane" ? { repairMissingPane: true } : { repairLaunchOwnership: true }),
   }, ".");
   if (result.kind !== "reconcile_session" || !result.supported) return c.json({ error: "Unexpected repair result." }, 500);
   const outcome = result.outcome;
@@ -854,7 +856,9 @@ sessionAdminRoutes.post("/:sessionName/repair-missing-pane", terminalAuthGuard()
   if (outcome.code === "repair_timed_out") return c.json(outcome, 504);
   if (outcome.code === "reconcile_error") return c.json(outcome, 500);
   return c.json(outcome, 409);
-});
+};
+sessionAdminRoutes.post("/:sessionName/repair-missing-pane", terminalAuthGuard(), repairRoute("missing-pane"));
+sessionAdminRoutes.post("/:sessionName/repair-launch-ownership", terminalAuthGuard(), repairRoute("launch-ownership"));
 
 // POST /api/sessions/:sessionName/clear-attention — OPR.0.3.4.10.
 sessionAdminRoutes.post("/:sessionName/clear-attention", terminalAuthGuard(), async (c) => {

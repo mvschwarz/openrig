@@ -53,7 +53,7 @@ import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
-import { verifyAgentExitedToShell, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeLaunchedAgentProcess, verifyAgentExitedToShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
@@ -782,9 +782,13 @@ export class SeatRuntimeSwitchService {
       return abandon(`The panes couldn't be exchanged: ${swapped.message}.`);
     }
     const boundPane = "pane" in swapped && typeof swapped.pane === "string" ? swapped.pane : successorPane!;
+    // The successor's agent process, which this switch launched: recorded on its launched row, so a later no-launch reconcile
+    // can prove the seat's live process is still this launch's. Nothing when it can't be read twice alike.
+    const launchProcess = await observeLaunchedAgentProcess({ runtime: target, target: boundPane, tmux,
+      ...(this.deps.listProcesses ? { listProcesses: this.deps.listProcesses } : {}) });
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
-      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: boundPane, activityGrantId, stagedPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
+      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: boundPane, launchProcess, activityGrantId, stagedPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
         launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
         ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
@@ -826,6 +830,8 @@ export class SeatRuntimeSwitchService {
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
     selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
+    /** The successor's agent process as this switch launched it, or null when it couldn't be read. */
+    launchProcess?: { pid: number; startedAt: string } | null;
     /** The successor's run grant, and the staged pane its launch bound it to. */
     activityGrantId: string | undefined; stagedPane: string;
     /** The successor binding's guidance destination, once its materials were prepared. */
@@ -890,6 +896,7 @@ export class SeatRuntimeSwitchService {
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      if (ctx.launchProcess) sessionRegistry.recordLaunchProcess(successor.id, ctx.launchProcess);
       // A new runtime is a fresh native session (migration 210). A commit comes only after the successor confirmed the
       // handover packet it was asked to read, so a recap in that packet was consumed.
       sessionRegistry.setContinuity(successor.id, "fresh");

@@ -713,6 +713,9 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         expect(state()).toEqual(before);
       } else {
         expect(result).toMatchObject({ ok: true });
+        // The recovered launch records the process its proof read (three reads in all), not a fourth read of the pane.
+        expect(JSON.parse((db.prepare("SELECT launch_process FROM sessions WHERE origin = 'launched' ORDER BY rowid DESC LIMIT 1").get() as { launch_process: string }).launch_process))
+          .toMatchObject({ pid: 102 });
         expect(resumeTarget()).toBe(T2);
       }
     });
