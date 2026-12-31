@@ -180,13 +180,15 @@ describe("rig launch of a seat whose wake failed", () => {
   });
   afterEach(() => db.close());
 
-  it("3: resumes it in its own kept pane, as the wake does, rather than colliding with that session", async () => {
+  async function launchWith(kept: "present" | "absent" | "transport_unavailable" | "throws") {
     const launches: Array<Record<string, unknown>> = [];
     const leased: string[][] = [];
+    const probed: string[] = [];
     const app = new Hono();
     app.use("*", async (c, next) => {
       c.set("rigRepo" as never, { db, getRig: () => ({ rig: { id: "rig", name: "team" }, nodes: [{ id: "worker", logicalId: "work.worker", podId: "pod-work" }] }) } as never);
-      c.set("tmuxAdapter" as never, { deliveryGuard: { lifecycle: async <T>(ids: string[], fn: () => Promise<T>) => { leased.push(ids); return fn(); } } } as never);
+      c.set("tmuxAdapter" as never, { deliveryGuard: { lifecycle: async <T>(ids: string[], fn: () => Promise<T>) => { leased.push(ids); return fn(); } },
+        probeSession: async (name: string) => { probed.push(name); if (kept === "throws") throw new Error("tmux failed"); return kept === "transport_unavailable" ? { state: kept, cause: "no server" } : { state: kept }; } } as never);
       c.set("restoreOrchestrator" as never, { launchSingleNode: vi.fn(async (_rig: string, logicalId: string, opts: Record<string, unknown>) => {
         launches.push(opts);
         return { ok: true, launched: [{ nodeId: "worker", logicalId, status: "resumed" }], alreadyRunning: [], failedTargets: [], unmatchedIds: [] };
@@ -196,10 +198,31 @@ describe("rig launch of a seat whose wake failed", () => {
     });
     app.route("/api/rigs/:rigId/nodes", nodesRoutes);
     const response = await app.request("/api/rigs/rig/nodes/work.worker/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    expect(response.status).toBe(201);
+    return { status: response.status, launches, leased, probed };
+  }
+
+  it("3: resumes it in its own kept pane, as the wake does, rather than colliding with that session", async () => {
+    const { status, launches, leased } = await launchWith("present");
+    expect(status).toBe(201);
     expect(launches).toHaveLength(1);
     expect(launches[0]).toMatchObject({ expectedNodeId: "worker", requireCurrentOccupant: true,
       standby: expect.objectContaining({ nodeId: "worker", sessionId: "session-worker", pane: "%1" }) });
     expect(leased).toEqual([["worker"]]);
+  });
+
+  it("3b: a reaped seat whose kept session is gone (tmux says so) takes the ordinary launch from its snapshot", async () => {
+    const { status, launches, probed } = await launchWith("absent");
+    expect(status).toBe(201);
+    expect(probed).toEqual([SEAT]);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toMatchObject({ expectedNodeId: "worker" });
+    expect(launches[0]).not.toHaveProperty("standby");
+    expect(launches[0]).not.toHaveProperty("requireCurrentOccupant");
+  });
+
+  it.each(["transport_unavailable", "throws"] as const)("3c: a kept session tmux couldn't be asked about (%s) isn't taken for gone: the resume stays", async kept => {
+    const { launches } = await launchWith(kept);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toMatchObject({ standby: expect.objectContaining({ nodeId: "worker" }) });
   });
 });
