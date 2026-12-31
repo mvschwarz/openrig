@@ -444,8 +444,8 @@ test("a Talk send held on that machine for the agent's half-typed message is the
   const sendWith = async (a) => pairedConversationApi(pairedCtx([[/\/talk$/, a]]), pairedWho).send({ text: "hi", about: null });
   const waits = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" });
   assert.deepEqual([waits.ok, waits.held, waits.waits, waits.heldId, waits.code], [false, true, true, undefined, "draft_input_busy"], "no held id: another machine's held message can't be cancelled from here");
-  assert.match(waits.why, /half-typed message in its terminal on /);
-  assert.match(waits.heldLine, /half-typed message in its terminal on /, "the held bubble's line names the machine");
+  assert.match(waits.why, /terminal input on .* is busy/);
+  assert.match(waits.heldLine, /terminal input on .* is busy/, "the held bubble's line names the machine");
   const unknown = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_unknown" });
   assert.equal(unknown.code, "draft_input_unknown", "the reason reaches the held bubble"); assert.doesNotMatch(unknown.why, /half-typed/);
   const notReplayed = await sendWith({ ok: false, outcome: "held", waits: false });
