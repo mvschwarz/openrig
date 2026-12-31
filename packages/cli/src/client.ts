@@ -10,6 +10,7 @@ import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigEnv, readOpenRigUrl } f
 import { fetchWithTimeout, FetchTimeoutError } from "./fetch-with-timeout.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "./long-request-fetch.js";
 import { daemonFetch } from "./daemon-transport.js";
+import { assertSelectedEndpoint, selectedEndpoint } from "./selected-endpoint.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { resolveSenderSession, type BindingCheck, type TmuxIdentityReader } from "./sender-identity.js";
 
@@ -251,7 +252,7 @@ interface DaemonClientOptions {
 /** This home's own daemon: its recorded endpoint, else the configured one. Never OPENRIG_URL, which names a daemon to talk to and can be
  *  another home's. For a command that changes state this home's files also hold (the host registry), so both change in one place. */
 export function homeDaemonUrl(): string {
-  const local = localDaemonUrl();
+  const local = selectedEndpoint() ?? localDaemonUrl();
   if (local) return local;
   const config = new ConfigStore().resolve();
   return `http://${formatDaemonHostForUrl(config.daemon.host)}:${config.daemon.port}`;
@@ -261,16 +262,21 @@ export function homeDaemonUrl(): string {
 export function localDaemonUrl(): string | undefined {
   try {
     // Resolve at construction time: embedders may change OPENRIG_HOME after import.
-    const state = JSON.parse(fs.readFileSync(path.join(getOpenRigHome(), "daemon.json"), "utf-8"));
-    if (!state || !Number.isSafeInteger(state.pid) || state.pid <= 0
-      || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535
-      || (state.host !== undefined && (typeof state.host !== "string" || !state.host.trim()))) return undefined;
-    // A stale PID must not redirect reads or writes to another configured daemon.
-    // Keep the recorded endpoint; the request decides reachability, even after exit.
-    return `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`;
+    return recordedDaemonUrl(JSON.parse(fs.readFileSync(path.join(getOpenRigHome(), "daemon.json"), "utf-8")));
   } catch {
     return undefined;
   }
+}
+
+/** The endpoint a parsed daemon.json records, or undefined when it isn't a usable record. */
+export function recordedDaemonUrl(state: unknown): string | undefined {
+  const record = state as { pid?: unknown; port?: unknown; host?: unknown } | null;
+  if (!record || typeof record !== "object" || !Number.isSafeInteger(record.pid) || (record.pid as number) <= 0
+    || !Number.isInteger(record.port) || (record.port as number) < 1 || (record.port as number) > 65535
+    || (record.host !== undefined && (typeof record.host !== "string" || !record.host.trim()))) return undefined;
+  // A stale PID must not redirect reads or writes to another configured daemon.
+  // Keep the recorded endpoint; the request decides reachability, even after exit.
+  return `http://${formatDaemonHostForUrl((record.host as string | undefined) ?? "127.0.0.1")}:${record.port}`;
 }
 
 async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
@@ -545,7 +551,8 @@ export class DaemonClient {
       } else {
         // --port/--host can differ from configured startup defaults. Match the
         // lifecycle-aware commands by preferring this home's recorded endpoint.
-        const localUrl = localDaemonUrl();
+        // #5755: a selected home's command keeps the endpoint it started with, even after its record is gone.
+        const localUrl = selectedEndpoint() ?? localDaemonUrl();
         if (localUrl) {
           this.baseUrl = localUrl;
         } else {
@@ -555,6 +562,7 @@ export class DaemonClient {
       }
     }
 
+    assertSelectedEndpoint(this.baseUrl);
     this.headersFile = headersFileFor(this.baseUrl);
     this.fetchImpl = options?.fetchImpl ?? daemonFetch(this.baseUrl);
     this.longFetchImpl = options?.longFetchImpl ?? options?.fetchImpl ?? daemonFetch(this.baseUrl, nodeHttpFetch);

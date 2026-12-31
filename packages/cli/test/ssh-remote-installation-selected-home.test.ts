@@ -12,7 +12,7 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { spawn as spawnChild } from "node:child_process";
+import { spawn as spawnChild, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { runCrossHostCommand, shellQuote, type CrossHostResult, type SpawnFn } from "../src/cross-host-executor.js";
 import { validateHostRegistry } from "../src/host-registry.js";
@@ -20,12 +20,13 @@ import { validateHostRegistry } from "../src/host-registry.js";
 const CLI_ENTRY = path.resolve(import.meta.dirname, "../dist/index.js");
 const BLOCK_NETWORK = pathToFileURL(path.resolve(import.meta.dirname, "fixtures/block-network.mjs")).href;
 
-interface Daemon { url: string; port: number; requests: string[]; identity: string; close: () => Promise<void> }
+interface Daemon { url: string; port: number; requests: string[]; identity: string; onRequest?: () => void; close: () => Promise<void> }
 
 async function daemon(): Promise<Daemon> {
   const requests: string[] = [];
   const server = http.createServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
+    d.onRequest?.();
     req.resume();
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json");
@@ -104,13 +105,15 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     ].join("\n"));
   }
 
-  async function runAll(entry: Record<string, string>): Promise<CrossHostResult[]> {
+  /** Runs each command over the entry's ssh line, calling before() ahead of each one. */
+  async function runAll(entry: Record<string, string>, commands = COMMANDS, before?: () => void): Promise<CrossHostResult[]> {
     const loaded = validateHostRegistry({ hosts: [{ id: "b2", transport: "ssh", target: "b", ...entry }] }, "/fixture/hosts.yaml");
     if (!loaded.ok) throw new Error(loaded.error);
     const loginShell = ((_command: string, args: readonly string[]) =>
       spawnChild("sh", ["-c", String(args[args.length - 1])], { cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin" } })) as unknown as SpawnFn;
     const results: CrossHostResult[] = [];
-    for (const { argv, stdin } of COMMANDS) {
+    for (const { argv, stdin } of commands) {
+      before?.();
       results.push(await runCrossHostCommand(loaded.registry.hosts[0]!, argv, { spawn: loginShell, ...(stdin ? { stdin } : {}), timeoutMs: 30_000 }));
     }
     return results;
@@ -271,4 +274,110 @@ describe.skipIf(process.platform === "win32")("a selected home with no daemon of
     expect(legacy.requests.filter((r) => r.startsWith("GET /api/queue/pull/staged?")).length, why).toBe(1);
     expect(legacy.requests.filter((r) => r === "POST /api/queue/pull/v2/ack").length, why).toBe(1);
   }, 120_000);
+
+  it("positive control: the connection recorder logs and refuses an attempt that is not allowed", async () => {
+    loginProfile([]);
+    const results = await runAll({}, [{ argv: ["rig", "ps", "--json"] }]);
+    const why = JSON.stringify({ results, connections: connections() }, null, 1);
+    expect(connections(), why).toContain(`blocked 127.0.0.1:${other.port}`);
+    expect(other.requests, why).toEqual([]);
+  }, 120_000);
+
+  // A selected home's daemon.json can pass the startup check and then be removed by the command's own status check (a dead
+  // pid with a matching clean-shutdown receipt), or go away while the command runs. The command keeps the endpoint it
+  // started with: no later probe or client falls back to the config or the default address.
+  const SEND = { argv: ["rig", "send", "--", "dev@team", "hello"] };
+  const LIFECYCLE_COMMANDS = [...COMMANDS, SEND, { argv: ["rig", "daemon", "status"] }, { argv: ["rig", "whoami", "--session", "dev@team", "--json"] }, { argv: ["rig", "capture", "dev@team"] }];
+  /** The stops a command may make without any request: the status check found the selected home's daemon down (whoami
+   *  then answers from this home alone), or a later lookup would have given another address. */
+  const PERMITTED_STOPS = ["\"code\":\"daemon_not_running\"", "Error: Daemon not running.", "Daemon PID is absent (stale state)",
+    "\"daemonReachable\": false", "so this command stopped before reaching"];
+  const OWN_PID_NAMESPACE = (() => { try { return fs.readlinkSync("/proc/self/ns/pid"); } catch { return undefined; } })();
+  type RecordState = "running" | "stale" | "dead pid in another pid namespace" | "clean shutdown" | "removed during the command";
+
+  function deadPid(): number {
+    const pid = spawnSync(process.execPath, ["-e", ""]).pid;
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    return pid;
+  }
+
+  /** The selected home's daemon.json, naming the selected daemon, in the given lifecycle state. */
+  function writeRecord(home: string, state: RecordState): string {
+    const record = path.join(home, "daemon.json");
+    const startedAt = new Date(Date.now() - 60_000).toISOString();
+    const pid = state === "running" || state === "removed during the command" ? process.pid : deadPid();
+    const pidNamespace = state === "dead pid in another pid namespace" ? "pid:[1]" : OWN_PID_NAMESPACE;
+    fs.writeFileSync(record, JSON.stringify({ pid, port: selected.port, host: "127.0.0.1", db: path.join(home, "openrig.sqlite"), startedAt, ...(pidNamespace ? { pidNamespace } : {}) }));
+    const receipt = path.join(home, "daemon-shutdown.json");
+    fs.rmSync(receipt, { force: true });
+    if (state === "clean shutdown") {
+      fs.writeFileSync(receipt, JSON.stringify({ schema: "openrig.daemon-shutdown/v1", pid, startedAt, completedAt: new Date(Date.now() - 1_000).toISOString(), phase: "complete", failures: [], outcome: "clean" }));
+    }
+    selected.onRequest = state === "removed during the command" ? () => fs.rmSync(record, { force: true }) : undefined;
+    return record;
+  }
+
+  function selectedHomeWithoutConfigPort(): string {
+    const home = path.join(dir, "selected-home");
+    fs.mkdirSync(home);
+    writeHomeIdentity(home, "selected-home-host");
+    fs.writeFileSync(path.join(home, "config.json"), "{}");
+    selected.identity = "selected-home-host";
+    loginProfile([selected]);
+    return home;
+  }
+
+  it.each([
+    { label: "with a matching clean-shutdown receipt, so the status check removes the record", state: "clean shutdown" as const },
+    { label: "without a receipt, so the record stays", state: "stale" as const },
+  ])("send for a home whose recorded daemon has exited, $label: no attempt goes to any daemon but the selected one", async ({ state }) => {
+    const home = selectedHomeWithoutConfigPort();
+    const record = writeRecord(home, state);
+    const results = await runAll({ remote_home: home }, [SEND]);
+    const why = JSON.stringify({ results, connections: connections(), selected: selected.requests }, null, 1);
+    expect(fs.existsSync(record), why).toBe(state !== "clean shutdown");
+    expect(connections().filter((c) => c !== `allowed 127.0.0.1:${selected.port}`), why).toEqual([]);
+    expect(selected.requests.length, why).toBeGreaterThan(0);
+    expect(other.requests, why).toEqual([]);
+    expect(legacy.requests, why).toEqual([]);
+  }, 120_000);
+
+  // Each command is judged on its own evidence: its connections, the selected daemon's requests while it ran, and its
+  // output. It must have reached the selected daemon or made one of the permitted stops; a usage error, a setup fault or
+  // any other failure without a request fails the row.
+  it.each(["running", "stale", "dead pid in another pid namespace", "clean shutdown", "removed during the command"] as const)(
+    "lifecycle, %s: each command's probes and requests go to the selected daemon only", async (state) => {
+      const home = selectedHomeWithoutConfigPort();
+      const runs: Array<{ argv: string[]; result: CrossHostResult; connections: string[]; requests: string[]; recordLeft: boolean }> = [];
+      for (const command of LIFECYCLE_COMMANDS) {
+        const record = writeRecord(home, state);
+        fs.writeFileSync(connectLog, "");
+        selected.requests.length = 0;
+        const [result] = await runAll({ remote_home: home }, [command]);
+        runs.push({ argv: command.argv, result: result!, connections: connections(), requests: [...selected.requests], recordLeft: fs.existsSync(record) });
+      }
+      const outcome = (run: (typeof runs)[number]) => {
+        const text = run.result.ok || !("stderr" in run.result) ? ("stdout" in run.result ? String(run.result.stdout) : "") : `${run.result.stdout}${run.result.stderr}`;
+        if (run.requests.length > 0) return `reached the selected daemon (${run.requests.length} requests)`;
+        return PERMITTED_STOPS.find((stop) => text.includes(stop)) ?? `neither: ${text.slice(0, 300)}`;
+      };
+      console.log(`lifecycle ${state}:\n${runs.map((run) => `  ${run.argv.slice(1).join(" ")}: ${outcome(run)}; record ${run.recordLeft ? "kept" : "gone"}; ${run.connections.length} connections`).join("\n")}`);
+      for (const run of runs) {
+        const why = JSON.stringify(run, null, 1);
+        expect(run.connections.filter((c) => c !== `allowed 127.0.0.1:${selected.port}`), why).toEqual([]);
+        expect(outcome(run).startsWith("neither"), why).toBe(false);
+        if (state === "running") expect(run.requests.length, why).toBeGreaterThan(0);
+        // send's later lookup (an argumentless client after status removed the record) uses the selected endpoint.
+        if (state === "clean shutdown" && run.argv[1] === "send") expect(run.requests.length, why).toBeGreaterThan(0);
+        if (state === "removed during the command") {
+          expect(run.recordLeft, why).toBe(false);
+          // The record went away at the first request: a later request of ps, the queue calls and send shows the command
+          // kept using the selected endpoint after it. (The later implicit lookup itself is send's clean-shutdown path,
+          // where status removes the record and send builds an argumentless client: the clean shutdown row.)
+          if (["ps", "queue", "send"].includes(run.argv[1]!)) expect(run.requests.slice(1).some((r) => !r.startsWith("GET /healthz")), why).toBe(true);
+        }
+      }
+      expect(other.requests).toEqual([]);
+      expect(legacy.requests).toEqual([]);
+    }, 300_000);
 });

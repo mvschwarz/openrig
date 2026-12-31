@@ -13,6 +13,7 @@ import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 import { REQUIRE_HOME_DAEMON_ENV } from "./cross-host-executor.js";
+import { assertSelectedEndpoint, SelectedEndpointError } from "./selected-endpoint.js";
 import { wantsJsonOutput } from "./cli-error.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -727,6 +728,7 @@ async function checkPid(state: DaemonState, deps: LifecycleDeps, knownLiveness?:
     // Any response (ok or not) means something is listening on our port → OpenRig
     return "openrig";
   } catch (err) {
+    if (err instanceof SelectedEndpointError) throw err;
     if (err instanceof HealthProbeTimeoutError) return "unresponsive";
     const code = connectionErrorCode(err);
     if (isBlockedConnectionCode(code)) return { blocked: code };
@@ -2394,6 +2396,7 @@ export async function getDaemonStatus(
         ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
       };
     } catch (err) {
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       if (!isRefusedError(err)) return { state: "unverified", ...endpoint, ...probeErrorCodeOf(err) };
       // #2860: a loopback URL that is this home's recorded daemon is judged like the record: a refusal
@@ -2433,6 +2436,8 @@ export async function getDaemonStatus(
         ...(ev.version ? { version: ev.version } : {}),
       };
     } catch (err) {
+      // #5755: a selected home's command whose record went away stops here, never probing the configured or default daemon.
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: the resolved home has NO daemon state — before asserting anything,
       // look for a live sibling home / HOME-MOVED marker (the wrong-home class).
       const siblingHint = findSiblingHome(deps);
@@ -2475,6 +2480,7 @@ export async function getDaemonStatus(
         ...(ev.listeners && (ev.pid === undefined || ev.pid === state.pid) ? { listeners: ev.listeners } : {}),
         ...(ev.version ? { version: ev.version } : {}), ...describedBearerChecks(state, ev.pid) };
     } catch (err) {
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       // T2: unless a live start reservation says a launch is in progress.
       if (isRefusedError(err)) {
@@ -2511,6 +2517,7 @@ export async function getDaemonStatus(
     version = ev.version;
     bearerChecks = describedBearerChecks(state, ev.pid);
   } catch (err) {
+    if (err instanceof SelectedEndpointError) throw err;
     if (err instanceof SandboxProxyError) {
       return { state: "unverified", port: state.port, host, pid: state.pid, ...probeErrorCodeOf(err) };
     }
@@ -2657,6 +2664,8 @@ export function terminalsDegradedLine(terminals: DaemonTerminalsEvidence | undef
 }
 
 async function fetchDaemonProbe(deps: LifecycleDeps, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; frontDoor?: boolean; json?: () => Promise<unknown> }> {
+  // #5755: a selected home's command probes no other daemon, such as the configured or default one after its record is gone.
+  assertSelectedEndpoint(url);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -2755,6 +2764,7 @@ async function probeHealthzWithSettle(deps: LifecycleDeps, url: string, headers?
     } catch (err) {
       lastErr = err;
       if (err instanceof SandboxProxyError) throw err; // no daemon-down evidence, and no retry of a proxy refusal
+      if (err instanceof SelectedEndpointError) throw err; // no request was made, so nothing to retry or judge
       if (err instanceof HealthProbeTimeoutError) break; // deadline spent — do not re-allocate a new window
       if (attempt < STATUS_PROBE_MAX_ATTEMPTS && Date.now() + STATUS_PROBE_RETRY_DELAY_MS < deadline) {
         await sleep(STATUS_PROBE_RETRY_DELAY_MS);

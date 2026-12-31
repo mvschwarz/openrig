@@ -1953,6 +1953,18 @@ export class ConfigStore {
     return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
   }
 
+  /** #5755: the file's own daemon.port (what resolveFileValue gives) and the daemon host and port resolve() gives, from ONE
+   *  read of the config file, so a file that changes or goes away in between can't mix two versions of it. */
+  resolveDaemonFromOneRead(): { filePort: string | number | boolean | undefined; host: string; port: number } {
+    const fileConfig = this.readConfigFile();
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return {
+      filePort: this.resolveFileValueFromConfig("daemon.port", fileConfig, workspaceRoot),
+      host: this.resolveOne("daemon.host", fileConfig, workspaceRoot).value as string,
+      port: this.resolveOne("daemon.port", fileConfig, workspaceRoot).value as number,
+    };
+  }
+
   /** Resolve all valid keys with sources. Convenience for the UI. */
   resolveAllWithSource(): Record<ValidKey, ResolvedSetting> {
     const fileConfig = this.readConfigFile();
