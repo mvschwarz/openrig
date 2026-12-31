@@ -33,11 +33,11 @@ turn an idle review seat into a milestone scanner.
 
 ## When blocked
 
-If a command fails due to permissions:
-1. Identify the exact command: e.g., `git commit`, `npm test`, `rig send`
-2. Tell the human clearly: "I need `<specific permission>` to continue. Without it, I cannot `<specific consequence>`."
-3. Suggest the one-time fix (e.g., adding to the allow list, granting write access)
-4. Continue with what you can do while waiting
+If a command is refused, record its exact command, context and failure on the owning work, stop that operation, and continue unaffected work. Keep the work's owner and return route; this team preference does not replace them.
+
+A team opts a seat into **lead-first ordinary blocker reports** by declaring an outgoing `escalates_to` edge for that seat in its rig file. Read your live `rig whoami --json` → `edges`. A delegation parent alone is not this opt-in, so the factory's shipped delegation edges keep today's default. For an opted-in seat, use OpenRig's existing lead precedence: one incoming `delegates_to` parent wins, even if `escalates_to` names someone else; without a single parent, use the one valid `escalates_to` destination. Report durably with the existing queue/handoff. See [ordinary blocker reports](https://github.com/mvschwarz/openrig/blob/main/docs/reference/edge-types.md#ordinary-blocker-reports).
+
+With no opt-in or no resolved lead, keep today's human reporting: say what permission is needed and what cannot continue, and suggest the one-time fix. The lead coordinates and asks the person when a decision is needed; direct human contact remains available either way. A real permission prompt in your own harness can still hold your turn. This guidance does not answer it, give the lead approval authority, or change permissions.
 
 If blocked on another agent:
 1. Send them a direct message: `rig send <session> "I'm waiting on <specific thing>" --verify`
@@ -106,8 +106,8 @@ stop for the person's approval. So keep commands plain:
   combined survey.
 - Run `rig` commands as they are: don't pipe their output into `python3` or another program, and don't put
   `$VARIABLES` in them.
-- Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask: tell
-  the person first.
+- Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask; use
+  the reporting path in **When blocked** if it is refused.
 - For a check, run the project's test command first. To try an input the tests don't cover, run one plain command at a
   time (`python3 tip.py 1e30`), not a chained script. To give a program input, put it in a file with your file-writing
   tool and redirect it (`python3 tip.py < input.txt`) rather than piping it in. A new program may still ask once.

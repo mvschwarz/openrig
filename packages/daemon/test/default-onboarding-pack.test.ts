@@ -128,13 +128,20 @@ describe("default onboarding pack", () => {
     expect(stepTwo.length, "the section is a pointer, not the procedure").toBeLessThan(5_000);
   });
 
-  it("keeps operator contact open without teaching a router hop", () => {
+  it("keeps direct operator contact open alongside the factory team choice", () => {
     const pack = packText();
 
     expect(pack).toContain("Any agent may contact them directly for");
     expect(pack).toContain("use a durable surface");
     expect(pack).toContain("orchestrators and PMs may also send updates");
     expect(pack).not.toMatch(/other seats route through them|role-gated/i);
+
+    const policy = paragraphs(pack).find(paragraph => paragraph.includes("factory culture"));
+    expect(policy).toMatch(/factory culture.*explicit outgoing `escalates_to`/);
+    expect(policy).toContain("a delegation parent alone is not that choice");
+    expect(policy).toContain("one incoming `delegates_to` parent wins over a different `escalates_to` target");
+    expect(policy).toContain("With no opt-in or no resolved lead, keep the existing human reporting path");
+    expect(policy).toContain("neither routes a row automatically nor answers a harness permission prompt");
   });
 
   it("ships a no-shared-vocabulary selection probe that is red on blank and green on packed context", () => {

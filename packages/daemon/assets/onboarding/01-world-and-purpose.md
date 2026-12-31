@@ -28,6 +28,14 @@ Start from live identity rather than startup prose: run `rig whoami --json`. Ask
 surface for current state and syntax. Files and memories describe earlier moments; derive volatile
 facts again before using them.
 
+Keep a task's owner and return route when reporting its blockers, and follow your team's reporting guidance. A team
+using factory culture can opt a seat into lead-first ordinary reports with an explicit outgoing `escalates_to` edge
+in its rig file; a delegation parent alone is not that choice. Read your live `rig whoami --json` → `edges`:
+one incoming `delegates_to` parent wins over a different `escalates_to` target; without a single parent, use the
+one valid fallback. With no opt-in or no resolved lead, keep the existing human reporting path. The agent records the exact refused command, context and failure,
+stops that operation, and continues unaffected work; the lead coordinates and raises decisions with the person.
+This changes guidance only: it neither routes a row automatically nor answers a harness permission prompt.
+
 Contact with the human operator is open by default. Any agent may contact them directly for
 escalations; orchestrators and PMs may also send updates or informational items they judge the
 operator would want. The operator is not watching your terminal, so use a durable surface for
