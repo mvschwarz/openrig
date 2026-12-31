@@ -3715,14 +3715,19 @@ export class SessionTransport {
         // held again by a drain or a pending restore (#3991), read under the lease and again at the paste. A mode change
         // doesn't hold one the bridge already has: its pass admitted it, and it goes once, as the bridge's waiter would.
         const admitted = row.heldRetry ? this.heldRetryAdmission : undefined;
-        // The seat's tmux server didn't answer, and nothing was typed: a plain message is put back for the bridge inside the
-        // same lease, ahead of anything a waiting poll could claim.
+        // The seat's tmux server didn't answer, or the seat is at a prompt or dialog a send mustn't type into, and nothing was
+        // typed: a plain message is put back for the bridge inside the same lease, ahead of anything a waiting poll could claim.
+        // Its sender already has the bridge's receipt, so ending it failed would lose it. It's tried again only where the
+        // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
+        // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
         const keepForBridge = (attempt: SendResult) => {
-          if (attempt.reason === "tmux_unavailable" && attempt.sent === false && attempt.inputPhase === "not_reached"
+          const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
+            : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
             && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
-              || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed");
+              || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
@@ -6027,9 +6032,11 @@ export class SessionTransport {
       // The box is there whatever its text reads as: a steady cursor (read, not moved) on its text rows shows the live box, even
       // when the content can't be classified (a draft with the cursor moved back to its start). Classifying it stays with
       // the draft checks; the dialog hold only asks whether the box is there.
-      const liveBox = shown === "unknown" && !!box?.cursor && !!box.input
+      // A possible suggestion needs that same cursor in the box: with no cursor read, it could be a box drawn above the
+      // dialog, and the send would type into the dialog.
+      const liveBox = (shown === "unknown" || shown === "likely-suggestion") && !!box?.cursor && !!box.input
         && box.cursor.y >= box.input.startRow && box.cursor.y <= box.input.endRow;
-      if (!liveBox && shown !== "empty" && shown !== "typed" && shown !== "likely-suggestion" && shown !== "typed-with-suggestion") {
+      if (!liveBox && shown !== "empty" && shown !== "typed" && shown !== "typed-with-suggestion") {
         return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
           reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
       }

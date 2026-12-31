@@ -16,7 +16,7 @@ const border = "─────────────────────�
 const framed = (prompt: string) => ["● Done.", border, prompt, border, "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"].join("\n");
 const permission = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to select · ↑/↓ to navigate · Esc to cancel";
 
-async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean, cursor?: { x: number; y: number },
+async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, dialogOwnsInput?: boolean, cursor?: { x: number; y: number } | null,
   bound?: { pane: string; screen: string }) {
   const db = createFullTestDb();
   try {
@@ -40,7 +40,8 @@ async function sendAfterHook(event: "Stop" | "UserPromptSubmit", pane: string, d
     const capture = vi.fn(async (target: string) => (bound && target === bound.pane ? bound.screen : pane));
     const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
-      ...(cursor ? { getPaneCursorPosition: async () => ({ ...cursor, width: 120, height: 40 }) } : {}),
+      // A cursor, or null for a cursor read that returns nothing (it failed).
+      ...(cursor !== undefined ? { getPaneCursorPosition: async () => (cursor ? { ...cursor, width: 120, height: 40 } : null) } : {}),
       hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: keys,
     } as unknown as TmuxAdapter;
     const asked: Array<[string, string]> = [];
@@ -88,6 +89,23 @@ describe("a fresh idle hook doesn't let a send type into a current Claude dialog
     const sent = await sendAfterHook("Stop", "\x1b[0m" + lines.join("\n"), true, { x: 2, y: row });
     expect(sent.result).not.toMatchObject({ reason: "target_needs_input" });
     expect(sent.result.ok).toBe(true);
+  });
+
+  // A possible suggestion in the box ends the hold only with the cursor read in the box: a reading with no cursor (a failed
+  // cursor read) could be a box drawn above the dialog, and the send would type into the dialog.
+  it("a possible suggestion with no cursor read keeps the hold; with the cursor in the box it ends it", async () => {
+    // A styled capture whose box holds faint text: with no cursor it reads as a possible suggestion at medium confidence.
+    const lines = readFileSync(join(import.meta.dirname, "fixtures/input-box/claude-code-2.1.296/openrig-seat-accept-edits-idle.txt"), "utf8")
+      .replace(/\n$/, "").split("\n");
+    const row = lines.findLastIndex((line) => line.startsWith("❯"));
+    lines[row] = "❯ \x1b[2m/compact\x1b[22m";
+    const screen = "\x1b[0m" + lines.join("\n");
+    const held = await sendAfterHook("Stop", screen, true, null);
+    expect(held.result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(held.paste).toBe(0);
+    expect(held.keys).toBe(0);
+    const through = await sendAfterHook("Stop", screen, true, { x: 2, y: row });
+    expect(through.result).not.toMatchObject({ reason: "target_needs_input" });
   });
 
   // The send goes to the bound pane, so that pane's screen decides: an input box in a sibling pane that happens to be active
