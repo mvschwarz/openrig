@@ -10536,7 +10536,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     if (job.registeredBySession.startsWith("external:") || job.registeredBySession.endsWith("@external")) return "external job";
     if (recipientSession === null) return "external target could not be resolved from its spec";
     if (!sourceAddresses.has(recipientSession)) return `external recipient ${recipientSession} does not follow the source seat`;
-    if (["workflow-keepalive", "parked-owner-consumer", "idle-gate-qitem", "delivery-deferral", "delivery-digest-flush"].includes(job.policy)) {
+    if (["workflow-keepalive", "parked-owner-consumer", "idle-gate-qitem", "delivery-deferral", "delivery-digest-flush", "idle-lead-notice"].includes(job.policy)) {
       return "recipient is computed by the policy";
     }
     if (job.policy === "context-usage-threshold") return "job watches the seat's context";
