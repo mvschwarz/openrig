@@ -449,7 +449,7 @@ describe("rig ui disable-extension", () => {
     }
   });
 
-  // Turn on an app the Studio ships (Observatory and Herdr ship off): the daemon runs the release's own SDK steps.
+  // Turn on an app the Studio ships (Observatory, for one, ships off): the daemon runs the release's own SDK steps.
   describe("rig ui enable-app and rig ui apps", () => {
     async function withDaemon(answer: { status: number; body: unknown }, run: (port: number, seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }>) => Promise<void>) {
       const seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }> = [];
@@ -519,12 +519,12 @@ describe("rig ui disable-extension", () => {
     });
 
     it("an app the Studio doesn't ship: the daemon's words, exit 1; under --json, refused", async () => {
-      const words = "This Studio doesn't ship an app called herdr. It ships: files, observatory.";
+      const words = "This Studio doesn't ship an app called board. It ships: files, observatory.";
       await withDaemon({ status: 404, body: { error: "app_not_shipped", message: words } }, async port => {
-        expect(await runIn(port, ["enable-app", "herdr"])).toContain(words);
+        expect(await runIn(port, ["enable-app", "board"])).toContain(words);
         expect(process.exitCode).toBe(1);
         process.exitCode = undefined;
-        expect(parsed(await runIn(port, ["enable-app", "herdr", "--json"]))).toContainEqual({ state: "refused", status: 404, error: "app_not_shipped", message: words });
+        expect(parsed(await runIn(port, ["enable-app", "board", "--json"]))).toContainEqual({ state: "refused", status: 404, error: "app_not_shipped", message: words });
         expect(process.exitCode).toBe(1);
       });
     });
@@ -920,5 +920,18 @@ describe("rig ui open --classic", () => {
     ["not a url", null],
   ])("classicUiUrl(%s) is %s", (base, expected) => {
     expect(classicUiUrl(base)).toBe(expected);
+  });
+});
+
+describe("rig ui open with the daemon stopped", () => {
+  // A person who just set up by hand (rig setup, then rig ui open) is told the next step, not only that the daemon isn't running.
+  it("says to start the daemon, then run rig ui open again", async () => {
+    const deps: UiDeps = { lifecycleDeps: mockLifecycleDeps({ readFile: vi.fn(() => null), exists: vi.fn(() => false), fetch: vi.fn(async () => { throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" }); }) }), exec: vi.fn(async () => "") } as unknown as UiDeps;
+    const program = new Command(); program.exitOverride(); program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).catch(() => undefined));
+    const text = logs.join("\n");
+    expect(text).toContain("Error: Daemon not running.");
+    expect(text).toContain("Start it with 'rig daemon start', then run 'rig ui open' again.");
+    process.exitCode = undefined;
   });
 });
