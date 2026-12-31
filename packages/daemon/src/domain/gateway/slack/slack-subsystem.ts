@@ -21,7 +21,7 @@ import { buildInProcessWire, type GatewayWire, type SubsystemDeliverFn } from ".
 import { DispatchBuffer } from "../dispatch-buffer.js";
 import { downloadPrivateFile, isSlackHost, lookupBotApp, postChatMessage } from "./slack-api.js";
 import { botInboxProblems } from "./bot-inbox.js";
-import { effectiveInboundDestination, inboundDestinationNote, loadConfig } from "./config.js";
+import { effectiveInboundDestination, inboundDestinationNote, readConfig } from "./config.js";
 import { resolveDefaultReceiver } from "../../default-receiver.js";
 import { resolveSecret } from "./secrets.js";
 import { SeenStore, DeadLetterStore, InboundReceiptStore, slackMicros } from "./state-store.js";
@@ -355,10 +355,12 @@ export function selfMachineLabel(displayName: Pick<ResolvedSetting, "value" | "s
 }
 
 /** Build the production Slack gateway wire from config + secrets. Never throws on a missing
- *  configuration — that is an honest inert wire, not a boot failure. */
+ *  configuration — that is an honest inert wire, not a boot failure. A config file that can't be read or parsed gives the
+ *  defaults, so relay delivery, which doesn't need the file, goes on; the log and the status name the file. */
 export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const log = opts.log ?? (() => {});
-  const cfg = loadConfig(opts.home);
+  const { cfg, problem: configProblem } = readConfig(opts.home);
+  if (configProblem) log(`${configProblem.message}; the connector runs on the defaults until the file is fixed and the daemon restarted`);
   const ignored = unsupportedChannelMapFields(cfg);
   if (ignored.length) log(`slack channel map: IGNORING unsupported field(s) ${ignored.join(", ")} (written by a newer OpenRig?); \`rig slack status\` names them`);
   const envFile = cfg.secretsEnvFile ?? undefined;
@@ -427,7 +429,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const anyOutboundEnabled = outboundReady || relayConfigured;
 
   if (!outboundReady && !inboundReady && !relayConfigured) {
-    const missing = !cfg.enabled ? "connector disabled (rig slack enable)" : !bot ? "SLACK_BOT_TOKEN unresolved" : "channel unconfigured";
+    const missing = configProblem ? configProblem.message : !cfg.enabled ? "connector disabled (rig slack enable)" : !bot ? "SLACK_BOT_TOKEN unresolved" : "channel unconfigured";
     log(`slack delivery not configured (${missing}) — wire is inert; dispatches would be refused honestly`);
     const inert = buildInProcessWire({
       home: opts.home,
@@ -435,7 +437,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       deliver: async () => ({ ok: false, class: "slack-not-configured", detail: missing }),
       log,
     });
-    return { ...inert, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
+    return { ...inert, status: () => ({ platform: "slack", configurationDigest: channelStateDigest(cfg), ...(configProblem ? { configProblem } : {}), outboundReady: false, inboundReady: false, inboundRouting, recovery: { state: "unavailable", reason: "inbound-not-configured" }, inbound: { state: "not-configured" }, ...deadLetterBacklogFields(dead, deadActions, deadForwards) }) };
   }
 
   const ports = makeQueuePorts(opts.queueRepo, {
@@ -900,7 +902,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         },
         log,
       })
-    : async () => ({ ok: false as const, class: "slack-outbound-not-configured", detail: "bot token or channel missing" });
+    : async () => ({ ok: false as const, class: "slack-outbound-not-configured", detail: configProblem?.message ?? "bot token or channel missing" });
 
   const { attemptedPath: relayAttemptedPath, deliveredPath: relayDeliveredPath } = relayStatePaths(opts.home);
   const relayAttempted = new SeenStore(relayAttemptedPath);
@@ -1236,7 +1238,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         entityId: (p.destinationSession ?? "").split("@")[0] ?? "",
         qitemId: p.qitemId,
         notificationKey: key,
-        ...(alertsForVerdict ? { alerts: alertsForVerdict } : {}),
+        ...(alertsForVerdict ? { alerts: alertsForVerdict, configProblem } : {}),
       });
       // A definite verdict is positive evidence: this is no longer the person's current ask, so it doesn't post. One whose
       // earlier attempt Slack couldn't rule out may already be posted: it's never recorded as not posted, and it stays in
@@ -1633,6 +1635,7 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     },
     status: () => ({
       platform: "slack", configurationDigest: channelStateDigest(cfg),
+      ...(configProblem ? { configProblem } : {}),
       outboundReady,
       inboundReady,
       ...(settlement ? { settlement: settlement.status() } : {}),
