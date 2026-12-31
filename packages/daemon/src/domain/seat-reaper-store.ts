@@ -37,6 +37,9 @@ export class SeatReaperStore {
     return z.object({ terminal_reason: z.string().nullable() }).parse(
       this.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton=1").get()).terminal_reason;
   }
+  clearLegacyCapStop(): void {
+    this.db.prepare("UPDATE seat_reaper_control SET terminal_reason=NULL WHERE singleton=1 AND terminal_reason='reap-cap'").run();
+  }
   terminate(reason: string): void {
     this.db.prepare("UPDATE seat_reaper_control SET terminal_reason=? WHERE singleton=1").run(reason);
     this.resetClocks();

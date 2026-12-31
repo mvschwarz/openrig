@@ -805,10 +805,10 @@ export function seatRigLines(nodes: NodeEntry[], hostId?: string): string[] {
   return lines;
 }
 
-/** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
+/** #4443: the seat runs, while the conversation it was asked to resume isn't proven. */
 function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
-  return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
-    + `asked to resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
+  return `Conversation (${seat}): unverified since ${unverified.since}: the seat is running, but the conversation it was `
+    + `asked to resume isn't proven. A later proof of that conversation marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 // OPR.0.4.0.34 — the compact orch field set (PRD FR-4). Carries the
@@ -1780,6 +1780,8 @@ async function handleNodes(
       // reason is shown whole, as the activity reason always was: it's what a person reads to know what to answer.
       const reason = missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.needsAttention !== false || hasCurrentUsageLimit(n)
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
+          // A kept resume that couldn't be proven reads as what it is, not as its raw launch error.
+          : n.conversationUnverified ? "conversation unverified"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
         : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
@@ -1817,7 +1819,8 @@ async function handleNodes(
         formatActivity(n),
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
-        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
+        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.conversationUnverified ? "conversation unverified"
+          : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
           : n.inputHolds ? truncate(n.inputHolds, 30)
           : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),

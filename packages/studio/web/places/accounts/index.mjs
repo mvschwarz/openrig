@@ -47,6 +47,8 @@ const W = Object.freeze({
   notYet: "Not finished yet. Finish signing in on OpenAI's page, then check again.",
   // After a sign-in, the agents that were waiting for it are started again.
   startedWaiting: (n) => `Started ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in.`,
+  // Started though Core couldn't check everything a fresh start needs (#5247's unknown): named, with Core's own warnings.
+  startedUnchecked: (/** @type {string} */ who, /** @type {string[]} */ w) => `For ${who}, some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // An agent that had worked and then sat at 'Not logged in' gets one message from Studio to carry on.
   toldWaiting: (n) => `Told ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in to carry on.`,
   // Core says this provider refused the sign-in some agents had, even if this page reads
@@ -263,6 +265,23 @@ const RUNTIME = Object.freeze({ claude: "claude-code", codex: "codex" });
  *  finished starting (Core's startupCompletedAt) and isn't waiting for a sign-in (Core's startup or provider-auth facts, about.signinNeeded).
  *  @param {any} roster /api/studio/agents @param {"claude" | "codex"} p */
 /** How often an open Accounts page reads its accounts again while it's in view (a change made elsewhere shows without a reload). */
+/**
+ * Accounts' note after a sign-in started the agents waiting for it: who started, each started agent's unchecked warnings (a fresh start
+ * whose preview read unknown, #5247), who couldn't start, and who was told to carry on. A failed start never drops another agent's
+ * warnings: both are said.
+ * @param {any[]} list the host's relaunched answers @param {number} told how many were told to carry on
+ * @param {(seat: string) => string} seatNm a seat's name as the page shows it
+ * @returns {{ text: string, bad?: true, asIs?: boolean }}
+ */
+export function afterSignInNote(list, told, seatNm) {
+  const started = list.filter((x) => x.launched).length;
+  const missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
+  const unchecked = list.filter((x) => x.launched && Array.isArray(x.warnings) && x.warnings.length)
+    .map((x) => W.startedUnchecked(x.seat ? seatNm(String(x.seat)) : "this agent", x.warnings.filter((/** @type {unknown} */ w) => typeof w === "string")));
+  const toldLine = told ? W.toldWaiting(told) : "";
+  if (!missed.length) return { text: [started ? W.startedWaiting(started) : "", ...unchecked, toldLine].filter(Boolean).join(" ") };
+  return { text: [W.someNotStarted(missed), ...unchecked, toldLine].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+}
 export { W as SIGNIN_WORDS };   // the cards' words, for their tests
 export const ACCOUNTS_REFRESH_MS = 30_000;
 export function seatSignedIn(roster, p) {
@@ -588,15 +607,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Every open Studio tab hears it: a lead page opened before this sign-in re-reads its roster now, while the host waits
       // behind this answer for the relaunched seats' tokens.
       announceSignIn(p);
-      const list = Array.isArray(r.relaunched) ? r.relaunched : [], started = list.filter((x) => x.launched).length;
+      const list = Array.isArray(r.relaunched) ? r.relaunched : [];
       const told = (Array.isArray(r.woke) ? r.woke : []).filter((x) => x.sent).length;
       if (!list.length && !told) return;   // a wake that didn't go says nothing: the agent's line still says what to do (sayOf)
       // The roster this page drew was read BEFORE this ask, so its line still said "stopped working" while the agent's own card (read after
       // the host acted) said "Checking Claude's sign-in…". Read again now: the host's checking state shows here too.
       if (!signal.aborted) load();
-      const seatNm = namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)), missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
-      const both = [started ? W.startedWaiting(started) : "", told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
-      st.notes[p] = !missed.length ? { text: both } : { text: [W.someNotStarted(missed), told ? W.toldWaiting(told) : ""].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+      st.notes[p] = afterSignInNote(list, told, namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)));
       paint();
     };
     // Either signal aborts (AbortSignal.any where the browser has it).
@@ -789,7 +806,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A live attempt belonging to someone else has its link redacted. That does not make it an expired or failed attempt.
     const lastTry = (a, otherOpen = false) => (!otherOpen && a && (a.status === "failed" || (a.status === "waiting" && !openNow(a))) ? html`<p class="or-hint acct-say bad">${a.ambiguous === true ? W.ambiguous(a.account || W.codex.name) : REASON[a.reason] || REASON.failed}</p>` : nothing);
     // A provider signed in with a token from the environment: one state of its own, no Sign in, Sign out or account list.
-    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
+    // Its note too (what a sign-in started, or what couldn't be checked for an agent that started): a token-backed card still runs the
+    // after-sign-in start, so it says what that did, as the other cards do.
+    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>${say(st.notes[p])}`);
     // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in. A sign-in
     // waiting to be placed (placingOf) is the card's one state whether Claude's own reads false or unknown: its line leads, with no chip,
     // never "Couldn't check" beside it (CodeRabbit on #5331); the unknown chip stays where there's no placement evidence.

@@ -479,14 +479,17 @@ export function deriveNodeLifecycleState(input: {
   /** What an explicit relaunch resumes when the snapshot's choice predates the seat's current session
    *  (followCurrentSeatSession), so recoverable says what `rig launch <rig> <seat>` will do. */
   currentSeatSession?: CurrentSeatSessionFollow;
+  /** A person acknowledged this occupant's full-restore outcome: it no longer asks for attention (still unrecovered). */
+  restoreAcknowledged?: boolean;
 }): NodeLifecycleState {
   // L3: the explicit `attention_required` outcome (Claude resume-selection
   // prompt) and the L2 proxy (failed + alive tmux session) both surface as
   // lifecycleState=attention_required.
   if (
     input.startupStatus === "attention_required"
-    || input.restoreOutcome === "attention_required"
-    || (input.restoreOutcome === "failed" && input.sessionStatus === "running")
+    || (!input.restoreAcknowledged && (
+      input.restoreOutcome === "attention_required"
+      || (input.restoreOutcome === "failed" && input.sessionStatus === "running")))
   ) {
     return "attention_required";
   }
@@ -550,7 +553,10 @@ function deriveOccupantLifecycle(
  *  couldn't prove the requested conversation (unprovenResumeFailure). Only proof of that conversation ordered after it
  *  clears it: a strict reconcile of this occupant's restore recorded after it while the session still holds that token,
  *  or a later `resumable` stamp for that token from a reader of live state. A node's stored continuity label is a
- *  historical fact with no order against this failure, so it doesn't count. */
+ *  historical fact with no order against this failure, so it doesn't count.
+ *  A start that records whether its resume was only unproven (`resumeUnproven`) decides it, for any runtime and before
+ *  the monitor's promotion: true is unverified, false (a proven other conversation, or a gate) never is. A start recorded
+ *  before that field keeps the Codex-only, promoted-to-ready rule. */
 function deriveConversationUnverified(
   db: Database.Database,
   row: Pick<InventoryRow, "runtime" | "node_id" | "session_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
@@ -558,13 +564,17 @@ function deriveConversationUnverified(
   startupStatus: string | null,
   restore: RestoreProjection | undefined,
 ): NodeInventoryEntry["conversationUnverified"] {
-  if (row.runtime !== "codex" || sessionStatus !== "running" || startupStatus !== "ready" || !row.session_id) return undefined;
+  if (sessionStatus !== "running" || !row.session_id) return undefined;
   const failed = unprovenResumeFailure(db, row.node_id, row.session_id);
-  if (!failed) return undefined;
+  if (!failed || failed.marked === false) return undefined;
+  if (failed.marked === undefined && (row.runtime !== "codex" || startupStatus !== "ready")) return undefined;
   const requested = failed.requestedResumeToken;
   if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
     && row.resume_token?.trim() === requested) return undefined;
-  if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
+  if (restore && !restore.retiredOccupant && (restore.laterProofSeq ?? 0) > failed.seq && row.resume_token?.trim() === requested) return undefined;
+  // A marked unproven resume clears only by a proof bound to the launch's own process (the reconciliations above), so this label
+  // and the restore outcome agree. The bare later stamp clears only a start recorded before that mark.
+  if (failed.marked === undefined && laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
   return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
 }
 
@@ -574,16 +584,17 @@ function deriveConversationUnverified(
  *  session, so a later `node.startup_ready` for it (a completed continue, or a readiness promotion) proves nothing and
  *  doesn't end the receipt. */
 function unprovenResumeFailure(db: Database.Database, nodeId: string, sessionId: string):
-  { requestedResumeToken: string; error?: string; createdAt: string; seq: number } | undefined {
+  { requestedResumeToken: string; error?: string; createdAt: string; seq: number; marked?: boolean } | undefined {
   const row = db.prepare(
     "SELECT payload, created_at, seq FROM events WHERE node_id = ? AND type = 'node.startup_failed' AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.stage') = 'harness_launch' ORDER BY seq DESC LIMIT 1",
   ).get(nodeId, sessionId) as { payload: string; created_at: string; seq: number } | undefined;
   if (!row) return undefined;
   try {
-    const event = JSON.parse(row.payload) as { requestedResumeToken?: unknown; error?: unknown };
+    const event = JSON.parse(row.payload) as { requestedResumeToken?: unknown; error?: unknown; resumeUnproven?: unknown };
     const requested = typeof event.requestedResumeToken === "string" ? event.requestedResumeToken.trim() : "";
     if (!requested) return undefined;
-    return { requestedResumeToken: requested, ...(typeof event.error === "string" ? { error: event.error } : {}), createdAt: row.created_at, seq: row.seq };
+    return { requestedResumeToken: requested, ...(typeof event.error === "string" ? { error: event.error } : {}), createdAt: row.created_at, seq: row.seq,
+      ...(typeof event.resumeUnproven === "boolean" ? { marked: event.resumeUnproven } : {}) };
   } catch {
     return undefined;
   }
@@ -642,11 +653,15 @@ function deriveContinuityOutcome(
 
 interface RestoreProjection {
   outcome: NodeRestoreOutcome;
+  /** The seq of a later-proof reconciliation (#4443) of the projected attempt, when that's what settled it. */
+  laterProofSeq?: number;
   resumedRuntime?: "claude-code" | "codex" | "pi" | "omp";
   /** With `resumedRuntime`: the sequence of the strict reconcile receipt that set it, so a reader can order it. */
   reconciledSeq?: number;
   /** The attempt started before the node's latest completed handover, so it restored an earlier occupant. */
   retiredOccupant?: true;
+  /** A person's acknowledgement of this full-restore attempt's outcome, for the occupant session it names. */
+  acknowledgment?: { sessionId: string; attemptId: number; reason: string; unproven: { code: string; detail: string } };
 }
 
 function restoreKey(rigId: string, nodeId: string): string {
@@ -680,7 +695,8 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
   }[];
   const map = new Map<string, RestoreProjection>();
   // Each entry's attempt, by its start seq; a subset restore records no start.
-  const attemptOf = new Map<string, { nodeId: string; seq: number }>();
+  // `full` marks a full restore's outcome.
+  const attemptOf = new Map<string, { nodeId: string; seq: number; full?: true }>();
   const attempts = new Map<string, {
     seq: number;
     start?: Record<string, any>;
@@ -723,11 +739,25 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
         && (evidence.fgProcess === "claude" || evidence.fgProcess === "codex"
           || ((evidence.fgProcess === "pi" || evidence.fgProcess === "omp")
             && evidence.runner?.rpcConfirmed === true && evidence.runner?.identityConfirmed === true));
+      // #4443: a later proof of an unproven resume (settleUnprovenResume) is proof of the requested conversation too, for
+      // that attempt: it clears "conversation unverified" as a strict reconcile does, whatever second it was recorded in.
+      // The proof must name the node's current attempt: the one its outcome is indexed under (a full restore's start, or the
+      // subset completion of a single-seat or keep-alive launch). The rig's last full restore stands in only when the node has
+      // no attempt of its own yet, so an older full restore never stands in for a newer launch of this node.
       const key = restoreKey(row.rig_id, event.nodeId);
+      const nodeAttempt = attemptOf.get(key)?.seq;
+      const currentAttempt = nodeAttempt !== undefined && nodeAttempt > 0 ? nodeAttempt : attempt?.seq;
+      const laterProof = event.rigId === row.rig_id && event.nodeId === row.node_id && event.to === "resumed"
+        && event.from === "attention_required" && evidence?.source === "later_proof" && typeof event.attemptId === "number"
+        && currentAttempt === event.attemptId;
+      // A later proof that names another attempt than the node's current one is about an older launch: it doesn't replace
+      // the current reading, nor the attempt later proofs are matched against.
+      if (evidence?.source === "later_proof" && !laterProof) continue;
       map.set(key, {
         outcome: mapStatus(event.to),
         ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",
           reconciledSeq: row.seq } : {}),
+        ...(laterProof ? { laterProofSeq: row.seq } : {}),
       });
       // A zero attemptId names no attempt (every subset clear writes it): it acknowledges the outcome it
       // replaces, so it is as current as that outcome. With nothing replaced, it describes no attempt.
@@ -741,8 +771,27 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
       if (typeof node?.nodeId === "string") {
         const key = restoreKey(row.rig_id, node.nodeId);
         map.set(key, { outcome: mapStatus(node.status) });
-        attemptOf.set(key, { nodeId: node.nodeId, seq: attemptSeq });
+        attemptOf.set(key, { nodeId: node.nodeId, seq: attemptSeq, ...(row.type === "restore.completed" ? { full: true as const } : {}) });
       }
+    }
+  }
+  // A person's acknowledgement of a full restore's attention (clear-attention --reason, when the strict reconciler
+  // couldn't settle it) applies to that attempt's outcome only. Only those outcomes look one up: the node's latest,
+  // through the node/type index.
+  const latestAck = db.prepare(
+    "SELECT payload FROM events WHERE node_id = ? AND type = 'restore.outcome_acknowledged' ORDER BY seq DESC LIMIT 1",
+  );
+  for (const [key, entry] of attemptOf) {
+    const projection = map.get(key);
+    if (!projection || !entry.full || (projection.outcome !== "failed" && projection.outcome !== "attention_required")) continue;
+    const row = latestAck.get(entry.nodeId) as { payload: string } | undefined;
+    let ack: Record<string, any> | undefined;
+    try { ack = row ? eventObject(JSON.parse(row.payload)) : undefined; } catch { /* Unknown evidence: no acknowledgement. */ }
+    if (ack && JSON.stringify([ack.rigId, ack.nodeId]) === key && ack.attemptId === entry.seq && ack.from === projection.outcome
+      && typeof ack.sessionId === "string" && typeof ack.reason === "string"
+      && typeof ack.unproven?.code === "string" && typeof ack.unproven?.detail === "string") {
+      projection.acknowledgment = { sessionId: ack.sessionId, attemptId: entry.seq, reason: ack.reason,
+        unproven: { code: ack.unproven.code, detail: ack.unproven.detail } };
     }
   }
   // An attempt that started before the node's ready fresh launch describes the
@@ -1297,6 +1346,9 @@ function buildInventoryItem(
   // is referenced by no restore event, matching the prior fall-through).
   const restore = restoreOutcomes.get(restoreKey(row.rig_id, row.node_id));
   const restoreOutcome = restore?.outcome ?? "n-a";
+  // An acknowledgement covers the occupant session it named; a newer occupant's attention stands.
+  const restoreAcknowledgment = restore?.acknowledgment && restore.acknowledgment.sessionId === row.session_id
+    ? restore.acknowledgment : undefined;
   // OPR.0.4.3.19 rev1-r2 B1 — a durable verdict is keyed only by node_id, so
   // after a rebind/relaunch (same node, NEW session + NEW pane) a stale
   // `verified` verdict for the OLD pane would otherwise be served for the new
@@ -1349,6 +1401,7 @@ function buildInventoryItem(
     identityReason: identityVerdict?.reason ?? null,
     currentSeatSession: sessionStatus !== "running"
       ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig, freshOccupantRelationsByRig) : undefined,
+    restoreAcknowledged: restoreAcknowledgment !== undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict, row.session_origin === "claimed");
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
@@ -1463,6 +1516,8 @@ function buildInventoryItem(
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
     ...(conversationUnverified ? { conversationUnverified } : {}),
+    ...(restoreAcknowledgment ? { restoreAcknowledgment: { attemptId: restoreAcknowledgment.attemptId,
+      reason: restoreAcknowledgment.reason, unproven: restoreAcknowledgment.unproven } } : {}),
     ...(seatRig ? { seatRig } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...inputHolds(db, row.node_id, row.session_name),

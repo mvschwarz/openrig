@@ -182,6 +182,8 @@ export function readWakeOutcome(recorded: string | null | undefined): WakeOutcom
   // No route can carry it: an address nothing holds, or a hosted member with no wake trigger, whose work waits to be read.
   if (recorded.startsWith("unroutable:") || recorded.startsWith("awaiting-pickup:")) return at("not-delivered", "none");
   // `indeterminate:` covers input that may have been written (a paste, an unconfirmed Enter) and timeouts.
+  // Deposited for the seat's hook bridge (#3270): nothing typed yet; the bridge hands it over at the seat's next stop.
+  if (recorded.startsWith("bridged:")) return at("queued-not-started", "terminal");
   if (recorded.startsWith("indeterminate:")) return at("unknown", "terminal");
   // `failed:` is written only when no input could have reached the seat.
   if (recorded.startsWith("failed:")) return at("not-delivered", "terminal");

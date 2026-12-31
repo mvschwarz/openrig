@@ -151,7 +151,8 @@ whose watchdog id is written in the duty's line under `## Standing duties` in th
 whose line doesn't name its reminder shows no clock. Write the id on the duty's own line, for example
 `- Daily backup check, 9:00 <zone> on weekdays (watchdog 01J…)`, and change it whenever you re-start the clock.
 Work shows when the next reminder comes, which is when the run is due; the weekday skip lives in the runbook, so on a weekend
-the reminder still shows as due.
+the reminder still shows as due. It shows the clocks of the first 12 standing duties and counts the rest; for any duty,
+`rig watchdog show <id>` gives its reminder.
 
 OpenRig's built-in web UI (not Studio) fills a mission's Queue tab from its slices, so a service with no areas shows
 "NO QITEMS" there even when rows tagged to it are open. Don't read that as no open work:
