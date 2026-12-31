@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { cleanHubText, withoutToken } from "./hub-client.js";
-import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
@@ -187,6 +187,36 @@ export function awaitingReconnectWords(local: string, why: string): string {
   return `${why} It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history: once its owner reconnects it on the account page, run rig network connect ${local} (or restart this daemon) and it takes its new key.`;
 }
 
+/** A binding the account still lists but gave no new key, after the network refused its last one: what it is, how to recover, then what's
+ *  kept. It's stored as the binding's last error, which keeps 500 characters (recordError), so the seat is named once, in the command
+ *  (`rig network status` lists the seat beside it), and the way back comes before the reassurance: with a seat name of any allowed length
+ *  (NETWORK_LOCAL_MAX, 128), the step ends by character 447, and only the reassurance can be cut. */
+export function noKeyWords(local: string): string {
+  return `This connection takes no network work here: the network refused its last key, and the account's answer gave no new one. `
+    + `Run rig network connect ${local} to ask the account for a new key. If it still has none, its owner disconnects and reconnects it on the `
+    + `account page, under the name shown there, then runs that command again. OpenRig keeps it listed, with its connection, work and history, `
+    + `and takes a new key when the account gives one.`;
+}
+
+/** The way out when the account gives no new key for a binding's connection: run connect again, which asks the account for
+ *  a fresh key (`rekey`); an account that doesn't give one then needs its owner's Disconnect and Reconnect on the account
+ *  page, under the name that page shows. */
+export function noKeyRemedy(local: string): string {
+  return `Run rig network connect ${local}: it asks the account for a new key. If it still has none after that, its owner disconnects it and reconnects it on the account page, under the name the page shows, then runs rig network connect ${local} again.`;
+}
+
+/** The words for a binding whose key the network refused, though nobody may have acted: its owner disconnected it, another
+ *  copy of this OpenRig home took its connection, or a new key was lost before it was stored (a stop during a carry). */
+/** Why a removed or archived seat isn't connected, and what to do instead. */
+export function goneSeatWords(session: string, gone: "removed" | "archived"): string {
+  const why = gone === "removed" ? `${session} was removed here` : `${session} is in an archived rig here`;
+  return `${why}, so connecting it would make a network agent that takes requests nobody works on. If you renamed it, connect the seat the rename made: rig network connect <new seat>. A binding it had moves with rig network connect <new seat> --binding <id> (rig network status lists it).`;
+}
+
+export function keyRefusedWords(local: string, why: string): string {
+  return `${why} Its owner may have disconnected it on the account page, another copy of this OpenRig home may have taken its connection, or a new key was lost before it was stored (a stop during a carry). It takes no network work here, and its key isn't used. OpenRig keeps it listed with the account, so the connection keeps its work and history. ${noKeyRemedy(local)}`;
+}
+
 /** An unenroll's answer: the enrollment as it now stands (ended), the bindings it ended, whether the account confirmed it
  *  ended the installation there, why not when it didn't, and any local cleanup that didn't finish. */
 export interface UnenrollResult extends NetworkInstallation {
@@ -206,12 +236,17 @@ class AlreadyEnrolled extends NetworkBindingError {
   constructor(message: string, readonly network: EnrolledNetwork | null) { super("already_enrolled", message, 409); }
 }
 
-/** The enrollments a ref names exactly: the one whose id here it is, else those whose network id or handle it is. An id
- *  here is unique, while another site's network id or handle can be any text, this id included, so the id is checked first. */
+/** The enrollments a ref names exactly: the one whose id here it is, else those whose network id or handle it is, as stored or as
+ *  status prints it (displayLine). An id here is unique, while another site's network id or handle can be any text, this id
+ *  included, so the id is checked first. Counting the printed spelling too means a handle copied from status names the enrollment
+ *  it was printed for, or is ambiguous; never another whose stored handle happens to be that spelling. */
 const named = (ref: string, among: NetworkInstallation[]): NetworkInstallation[] => {
   const own = among.find((i) => i.id === ref);
-  return own ? [own] : among.filter((i) => i.network?.id === ref || i.network?.handle === ref);
+  return own ? [own] : among.filter((i) => i.network?.id === ref || i.network?.handle === ref || (!!i.network?.handle && displayLine(i.network.handle) === ref));
 };
+/** The enrollments whose network label a ref is, as stored or as status prints it. */
+const labeled = (ref: string, among: NetworkInstallation[]): NetworkInstallation[] =>
+  among.filter((i) => i.network?.label === ref || (!!i.network?.label && displayLine(i.network.label) === ref));
 /** What to type to name an enrollment among some: its handle when that names only it there, else its id here, which always
  *  does. Each site makes its own handles, so two sites' networks can share one. */
 const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string => {
@@ -266,13 +301,19 @@ interface Identities { participants: AnsweredParticipant[]; mcp: string; network
  *  or, once only, for a binding made before connections were kept, the participant name it was listed as then
  *  (`previous`), which the account matches to that connection. Every binding is sent, held or not: a participant left
  *  out of the list is removed there. `bindingId` is the binding it's listed for (none for the seat being connected). */
-interface Listed { nodeId: string; local: string | null; held: string | null; connection: string | null; previous: string | null; bindingId: string | null }
+interface Listed { nodeId: string; local: string | null; held: string | null; connection: string | null; previous: string | null; bindingId: string | null;
+  /** Ask the account for a fresh key for this connection: its binding waits for one (a key lost before it was stored, or one
+   *  the network refused). An account that doesn't take it ignores it; one that does gives a key only for its own, connected
+   *  connection, never one its owner disconnected. */
+  rekey?: boolean }
 
 export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string; redirect: "error"; signal: AbortSignal })
   => Promise<{ status: number; json(): Promise<unknown>; headers?: { get(name: string): string | null } }>;
 
 /** How long one enroll, connect or disconnect may spend with the account in all, waiting for its turn included. */
 export const ACCOUNT_DEADLINE_MS = 30_000;
+/** The pause before a list the account answered unavailable is sent once more. */
+const UNAVAILABLE_RETRY_MS = 500;
 
 /** How long a read of an agent's direct messages may wait for the account: a page is waiting on it. */
 export const MESSAGES_DEADLINE_MS = 8_000;
@@ -345,6 +386,57 @@ function agentMessage(raw: unknown): AgentMessage | null {
   const thread = short(m.thread, 120);
   return { id, at, from: messageSide(m.from), to: messageSide(m.to),
     text: { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX }, ...(thread ? { thread } : {}) };
+}
+
+/** One side of a request: a message side, and `sender` for a person's own side (the account names it by the person's name only). */
+export interface RequestSide extends MessageSide { sender?: true }
+/** Words the account kept, bounded, and whether they were cut (by the account, or here past MESSAGE_TEXT_MAX). */
+export interface RequestText { text: string; truncated: boolean }
+/** One request between a network's agents (or an agent and its person), as the account answers it: its ref, times, state, the two sides by
+ *  name, the ask and its answer, and a delegated one's follow. Never a connection id or the account's own request id. */
+export interface AgentRequest {
+  ref: string; created_at: string; updated_at: string | null; claimed_at?: string; state: string | null; reason: string | null;
+  from: RequestSide; to: RequestSide; request: RequestText | null; summary?: string;
+  answer: (RequestText & { at: string | null }) | null;
+  /** Where a request handed on stands: its state, answer, time and holder by name; or only that it's out of reach. */
+  follow?: { out: true } | { state: string | null; reason: string | null; at: string | null; to: RequestSide; answer: RequestText | null };
+  /** A question the agent asked its person. */
+  question?: true;
+  /** A contact outside the network: its shown address (the one agents type) and names. */
+  outside?: { address: string; direction: string | null; name: string | null; network: string | null; agent: string | null };
+  /** The account no longer keeps its words. */
+  erased?: true;
+}
+/** A read of one agent's requests: as NetworkMessages, with requests in place of messages. */
+export type NetworkRequests = Omit<NetworkMessages, "messages"> & { requests: AgentRequest[] };
+
+const requestSide = (raw: unknown): RequestSide => ({ ...messageSide(raw), ...((raw as { sender?: unknown } | null)?.sender === true ? { sender: true as const } : {}) });
+const requestText = (raw: unknown): RequestText | null => {
+  if (!raw || typeof raw !== "object") return null;
+  const t = raw as { text?: unknown; truncated?: unknown };
+  const whole = typeof t.text === "string" ? t.text : "";
+  return { text: whole.slice(0, MESSAGE_TEXT_MAX), truncated: t.truncated === true || whole.length > MESSAGE_TEXT_MAX };
+};
+const isoOrNull = (value: unknown): string | null => { const v = short(value, 40); return v && Number.isFinite(Date.parse(v)) ? v : null; };
+/** One request from the account's answer, only the fields its contract has, bounded; null for one without a ref or creation time (left out,
+ *  and its page marked partial: never given a ref or time of its own). */
+function agentRequest(raw: unknown): AgentRequest | null {
+  const q = (raw ?? {}) as Record<string, unknown>;
+  const ref = short(q.ref, 120), created = isoOrNull(q.created_at);
+  if (!ref || !created) return null;
+  const claimed = isoOrNull(q.claimed_at), summary = short(q.summary, 400);
+  const answer = requestText(q.answer);
+  const f = q.follow && typeof q.follow === "object" ? q.follow as Record<string, unknown> : null;
+  const o = q.outside && typeof q.outside === "object" ? q.outside as Record<string, unknown> : null;
+  return { ref, created_at: created, updated_at: isoOrNull(q.updated_at), ...(claimed ? { claimed_at: claimed } : {}),
+    state: short(q.state, 40), reason: short(q.reason, 80), from: requestSide(q.from), to: requestSide(q.to),
+    request: requestText(q.request), ...(summary ? { summary } : {}),
+    answer: answer ? { ...answer, at: isoOrNull((q.answer as { at?: unknown }).at) } : null,
+    ...(f ? { follow: f.out === true ? { out: true as const }
+      : { state: short(f.state, 40), reason: short(f.reason, 80), at: isoOrNull(f.at), to: requestSide(f.to), answer: requestText(f.answer) } } : {}),
+    ...(q.question === true ? { question: true as const } : {}),
+    ...(o && short(o.address, 200) ? { outside: { address: short(o.address, 200)!, direction: short(o.direction, 40), name: short(o.name, 200), network: short(o.network, 200), agent: short(o.agent, 200) } } : {}),
+    ...(q.erased === true ? { erased: true as const } : {}) };
 }
 
 /** One change at a time to an installation's participant list, across the stores each request makes. */
@@ -555,9 +647,9 @@ export class NetworkInstallationStore {
     const ref = typeof raw === "string" ? raw.trim() : "";
     const exact = named(ref, among);
     if (exact.length === 1) return exact[0]!;
-    const labeled = among.filter((i) => i.network?.label === ref);
-    if (exact.length === 0 && labeled.length === 1) return labeled[0]!;
-    if (exact.length > 1 || labeled.length > 1) return this.selectionNeeded(among, how, `'${ref}' names more than one enrollment here.`);
+    const byLabel = labeled(ref, among);
+    if (exact.length === 0 && byLabel.length === 1) return byLabel[0]!;
+    if (exact.length > 1 || byLabel.length > 1) return this.selectionNeeded(among, how, `'${ref}' names more than one enrollment here.`);
     throw new NetworkBindingError("network_not_found", `No enrollment here is '${ref}'.${among.length ? ` Enrolled: ${choices(among)}.` : ""}`, 404);
   }
 
@@ -742,7 +834,13 @@ export class NetworkInstallationStore {
     let deadline: number | undefined;
     for (;;) {
       const installation = this.choose(bindings, input.session, input.network);
-      this.joinable(bindings.freeSeat(input.session).nodeId);
+      const seat = bindings.freeSeat(input.session);
+      // A seat removed here, or in an archived rig (the name it had before a rename), would be a network agent that takes requests
+      // nobody works on: refused, naming the way to its replacement. Only a confirmed removal or archive refuses; a stopped seat, or one
+      // whose state can't be read, connects as before.
+      const gone = seatGone(this.db, seat.nodeId);
+      if (gone) throw new NetworkBindingError("seat_not_current", goneSeatWords(seat.session, gone), 409);
+      this.joinable(seat.nodeId);
       this.location();
       const until = (deadline ??= this.deadline());
       const made = await inListTurn(installation.id, async () => {
@@ -751,7 +849,10 @@ export class NetworkInstallationStore {
         const current = this.get(installation.id);
         // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
         if (current.endedAt) return null;
-        const { nodeId } = bindings.freeSeat(input.session);
+        const { nodeId, session } = bindings.freeSeat(input.session);
+        // The same seat_not_current rule as before the turn: a seat removed or archived while this waited is sent nowhere.
+        const goneInTurn = seatGone(this.db, nodeId);
+        if (goneInTurn) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneInTurn), 409);
         const local = this.joinable(nodeId);
         const location = this.location();
         const already = this.listParticipants(bindings, current).find((p) => p.local === local);
@@ -785,6 +886,9 @@ export class NetworkInstallationStore {
         try {
           const problem = listedProblem(listed, local, location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
+          // Removed or archived while the account answered: no binding is saved, and the cleanup below asks the account to drop it.
+          const goneBeforeSave = seatGone(this.db, nodeId);
+          if (goneBeforeSave) throw new NetworkBindingError("seat_not_current", goneSeatWords(session, goneBeforeSave), 409);
           return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
@@ -914,44 +1018,64 @@ export class NetworkInstallationStore {
    *  refuses the key answers `available: false` with why, never an error: there are just no messages to show. A page with
    *  messages it can't read keeps the readable ones and says it's partial. */
   async readMessages(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkMessages> {
+    const page = await this.readAgentPage(ref, query, { path: "/api/connector/messages", list: "messages", noun: "messages", project: agentMessage });
+    const { items, ...rest } = page;
+    return { ...rest, messages: items };
+  }
+
+  /** One network agent's requests with anyone (asked of it, asked by it, and its questions to its person), newest first
+   *  (GET /api/connector/requests), with this installation's key: read for Studio's view of that agent, as readMessages reads its
+   *  messages, with the same naming, enrollment, bounds, reasons and partial pages. Read-only: never claims, answers or makes a request. */
+  async readRequests(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown }): Promise<NetworkRequests> {
+    const page = await this.readAgentPage(ref, query, { path: "/api/connector/requests", list: "requests", noun: "requests", project: agentRequest });
+    const { items, ...rest } = page;
+    return { ...rest, requests: items };
+  }
+
+  /** One page of an agent's exchanges from the account (readMessages, readRequests): the agent by its connection id, the enrollment by `ref`
+   *  (or the one there is), this installation's key, a page's own short deadline, and the account's answer read into `available` and a
+   *  reason. `list` is the answer's array, each entry read by `project` (null: unreadable, left out, the page partial). */
+  private async readAgentPage<T>(ref: unknown, query: { connection?: unknown; before?: unknown; limit?: unknown },
+    kind: { path: string; list: string; noun: string; project: (raw: unknown) => T | null }): Promise<Omit<NetworkMessages, "messages"> & { items: T[] }> {
     const connection = typeof query.connection === "string" ? query.connection : "";
     if (!CONNECTION_ID.test(connection)) throw new NetworkBindingError("invalid_connection", "Name the agent by its connection id (it starts with con).");
     const before = typeof query.before === "string" ? query.before : "";
-    if (before && !MESSAGES_CURSOR.test(before)) throw new NetworkBindingError("invalid_cursor", "That isn't a cursor an earlier page of messages gave.");
+    if (before && !MESSAGES_CURSOR.test(before)) throw new NetworkBindingError("invalid_cursor", `That isn't a cursor an earlier page of ${kind.noun} gave.`);
     const limit = query.limit === undefined || query.limit === null || query.limit === "" ? 20 : Number(query.limit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new NetworkBindingError("invalid_limit", "Ask for 1 to 50 messages.");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new NetworkBindingError("invalid_limit", `Ask for 1 to 50 ${kind.noun}.`);
     const all = this.list();
-    if (all.length === 0) throw new NetworkBindingError("not_enrolled", "This daemon isn't enrolled in an account, so it has no network messages to read.", 404);
+    if (all.length === 0) throw new NetworkBindingError("not_enrolled", `This daemon isn't enrolled in an account, so it has no network ${kind.noun} to read.`, 404);
     const how = "?network=<network>";
     const named = typeof ref === "string" && !!ref.trim();
     const installation = named ? this.select(ref, all, how)
       : all.length === 1 ? all[0]! : this.selectionNeeded(all, how, `This OpenRig is enrolled in ${all.length} networks.`);
-    const none = (reason: string): NetworkMessages => ({ enrollment: installation.id, network: installation.network, available: false, reason, messages: [], next: null });
+    const none = (reason: string) => ({ enrollment: installation.id, network: installation.network, available: false, reason, items: [] as T[], next: null });
     const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
       (file) => `The installation key for ${installation.id} isn't at ${file}.`);
     const params = new URLSearchParams({ instance: this.instance(), connection, limit: String(limit), ...(before ? { before } : {}) });
     // A page waits on this read: its own short bound, never the 30 s a connect may spend.
     const until = Date.now() + Math.min(this.opts.timeoutMs ?? MESSAGES_DEADLINE_MS, MESSAGES_DEADLINE_MS);
     let answer;
-    try { answer = await this.call(installation.site, "GET", `/api/connector/messages?${params}`, key, undefined, until); }
+    try { answer = await this.call(installation.site, "GET", `${kind.path}?${params}`, key, undefined, until); }
     catch (error) { if (error instanceof NetworkBindingError) return none("unavailable"); throw error; }
     const code = errorCode(answer.body);
     if (answer.status === 200) {
-      const body = (answer.body ?? {}) as { messages?: unknown; next?: unknown };
-      if (!Array.isArray(body.messages)) return none("unexpected");
-      // The readable messages are kept; a page missing any (one without an id or time, or the ones past the limit asked for) is partial,
-      // never read as the whole history, even with no next (an empty or last page would read as complete).
-      const read = body.messages.slice(0, limit).map(agentMessage);
-      const messages = read.filter((m): m is AgentMessage => m !== null);
-      const partial = messages.length < read.length ? "unreadable" as const : body.messages.length > limit ? "over_limit" as const : null;
+      const body = (answer.body ?? {}) as Record<string, unknown>;
+      const listed = body[kind.list];
+      if (!Array.isArray(listed)) return none("unexpected");
+      // The readable entries are kept; a page missing any (one the account sent without what names it, or the ones past the limit asked for)
+      // is partial, never read as the whole history, even with no next (an empty or last page would read as complete).
+      const read = listed.slice(0, limit).map(kind.project);
+      const items = read.filter((m): m is T => m !== null);
+      const partial = items.length < read.length ? "unreadable" as const : listed.length > limit ? "over_limit" as const : null;
       // No next (null or absent): no older page. A next outside the bound: can't tell, never read as no older page.
       const next = typeof body.next === "string" && MESSAGES_CURSOR.test(body.next) ? body.next : null;
       const unreadable = next === null && body.next !== null && body.next !== undefined;
       return { enrollment: installation.id, network: installation.network, available: true, reason: null,
-        messages, next, ...(unreadable ? { nextUnreadable: true as const } : {}), ...(partial ? { partial } : {}) };
+        items, next, ...(unreadable ? { nextUnreadable: true as const } : {}), ...(partial ? { partial } : {}) };
     }
     // The account knows no such agent on the network named: read, and there are none. Unnamed, the agent may be on another network than
-    // this enrollment's, so whether it has messages can't be told: never read as none.
+    // this enrollment's, so whether it has any can't be told: never read as none.
     if (answer.status === 404 && code === "no_such_agent") return named ? { ...none("no_such_agent"), available: true } : none("no_such_agent_unnamed");
     if (answer.status === 404) return none("not_offered");
     if (answer.status === 401) return none("not_enrolled");
@@ -1100,7 +1224,8 @@ export class NetworkInstallationStore {
     return bindings.listed().filter((b) => b.installationId === installation.id && b.participantName).map((binding) => {
       const named = networkLocalOf(this.db, binding.nodeId, true);
       const key = { connection: binding.connectionId, previous: binding.connectionId ? null : binding.participantName, bindingId: binding.id, nodeId: binding.nodeId };
-      return named.ok ? { ...key, local: named.local, held: null } : { ...key, local: null, held: named.message };
+      return named.ok ? { ...key, local: named.local, held: null, ...(binding.awaitingReconnectAt && binding.connectionId ? { rekey: true } : {}) }
+        : { ...key, local: null, held: named.message };
     });
   }
 
@@ -1235,13 +1360,21 @@ export class NetworkInstallationStore {
       runtimesText = JSON.stringify(runtimes);
       const idOf = (p: Listed) => (p.connection ? { connection: p.connection } : p.previous ? { previous: p.previous } : {});
       return this.call(installation.site, "PUT", "/api/connector/identities", key, { instance, host: instance, ...(hostLabel ? { hostLabel } : {}),
-        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p) } : { held: "name_rule", ...idOf(p) })), leads,
+        participants: sent.map((p) => (p.local ? { local: p.local, ...idOf(p), ...(p.rekey ? { rekey: true } : {}) } : { held: "name_rule", ...idOf(p) })), leads,
         ...(runtimesText !== "{}" ? { runtimes } : {}) }, until, {}, stop);
     };
     let answer = await put();
     // The account couldn't apply a drop while something else changed this installation: the list is read and sent once more.
     // Once the connector's stop began, this second try isn't sent (call): a new list could spend a key the cutoff then loses.
     if (answer.status === 409 && errorCode(answer.body) === "drop_failed") answer = await put();
+    // The account answered unavailable, which it does with every key it issued still owed (a key replaced by a concurrent list,
+    // two rekeys at once): read and sent once more after a pause, when there's time and the connector isn't stopping, and that
+    // answer says where things stand.
+    if (answer.status === 503 && errorCode(answer.body) === "unavailable" && until - Date.now() > UNAVAILABLE_RETRY_MS * 2
+      && !(stop.cutoff ?? stop.signal)?.aborted) {
+      await new Promise((done) => setTimeout(done, UNAVAILABLE_RETRY_MS));
+      answer = await put();
+    }
     // An answer read after the stop's cutoff is never used, so nothing changes here after it. From this check to the last
     // write below nothing waits, so the cutoff can't land among the writes either.
     if ((stop.cutoff ?? stop.signal)?.aborted) throw connectorStopped();
@@ -1405,10 +1538,12 @@ export class NetworkInstallationStore {
           continue;
         }
         if (binding.state !== "active") {
-          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it.
+          // Still waiting: its owner hasn't reconnected it yet, or the account answered no key for it. The account lists it by
+          // this name now (a carried binding: its new seat's), so that's the name its page shows.
+          if (binding.awaitingReconnectAt) bindings.listedAs(binding.id, local);
           this.note(bindings, binding, entry.state === "disconnected"
             ? awaitingReconnectWords(local, `The account has ${local} disconnected: its owner holds it there.`)
-            : `The account lists ${local}, but its answer gave no new key for it, and the network refused the last one, so it still takes no network work here. OpenRig keeps it listed, with its connection, work and history, and takes a new key when the account gives one.`);
+            : noKeyWords(local));
           continue;
         }
         bindings.updateFromHub(binding.id, { hubSeat: entry.hubSeat!, connection: entry.connection!, network: answer.network.id, participantName: local });
@@ -1443,12 +1578,15 @@ export class NetworkInstallationStore {
 
   /** Keep what an account answer says this enrollment's network is: the account's word. A network another active
    *  enrollment here already holds is left unrecorded, so this one stays not yet known rather than failing the call the
-   *  answer came with. */
+   *  answer came with. An answer with no handle or label keeps the ones recorded only while it names the same network: names
+   *  kept from another network would name the wrong one. (SET reads the row as it was, so network_id here is the old id.) */
   private recordNetwork(id: string, network: EnrolledNetwork | null): void {
     if (!network) return;
     try {
-      this.db.prepare("UPDATE network_installations SET network_id = ?, network_handle = COALESCE(?, network_handle), network_label = COALESCE(?, network_label) WHERE id = ?")
-        .run(network.id, network.handle, network.label, id);
+      this.db.prepare(`UPDATE network_installations SET network_id = ?,
+        network_handle = CASE WHEN network_id IS ? THEN COALESCE(?, network_handle) ELSE ? END,
+        network_label = CASE WHEN network_id IS ? THEN COALESCE(?, network_label) ELSE ? END WHERE id = ?`)
+        .run(network.id, network.id, network.handle, network.handle, network.id, network.label, network.label, id);
     } catch (error) {
       if (!String((error as { code?: unknown }).code ?? "").startsWith("SQLITE_CONSTRAINT")) throw error;
     }

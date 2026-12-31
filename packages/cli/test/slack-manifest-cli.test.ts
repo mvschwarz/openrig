@@ -168,10 +168,12 @@ describe("rig slack manifest (offline)", () => {
 
 describe("next-step routing names `rig slack manifest` first", () => {
   const readiness = (ok: boolean) => [{ label: "bot-token", ok, detail: ok ? "set" : "unset" }];
+  const config = () => ({ enabled: false, inboundDestination: "x", outboundDestinations: [], sourceLabel: "s", channel: null,
+    requiredScopes: [...BASELINE_REQUIRED_SCOPES], secretsEnvFile: null, queueUrl: null,
+    minimumLevelThatPosts: "NOTICE" as const, minimumLevelThatInterrupts: "ALERT" as const });
   const surface = (ok: boolean) => async () => ({
-    loadConfig: () => ({ enabled: false, inboundDestination: "x", outboundDestinations: [], sourceLabel: "s", channel: null,
-      requiredScopes: [...BASELINE_REQUIRED_SCOPES], secretsEnvFile: null, queueUrl: null,
-      minimumLevelThatPosts: "NOTICE" as const, minimumLevelThatInterrupts: "ALERT" as const }),
+    loadConfig: config,
+    readConfig: () => ({ cfg: config(), problem: null }),
     saveConfig: () => "/unused",
     staticReadiness: () => readiness(ok),
     resolveSecret: () => null,

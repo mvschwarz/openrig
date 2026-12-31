@@ -2,10 +2,10 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { arrangeSessions, awaitPendingRenames, dropLeakedHolds, NativeSwitchError, psmuxPaneAddress, releaseHolds, switchHomeNames, type NativeSwitch } from "./psmux-switch.js";
 import { mkdir as fsMkdir } from "node:fs/promises";
-import { basename as pathBaseName, dirname as pathDirname, join as pathJoin } from "node:path";
+import { basename as pathBaseName, dirname as pathDirname, join as pathJoin, win32 } from "node:path";
 import { promisify } from "node:util";
 import { isProcessAlive } from "../domain/crash-cart-probes.js";
-import { observeCodexPaneProcess } from "../domain/native-process-lineage.js";
+import { observeCodexConsoleReader } from "../domain/native-process-lineage.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
 import { psmuxDataDir } from "../domain/tmux-server-selection.js";
@@ -52,6 +52,9 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 }
 
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
+/** Codex 0.177.3 took 28.3 s for 61,283 characters. Allow about four times that per character. */
+const CONSOLE_INPUT_MS_PER_CHARACTER = 2;
+const UNCONFIRMED_CODEX_READER = "Typed into the Codex pane on the existing Windows path; OpenRig couldn't confirm which process read the input.";
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
 const CONSOLE_INTERRUPT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-interrupt.ps1");
 
@@ -480,32 +483,50 @@ export class PsmuxAdapter extends TmuxAdapter {
   }
 
   private async paneRuntime(target: string): Promise<string> {
-    return (await this.getPaneCommand(target) ?? "").replace(/\.exe$/, "").toLowerCase();
+    return (await this.getPaneCommand(target) ?? "").replace(/\.exe$/i, "").toLowerCase();
   }
 
   /** ConPTY removes bracketed-paste delimiters on its pipe. Console input records preserve the delimiters
    *  and raw LF for the receiving editor, so a bracketed paste to anything but PowerShell goes that way. */
   protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void, onDispatch: () => void,
-    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
-    if (!this.isNativeWindows) return null;
-    const windowsCommand = await this.paneRuntime(target);
-    const windowsCodex = ["codex", "codex-code-mode-host"].includes(windowsCommand)
-      || await observeCodexPaneProcess({ target, tmux: this, requireArgv: true }) !== null;
-    if (!windowsCommand || !bracketed || (!windowsCodex && ["pwsh", "powershell"].includes(windowsCommand))) return null;
+    policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, length = 0): Promise<TmuxResult | null> {
+    if (!this.isNativeWindows || !bracketed) return null;
+    const windowsCommand = win32.basename(await this.paneRuntime(target));
+    // A seat launched as another agent gets main's ordinary paste, without the Codex lookup: a Codex tool or MCP server
+    // in its pane isn't its reader, and psmux may show that server's name as the pane's. A terminal or human seat is a
+    // person's shell, where Codex may be started by hand. An unset or unreadable runtime is treated as before.
+    const runtime = await this.getSessionEnv(target, "OPENRIG_RUNTIME").catch(() => undefined);
+    const otherAgent = !!runtime && !["codex", "terminal", "human"].includes(runtime);
+    const windowsCodex = otherAgent ? null : await observeCodexConsoleReader({ target, tmux: this });
+    // No Codex found isn't a shell found: the lookup also comes back empty when a process can't be read or Codex was
+    // started by a bare name. A pane showing Codex then gets main's Codex mode, chosen by its name, with nothing to
+    // watch, and the result says so. So does a seat launched as Codex whose pane shows `node`, as Codex's npm wrapper does.
+    // Any other pane takes main's path.
+    const unconfirmedCodex = !windowsCodex && !otherAgent && (["codex", "codex-code-mode-host"].includes(windowsCommand)
+      || (runtime === "codex" && windowsCommand === "node"));
+    if (!windowsCodex && !unconfirmedCodex && (!windowsCommand || ["pwsh", "powershell"].includes(windowsCommand))) return null;
+    const codexMode = !!windowsCodex || unconfirmedCodex;
     const pid = await this.getPanePid(target);
-    if (!pid) throw new Error("Windows pane process unavailable; no payload submitted");
+    // The helper checks that the process it watches started when the Codex found did: Windows reuses PIDs.
+    const watchedStart = windowsCodex?.process.startedAt;
+    if (!pid || (windowsCodex && (pid !== windowsCodex.panePid || !watchedStart))) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
     beforeWrite();
-    onDispatch();
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
-        "-TargetPid", String(pid), "-PayloadFile", path, "-Mode", windowsCodex ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 });
+        "-TargetPid", String(pid), ...(windowsCodex && watchedStart ? ["-WatchPid", String(windowsCodex.process.pid), "-WatchStartedAt", watchedStart] : []),
+        "-PayloadFile", path,
+        "-Mode", codexMode ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 + (codexMode ? length * CONSOLE_INPUT_MS_PER_CHARACTER : 0) });
     } catch (error) {
-      const phase = /failed at (read|compile|attach|open|write);/.exec(String((error as { stderr?: string }).stderr ?? ""))?.[1];
-      throw new Error(`Windows console delivery failed${phase ? ` at ${phase}` : ""}; payload consumption unverified`);
+      const failure = error as { stderr?: string; code?: number };
+      const phase = /failed at (read|compile|attach|open|write|drain|exited);/.exec(String(failure.stderr ?? ""))?.[1];
+      const inputIssued = failure.code !== 2;
+      return { ok: false, code: "unknown", inputIssued,
+        message: `Windows console delivery failed${phase ? ` at ${phase}` : ""}; ${inputIssued ? "payload consumption unverified" : "no payload submitted"}` };
     }
+    onDispatch();
     if (policy) await policy.afterPaste();
-    return { ok: true };
+    return unconfirmedCodex ? { ok: true, warnings: [UNCONFIRMED_CODEX_READER] } : { ok: true };
   }
 
   /** Launch through a private script the pane's own shell (PowerShell, cmd or a POSIX shell) reads and removes. */

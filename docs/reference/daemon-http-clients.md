@@ -610,6 +610,33 @@ Detail reads remain separate; clients need not fetch every body just to label co
   earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
   start) for up to 8 MiB of its bytes from that offset; while the answer says `truncated`, ask again 8 MiB further on.
   Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
+- **A bounded page of a record:** add `&untilBytes=<m>` beside `sinceBytes` on `generation-record`,
+  `generation-record-expected` or `generation-record-session` to read only the bytes from `sinceBytes` up to (not
+  including) `untilBytes`, or to the record's end if it's shorter, still at most 8 MiB. Use it to read one page back
+  from a known offset without carrying the rest of the record. The answer then has `untilBytes`: the offset just past
+  the bytes served, so `truncated: true` means the 8 MiB cap stopped short of your bound and the next page starts there.
+  An `untilBytes` that isn't a whole number greater than `sinceBytes`, or comes without `sinceBytes`, returns 400
+  `invalid_until_bytes`. A daemon from before this option ignores the parameter and answers to the end of the record,
+  without `untilBytes`, so check for the field instead of probing the version.
+- **Leaving bulky lines out of a record read:** add `&omit=<type>[,<type>...]` beside `sinceBytes` (up to 8 types,
+  each a record line's top-level `type`, such as `file-history-snapshot` or `attachment` in a Claude Code record) to have
+  each whole line of those types served as one short marker line:
+  `{"type":"openrig.omitted","omittedType":"<type>","bytes":<n>}`, where `<n>` is the left-out line's length in bytes
+  without its newline, which is kept. Count a marker line as `<n>` bytes (or pad it back to `<n>`) and every record
+  offset stays exact. The window, the 8 MiB cap and `untilBytes` still count record bytes; only what crosses the wire
+  shrinks. The first segment of a read that starts mid-record and a last line with no newline yet are served as they are.
+  The answer then has `omit`, the types left out. A malformed value, or one without `sinceBytes`, returns 400
+  `invalid_omit`. A daemon from before this option ignores the parameter and serves every line, without `omit`.
+- **Finding a literal in a record:** add `&find=<text>` beside `sinceBytes` (and optionally `untilBytes`) on the same three
+  routes to scan the record's raw bytes from its end (or `untilBytes`) back toward `sinceBytes` for lines holding the literal,
+  ASCII letters matched either case, newest first. Each scan is bounded: at most 60 lines, about 2 s, and 4 MiB of lines in one
+  answer. The answer echoes `find` (so a caller can tell a daemon that scans from one that served a suffix) and carries `hits`,
+  `scannedFrom` and `done`, plus `scannedAt`, the time of the line where the scan stopped, when one is dated. Each hit is
+  `{ offset, bytes, line }`; a line longer than 256 KiB comes back as `{ offset, bytes, head, long: true }`, with its first
+  4 KiB. While `done` is false, ask again with `untilBytes=<scannedFrom>` to scan on. `find` must be 1-256 characters with no
+  line break, needs `sinceBytes`, and can't be combined with `omit` (400 `invalid_find`). At most two scans run at once; a
+  third that finds no slot within about 10 s returns 503 `find_busy`. A daemon from before this option ignores `find` and
+  serves bytes instead, without echoing it.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).

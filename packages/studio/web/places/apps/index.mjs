@@ -7,13 +7,17 @@
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
-import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 import { agentPartTpl, openPick, PWORDS } from "./agent-pick.mjs";   // an app's agent: the header part and the pick step
+import { kernelRole } from "../agents/names.mjs";
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 
+/** The lead as people know it: a kernel member by its name ("your Advisor", never its address advisor-lead@kernel); another team's
+ *  lead by its session name's short form. The sidebar's New app and the empty state say it the same way. @param {string} lead */
+export const leadName = (lead) => kernelRole(lead) ?? String(lead ?? "").split("@")[0];
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
-export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
+export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", name = leadName(lead);
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
     lead ? html`<a class="or-btn small" href=${ctx.href({ agent: lead })} data-apps-ask>${AWORDS.askTitle(name)}</a>` : nothing}</div>`; };
 export const AWORDS = Object.freeze({
@@ -151,7 +155,7 @@ export const appMark = (a, size = 14) => a?.icon && Object.hasOwn(ICONS, a.icon)
 // An app's group: its app.json category. "studio" is the Apps manifests' generic built-in marker (about 35 of them; nothing else reads it),
 // shown as "Machine": a machine is never "a Studio".
 export const folderOf = (a) => (a.folder === "product" ? "Your product" : a.folder === "studio" ? "Machine" : a.folder || "Tools");
-/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/herdr#rig=team opens the app on that rig.
+/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/terminal#agents&rig=team opens the app on that rig.
  *  An app on its own origin gets only its own address. @param {string} frame */
 export const frameAt = (frame, hash = typeof location === "object" ? location.hash : "") =>
   String(frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? `${String(frame).split("#")[0]}${hash}` : frame;
@@ -460,7 +464,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const archived = apps.filter((a) => a.archived);
     // Who builds a new app, in the person's words: a kernel seat by its KERNEL-WORDS name ("your Operator", not
     // "ask operator-agent"), else the lead's short name.
-    const lead = ctx.lead ? ((k) => (k ? `your ${k}` : short(ctx.lead)))(kernelNameOf(ctx.lead)) : "";
+    const lead = ctx.lead ? leadName(ctx.lead) : "";
     // The board's "/" shows in the field (its .or-key hint); the shell's one installSearchKey (kit 1.13.0) moves focus there.
     const draw = () => {
       if (signal.aborted) return;
@@ -515,7 +519,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
       fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
       const slot = off ? el.querySelector("[data-apps-off]") : null;
-      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/terminal#agents&rig=pm&seat=build) goes with it.
       if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
       return;
     }
