@@ -175,7 +175,9 @@ export class ClaudeResumeAdapter {
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
-    const seatFolder = this.options.prepareSeatFolder?.(tmuxSessionName);
+    let seatFolder: string | undefined;
+    try { seatFolder = this.options.prepareSeatFolder?.(tmuxSessionName); }
+    catch { tokenWarnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
     let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {

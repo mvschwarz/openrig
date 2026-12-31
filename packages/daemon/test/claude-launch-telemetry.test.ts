@@ -9,7 +9,7 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
-import { ownClaudeSettings, transportClaudeSettings, lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
+import { ownClaudeSettings, transportClaudeSettings, lastClaudeSettingsEntry, composeClaudeLaunchSettings } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
@@ -483,4 +483,46 @@ it.each(["fresh", "fork", "resume", "legacy"] as const)("keeps the own folder an
     expect(sendText.mock.calls[0]![1]).not.toContain("file-only");
   }
   expect(fs.readFileSync(source, "utf8")).toBe(original);
+});
+
+it.each(["inline", "file", "private-inline"] as const)("kept-arguments restart preserves the recorded own folder in %s settings", async kind => {
+  const f = fixture(), folder = path.join(f.openrigHome, "recorded own notes");
+  const source = path.join(f.cwd, "operator.json");
+  const original = JSON.stringify({ privateMarker: "restart-only fixture", permissions: {
+    additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true } });
+  fs.writeFileSync(source, original);
+  let args = ["--settings", kind === "file" ? source : original];
+  if (kind === "private-inline") args = composeClaudeLaunchSettings(args, f.material, f.cwd, [], (settings, requirePrivateFile) => {
+    requirePrivateFile(); return { ...settings, privateFixture: true };
+  });
+  const captured = withClaudeLaunchTelemetry(args, { ...f.material, seatFolder: folder }, []);
+  expect(f.read(captured).permissions.additionalDirectories).toEqual(["/authored", folder]);
+  if (kind !== "inline") expect(lastClaudeSettingsEntry(captured)!.value).toMatch(/\/private-(?:inline-)?[a-f0-9]{64}\.json$/);
+  const edited = JSON.stringify({ env: { EDITOR: "new authored value" }, permissions: { additionalDirectories: ["/edited"] } });
+  if (kind === "file") fs.writeFileSync(source, edited);
+  const prepareSeatFolder = vi.fn(() => "/changed-topology/new-folder");
+  const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.openrigHome, prepareSeatFolder,
+    launchTelemetry: async input => withClaudeLaunchTelemetry(input.args, { ...f.material,
+      seatFolder: input.seatFolder, keepProjectSettings: input.keepProjectSettings }, input.warnings) });
+  const result = await adapter.buildRestartCommand({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, {
+    resumeToken: "same", executable: "claude", configDir: f.configDir,
+    args: [...captured, "--permission-mode", "plan", "--model", "same-model"],
+  });
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error);
+  const restarted = shellWords(result.command)!, settings = f.read(restarted);
+  expect(settings).toMatchObject({ permissions: { additionalDirectories: ["/authored", folder],
+    deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true }, privateMarker: "restart-only fixture",
+    statusLine: { command: expect.stringContaining(f.collector) }, hooks: { SessionStart: expect.any(Array) } });
+  expect(restarted[restarted.indexOf("--permission-mode") + 1]).toBe("plan");
+  expect(prepareSeatFolder).not.toHaveBeenCalled();
+  expect(restarted).not.toContain("--add-dir");
+  expect(result.command).not.toContain("/changed-topology/new-folder");
+  if (kind !== "inline") {
+    expect(result.command).not.toContain("restart-only fixture");
+    expect(fs.statSync(lastClaudeSettingsEntry(restarted)!.value).mode & 0o777).toBe(0o600);
+  }
+  expect(fs.readFileSync(source, "utf8")).toBe(kind === "file" ? edited : original);
+  // The restart preserves its snapshot without severing the source pointer used by an ordinary subsequent resume.
+  if (kind === "file") expect(f.read(f.compose(restarted))).toMatchObject(JSON.parse(edited));
 });

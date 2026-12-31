@@ -22,7 +22,7 @@ export type ClaudeLaunchTelemetry = (input: {
   activitySelected?: boolean;
   warnings: string[];
   onStatusLineDecision?: (decision: StatusLineDecision) => void;
-  /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
+  /** #3766: leave shared settings intact and retain verified private snapshots on an in-place restart. */
   keepProjectSettings?: boolean;
 }) => Promise<string[]>;
 
@@ -109,6 +109,8 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   /** Undefined when the selected fallback or its manifest could not be staged. Keep the previous hooks in that case. */
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
+  /** The kept-arguments restart retains its recorded private settings while refreshing telemetry. */
+  keepProjectSettings?: boolean;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
   onStatusLineDecision?: (decision: StatusLineDecision) => void;
 };
@@ -198,5 +200,5 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   }, reason => {
     // The private overlay never took effect. Its renderer/collector decision does not describe the fallback arguments.
     material.onStatusLineDecision?.({ decision: "unknown", reason, collectorAdded: false });
-  });
+  }, material.keepProjectSettings);
 }

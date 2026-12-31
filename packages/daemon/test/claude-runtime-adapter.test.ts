@@ -21,6 +21,7 @@ import { lastClaudeSettingsEntry, transportClaudeSettings } from "../src/adapter
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
 import { prepareCodexSeatFolder } from "../src/domain/codex-team-workspace.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 describe("Claude's own topology folder", () => {
   const name = "dev-builder@lab";
@@ -107,6 +108,32 @@ describe("Claude's own topology folder", () => {
     }
     expect(prepareSeatFolder).not.toHaveBeenCalled();
   });
+
+  it.each([false, true].flatMap(managed => ["fresh", "resume", "fork"].map(kind => ({ managed, kind }))))(
+    "$kind (managed: $managed) still starts when the folder lookup fails", async ({ managed, kind }) => {
+      const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-folder-config-"));
+      try {
+        const config = nodePath.join(root, "config.json");
+        fs.writeFileSync(config, "{broken");
+        const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+        const deps = { tmux, fsOps: mockFs(), sleep: async () => {}, ...(managed ? {
+          claudeManagedLaunch: { prepare: async () => ({ command: () => "managed-claude", configDir: "/fixture" }) } as never,
+        } : {}) };
+        const binding = { ...makeBinding(), ...(managed ? { permissionMode: "plan" as const } : {}) };
+        const opts = { name, ...(kind === "resume" ? { resumeToken: "same" } : {}),
+          ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) };
+        const baseline = await new ClaudeCodeAdapter(deps).launchHarness(binding, opts);
+        expect(baseline.ok).toBe(true);
+        vi.mocked(tmux.sendText).mockClear(); vi.mocked(tmux.sendShellCommand).mockClear();
+        const prepareSeatFolder = vi.fn((seat: string) => prepareCodexSeatFolder(seat,
+          String(new SettingsStore(config).resolveOne("topology.root").value)));
+        const result = await new ClaudeCodeAdapter({ ...deps, prepareSeatFolder }).launchHarness(binding, opts);
+        expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder"),
+          ...(baseline.ok ? baseline.warnings ?? [] : [])] });
+        expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name);
+        expect(managed ? tmux.sendShellCommand : tmux.sendText).toHaveBeenCalledOnce();
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
 });
 
 // Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.

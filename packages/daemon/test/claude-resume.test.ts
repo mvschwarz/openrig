@@ -11,6 +11,7 @@ import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
 import { shellWords } from "../src/adapters/shell-quote.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 const CLAUDE_FLOOR_EFFECT = {
   runtime: "claude-code",
@@ -52,6 +53,26 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  it.each([false, true])("legacy restore (managed: %s) still starts when the folder lookup fails", async managed => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-config-"));
+    try {
+      const config = path.join(root, "config.json"); fs.writeFileSync(config, "{broken");
+      const tmux = mockTmux(); tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const deps = { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, ...(managed ? {
+        claudeManagedLaunch: { prepare: async () => ({ command: () => "managed-claude", configDir: "/fixture" }) } as unknown as ClaudeManagedLaunch,
+      } : {}) };
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["dev-builder@lab", "claude_id", "same", "/project"];
+      args[7] = "node"; if (managed) args[6] = "plan";
+      expect((await new ClaudeResumeAdapter(tmux, deps).resume(...args)).ok).toBe(true);
+      vi.mocked(tmux.sendText).mockClear(); vi.mocked(tmux.sendShellCommand).mockClear();
+      const prepareSeatFolder = vi.fn(() => String(new SettingsStore(config).resolveOne("topology.root").value));
+      expect(await new ClaudeResumeAdapter(tmux, { ...deps, prepareSeatFolder }).resume(...args))
+        .toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder")] });
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith("dev-builder@lab");
+      expect(managed ? tmux.sendShellCommand : tmux.sendText).toHaveBeenCalledOnce();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([false, true].flatMap(managed => [false, true].map(captured => ({ managed, captured }))))(
     "restores its own folder through the legacy adapter (managed: $managed, captured: $captured)", async ({ managed, captured }) => {
       const folder = "/topology/own notes";

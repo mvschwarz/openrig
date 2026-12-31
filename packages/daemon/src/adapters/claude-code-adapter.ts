@@ -665,7 +665,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const restorePolicy = this.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
-    const seatFolder = this.prepareSeatFolder?.(opts.name);
+    let seatFolder: string | undefined;
+    try { seatFolder = this.prepareSeatFolder?.(opts.name); }
+    catch { tokenWarnings.push("OpenRig could not prepare the seat folder; Claude will start without adding a notes-folder grant."); }
     const transportSettings = async (args: string[]) => {
       if (!this.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, binding.cwd, tokenWarnings);
       return transportClaudeSettings(await this.launchTelemetry?.({

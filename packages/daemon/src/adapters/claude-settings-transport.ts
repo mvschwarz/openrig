@@ -108,7 +108,7 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
   compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
-  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void): string[] {
+  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void, keepStagedSettings = false): string[] {
   const selected = lastClaudeSettingsEntry(args);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -124,15 +124,17 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
   try {
     if (fileBacked) {
       const file = path.resolve(cwd, raw);
+      const keepStage = keepStagedSettings && path.dirname(file) === directory(seat);
       if (path.dirname(file) === directory(seat)) {
         const staged = readStagedSettings(file, seat, true);
         if (!staged) throw new Error("invalid staged settings");
         source = staged.source;
-        if (source) fallback = replaceSelected(source);
+        if (source && !keepStage) fallback = replaceSelected(source);
         raw = staged.value;
       } else source = file;
       // Keep the path the person chose: a dotfiles manager can repoint the symlink between launches.
-      if (source) raw = path.isAbsolute(source) ? readSettingsFile(source, { followSymlinks: true }) : source;
+      // A kept-arguments restart refreshes telemetry over its verified snapshot, including its recorded folder grant.
+      if (source && !keepStage) raw = path.isAbsolute(source) ? readSettingsFile(source, { followSymlinks: true }) : source;
     }
     settings = settingsObject(raw);
   } catch {
