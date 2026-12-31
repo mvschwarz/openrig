@@ -52,7 +52,7 @@ import { protectedSeats, readProtected, watchFrame } from "./places/lib/protecte
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1282,7 +1282,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,3} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,100}\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,9} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80})+\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1315,7 +1315,9 @@ const NUDGES = [
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
   [new RegExp(`^Blocker ${BLOCKER} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
-  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,3} parked qitems are pending:(?:\\n- ${QID}){1,100}\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), a list of the rows, as many as it releases
+  // (Core sets no cap on the group, so neither does this: any count, one row line each).
+  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,9} parked qitems are pending:(?:\\n- ${QID})+\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·
@@ -1374,10 +1376,13 @@ export function deliveredBlocks(text, { person = null } = {}) {
     const body = typed, q = /^Queue handoff: (qitem-[A-Za-z0-9-]{8,80}) - check your queue\. Summary: ([^\n]*)/.exec(body);
     // daemon@kernel, an OpenRig-sent footer, or a From: line with no seat ('<unknown sender>') all read 'From OpenRig'.
     const seat = /^([^\s@]{1,120})@(\S{1,120})$/.exec(m[1].trim());
-    // Core's own wake notices (queue-repository: a resolved blocker, or a fired wake timer) are sent with the resolving SEAT as From:, but
+    // Core's own wake notices (queue-repository: a resolved blocker, one row or several grouped into one wake, or a fired wake timer) are sent with the resolving SEAT as From:, but
     // the words are OpenRig's, so they read 'From OpenRig' too.
     // "Sent by OpenRig" counts only as the envelope's own footer line (its last), never words anywhere in the body.
-    const openrig = !seat || seat[2] === "kernel" || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
+    // The kernel's own members (the Operator, the Advisor) are the person's team, named as Agents names them: "From Operator", never
+    // "From OpenRig" (a first build's Operator hand-offs read as OpenRig's). Only daemon@kernel, or a kernel seat Studio has no name for, is OpenRig.
+    const member = seat && seat[2] === "kernel" && !/^daemon$/i.test(seat[1]) ? kernelNameOf(m[1].trim()) : null;
+    const openrig = !seat || (seat[2] === "kernel" && !member) || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
     const summary = (q ? q[2] : body.split("\n").find((l) => l.trim()) ?? "").trim().replace(/^From \S+ via network hub: /, "");
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
@@ -1386,7 +1391,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
     // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
     const exact = !!q && !body.slice(q[0].length).trim();
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    out.push({ sender: openrig ? "OpenRig" : member ?? seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
@@ -3072,7 +3077,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "<address> answered:" summary. An agent's or OpenRig's block is as it was.
   const personSender = (b, labels) => {
     const a = typeof b.address === "string" ? b.address : "";
-    if (!a.endsWith("@external")) return { sender: b.sender, text: b.summary };
+    // An agent's (a member's) address goes with its name, for the name's tooltip as #5216 shows it elsewhere; a person's address never
+    // does, in any form PERSON_FROM knows (name@external, its relayed name@external@<host>, human@host).
+    if (!a.endsWith("@external")) return { sender: b.sender, ...(shownAddress(a) && !PERSON_FROM.test(a) ? { address: a } : {}), text: b.summary };
     const who = labels?.mine && a === labels.mine ? "You" : labels?.nameOf?.(a) || "Someone";
     const ans = new RegExp(`^${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} answered: `).exec(b.summary);
     return { sender: who === "You" ? "you" : who, text: ans ? `${who} answered: ${b.summary.slice(ans[0].length)}` : b.summary };

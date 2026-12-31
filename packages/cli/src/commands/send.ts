@@ -705,6 +705,7 @@ different hosts is an error).`)
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          ...(raw ? { raw: true } : {}),
           ...(defaultReturnRoute ? { defaultReturnRoute } : noReturnRoute ? { noDefaultReturnRoute: noReturnRoute } : {}),
           // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
           ...(relayedHere ? { fromAnotherHost: true } : {}),
@@ -734,6 +735,10 @@ different hosts is an error).`)
         // Held: saved for the seat as it is, with its reason and outbox ids, but not delivered, so it exits 1, as rig walk stops
         // on it. Only the exit status says so: nothing here retries, retires or changes the saved message.
         process.exitCode = 1;
+        return;
+      }
+      if (res.data["outcome"] === "queued") {
+        console.log(opts.json ? JSON.stringify(res.data) : keptAsQueueRowLine(session, res.data));
         return;
       }
 
@@ -852,6 +857,11 @@ interface StagedIdentity {
   expectedLines: number;
   /** recognizable head of the user's payload (contained in any wrap), daemon-precheck normalization */
   payloadHead: string;
+}
+
+/** A send refused before anything was typed that the daemon kept as a queue row for the seat's next turn (#5108). */
+function keptAsQueueRowLine(session: string, data: Record<string, unknown>): string {
+  return `Kept as queue row ${String(data["qitemId"])} for ${session}; not typed. ${String(data["warning"] ?? "")}`.trimEnd();
 }
 
 function exactTextNote(session: string): string {
@@ -1172,6 +1182,7 @@ async function runHttpHostSend(
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
     dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
     ...(opts.urgent ? { urgent: true } : {}),
+    ...(raw ? { raw: true } : {}),
     // The caller's conversation is on this host, not the remote's: an unsigned send's receipt there offers no queue create.
     fromAnotherHost: true,
   }, deps, { timeoutMs: (waitForIdleMs ?? 0) + SEND_RESPONSE_TIMEOUT_MS });
@@ -1229,6 +1240,10 @@ async function runHttpHostSend(
   if (data["outcome"] === "retained") {
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
     process.exitCode = 1; // held on the remote, as a local held send exits
+    return;
+  }
+  if (data["outcome"] === "queued") {
+    console.log(keptAsQueueRowLine(session, data));
     return;
   }
   console.log(submissionReceipt(session, data["submission"]));

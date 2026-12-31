@@ -138,6 +138,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** The unwrapped text; typed instead of `text` when the recipient is a terminal seat. */
       exactText?: string;
       urgent?: boolean;
+      /** Set by `rig send --raw`: exact keystrokes, not a message, so a refused one is never kept as a queue row. */
+      raw?: boolean;
       /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
        *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
       fromAnotherHost?: boolean;
@@ -226,7 +228,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
-        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
+        raw: body.raw === true, deliverNowOrNotAtAll: body.deliverNowOrNotAtAll === true, deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -377,6 +379,30 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     }
 
     if (!result.ok) {
+      // A plain message refused at an approval or question prompt before anything was typed isn't lost: it is kept as one
+      // queue row to the same seat, whose normal wake delivers it at its next turn. Nothing answers the prompt, and a
+      // refusal the sender or operator chose (draft_delivery refuse, an expected agent or activity, a wait, an override,
+      // Enter alone) keeps its meaning. Being kept doesn't mean the message was typed or read.
+      const keptPrompt = result.reason === "target_needs_input" && result.sent === false && result.inputPhase === "not_reached"
+        && result.activity?.state === "needs_input" && result.activity.reason !== "prompt_draft" && !result.outboxIds?.length && !result.runnerReceipt;
+      const plain = !expectedIdentity && !activity && !body.submitOnly && !body.dangerouslyInteract && !body.typeWithoutChecking
+        && !body.force && !body.waitForIdleMs && !body.deliverNowOrNotAtAll && !body.deliveryId && !body.raw;
+      const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      if (keptPrompt && plain && queueRepo && target && derivedActor) {
+        try {
+          const item = await queueRepo.create({ sourceSession: derivedActor, destinationSession: target, body: exactText ?? text,
+            ...(body.urgent === true ? { priority: "urgent" as const } : {}), ...sendIdentity });
+          // The refusal's own words say which prompt it is and how to clear it. A row whose wake couldn't be kept (the seat's held
+          // messages are full) is saved, but the seat wasn't told, so no next turn is promised.
+          const notified = !queueRepo.wakeNotRetained(item.qitemId);
+          return c.json({ ok: true, sessionName: target, outcome: "queued", sent: false, verified: false, qitemId: item.qitemId,
+            reason: result.reason, activity: result.activity, ...(notified ? {} : { wakeNotRetained: true }),
+            warning: `${result.error ?? `'${target}' is at an interactive prompt. No text was sent.`} Nothing answered the prompt. The message is kept as queue row ${item.qitemId}${notified
+              ? ", which the queue delivers at the seat's next turn" : ", but the seat wasn't told: its held messages are full"}. Kept is not read.` });
+        } catch (err) {
+          console.warn(`[transport/send] keeping a refused send as a queue row failed: ${(err as Error).message}`);
+        }
+      }
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
         expected_identity_unavailable: 409,
