@@ -96,6 +96,16 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   assert.deepEqual(shown, [["you", "You answered: Choose the cover"], ["Sam", "Sam answered: Choose the review format"],
     ["Someone", "Someone answered: Choose how quotation approval appears"], ["workshop-build", "Pick up the zine"]]);
   assert.ok(!JSON.stringify(shown).includes("cus-example0000002"), "the customer id never reaches the page");
+  // An agent's (a member's) address goes with its name, for its tooltip (CodeRabbit on #5734); a person's @external id never does.
+  const all = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.deepEqual(all.map((m) => m.address ?? null), [null, null, null, "workshop-build@team"]);
+  // A person's address in its relayed form (name@external@<host>, PERSON_FROM's) never reaches the page either (CodeRabbit on #5734).
+  const relayed = { from: "user", text: env("maya@external@host-home", "A note from home"), at: "t5" };
+  const chat2 = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@external" }, messages: [...MSGS, relayed].map((m) => ({ ...m })) }] };
+  const get2 = await serve(t, CFG, { boxChat: chat2, fetchImpl });
+  const withRelayed = (await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.ok(!JSON.stringify(withRelayed.map((m) => m.address ?? "")).includes("@external"), "no person form, relayed or not");
+  assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
 });
 
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {

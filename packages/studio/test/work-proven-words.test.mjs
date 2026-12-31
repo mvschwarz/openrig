@@ -25,9 +25,9 @@ test("a slice's proof: Proven when every promise has its proof, Changed when its
 test("an empty Home says what a workstream is once, only while none exists", () => {
   const ctx = { href: () => "#" };
   const base = { name: "Hosted machine 1", lead: "advisor-lead@kernel", talk: "#", apps: [], done: [], needs: 0, foot: "", ctx };
-  assert.ok(toHtml(todayTpl({ ...base, streamsNone: true })).includes(TWORDS.streamsTeach));
-  assert.ok(!toHtml(todayTpl(base)).includes(TWORDS.streamsTeach), "one exists, or the list wasn't read: no line");
-  assert.equal(TWORDS.streamsTeach, "A workstream gathers the posts about one line of work into a daily journal. Ask your Advisor to start one.");
+  assert.ok(toHtml(todayTpl({ ...base, streamsNone: true })).includes(TWORDS.streamsTeach("your Advisor")));
+  assert.ok(!toHtml(todayTpl(base)).includes("A workstream gathers"), "one exists, or the list wasn't read: no line");
+  assert.equal(TWORDS.streamsTeach("your Advisor"), "A workstream gathers the posts about one line of work into a daily journal. Ask your Advisor to start one.");
 });
 
 // A slice Core counts no proof contract for (0 of 0, an older slice) whose own plan has every promise proven: its Where column says Proven,
