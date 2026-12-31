@@ -174,8 +174,10 @@ Root: `rig`; declared option: `-V, --version`.
 |---|---|---|
 | `rig status` | — | `--json` |
 
-`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs` and `cmux`.
-`daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
+`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs`, `cmux` and `version`.
+`version.installed` is the installed OpenRig as `rig --version` prints it, `version.daemon` the running daemon's in the
+same form, from the build stamp its `/healthz` reports (`null` when it reported none, or none that is a semantic version, or wasn't read), and `version.same`
+whether they're the same build (`null` when that can't be told). `daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
@@ -189,7 +191,16 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
-address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. `rig daemon status`
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. Its `Version:`
+line names the running daemon's version beside the installed one. When the daemon is older and a restart from here would
+replace it (it runs on this machine, and `OPENRIG_URL` doesn't name another daemon than this home's, which
+`rig daemon restart` refuses), it says the daemon hasn't been restarted since the upgrade and how to finish it:
+`rig daemon restart` when nothing is registered to start the daemon at login or the registration matches this install,
+`rig daemon startup on` when it doesn't match, and when that couldn't be read, `rig daemon restart` and then
+`rig daemon startup on` if the daemon still runs the older version. A newer daemon is named as newer, with no restart
+advice; it adds that a restart would start the older one only when nothing is registered or the registration matches this
+install. A daemon that reports no version, or one that isn't a semantic version, reads `unknown`; a stopped one shows the
+installed version only. `rig daemon status`
 ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
 whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
 OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;
@@ -307,8 +318,12 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 | `rig package validate <path>` | — | — |
 | `rig package plan <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>` |
 | `rig package install <path>` | — | `--target <dir>`<br>`--runtime <runtime>`<br>`--role <name>`<br>`--allow-merge` |
-| `rig package rollback <installId>` | — | — |
+| `rig package rollback <installId>` | — | `--discard-edits` |
 | `rig package list` | — | — |
+
+`rig package rollback` checks the whole install first. When a file was edited since the install it stops, names the file and
+changes nothing; `--discard-edits` rolls back even so and names the files whose edits it threw away. A missing backup always
+stops it.
 
 `rig package plan` and `rig package install` end with an "Outside the usual folder (installed as named):" list when a
 skill or agent export lands outside its kind's usual folder but still inside the target, such as a name containing `..`
@@ -518,7 +533,8 @@ do not establish connectivity to a live peer.
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig mcp` | — | — |
-| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--tool-profile <profile>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp calls` | — | `--since <hour>`<br>`--json` |
 | `rig mcp token` | — | — |
 | `rig mcp token add <name>` | — | `--seat <session>` **required**<br>`--rig <name...>`<br>`--root <name...>`<br>`--workspace`<br>`--owner`<br>`--allow <object:actions>` (repeatable)<br>`--person <entity_id>`<br>`--seats <sessions...>` |
 | `rig mcp token list` | — | `--json` |
@@ -750,6 +766,8 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 | `rig watchdog` | — | — |
 | `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
 | `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--json` |
+| `rig watchdog pause [jobId]` | — | `--until <when>`<br>`--rig <rig>`<br>`--session <seat>`<br>`--reason <text>`<br>`--json` |
+| `rig watchdog resume [jobId]` | — | `--rig <rig>`<br>`--session <seat>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
 | `rig watchdog stop <jobId>` | — | `--reason <text>`<br>`--json` |
@@ -1200,7 +1218,7 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig setup` | — | `--dry-run`<br>`--json`<br>`--full`<br>`--no-herdr`<br>`--ghostty`<br>`--no-ghostty`<br>`--providers <list>`<br>`--policy <name>`<br>`--spec <path>`<br>`--router-line <answer>` |
+| `rig setup` | — | `--dry-run`<br>`--json`<br>`--full`<br>`--no-herdr`<br>`--ghostty`<br>`--no-ghostty`<br>`--providers <list>`<br>`--policy <name>`<br>`--spec <path>`<br>`--guided`<br>`--router-line <answer>` |
 
 ### restore-check
 
@@ -1346,7 +1364,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-permissions-to <seat>` | — | `--to <person>`<br>`--clear`<br>`--deny`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat decide-permission <request>` | — | `--option <id>` **required**<br>`--reason <text>`<br>`--person-said <words>`<br>`--relay`<br>`--json` |
 | `rig seat effort <seat>` | — | `--json` |
-| `rig seat set-model <seat>` | — | `--model <id>` **required**<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-model <seat>` | — | `--model <id>` or `--clear` (exactly one)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-runtime <seat>` | — | `--runtime <runtime>`<br>`--reason <text>`<br>`--model <id>`<br>`--effort <level>`<br>`--codex-config-profile <name>`<br>`--clear-account-home`<br>`--account-home <path>`<br>`--token-file <path>`<br>`--account-label <label>`<br>`--permission-mode <mode>`<br>`--confirm-timeout <seconds>`<br>`--dry-run`<br>`--confirm <switch-id>`<br>`--note <text>`<br>`--recover`<br>`--json` |
 | `rig seat set-launch-wrapper <seat>` | — | `--argv-file <path>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-cwd <seat>` | — | `--cwd <directory>` **required**<br>`--reason <text>` **required**<br>`--expected-node-id <id>`<br>`--expected-cwd <directory>`<br>`--operator <address>`<br>`--json` |

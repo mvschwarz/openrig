@@ -40,12 +40,14 @@ export interface ResumeRefreshSession {
   communityHarness?: string | null;
 }
 
+type ResumeProcess = { pid: number; ppid: number; command: string; startedAt?: string; platform?: "win32" };
+
 interface ResumeMetadataRefresherDeps {
   sessionRegistry: SessionRegistry;
   /** A seat's own runtime home from its member or rig `env:`, when it declares one. */
   seatHome?: (nodeId: string, runtime: HomeRuntime) => string | undefined;
   tmuxAdapter: TmuxAdapter;
-  listProcesses?: () => Array<{ pid: number; ppid: number; command: string }> | Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  listProcesses?: () => ResumeProcess[] | Promise<ResumeProcess[]>;
   readCodexThreadIdByPid?: (pid: number, identity?: string, report?: CodexCaptureReporter, home?: string) => Promise<string | undefined> | string | undefined;
   /** `configDir` is the seat's own Claude config dir, passed only when it declares one. */
   probeClaudeResume?: (sessionName: string, resumeToken: string, cwd?: string | null, configDir?: string, claudeMcp?: ClaudeMcp) => Promise<"resumable" | "not_resumable" | "inconclusive">;
@@ -76,7 +78,7 @@ export class ResumeMetadataRefresher {
   private readonly log: (line: string) => void;
   private sessionRegistry: SessionRegistry;
   private tmuxAdapter: TmuxAdapter;
-  private listProcesses: () => Array<{ pid: number; ppid: number; command: string }> | Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  private listProcesses: () => ResumeProcess[] | Promise<ResumeProcess[]>;
   private readCodexThreadIdByPid: (pid: number, identity?: string, report?: CodexCaptureReporter, home?: string) => Promise<string | undefined> | string | undefined;
   private probeClaudeResume: (sessionName: string, resumeToken: string, cwd?: string | null, configDir?: string, claudeMcp?: ClaudeMcp) => Promise<"resumable" | "not_resumable" | "inconclusive">;
   private resolveHomeDirByPid: ResolveHomeDirByPid;
@@ -156,7 +158,7 @@ export class ResumeMetadataRefresher {
       fillNullOnly?: boolean;
       /** OPR.0.5.3.10 mini-req 2 — a CYCLE-SCOPED process lister (one census for
        *  the whole tick, all rigs and seats). Absent → the instance lister. */
-      listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+      listProcesses?: () => Promise<ResumeProcess[]>;
     },
   ): Promise<void> {
     const fillNullOnly = opts?.fillNullOnly === true;
@@ -337,7 +339,7 @@ export class ResumeMetadataRefresher {
       sessionId?: string;
       /** The seat, so its own CODEX_HOME is searched when it declares one. */
       nodeId?: string;
-      listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+      listProcesses?: () => Promise<ResumeProcess[]>;
     },
   ): Promise<string | undefined> {
     const seatHome = opts?.nodeId ? this.seatHome?.(opts.nodeId, "codex") : undefined;
@@ -368,7 +370,7 @@ export class ResumeMetadataRefresher {
           const codexPids = findCodexDescendantPids(rows, shellPid);
           reason = "no_codex_descendant";
           for (const codexPid of codexPids) {
-            const identity = (rows.find((r) => r.pid === codexPid) as { startedAt?: string } | undefined)?.startedAt;
+            const identity = rows.find((r) => r.pid === codexPid)?.startedAt;
             reason = "no_log_row"; count = undefined;
             const threadId = await this.readCodexThreadIdByPid(codexPid, identity, diagnostic => {
               reason = diagnostic.reason; count = diagnostic.count;
@@ -492,7 +494,7 @@ export class ResumeMetadataRefresher {
 // Exported for unit test (B12-T): the REAL async sampling path — the anti-vacuity test drives
 // this default directly (every other suite injects sync stubs) and asserts the non-blocking
 // property that the pre-B12 sync implementation violated.
-export async function defaultListProcesses(): Promise<Array<{ pid: number; ppid: number; command: string }>> {
+export async function defaultListProcesses(): Promise<ResumeProcess[]> {
   try {
     return await defaultListProcessesStrict();
   } catch {
@@ -516,28 +518,32 @@ export async function defaultListProcessesStrict(opts?: { fresh?: boolean }): Pr
 }
 
 function findCodexDescendantPids(
-  processes: Array<{ pid: number; ppid: number; command: string }>,
+  processes: ResumeProcess[],
   parentPid: number
 ): number[] {
-  const childrenByParent = new Map<number, Array<{ pid: number; command: string }>>();
+  const childrenByParent = new Map<number, ResumeProcess[]>();
   for (const proc of processes) {
     const siblings = childrenByParent.get(proc.ppid) ?? [];
-    siblings.push({ pid: proc.pid, command: proc.command });
+    siblings.push(proc);
     childrenByParent.set(proc.ppid, siblings);
   }
 
   const matches: number[] = [];
-  const visit = (pid: number): void => {
-    for (const child of childrenByParent.get(pid) ?? []) {
-      visit(child.pid);
-      if (commandLooksLikeCodex(child.command)) {
-        matches.push(child.pid);
-      }
+  const seen = new Set([parentPid]);
+  const root = processes.find(row => row.pid === parentPid);
+  const stack = [root ?? { pid: parentPid, command: "", startedAt: undefined }];
+  // Visit siblings right to left, then reverse for child-first lookup in census order.
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    if (parent.pid !== parentPid && commandLooksLikeCodex(parent.command)) matches.push(parent.pid);
+    for (const child of childrenByParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
+      stack.push(child);
     }
-  };
-
-  visit(parentPid);
-  return matches;
+  }
+  return matches.reverse();
 }
 
 function readCodexThreadIdFromLogs(

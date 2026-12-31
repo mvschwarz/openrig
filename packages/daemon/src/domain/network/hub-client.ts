@@ -144,6 +144,10 @@ export interface HubSession {
   /** This session seen by one look or pass: the same connection, with every call bounded by `signal`, and an `end` that leaves the
    *  connection open for the next. Offered by a kept session (HubConnect's keep). */
   scoped?(signal?: AbortSignal): HubSession;
+  /** Who has filed a report on this network: the senders of items tagged "report", open or closed, across the team (rig_queue_list,
+   *  which any member may read), up to `limit` items, newest first. Each by address and, when the hub gives it, connection. The hub's
+   *  rig_report tool writes these (a joined chat's report, from its own address and connection); the hub keeps a closed item's tags 30 days. */
+  reports?(limit: number): Promise<Array<{ address: string; connection: string | null }>>;
   end(): Promise<void>;
 }
 
@@ -448,6 +452,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal, opts = {}
         const rows = await call("rig_queue_list", { owned: true, state, limit });
         if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
         return rows.map(item);
+      },
+      reports: async (limit) => {
+        const rows = await call("rig_queue_list", { team: true, all: true, tags: ["report"], limit });
+        if (!Array.isArray(rows)) throw new HubError("refused", "The hub's list wasn't a list.");
+        return rows.map(item).map((row) => ({ address: row.sourceSession, connection: row.sourceConnection ?? null }));
       },
       claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
       show: async (qitemId) => {

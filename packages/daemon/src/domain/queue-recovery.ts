@@ -136,8 +136,7 @@ export function findQueueRecovery(db: Database.Database, qitemId: string, exclud
     const byTag = scope.byTag ??= buildRecoveryIndex(db);
     row = pickFromIndex(byTag, qitemId, excludeTag);
   } else if (hasTagTable(db)) {
-    row = db.prepare(TAG_TABLE_RECOVERY_SQL(!!excludeTag))
-      .get(...(excludeTag ? [tag, excludeTag] : [tag])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
+    row = keyedRecoveryRow(db, qitemId, excludeTag);
   } else {
     // A database migrated short of queue_item_tags matches as before.
     row = db.prepare(`SELECT qitem_id, state, ts_updated FROM queue_items
@@ -148,6 +147,10 @@ export function findQueueRecovery(db: Database.Database, qitemId: string, exclud
       .get(...(excludeTag ? [tag, excludeTag] : [tag])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
   }
   return settleRecovery(db, qitemId, row);
+}
+function keyedRecoveryRow(db: Database.Database, qitemId: string, excludeTag?: string): { qitem_id: string; state: string; ts_updated: string } | undefined {
+  return db.prepare(TAG_TABLE_RECOVERY_SQL(!!excludeTag))
+    .get(...(excludeTag ? [recoveryTag(qitemId), excludeTag] : [recoveryTag(qitemId)])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
 }
 function pickFromIndex(byTag: Map<string, RecoveryRow[]>, qitemId: string, excludeTag?: string): RecoveryRow | undefined {
   return (byTag.get(recoveryTag(qitemId)) ?? []).find((r) => !r.values.has(BACKLOG_FOLDED_TAG) && (!excludeTag || !r.values.has(excludeTag)));
@@ -167,12 +170,24 @@ function settleRecovery(db: Database.Database, qitemId: string, row: { qitem_id:
  * first lookup until invalidate(); the caller invalidates it whenever other code could have run (after an await or a
  * yield) or it wrote recovery tags, state or ts_updated itself, and the next lookup rebuilds it. run(fn) lends it, for
  * the synchronous fn only, to the findQueueRecovery calls made deep inside fn (a getById's waiting view), as
- * withRecoveryIndex does. The final custody check (settleRecovery) always reads live, as findQueueRecovery's does. */
+ * withRecoveryIndex does. The final custody check (settleRecovery) always reads live, as findQueueRecovery's does.
+ *
+ * #4489: with queue_item_tags (migration 231) each lookup is a key read of the rows carrying the tag, so there's no index
+ * to hold: find reads live, and run and invalidate have nothing to lend or drop. The snapshot was rebuilt after every
+ * awaited write, which in the stuck sweep is once per candidate it reports: at a few thousand recovery-tagged rows, a
+ * pass capped at 200 candidates spent about half its time rebuilding it. */
 export function createRecoveryLookup(db: Database.Database): {
   find: (qitemId: string, excludeTag?: string) => { qitemId: string; state: string } | null;
   run: <T>(fn: () => T) => T;
   invalidate: () => void;
 } {
+  if (hasTagTable(db)) {
+    return {
+      find: (qitemId, excludeTag) => settleRecovery(db, qitemId, keyedRecoveryRow(db, qitemId, excludeTag)),
+      run: (fn) => fn(),
+      invalidate: () => {},
+    };
+  }
   const own: RecoveryScope = { db, byTag: null };
   return {
     find: (qitemId, excludeTag) => settleRecovery(db, qitemId, pickFromIndex(own.byTag ??= buildRecoveryIndex(db), qitemId, excludeTag)),
