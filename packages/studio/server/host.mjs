@@ -14,7 +14,7 @@ import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
 import { REMOVE_WORDS, removeRefusal, refusalError, recordRemoval, removedIds, configGone, configuredCustomer } from "./remove-person.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -34,6 +34,7 @@ import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mj
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
+import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
@@ -78,7 +79,9 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
 }
 /** The shells Core's own classifier counts as a bare shell in front (packages/daemon/src/domain/shell-classifier.ts
  *  SHELL_FOREGROUND_BASENAMES), a login shell's "-" taken off. */
-export const SHELL_COMMANDS = Object.freeze(["bash", "zsh", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh"]);
+/** The shells Core's talk gate counts as a shell in front (daemon terminal/talk-gate.ts SHELL), so a return to one reads as the shell it is
+ *  (CodeRabbit on #5770: an agent quit into ash or mksh read as still running). A test holds the two lists equal. */
+export const SHELL_COMMANDS = Object.freeze(["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "nu", "pwsh", "powershell", "cmd", "login"]);
 export const isShellCommand = (/** @type {unknown} */ command) => SHELL_COMMANDS.includes(String(command ?? "").trim().replace(/^-/, ""));
 /** What runs in front in the agent's tmux pane now (tmux's pane_current_command), read the same way as paneGeometry: on Core's socket
  *  directory, never $TMUX, read-only. null when it can't be read.
@@ -102,6 +105,7 @@ export function paneCommand(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exec
 /** Whether Core saw a shell in front in an agent's pane, not the agent (node-inventory agentLiveness: not_verified, shell_foreground): its
  *  session runs and the agent doesn't. @param {any} node */
 export const shellInFront = (node) => node?.agentLiveness?.state === "not_verified" && node?.agentLiveness?.reason === "shell_foreground";
+
 
 /** Core's terminal plan for one rig (GET /api/terminal/preview?view=rig:<id>&provider=herdr), as a page may see it: per page, the grid's
  *  split tree (direction right|down, the ratio) with each leaf a seat's pane ({ seat, label, runtime, readOnly, remote }) or a blank
@@ -251,6 +255,15 @@ export function rootsOf(c, env = process.env) {
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
 }
+/** The config's mirrors of other machines' folders: "m:<machine>:<folder>" -> a folder here (absolute; "~" is the home folder), which
+ *  Files serves that machine's same files from (machinefiles raw). Anything that isn't a paired folder id or a folder name is left out.
+ *  @param {any} c */
+export function mirrorsOf(c, env = process.env) {
+  const home = env.HOME ?? "", m = c?.mirrors;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return {};
+  return Object.fromEntries(Object.entries(m).filter(([id, p]) => /^m:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:[^:\x00-\x1f\x7f]{1,120}$/.test(id) && typeof p === "string" && p)
+    .map(([id, p]) => [id, path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p))]));
+}
 /** studio-host's arguments: its private socket, who made an edit from this host, each Files root, and --versioned <folder> for each
  *  versioned root id that is one of these roots (an id that isn't is skipped, never a folder of its own).
  *  @param {{ socket: string, roots: Record<string, string>, versioned?: string[] }} o */
@@ -300,6 +313,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     ...(c.agentRigs === "all" ? { agentRigs: "all" } : {}),
     appsRoot: c.appsRoot ? abs(c.appsRoot) : null,
     roots: rootsOf(c, env),
+    // Mirrors of other machines' folders here ("m:<machine>:<folder>" -> a folder): their same files are served from here (mirrorsOf).
+    mirrors: mirrorsOf(c, env),
     // Files roots whose saves are versioned in git by studio-host (Writing): root ids from roots. Each is passed as --versioned <its
     // folder>; none by default, so no flag. An older studio-host ignores the flag and keeps .files-backups, as every other root does.
     versioned: Array.isArray(c.versioned) ? [...new Set(c.versioned.filter((/** @type {unknown} */ id) => typeof id === "string" && id))] : [],
@@ -1423,12 +1438,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     } catch { return { status: 503, body: null }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
-  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
+  // off, so where the person left off would otherwise last only until a restart.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync,
+    writeFile: (/** @type {string} */ f, /** @type {string} */ v) => { fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 }); fs.writeFileSync(f, v); } });
   // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
-  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit"]);
+  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit", "/api/terminal/mode"]);
   // Decisions you can point to: a decision is a Core stream item. Besides emitting one, the host links it to its source row
   // (act, which also keeps it from retention) and archives it (retire, or the old one after a change), on decision ids only. Emit itself
   // is checked by the decisions module, which writes only a valid record.
@@ -2083,10 +2101,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
+  /** What's in front by the pane's own reading only ("agent", "shell", or "unknown" when tmux can't say), never Core's: a page confirms an
+   *  agent's return from this, and Core's reading may be from before a quit (CodeRabbit on #5770). Kept pane readings serve a poll. */
+  const paneFront = async (/** @type {string} */ seat, { fresh = false } = {}) => {
+    const p = paneSeats.get(seat);
+    if (!fresh && p && now() - p.at < PANE_TTL_MS) return p.shell ? "shell" : "agent";
+    const command = await readPane(seat);
+    return command ? (isShellCommand(command) ? "shell" : "agent") : "unknown";
+  };
+  const typingFrom = (/** @type {boolean | null} */ shell) => (cfg.noShell !== true ? "on" : shell === true ? "gone" : shell === null ? "unknown" : "on");
   const typingOf = async (/** @type {string} */ seat, { fresh = false } = {}) => {
     if (cfg.noShell !== true) return "on";
-    const shell = await seatShell(seat, { fresh }).catch(() => null);
-    return shell === true ? "gone" : shell === null ? "unknown" : "on";
+    return typingFrom(await seatShell(seat, { fresh }).catch(() => null));
   };
   // "Who you are": whose Needs you view THIS browser shows, and the person its
   // answers are attributed to. Not authentication. Precedence: this browser's pick > config person > the
@@ -2213,6 +2239,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (cfg.person) return { id: cfg.person, source: "config" };
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
+  };
+  // A person's name as Core knows them (People), for a line that says who did something; null when unknown or not a person here.
+  // The computer's own account (Core's person at the terminal is named after it) isn't a person's name: said as no one in particular.
+  const personName = async (/** @type {string | null} */ id) => {
+    const n = id ? (await humans().catch(() => null))?.find((h) => h.id === id)?.name ?? null : null;
+    let account = ""; try { account = userInfo().username; } catch { /* unknown */ }
+    return n && n !== account ? n : null;
   };
   // A pick carries a short tag ("local": the one local viewer) and applies only under that tag; an older untagged pick applies too.
   const PICK_TAG = createHash("sha256").update("studio-pick\nlocal").digest("hex").slice(0, 16);
@@ -3686,6 +3719,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkMessages({ net, get: (q) => daemon(q) }, dmm[1])); }
         catch { return json(res, 200, { available: false, messages: [], why: "unavailable" }); }
       }
+      // Its requests with other agents and people, beside its messages (places/lib/network-requests.mjs): the same guard, read-only, names and
+      // text only, never an error. The page matches one this machine already holds as a row by its ref against the row's hubKey.
+      const wkm = p.match(/^\/api\/studio\/network\/([A-Za-z0-9_-]{1,80})\/work$/);
+      if (wkm && req.method === "GET") {
+        if (!net) return json(res, 200, { available: false, requests: [], why: "unavailable" });
+        try { await refreshOwnSeats(viewer); return json(res, 200, await readNetworkRequests({ net, get: (q) => daemon(q) }, wkm[1])); }
+        catch { return json(res, 200, { available: false, requests: [], why: "unavailable" }); }
+      }
       if (p === "/api/studio/network/sent" && req.method === "GET") {
         if (!net || typeof net.sent !== "function") return json(res, 404, { ok: false, why: "Network agents aren't available in Studio yet." });
         try {
@@ -3730,7 +3771,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
-          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
+          if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), ...(typeof x.hubKey === "string" && /^[0-9a-f]{16}$/.test(x.hubKey) ? { hubKey: x.hubKey } : {}), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
             let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
@@ -3892,6 +3933,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const desktop = ownComputer(req) && st?.running === true;
         return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
           ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+      }
+      // This machine's agent terminals: Talk (the default: a person talks to the agent) or Full terminal (Core's talk-gate.ts). One setting
+      // for everyone admitted, inside the room; anyone admitted may change it where this Studio makes changes, and Core records who.
+      if (p === "/api/studio/terminal/mode" && req.method === "GET") {
+        const r = await daemon("/api/terminal/mode");
+        const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
+        const by = typeof r.body?.by === "string" ? r.body.by : null;
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+          : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
+      }
+      if (p === "/api/studio/terminal/mode" && req.method === "POST") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes, so the terminal mode can't be changed here." });
+        let b; try { b = JSON.parse(await readBody(req, 256) || "{}"); } catch { b = null; }
+        if (b?.mode !== "talk" && b?.mode !== "full") return json(res, 400, { ok: false, why: "That isn't Talk or Full terminal." });
+        // Who changed it: who this request acts as here, never a name the page sends.
+        const by = (await actorOf(req)).id;
+        const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
+        const ok = r.status === 200 && r.body?.ok === true;
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true }
+          : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -4218,13 +4279,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           return json(res, 200, { ok: true, qitemId: t.body.qitemId, existing: t.body.existing === true, ...(name ? { waitingFor: name } : {}) });
         }
         // Watch: THIS agent's own screen, read through box-chat's curtain (its seat, never a generic box terminal). Typing comes next.
+        // An agent that quit to its shell isn't available to Core, but its pane is there: its terminal opens (Talk says it quit).
+        const paneLeft = async () => !a.available && (await seatShell(a.seat).catch(() => null)) === true;   // its pane, or Core's agent-gone reading
         if (what === "terminal") {
-          if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
+          if (!a.available && !(await paneLeft())) return json(res, 200, { ok: false, why: "This agent isn't running." });
           // box-chat's curtain needs a bound conversation; an agent without one (Pi) is read from Core's own transcript tail, the same source.
           const curtain = (x) => x.conversation ? call(viewer, `${x.key}/curtain`, named(x))
             : daemon(`/api/transcripts/${encodeURIComponent(x.seat)}/tail?lines=200`).then((y) => [y.status, typeof y.body?.content === "string" ? { text: stripVT(y.body.content) } : null]);
           let [code, t] = await curtain(a);
           const b = await fresher(code); if (b) { a = b; [code, t] = await curtain(a); }
+          // A quit agent's screen may not read through the conversation; its socket draws the screen anyway. Only with a socket: without one
+          // the page shows this text, and an empty screen would hide the failed read (CodeRabbit on #5770).
+          if ((code !== 200 || typeof t?.text !== "string") && cfg.terminalWs === true && !a.available && await paneLeft()) { code = 200; t = { text: "" }; }
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
           // No Herdr read here (its status probe waits up to 3 s behind the terminal's attach): the Terminal tab's Herdr button
           // takes its answer from /api/studio/terminal/herdr — the read the Agents page already keeps for a minute — once the terminal
@@ -4239,10 +4305,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
         // ?fresh=1 (a Restart's confirm-time look) reads the pane now, never the polls' kept reading.
-        if (what === "typing") return json(res, 200, { typing: await typingOf(a.seat, { fresh: url.searchParams.get("fresh") === "1" }) });
+        // With what's in front, read from the pane on every machine (typing is "on" wherever a shell is allowed, without reading it): a page
+        // confirms an agent's return from front, never from typing (CodeRabbit on #5770). front is the pane's own reading only: Core's
+        // fallback, which typing keeps, may predate a quit, so an unread pane is "unknown" there (the KCBkc follow-up). One tmux read
+        // serves both (readPane shares a read in flight).
+        if (what === "typing") {
+          const fresh = url.searchParams.get("fresh") === "1";
+          const [front, shell] = await Promise.all([paneFront(a.seat, { fresh }).catch(() => "unknown"), seatShell(a.seat, { fresh }).catch(() => null)]);
+          return json(res, 200, { typing: typingFrom(shell), front });
+        }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {
-          if (!a.available) return json(res, 200, { ok: false, why: "This agent isn't running." });
+          if (!a.available && !(await paneLeft())) return json(res, 200, { ok: false, why: "This agent isn't running." });
           return json(res, 200, { geometry: await geometryOfSeat(a.seat) });
         }
         if (what === "conversation") {
@@ -4309,9 +4383,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
       // read (and an earlier version by ?rev=), versions, the bytes, and a save (places/machinefiles.mjs, through this Core and its
-      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search and pages
-      // stay each machine's own.
+      // host link to that machine's Core). A save names who made it, from this Studio's sign-in, as a save here does. Search stays each
+      // machine's own.
       const mfAt = machineRootOf(url.searchParams.get("root") ?? ""), mfRoot = mfAt ? String(url.searchParams.get("root")) : null;
+      // Another machine's page at its own address (page/<m:root>/<path>, as this machine's pages are): the same bytes as its raw, so the
+      // page's relative links (style.css, img/a.png) land beside it on that machine. Read only; its HTML is sandboxed as any foreign bytes.
+      const mfPage = (() => {
+        if (!p.startsWith("/api/studio/files/page/")) return null;
+        try { const segs = p.slice("/api/studio/files/page/".length).split("/").map(decodeURIComponent), at = machineRootOf(segs[0] ?? "");
+          return at ? { at, root: String(segs[0]), rel: segs.slice(1).join("/") } : null; } catch { return null; }
+      })();
+      if (mfPage) {
+        const mf = await placeFor("machinefiles");
+        if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
+        const asRaw = Object.create(req, { url: { value: `/api/studio/files/raw?${new URLSearchParams({ root: mfPage.root, path: mfPage.rel })}` } });
+        const done = await mf(asRaw, res, { path: `/${encodeURIComponent(mfPage.at.machine)}/raw`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: cfg.mirrors?.[mfPage.root] ?? null,
+          noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
+        if (done !== false) return;
+        return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+      }
       // A save names its folder in its body: read it once here, and hand it on to this machine's Files when it isn't another machine's.
       let writeBody;
       if (p === "/api/studio/files/write" && req.method === "POST") {
@@ -4335,6 +4426,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const mf = await placeFor("machinefiles"), machine = mfAt.machine;
         if (req.method !== "GET" || typeof mf !== "function") return json(res, req.method !== "GET" ? 405 : 404, { ok: false, why: "That isn't in this machine's files." });
         const done = await mf(req, res, { path: `/${encodeURIComponent(machine)}/${mfVerb}`, daemon: mfCore, json: (code, obj) => json(res, code, obj), bytes: (r, rel) => sendBytes(res, r, rel, { foreign: true }),
+          mirror: mfVerb === "raw" && mfRoot ? cfg.mirrors?.[mfRoot] ?? null : null,
           noBytes: (/** @type {number} */ status) => { res.writeHead(status, SEC); res.end(); } });
         if (done !== false) return;
       }
@@ -4573,16 +4665,12 @@ const STATUS = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Se
 // typing(id, seat), for a paired machine's agent: "on", or "off"/"unknown" (its machine's list says this Studio doesn't type into it, or
 // can't be read now). Then the viewer's side goes through wsInputFilter: the screen streams as before, scroll-back passes, and keys and
 // text are dropped, decided per message, so an open socket loses typing as soon as the list says so. Core's relay drops them too.
-// A local agent goes through the same filter: before a key or text, its seat must still be a running agent in this Studio's roster
-// (read again at most every recheckMs), so an agent that quit to its shell since the socket opened never gets keys into that shell.
-// Only a read that says the seat isn't available stops keys: a read that fails, or takes longer than readMs, keeps the last known state,
-// so a busy machine never swallows keystrokes and a slow read never holds a key for long.
-// gone(seat), where this machine offers no shell (noShell): whether this agent's pane has dropped to its shell. While it has, the viewer's
-// keys and text are dropped too, decided per message as for a paired agent; the screen and scroll-back stream as before.
-// The sixth argument is gone (a function) or, without it, the timing ({ recheckMs, readMs }); with gone, the timing is the seventh.
-export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, goneOrTiming = null, timing = {}) {
+// A local agent's keys go to Core as they are: Core's terminal socket is the one place that decides typing into a shell an agent left
+// (Talk: view-only, said beside the terminal; Full terminal: typed as is). gone(seat), where this machine offers no shell (noShell, the
+// operator's choice): whether this agent's pane has dropped to its shell; while it has, the viewer's keys and text are dropped, decided per
+// message as for a paired agent; the screen and scroll-back stream as before. (A sixth argument that isn't a function is ignored.)
+export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, goneOrTiming = null) {
   const gone = typeof goneOrTiming === "function" ? goneOrTiming : null;
-  const { recheckMs = 750, readMs = 300 } = goneOrTiming && typeof goneOrTiming === "object" ? goneOrTiming : timing;
   const refuse = (socket, code, why) => { try { socket.end(`HTTP/1.1 ${code} ${why}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
   return async (req, socket, head) => {
     const pathname = new URL(req.url, "http://x").pathname;
@@ -4595,35 +4683,20 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       let a, r, id; try { id = decodeURIComponent(m[1]); } catch { return refuse(socket, 400, "Bad Request"); }
       try { r = await roster(viewer, id); a = r.list?.find((x) => x.seat === id); } catch { return refuse(socket, 503, "Service Unavailable"); }
       if (!a && rosterReadWhy(r, id)) return refuse(socket, 503, "Service Unavailable");
-      if (!a || !a.available) return refuse(socket, 404, "Not Found");
+      // A listed agent's socket opens even when it isn't running: an agent that quit to its shell is still a pane, and Core's terminal
+      // socket decides what typing does there (routes/terminal-ws.ts, talk-gate.ts): in Talk it's view-only and says the agent quit, in Full
+      // terminal it types as is. This used to refuse the socket and drop keys here, so the tab said "Couldn't connect" and Full couldn't
+      // type into the shell it was turned on for. A seat whose session is gone is closed by Core's broker, honestly.
+      if (!a) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
-      let seen = { at: Date.now(), running: true };
-      // One roster read at a time, with one budget (readMs) for that read: keys that come while it's within budget wait on it; once it's
-      // past its budget, later keys take the last known state at once, and the read still updates it when it lands. An answer that
-      // says the seat's rig couldn't be read (the test the socket uses when it opens) is no answer: the last known state stands.
-      let inflight = null, deadline = 0;
-      const running = async () => {
-        if (Date.now() - seen.at < recheckMs) return seen.running;
-        if (inflight && Date.now() >= deadline) return seen.running;
-        if (!inflight) {
-          deadline = Date.now() + readMs;
-          inflight = Promise.resolve().then(() => roster(viewer, id)).then((r) => {
-            const a = r?.list?.find((x) => x.seat === id);
-            return !a && rosterReadWhy(r, id) ? null : !!a?.available;
-          }, () => null).then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
-        }
-        let timer;
-        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), Math.max(0, deadline - Date.now())); });
-        const now = await Promise.race([inflight, late]).finally(() => clearTimeout(timer));
-        return now === null ? seen.running : now;
-      };
-      // Where this machine offers no shell, its pane must also not have dropped to its shell: a check that fails is taken as a shell (fails
+      // Where this machine offers no shell, its pane must not have dropped to its shell: a check that fails is taken as a shell (fails
       // closed), so keys and text wait while the screen still streams. A watch frame (scroll-back) passes first, never waiting on a read.
-      const seatId = a.seat;
-      const shellNow = async () => typeof gone === "function" && await Promise.resolve(gone(seatId)).catch(() => true);
-      filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || ((await running()) && !(await shellNow())) });
-      filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
-      socket.once("openrig-revoked", () => filter?.revoke?.());   // the sign-in ended: input still being decided doesn't reach Core
+      if (gone) {
+        const seatId = a.seat;
+        filter = wsInputFilter({ allow: async (payload) => watchFrame(payload) || !(await Promise.resolve(gone(seatId)).catch(() => true)) });
+        filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+        socket.once("openrig-revoked", () => filter?.revoke?.());   // the sign-in ended: input still being decided doesn't reach Core
+      }
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -4639,8 +4712,10 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       }
     }
     // The pane's size: a viewer that asked for it (?geometry=1, as a paired terminal does) gets Core's geometry frames, which Core's
-    // relay brings back from the machine the pane is on. Only that one flag passes; nothing else of the page's query reaches Core.
+    // relay brings back from the machine the pane is on. Only that flag (and talk=1, below) passes; nothing else of the page's query reaches Core.
     if (new URL(req.url, "http://x").searchParams.get("geometry") === "1") target += `${target.includes("?") ? "&" : "?"}geometry=1`;
+    // Talk's lines as frames beside the terminal (?talk=1, routes/terminal-ws.ts): the one other flag that passes.
+    if (new URL(req.url, "http://x").searchParams.get("talk") === "1") target += `${target.includes("?") ? "&" : "?"}talk=1`;
     const key = String(req.headers["sec-websocket-key"] ?? ""); if (!/^[A-Za-z0-9+/=]{16,40}$/.test(key)) return refuse(socket, 400, "Bad Request");
     // The socket may have gone while the roster was read; never open an upstream for it.
     if (socket.destroyed) return;
@@ -4976,21 +5051,52 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
   };
 }
 
+/** Another machine's bytes are typed here, from the file's name, never as that machine's answer says: a page shows as a page (Core answers
+ *  html, css and js as text/plain), and nothing it sends (its type, its policy, its sniffing header) decides how this Studio's origin runs
+ *  it. Anything unknown is bytes. */
+const FOREIGN_TYPE = Object.freeze({
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/plain; charset=utf-8",
+  csv: "text/plain; charset=utf-8", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+  webp: "image/webp", avif: "image/avif", ico: "image/x-icon", bmp: "image/bmp", mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm",
+  mov: "video/quicktime", ogv: "video/ogg", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", pdf: "application/pdf",
+  woff: "font/woff", woff2: "font/woff2",
+});
+/** A picture, film, sound or PDF: shown by the browser's own viewer, which a sandbox would stop (a PDF's viewer most of all). */
+const FOREIGN_MEDIA = /^(image\/(?!svg)|video\/|audio\/|application\/pdf$)/;
+/** Another machine's file, as this Studio sends it: its type from its name, nosniff (SEC), and this Studio's own sandbox. A page's scripts,
+ *  forms and dialogs run in an opaque origin, never as this Studio (no allow-same-origin); anything else that isn't a picture, film, sound
+ *  or PDF is sandboxed bare. Only its length and range headers are kept from the far answer. @param {any} res @param {any} r @param {string} rel */
+function sendForeignBytes(res, r, rel) {
+  const h = passHeaders(r, ["content-length", "content-range", "accept-ranges"]);
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const type = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "application/octet-stream";
+  h["content-type"] = type;
+  if (/^text\/html/.test(type)) h["content-security-policy"] = "sandbox allow-scripts allow-forms allow-modals; frame-ancestors 'self'";
+  else if (!FOREIGN_MEDIA.test(type)) h["content-security-policy"] = "sandbox; frame-ancestors 'self'";
+  const base = String(rel).split("/").filter(Boolean).at(-1) ?? "";
+  if (base) h["content-disposition"] = inlineDisposition(base);
+  res.writeHead(r.status, { ...SEC, ...h });
+  return pipeBody(res, r.body);
+}
+
 /** One file's bytes, from a Files answer (this machine's studio-host, or a paired machine's through Core), with its own type and Range,
- *  and the sandbox every team-made page or picture opens in. @param {any} res @param {Response} r @param {string} rel */
+ *  and the sandbox every team-made page or picture opens in. Another machine's bytes go to sendForeignBytes. @param {any} res
+ *  @param {Response} r @param {string} rel */
 async function sendBytes(res, r, rel, { foreign = false } = {}) {
+  if (foreign) return sendForeignBytes(res, r, rel);
   const h = passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "content-security-policy", "x-content-type-options"]);
-  // Older studio-host exports use octet-stream for PDFs. Keep the byte/range stream, but require the browser's PDF parser (never HTML).
-  if (/\.pdf$/i.test(rel)) h["content-type"] = "application/pdf";
+  // Older studio-host exports use octet-stream for PDFs, and the file server sends some sounds untyped (.ogg): a picture, film, sound or
+  // PDF it didn't type as one is named from its file, so the browser's viewer or player takes it. Keep the byte/range stream; never HTML.
+  const ext = (/\.([A-Za-z0-9]+)$/.exec(rel)?.[1] ?? "").toLowerCase();
+  const named = Object.hasOwn(FOREIGN_TYPE, ext) ? FOREIGN_TYPE[/** @type {keyof typeof FOREIGN_TYPE} */ (ext)] : "";
+  if (named && FOREIGN_MEDIA.test(named) && !FOREIGN_MEDIA.test(String(h["content-type"] ?? ""))) h["content-type"] = named;
   // A page or picture a team made always opens in its own opaque origin: never as Studio (no Studio cookies or same-origin API), no
   // forms, no top navigation. The file server's own policy is kept (the SDK's is `sandbox allow-scripts` for html, so a page's own
   // scripts run in that opaque origin); when it sends none, plain `sandbox` applies, which also stops scripts.
-  // By its name; and another machine's bytes also by the type they were answered with (x.png answered as html is sandboxed the same).
-  // This machine's Files names a file's type from its name.
-  const risky = /\.(html?|svg)$/i.test(rel) || (foreign && /html|svg|xml/i.test(String(h["content-type"] ?? "")));
+  // By its name: this machine's Files names a file's type from its name.
+  const risky = /\.(html?|svg)$/i.test(rel);
   if (risky && !h["content-security-policy"]) h["content-security-policy"] = "sandbox";
-  // Another machine's bytes always carry a sandbox: its own policy is kept only with one added when it has none.
-  else if (risky && foreign && !/(^|;)\s*sandbox\b/i.test(String(h["content-security-policy"]))) h["content-security-policy"] = `${h["content-security-policy"]}; sandbox`;
   // A page whose own scripts run (the file server's `sandbox allow-scripts`) gets its forms and printing too (a team's
   // "Make my summary" form, with a submit listener that calls preventDefault, did nothing: a sandbox without allow-forms blocks the
   // submission before the submit event fires). It adds nothing scripts and links can't already do in that opaque origin: still no Studio
@@ -5026,11 +5132,21 @@ export async function readCapped(body, max) {
  *  only: its headers are out, so the connection closes and the browser sees a cut-off answer; nothing is thrown. A reader that leaves
  *  first cancels the fetch. @param {any} res @param {ReadableStream<Uint8Array>} body */
 export async function pipeBody(res, body) {
-  const rd = body.getReader();
+  // No body (a 416, a 204): the answer is its headers, and it ends. A body that can't be read (already read, locked) ends this answer
+  // too: once the headers are out, nothing here may leave it open.
+  if (!body) { res.end(); return; }
+  let rd; try { rd = body.getReader(); } catch { res.destroy(); return; }
   const leave = () => { rd.cancel().catch(() => {}); };
+  // A browser that left before this began (an abandoned seek): its close has already fired, so the read from Core is cancelled here.
+  if (res.destroyed) { leave(); return; }
   res.once("close", leave);
   try {
-    for (;;) { const { done, value } = await rd.read(); if (done) break; res.write(value); }
+    // Only as fast as the reader takes it: a reader that stops never makes this hold the rest of the body in memory.
+    for (;;) {
+      if (res.destroyed) return;
+      const { done, value } = await rd.read(); if (done) break;
+      if (!res.write(value)) await new Promise((ok) => { const go = () => { res.off("drain", go); res.off("close", go); ok(undefined); }; res.once("drain", go); res.once("close", go); });
+    }
     res.end();
   } catch { res.destroy(); } finally { res.off("close", leave); }
 }
