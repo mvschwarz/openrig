@@ -112,14 +112,13 @@ window.harness.run = async () => {
   $("[data-tsend]").click();
   await until(() => /your question is waiting/.test($(".thread")?.textContent ?? ""));
   H.conv.push({ from: "me", text: "A different question", at: new Date().toISOString(), about: { item: A } });
-  $("[data-tcheck]")?.click(); await wait(300);
+  check("the held question keeps reading until new user turns appear", await until(() => /A different question/.test($(".thread")?.textContent ?? "")), $(".thread")?.textContent);
   check("an unrelated user turn does not settle a held question", /your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
   H.conv.push({ from: "agent", text: "A different answer", at: new Date().toISOString() });
-  $("[data-tcheck]")?.click(); await wait(300);
+  check("the held question reads unrelated replies without treating them as settlement", await until(() => /A different answer/.test($(".thread")?.textContent ?? "")), $(".thread")?.textContent);
   check("an agent reply does not settle a held question", /your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
   H.conv.push({ from: "me", text: "Will this cover holidays?", at: new Date().toISOString(), about: { item: A } });
-  $("[data-tcheck]")?.click(); await wait(300);
-  check("matching question arrival clears its stale held explanation", !/your question is waiting/.test($(".thread")?.textContent ?? ""), $(".thread")?.textContent);
+  check("matching question arrival clears its stale held explanation", await until(() => /Will this cover holidays/.test($(".thread")?.textContent ?? "") && !/your question is waiting/.test($(".thread")?.textContent ?? "")), $(".thread")?.textContent);
   $("[data-tfollow]")?.click(); await wait(100);
   // The owner is waiting on a choice in its own terminal: the send is refused, the words say where to act, and the link goes there.
   H.refuse = { ok: false, status: 409, waiting: true, why: "waiting for input" };
