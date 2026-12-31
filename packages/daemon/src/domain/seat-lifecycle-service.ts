@@ -3357,7 +3357,11 @@ export class SeatLifecycleService {
       // Only what this stop itself changed: an option changed by someone else before this stop set it is theirs.
       if (signalled || !canRestore || !held) return null;
       try {
-        if (await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit") === priorRemain) return null;
+        const current = await this.tmuxAdapter.getPaneLocalOption(target.pane, "remain-on-exit");
+        if (current === priorRemain) return null;
+        if (current === undefined) return "it couldn't be read";
+        // Only while it still holds this stop's own value: one someone set since is theirs, and is kept.
+        if (current !== "on") return null;
         if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) return "the pane changed, so it was left as this stop set it";
         const restored = await this.tmuxAdapter.restorePaneOption(target.pane, "remain-on-exit", priorRemain);
         if (!restored.ok) return `putting it back failed: ${restored.message}`;
