@@ -193,4 +193,16 @@ describe("registerExistingProject", () => {
     // with only the new rigs: line inserted.
     expect(after.replace(/\n {4}rigs: \[my-rig\]/, "")).toBe(beforeRig);
   });
+
+  it("adding a rig to an entry with no rigs key keeps a CRLF catalog's line endings consistent", () => {
+    const crlfCatalog = USER_CATALOG.replace(/\n/g, "\r\n")
+      + `  - id: standalone-app\r\n    root: ../my-existing-project\r\n`;
+    fs.writeFileSync(catalogPath, crlfCatalog);
+    const res = registerExistingProject({ dir: projectDir, rigName: "my-rig", catalogPath, workspaceRoot: workspace });
+    expect(res.status).toBe("associated");
+    const after = fs.readFileSync(catalogPath, "utf-8");
+    // Every line, including the newly-inserted one, ends \r\n - no bare \n anywhere.
+    expect(after).not.toMatch(/[^\r]\n/);
+    expect(after).toMatch(/rigs: \[my-rig\]\r\n/);
+  });
 });

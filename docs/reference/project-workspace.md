@@ -61,8 +61,10 @@ A project that didn't come from a bundle — a folder you already have, with its
 rig workspace register <dir> [--rig <name>] [--plan] [--json]
 ```
 
-`<dir>` stays the project's root: nothing is copied, moved or installed, and nothing
-under `<dir>` is read or written beyond `project.yaml` (for the id). The catalog entry
+`<dir>` stays the project's root: nothing is copied, moved or installed. The command
+edits only the configured catalog - nothing under `<dir>` is read or written beyond
+`project.yaml` (for the id), even when the catalog itself happens to sit inside `<dir>`.
+The catalog entry
 is added or edited with the same byte-preserving text edits bundle install uses — every
 byte already in the file stays. Without `--rig`, no rig line is added at all (not an
 empty `rigs: []`); adding or changing an existing rig association is always an explicit,

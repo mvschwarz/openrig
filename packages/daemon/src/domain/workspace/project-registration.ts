@@ -192,9 +192,14 @@ function insertRigsLine(source: string, target: YAMLMap, rigName: string): strin
   const pairEnd = valueRange ? valueRange[1] : keyRange[1];
   const lineStart = source.lastIndexOf("\n", keyRange[0] - 1) + 1;
   const indent = source.slice(lineStart, keyRange[0]);
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
   let insertAt = source.indexOf("\n", pairEnd);
-  if (insertAt === -1) insertAt = source.length;
-  return source.slice(0, insertAt) + `\n${indent}rigs: [${scalar(rigName)}]` + source.slice(insertAt);
+  if (insertAt === -1) {
+    insertAt = source.length;
+  } else if (eol === "\r\n" && source[insertAt - 1] === "\r") {
+    insertAt -= 1;
+  }
+  return source.slice(0, insertAt) + `${eol}${indent}rigs: [${scalar(rigName)}]` + source.slice(insertAt);
 }
 
 function entryString(entry: YAMLMap, key: string): string | undefined {

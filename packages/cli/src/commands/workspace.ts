@@ -210,8 +210,8 @@ export function workspaceCommand(depsOverride?: WorkspaceDeps): Command {
   cmd
     .command("register <dir>")
     .description(
-      "Register an existing project folder in the workspace catalog. Never copies, moves or " +
-      "installs anything, and never touches the project folder itself. Without --rig, no rig " +
+      "Register an existing project folder in the workspace catalog. Edits only the configured " +
+      "catalog - never copies, moves or installs the project. Without --rig, no rig " +
       "association is added.",
     )
     .option("--rig <name>", "Associate this rig with the project")
