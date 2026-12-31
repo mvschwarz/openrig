@@ -12,6 +12,8 @@ import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChang
 import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
+import { appSkillsOf } from "./domain/studio-app-skills.js";
+import { appAgentDepsOf, refreshAppAgentsQuietly } from "./domain/studio-app-agent.js";
 import { checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
@@ -553,6 +555,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   /** When the current Studio start began: a turn-on's report on an app counts only if the runtime wrote it since (runtimeReport since). */
   let studioStartedAt = 0;
   let studioRepair = Promise.resolve();
+  // Set once the app skills refresh is wired (below): a Studio start that linked a new release runs it when it's ready.
+  let refreshAppSkillsAfterStart: () => void = () => {};
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
     if (studioReadyAt && Date.now() - studioReadyAt > 60_000) studioRestartDelay = 1_000;
@@ -671,6 +675,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       studioRefusalLogged = undefined;
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
+      // A start can link a new release, which moves a shipped app's skill: its agent gets that one now, not at its next launch.
+      refreshAppSkillsAfterStart();
       // Its saved address was taken, so Studio came up on another: the kernel's operator tells the person once.
       if (runtime.movedFrom !== undefined && deps.queueRepo) {
         const queue = deps.queueRepo;
@@ -792,6 +798,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         return installStudioApp({ workspace, source, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.replace ? { replace: true } : {}) });
       });
       studioRepair = operation.then(() => {}, () => {});
+      void operation.then(() => refreshAppSkills(), () => {});   // a replaced app's skill is the new one on its agent
       return operation;
     };
     // Turn on an app the Studio ships (studio-enable-app.ts): checked at once (a refusal changes nothing), then, behind any repair as a
@@ -799,6 +806,15 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
     const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
     deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
+    // An installed app's own skills (the app skills contract), read from the workspace as it is now: an update or a new release reads anew.
+    deps.appSkills = (appId) => appSkillsOf(studioWorkspace(), appId);
+    // Each app's agent gets the app's skills as they are now: at the daemon's start, and after an app is added or turned on (an update
+    // replaces the app's folder, a new release moves a shipped one). Never in the way of the answer; a failure is logged.
+    const refreshAppSkills = () => refreshAppAgentsQuietly(() => appAgentDepsOf({ db: deps.rigRepo.db, appSkills: deps.appSkills!, sessionRegistry: deps.sessionRegistry,
+      ...(deps.settingsStore ? { settingsStore: deps.settingsStore } : {}), ...(deps.sessionTransport ? { sessionTransport: deps.sessionTransport as never } : {}) }),
+      (message) => console.warn(message));
+    refreshAppSkillsAfterStart = () => { void refreshAppSkills(); };
+    setTimeout(() => { void refreshAppSkills(); }, 0);
     deps.enableStudioApp = async (id, opts) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
       // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
@@ -844,6 +860,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         }
       });
       studioRepair = done.then(() => {}, () => {});
+      void done.then(() => refreshAppSkills(), () => {});   // a turned-on app's skill reaches its agent, if it has one
       return { app, done };
     };
     studioUnsubscribe = deps.eventBus.subscribe(event => {

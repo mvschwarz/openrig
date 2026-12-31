@@ -38,7 +38,7 @@ beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "opr0419-")); })
 afterEach(() => { vi.restoreAllMocks(); try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* best-effort */ } });
 
 // Drive prep -> /compact -> turn_boundary -> restore_prompt; return the restore prompt text.
-async function restorePromptFor(messageFilePath: string, seat: string): Promise<string> {
+async function restorePromptFor(messageFilePath: string, seat: string, cwd?: string): Promise<string> {
   const settings = makeSettingsStore(policyWithExtra(messageFilePath));
   const { transport, send } = makeSessionTransport();
   const enforcer = new ClaudeCompactionEnforcer(settings, transport, {
@@ -47,21 +47,38 @@ async function restorePromptFor(messageFilePath: string, seat: string): Promise<
   });
   let now = 1_700_000_000_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 }); // prep
+  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90, cwd }); // prep
   const attempt = enforcer.getPreparationState(seat)!;
   expect(attempt).toMatchObject({ status: "waiting", occupantGeneration: "test-generation" });
   writeFile(attempt.mapPath + ".tmp", `# Restore map\n${attempt.marker}\n`);
   fs.renameSync(attempt.mapPath + ".tmp", attempt.mapPath);
   now += 61_000;
-  expect(await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 95 })).toMatchObject({ triggered: true }); // /compact
+  expect(await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 95, cwd })).toMatchObject({ triggered: true }); // /compact
   expect(send.mock.calls.at(-1)![1]).toMatch(/^\/compact/);
-  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/t.jsonl" }); // turn_boundary
-  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/t.jsonl" }); // restore_prompt
+  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/t.jsonl", cwd }); // turn_boundary
+  await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/t.jsonl", cwd }); // restore_prompt
   expect(send).toHaveBeenCalledTimes(4);
   return send.mock.calls[send.mock.calls.length - 1]![1] as string;
 }
 
 describe("OPR.0.4.1.09 — seat-scoped post-compaction extra (never inject wrong-seat state)", () => {
+  it.each([false, true])("resolves relative extras before checking their declared seat (foreign=%s)", async foreign => {
+    const seat = "dev2-driver@openrig-delivery";
+    const project = path.join(home, "launch-project");
+    const extra = path.join(project, "docs", "extra.md");
+    writeFile(extra, `---\nseat: ${foreign ? "another@rig" : seat}\n---\nrelative seat instructions\n`);
+    expect(project).not.toBe(process.cwd());
+    const prompt = await restorePromptFor("docs/extra.md", seat, project);
+    if (foreign) {
+      expect(prompt).toContain("declaring a DIFFERENT seat");
+      expect(prompt).not.toContain("Additional post-compaction instruction file");
+    } else {
+      const copy = prompt.match(/Additional post-compaction instruction file: (.*?)\. Read it/)?.[1];
+      expect(copy).toBeTruthy();
+      expect(fs.readFileSync(copy!, "utf8")).toContain("relative seat instructions");
+    }
+  });
+
   it("REFUSES a global extra that declares a DIFFERENT seat (the 2026-06-20 defect)", async () => {
     const globalPath = path.join(home, "compaction", "post-compact-extra.md");
     writeFile(globalPath, "---\nseat: advisor-lead@kernel\n---\nAdvisor restore map: read X, Y, Z.");

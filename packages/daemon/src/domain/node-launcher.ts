@@ -301,7 +301,9 @@ export class NodeLauncher {
     const terminalWarnings = failedLaunchWarnings(tmuxResult).warnings ?? [];
     if (!tmuxResult.ok) {
       const message = tmuxResult.code === "duplicate_session" && !opts?.keepPane
-        ? await existingSessionMessage(this.tmuxAdapter, sessionName, this.sessionEnv.OPENRIG_HOME) : tmuxResult.message;
+        ? await existingSessionMessage(this.tmuxAdapter, sessionName, this.sessionEnv.OPENRIG_HOME,
+          !!this.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND session_name = ? LIMIT 1").get(node.id, sessionName))
+        : tmuxResult.message;
       return { ok: false, code: tmuxResult.code, message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
         ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
@@ -545,7 +547,7 @@ export class NodeLauncher {
 /** tmux refused the seat's new session: one of that name is already on this daemon's tmux server. Every OpenRig home names a
  *  seat's session the same way, so it can be another home's, this home's own from an earlier run, or anyone's; the OPENRIG_HOME
  *  in its own environment tells which (tmuxSessionHome), and the message says what to do. The session itself is left as it is. */
-async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: string | undefined): Promise<string> {
+async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: string | undefined, seatsOwn = false): Promise<string> {
   const started = home ? await tmuxSessionHome((key) => tmux.getSessionEnv(name, key), home) : { owner: "unknown" as const };
   const lead = `tmux session "${name}" already exists on this daemon's tmux server`;
   const look = `Look at it with \`${tmuxAttachCommand(name)}\`; if it isn't needed, stop it with `
@@ -556,6 +558,13 @@ async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: str
     return `${lead}, started by another OpenRig home (${started.home}). Every home uses the same session names, so two homes on `
       + `one tmux server can't both run this seat; the other home's session was left alone. `
       + (tmux.isNativeWindows ? "Run one of the two homes at a time on this machine." : `Give this home its own tmux server: ${isolate}.`);
+  }
+  // This home's records hold an earlier session of this seat under that name: it's the seat's own, kept with its pane by
+  // a stop or by a wake that didn't finish (a wake that can still resume it goes through the seat's resume, not here).
+  if (started.owner === "this" && seatsOwn) {
+    return `${lead}: it's this seat's own earlier session, kept with its pane by a stop or by a wake that didn't finish, so `
+      + `a new one can't start beside it. Look at it with \`${tmuxAttachCommand(name)}\`; to start the seat again, stop it with `
+      + `\`${tmuxKillSessionCommand(name)}\`, then launch the seat again.`;
   }
   if (started.owner === "this") {
     return `${lead}. This OpenRig home started it, but no seat in its records is bound to it, so it's left from an earlier run `
