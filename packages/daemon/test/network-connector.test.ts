@@ -497,6 +497,9 @@ describe("network connector", () => {
     expect(after).not.toContain("comes from inside your network");
     expect(after).toContain("This request comes from another network, through an agent connection between networks: the requester isn't your own team.");
     expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
+    // A decision or an OK goes to this network's owner, never to the outsider who asked.
+    expect(after).not.toContain("--requester-of");
+    expect(after).toContain("ask your network's owner, not the requester: rig network request person:owner --id <question-id> --body-file <question-file>");
   });
 
   // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
@@ -3054,6 +3057,29 @@ describe("network connector", () => {
       last_error: `The hub item was closed elsewhere (done, canceled) before this result reached it. The result stays on ${local!.qitemId}.`,
     });
     expect(repo.getById(local!.qitemId)!.resolution).toBe("Here it is.");
+    // The seat that answered reads on its own item that the requester never got it, in the hub's own words.
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean)).toContain(
+      "Not delivered: the requester's hub item was already closed (done, canceled: Not needed any more.) before this answer reached it, so the requester didn't get this answer.");
+  });
+
+  // An answer closed after the connection between networks ended: the requester's side canceled the request at the cut, so the
+  // answer goes nowhere, and the seat that answered is told so on its own item rather than believing it answered.
+  it("an answer closed after an outside connection ended says on the answering item that it wasn't delivered", async () => {
+    const b = bind();
+    hub.add("hub-cut");
+    hub.items.get("hub-cut")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut");
+    Object.assign(hub.items.get("hub-cut")!, { state: "canceled", closureReason: null, resolution: "The connection ended before team-lead answered. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean).join("\n")).toContain(
+      "Not delivered: the requester's hub item was already closed (canceled: The connection ended before team-lead answered. This request is closed.) before this answer reached it");
+    // Said once: a later pass adds nothing.
+    const notes = repo.listTransitions(local!.qitemId).length;
+    await pass(b.id);
+    expect(repo.listTransitions(local!.qitemId).length).toBe(notes);
   });
 
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
@@ -5740,6 +5766,13 @@ describe("network connector", () => {
       const creates = hub.creates;
       await pass(b.id);
       expect(hub.creates).toBe(creates);
+      // An ended connection won't come back: the refusal says so, and what to do instead of waiting to resend.
+      hub.refuseCreate = () => new HubError("refused", "The connection with Research desk ended. Nothing was sent.", "outside_ended");
+      const ended = await send(b.id, "req-out-ended", "Draft the launch post", contact);
+      const endedWords = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your network's owner (rig network request person:owner) whether to connect again.";
+      expect(ended).toMatchObject({ state: "refused", message: expect.stringContaining(endedWords) });
+      expect(repo.getById("req-out-ended")!.resolution).toContain("The connection with Research desk ended. Nothing was sent. (outside_ended)");
+      expect(repo.getById("req-out-ended")!.resolution).toContain(endedWords);
       hub.refuseCreate = null;
       // Only the hub's own shape passes through; anything else is still looked up as a member.
       const malformed = "outside:someone";
