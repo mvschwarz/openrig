@@ -1688,7 +1688,6 @@ export function queueRoutes(opts: {
     const identity: typeof derived = !derived.ok && issued ? { ok: true, session: issued, provenance: "claimed:v1" } : derived;
     if (!identity.ok) return identity.response;
     let sourceSession = identity.session;
-    const sourceAtEffect = senderAtEffect(c, getRepo(c).db, sourceSession);
     c.set("refusalSource" as never, sourceSession as never); // read by traceCreateOutcome
     let route: { address: string; basis: ReturnRouteBasis } | null = requestedRoute === undefined ? null
       : requestedRoute === "auto" ? { address: issued!, basis: derived.ok ? "issued" : "issued-actor" }
@@ -1942,6 +1941,8 @@ export function queueRoutes(opts: {
       }, responseStatus);
     }
 
+    // Forwarding above needs no local queue repository. Pin the caller only for the local write below.
+    const sourceAtEffect = senderAtEffect(c, getRepo(c).db, sourceSession);
     // A create that starts parked on another host's item reads it first, as a park does. Its refusal is answered below,
     // only for a row this create would make: a same-id retry gets the stored row back, as with a local blocker.
     const remoteBlocker = await remoteBlockerParkCheck(c, body.blockedOn);

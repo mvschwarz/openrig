@@ -1672,7 +1672,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           return result;
         };
         const nodeId = seat === undefined ? undefined : seatNodes?.[seat];
-        const result = seat !== undefined && (seat !== own || nodeId !== undefined) ? await actingAsSeat(seat, own, run, nodeId) : await run();
+        // Only a stdio call for this process's own seat keeps its generation, including after the name is refreshed.
+        const ownProcess = options.seat === undefined && seat === own;
+        const result = seat !== undefined && (seat !== own || nodeId !== undefined) ? await actingAsSeat(seat, own, run, nodeId, ownProcess) : await run();
         if (!severalSeats) return result;
         const said = as !== undefined ? `Acted as ${seat}.`
           : `Acted as ${seat ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
