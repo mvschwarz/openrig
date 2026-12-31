@@ -117,8 +117,9 @@ export class SeatReaperService {
       const at = this.now();
       if (!this.activated || this.lastTick === null || at - this.lastTick > 120_000 || at < this.lastTick) this.store.resetClocks();
       this.activated = true; this.lastTick = at;
-      if (this.store.recentEffects(at) >= settings.maxReapsPer24h) { this.pauseAtCap(); return; }
-      if (this.capPaused) { this.store.resetClocks(); this.capPaused = false; }
+      // The daily cap counts idle reaps only, and pauses idle reaping only: on-demand seats still sleep after their work.
+      if (this.store.recentEffects(at) >= settings.maxReapsPer24h) this.pauseAtCap();
+      else if (this.capPaused) { this.store.resetClocks(); this.capPaused = false; }
       const rigs = z.array(z.object({ id: z.string(), name: z.string(), workspace_json: z.string().nullable() }))
         .parse(this.deps.db.prepare("SELECT id,name,workspace_json FROM rigs WHERE archived_at IS NULL ORDER BY id").all());
       for (const rig of rigs) {
@@ -129,7 +130,7 @@ export class SeatReaperService {
         }
         // On-demand seats sleep after their work in any rig that isn't protected; idle reaping keeps its opt-in rigs.
         const onDemandSeats = seats.filter(seat => this.isOnDemand(seat.nodeId));
-        const idleSeats = settings.optInRigs.includes(rig.name) ? seats.filter(seat => !onDemandSeats.includes(seat)) : [];
+        const idleSeats = settings.optInRigs.includes(rig.name) && !this.capPaused ? seats.filter(seat => !onDemandSeats.includes(seat)) : [];
         for (const seat of seats) if (!onDemandSeats.includes(seat) && !idleSeats.includes(seat)) this.store.reset(seat.nodeId);
         // The workspace check guards idle reaping only. A sleep after work deletes nothing (the workspace survives a standby
         // stop), so on-demand seats are never probed: a repository the probe can't read must not stop them sleeping, or
@@ -163,7 +164,7 @@ export class SeatReaperService {
             return settleWithin(probe, this.deps.workspaceRecheckDeadlineMs ?? WORKSPACE_RECHECK_DEADLINE_MS, "defer-probe-failed" as WorkspaceProbe);
           });
         }
-        if (this.ended || this.shuttingDown || this.capPaused) break;
+        if (this.ended || this.shuttingDown) break;
       }
       this.failures = this.failed ? this.failures + 1 : 0;
       if (this.failures >= 3) this.terminate("failed-passes");
@@ -247,7 +248,7 @@ export class SeatReaperService {
         if (!liveSettings.enabled || liveSettings.observe || !optedIn(liveSettings) || liveSettings.protectedRigs.includes(seat.rigName)) {
           this.store.reset(seat.nodeId); return;
         }
-        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
+        if (!onDemand && this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
         const precondition = this.deps.lifecycle.stopPrecondition(current.canonicalSessionName);
         if ("code" in precondition || precondition.expected.nodeId !== seat.nodeId || precondition.expected.sessionId !== proof.session.id) {
           this.store.reset(seat.nodeId); this.failed = true; return;
@@ -275,7 +276,7 @@ export class SeatReaperService {
           || finalSettings.protectedRigs.includes(seat.rigName) || !quietLongEnough(since, finalSettings)) {
           this.store.reset(seat.nodeId); return;
         }
-        if (this.store.recentEffects(this.now()) >= finalSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
+        if (!onDemand && this.store.recentEffects(this.now()) >= finalSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
         const refreshed = getNodeInventory(this.deps.db, seat.rigId).find(s => s.nodeId === seat.nodeId);
         if (!refreshed) { this.store.reset(seat.nodeId); return; }
         const after = reapEligibility(this.deps.db, refreshed, this.deps.activity.getSeatStateBySession(current.canonicalSessionName), { onDemand });
@@ -348,7 +349,7 @@ export class SeatReaperService {
           stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" }, reason);
         this.failed ||= !result.ok;
         if (attentionRequired) { this.terminate("stop_uncertain"); return; }
-        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.pauseAtCap();
+        if (!onDemand && this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.pauseAtCap();
       });
     } catch (error) {
       // The seat's guard refused the lease before any stop began (its typing protection holds it, a draft-aware seat has
