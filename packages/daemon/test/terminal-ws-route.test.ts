@@ -818,6 +818,54 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     }
   }, 10000);
 
+  // After attach too: a live frame keeps the broker's failure count from when it arrived, through the route's own input queue, so an
+  // Enter sent while a text write is still in flight is cancelled when that text fails, never sent after it.
+  it("on native Windows, after attach, an Enter sent while a text write is in flight is cancelled when the text fails", async () => {
+    const keys: string[] = [];
+    let textStarted = false;
+    let failText!: () => void;
+    const textHeld = new Promise<void>((resolve) => { failText = resolve; });
+    const served = await serveCounted({
+      isNativeWindows: true,
+      hasSession: async () => true,
+      setWindowOption: async () => ({ ok: true }),
+      resizeWindow: async () => ({ ok: true }),
+      startPipePane: async () => ({ ok: true }),
+      stopPipePane: async () => ({ ok: true }),
+      sendKeys: async (_name: string, sent: string[]) => { keys.push(...sent); return { ok: true }; },
+      sendText: async () => {
+        textStarted = true;
+        await textHeld;
+        return { ok: false, code: "unknown", message: "reader exited", inputIssued: true };
+      },
+      capturePaneScreen: async () => null,
+      getPaneCursorPosition: async () => null,
+    });
+    const ws = served.open("windows-live-failed-text");
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    try {
+      await new Promise<void>((resolve) => { ws.onopen = () => resolve(); });
+      // Attached: the broker's redraw nudge (empty keys) has gone.
+      await vi.waitFor(() => { expect(keys.length).toBeGreaterThan(0); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "text", text: "private input" }));
+      await vi.waitFor(() => { expect(textStarted).toBe(true); }, { timeout: 2000 });
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-m"] }));
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      failText();
+      await vi.waitFor(() => { expect(messages.join("")).toContain("terminal_input_cancelled"); }, { timeout: 2000 });
+      expect(keys).not.toContain("C-m");
+      // A later key still goes through.
+      ws.send(JSON.stringify({ type: "keys", keys: ["C-u"] }));
+      await vi.waitFor(() => { expect(keys.filter(Boolean)).toEqual(["C-u"]); }, { timeout: 2000 });
+      expect(messages.join("")).not.toContain("private input");
+    } finally {
+      failText();
+      ws.close();
+      served.close();
+    }
+  }, 10000);
+
   // Viewers share the broker's input queue. Red when B's Enter, buffered before A's text fails, is sent after it.
   it("on native Windows, a text that fails while another viewer attaches cancels that viewer's buffered Enter", async () => {
     const keys: string[] = [];

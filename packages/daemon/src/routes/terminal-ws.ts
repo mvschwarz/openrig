@@ -400,7 +400,9 @@ export function registerTerminalWs(
             earlyFrameBytes += bytes;
             return;
           }
-          await handleFrame(broker, data);
+          // The broker's failure count when this frame arrived, taken before the route's input queue and Talk's check: a text that
+          // fails while this frame waits cancels it (native Windows), as for a frame that waited for attach.
+          await handleFrame(broker, data, broker.inputGeneration);
         },
 
         async onClose() {
