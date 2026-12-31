@@ -712,7 +712,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const said = a.archived ? (r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
       ctx.refreshSidebar();
       // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
-      if (a.archived && a.by && r.agentCleared !== false) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
+      // An unconfirmed clear redraws too: the header and Change then show Core's record as read now (or that it couldn't be read).
+      if (a.archived && a.by) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
       draw(false, said);
     };
     const btn2 = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn2"));

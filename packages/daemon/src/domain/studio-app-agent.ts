@@ -120,9 +120,17 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
     }
     const before = store.set(appId, seat ? { rigId: seat.rigId, logicalId: seat.logicalId } : null, by);
     const removedFrom = old && taken ? await refresh(deps, old, taken) : null;
+    // The agent as it is now, after those waits: a runtime switch in the meantime moved its storage, and its skills go to that one.
+    let target = seat;
+    if (session !== null) {
+      const now = resolveSeat(deps.db, session);
+      if (!now.ok) return { ok: false, status: now.unsupportedRuntime ? 409 : 404, error: "agent_changed",
+        message: `${session} is ${appId}'s agent now, but it changed before it got the app's skills (${now.error}). Choose it again to try again.` };
+      target = now.seat;
+    }
     // A skill whose name the agent already has is skipped and said (appSkillsForSeat); the app's others still go.
-    const fit = seat ? appSkillsForSeat(seat, appId, skills.entries, deps.catalogRoot) : { keep: skills.entries, refused: [] };
-    const givenTo = seat ? await refresh(deps, seat, reconcileAppSkills(seat, appId, skills.entries, deps.catalogRoot)) : null;
+    const fit = target ? appSkillsForSeat(target, appId, skills.entries, deps.catalogRoot) : { keep: skills.entries, refused: [] };
+    const givenTo = target ? await refresh(deps, target, reconcileAppSkills(target, appId, skills.entries, deps.catalogRoot)) : null;
     return { ok: true, agent: store.get(appId), before, removedFrom, givenTo, skills: fit.keep.map((e) => e.id), refused: [...skills.refused, ...fit.refused] };
   });
 }

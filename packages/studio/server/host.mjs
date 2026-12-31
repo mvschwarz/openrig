@@ -3767,6 +3767,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       const am = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/(archive|restore)$/);
       if (am && req.method === "POST") {
+        // Archiving clears the app's agent in Core: a Studio that makes no changes refuses it, as it refuses a pick, before anything is changed.
+        if (am[2] === "archive" && cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
         const known = (registeredApps(cfg) ?? cfg.apps).some((x) => x.id === am[1]);
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
@@ -3813,11 +3815,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const agentsRead = await daemon("/api/studio/app-agents", 3000).catch(() => null);
         const agentOf = new Map(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents)
           ? agentsRead.body.agents.filter((g) => typeof g?.app === "string" && typeof g?.seat === "string").map((g) => [g.app, g.seat]) : []);
+        const agentsUnread = !(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents));
         const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, ...(agentOf.has(x.id) ? { by: agentOf.get(x.id) } : {}), archived: arch.ok ? arch.archived.has(x.id) : null }));
         return json(res, 200, { apps: appsList.map((x) => {
           const own = x.id === "local-preview" && x.own === true && typeof x.url === "string" && x.frame === x.url && HTTPS_ORIGIN.test(originOf(x.url));
           const localFrame = typeof x.frame === "string" && x.frame.startsWith("/") && !x.frame.startsWith("//");
-          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, folder: x.folder ?? "", archived: x.archived,
+          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, ...(agentsUnread ? { agentUnread: true } : {}), folder: x.folder ?? "", archived: x.archived,
             url: webUrl(x.url), frame: own || localFrame ? x.frame : null, ...(own ? { own: true } : {}), ...appMark({ icon: x.icon, surface: { glyph: x.glyph } }),
             // The project app's id for the SDK project-app server's sign-in round trip: its --app, the local surface.
             ...(own && typeof x.surface === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x.surface) ? { surface: x.surface } : {}),

@@ -396,11 +396,12 @@ export function reconcileAppOwnersAtLaunch(base: SkillLoadout, manifestPath: str
   try { owners = Object.keys((JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}); }
   catch { return []; }
   const warnings: string[] = [];
-  for (const owner of owners) {
-    const appId = appOfOwner(owner);
-    if (!appId) continue;
-    // An app whose agent isn't this seat any more (cleared or moved while this runtime's copy wasn't reachable) gives it none.
-    const r = reconcileAppOwner(base, appId, assignedHere(appId) ? appSkills(appId) ?? [] : [], runtime, cwd, location);
+  // An app whose agent isn't this seat any more (cleared or moved while this runtime's copy wasn't reachable) gives it none. Those go first,
+  // so a name they held never stands in the way of an app this seat still has; then each app it still has is refreshed.
+  const apps = owners.flatMap((o) => appOfOwner(o) ?? []);
+  const stale = apps.filter((id) => !assignedHere(id)), kept = apps.filter((id) => assignedHere(id));
+  for (const appId of [...stale, ...kept]) {
+    const r = reconcileAppOwner(base, appId, kept.includes(appId) ? appSkills(appId) ?? [] : [], runtime, cwd, location);
     if (!r.ok) warnings.push(`app_skills_not_refreshed: ${appId}: ${r.errors.map((e) => `${e.code}: ${e.message}`).join("; ")}`);
   }
   return warnings;

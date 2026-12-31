@@ -257,7 +257,8 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
         let held: string[] = [];
         try { held = Object.keys((JSON.parse(readFileSync(location.manifestPath, "utf8")) as { topologySelections?: Record<string, unknown> }).topologySelections ?? {}).flatMap((o) => appOfOwner(o) ?? []); }
         catch { /* no record in the target runtime's storage yet */ }
-        for (const appId of new Set([...assigned, ...held])) {
+        // Known-stale owners first (only once the record was read), so a name one held never blocks an app this seat has now.
+        for (const appId of new Set([...held.filter((id) => !assigned.has(id)), ...assigned])) {
           if (!recordRead) { notes.push(`app_skills_not_projected: ${appId}: the apps' agent record couldn't be read, so its skills here are kept as they were`); continue; }
           if (!base) { notes.push(`app_skills_not_projected: ${appId}: the skills catalog couldn't be read`); continue; }
           const app = reconcileAppOwner(base, appId, assigned.has(appId) ? appSkillsOf(studio, appId)?.entries ?? [] : [], skillRuntime, cwd, location);

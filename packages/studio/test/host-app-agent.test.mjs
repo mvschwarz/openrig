@@ -133,7 +133,8 @@ test('a pick whose skills folder couldn\'t be changed says so: the disk result c
   const r = await (await w.post('/api/studio/apps/sketch/agent', { seat: 'cx@studio' })).json();
   assert.equal(r.removedDisk, false); assert.equal(r.givenDisk, true);
   assert.equal(PWORDS.diskNotTaken('Sketch', 'rosa'), "Sketch's skill couldn't be taken from rosa: its skills folder couldn't be changed.");
-  assert.equal(PWORDS.diskNotGiven('cx', 'Sketch'), "cx works with Sketch now, but its skills folder couldn't be changed, so it doesn't have Sketch's skill yet.");
+  // A failed update can leave an earlier copy in place: the line says the update failed, never that the agent has no skill.
+  assert.equal(PWORDS.diskNotGiven('cx', 'Sketch'), "cx works with Sketch now, but its skill couldn't be updated. Check its skills folder, then try again.");
 });
 
 test('the pick step: Close works while the agents load, a closed step stays closed, and only No agent clears', () => {
@@ -143,4 +144,39 @@ test('the pick step: Close works while the agents load, a closed step stays clos
   assert.match(src, /if \(signal\.aborted \|\| closed\) return;/);
   assert.match(src, /slot\.querySelector\("button\[data-app-pick-none\]"\)\?\.addEventListener\("click", \(\) => pick\(null\)\);/);
   assert.doesNotMatch(src, /slot\.querySelector\("\[data-app-pick-none\]"\)\?\.addEventListener/);
+});
+
+test('a Studio that makes no changes refuses Archive before anything changes, and Core is never asked to clear the agent', async (t) => {
+  const c = await core(t, { '/api/studio/app-agents/sketch': { status: 200, body: { ok: true, removedFrom: null, givenTo: null, skills: [] } } });
+  const ro = await world(t, c.url, { writes: false });
+  const r = await ro.post('/api/studio/apps/sketch/archive', {});
+  assert.equal(r.status, 403);
+  assert.equal(c.seen.filter((x) => x.path.startsWith('/api/studio/app-agents/')).length, 0);
+  const listed = (await (await ro.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch');
+  assert.notEqual(listed.archived, true, 'not archived either');
+  const rw = await world(t, c.url);
+  assert.equal((await rw.post('/api/studio/apps/sketch/archive', {})).status, 200);
+  assert.equal((await rw.post('/api/studio/apps/sketch/restore', {})).status, 200);
+});
+
+test("an apps list whose agent record couldn't be read says so, and the header shows it as not known", async (t) => {
+  const down = await core(t, { '/api/studio/app-agents': { status: 503, body: { error: 'unavailable' } } });
+  const w = await world(t, down.url);
+  assert.equal((await (await w.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch').agentUnread, true);
+  const up = await core(t, { '/api/studio/app-agents': { status: 200, body: { agents: [] } } });
+  const w2 = await world(t, up.url);
+  assert.equal((await (await w2.get('/api/studio/apps')).json()).apps.find((a) => a.id === 'sketch').agentUnread, undefined);
+  assert.equal(PWORDS.unknown, 'not known just now');
+  const src = fs.readFileSync(new URL('../web/places/apps/agent-pick.mjs', import.meta.url), 'utf8');
+  assert.match(src, /a\.agentUnread === true \? PWORDS\.unknown : a\.by \? name : PWORDS\.none/);
+  assert.match(src, /const current = a\.agentUnread === true \? null : a\.by;/, 'an unread record marks no agent as current');
+  const page = fs.readFileSync(new URL('../web/places/apps/index.mjs', import.meta.url), 'utf8');
+  assert.match(page, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, 'an unconfirmed clear redraws from the record too');
+});
+
+test('the pick step: No agent is there whenever the app has an agent, and choosing the current agent again retries its skills', () => {
+  const src = fs.readFileSync(new URL('../web/places/apps/agent-pick.mjs', import.meta.url), 'utf8');
+  assert.match(src, /list\.length \|\| a\.by \? html`<ul class="ap-pick-list"/, 'an empty roster still offers No agent for an existing agent');
+  assert.match(src, /if \(seat === current && opts\.talk\) \{ close\(\); opts\.done\(seat, ""\); return; \}/, 'only Talk to skips the request');
+  assert.doesNotMatch(src, /if \(seat === a\.by\) \{ close\(\);/);
 });
