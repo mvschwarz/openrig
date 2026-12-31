@@ -69,7 +69,7 @@ These are auto-delivered to every rig; their name+description are already in you
 - **messaging-the-human** — composing a message to the human. Plain language, no insider jargon.
 - **agent-operated-workflows** — a bounded real-world procedure needs an agent to interpret state and operate exact tools, or you are deciding whether ordinary code should own the loop.
 - **agent-operated-software** — you are designing or operating an ongoing application whose live backend includes OpenRig agents.
-- **software-for-agents** — compatibility redirect for the former `agent-operated-software` name; remove in 0.6.0.
+- **software-for-agents** — the former name of `agent-operated-software`, kept as a compatibility redirect to it.
 - **openrig-skills** — this index (you're reading it). Always loaded; the entry point to everything below.
 
 ### Load when your role or task calls for it (repo-shipped, profile-selected)
