@@ -71,12 +71,14 @@ describe("runner runtime lookup uses the daemon's PATH first", () => {
 
 describe("launch sites carry the daemon's PATH to the runner", () => {
   const daemonPath = "/daemon/bin:/Applications/Some App.app/bin";
-  const prefix = `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' node `;
+  const prefix = `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${process.execPath} `;
   const base = { runnerEntryPath: "/r.js", sessionName: "s@rig", stateRoot: "/sr", cwd: "/work", trust: "no-approve" as const, launchId: "L1" };
 
   it("prefixes the command only when a launch PATH is given", () => {
     expect(buildPiRunnerCommand({ ...base, launchPath: daemonPath })).toBe(`env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${buildPiRunnerCommand(base)}`);
-    expect(buildPiRunnerCommand(base).startsWith("node ")).toBe(true);
+    // #5222: the runner starts with the interpreter the daemon runs on, named by its absolute path, not `node` looked up on
+    // the pane's PATH (which a shell that skipped its profile may not have).
+    expect(buildPiRunnerCommand(base).startsWith(`${process.execPath} `)).toBe(true);
   });
 
   function fakeSeat(stateRoot: string, seat: string) {

@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { statSync } from "node:fs";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { piPinReadings, piSeatPinReadings, readPiEffectiveModel } from "./effective-model-readers.js";
-import { piSeatPaths } from "../../adapters/pi-runner-protocol.js";
+import { piRunnerInterpreter, piSeatPaths } from "../../adapters/pi-runner-protocol.js";
 import { canonicalModelPin, modelsMatch } from "./model-divergence-monitor.js";
 import { isShellForeground } from "../shell-classifier.js";
 import { commandNamesClaude } from "../native-process-lineage.js";
@@ -524,13 +524,15 @@ export async function resolveIdentityVerifiedPiRecord(
   // exact order buildPiRunnerCommand writes pins where each value ends: the next fixed flag must
   // follow it, so an extra word after the entry path or the state root does not match.
   const command = runner.command.trim();
-  const head = `node ${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
+  // The interpreter is the daemon's own by its absolute path (#5222), or plain `node` for a runner started before that.
+  const args = `${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
+  const startsAsRunner = [piRunnerInterpreter(), "node"].some((interpreter) => command.startsWith(`${interpreter} ${args}`));
   const words = native ? parseWindowsCommandLine(command) : command.split(/\s+/);
   const matchesHead = native ? runner.platform === "win32" && nativeExecutableIs(runner, "node")
     && sameWindowsObject(words[1] ?? "", input.runner.entryPath, "file")
     && words[2] === "--session-name" && words[3] === input.sessionName
     && words[4] === "--state-root" && sameWindowsObject(words[5] ?? "", input.runner.stateRoot, "directory")
-    && words[6] === "--cwd" && !!words[7] : command.startsWith(head);
+    && words[6] === "--cwd" && !!words[7] : startsAsRunner;
   if (!matchesHead) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} does not start with the managed runner arguments` };
   }

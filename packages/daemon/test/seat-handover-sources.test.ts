@@ -165,7 +165,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       expect(await lifecycle.setCwd({ seatRef: "dev-impl@seat-rig", cwd, reason: "isolate workspace" })).toMatchObject({ ok: true });
       expect(launchHarness).not.toHaveBeenCalled();
       expect(await service.handover({ seatRef: "dev-impl@seat-rig", source: "rebuild", reason: "carry durable context" })).toMatchObject({ ok: true });
-      expect(respawnPane).toHaveBeenCalledWith("%9", expect.any(String), expect.objectContaining({ cwd }));
+      expect(respawnPane).toHaveBeenCalledWith("%9", undefined, expect.objectContaining({ loginShell: expect.any(String), cwd }));
       expect(launchHarness).toHaveBeenCalledWith(expect.objectContaining({ nodeId: node.id, cwd }), expect.any(Object));
       expect(rigRepo.getRig(rig.id)!.nodes.map(n => n.id)).toEqual([node.id]);
       expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual(expect.arrayContaining([
@@ -220,7 +220,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     });
 
     expect(result).toMatchObject({ ok: true });
-    expect(respawnPane).toHaveBeenCalledWith("%9", expect.any(String), expect.objectContaining({
+    expect(respawnPane).toHaveBeenCalledWith("%9", undefined, expect.objectContaining({ loginShell: expect.any(String),
       seatEnvironment: { set: { MODE: "new", OPENRIG_SEAT_ENV_KEYS: "MODE" }, remove: ["RETIRED"] },
     }));
     expect(launchHarness.mock.calls.at(-1)?.[1]).toMatchObject({

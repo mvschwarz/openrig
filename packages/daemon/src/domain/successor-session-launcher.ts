@@ -15,7 +15,7 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
-import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
+import { describeFailedLaunchScreen, describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
@@ -402,10 +402,12 @@ export class SuccessorSessionLauncher {
     // Adopted/hand-recovered panes carry a full harness invocation there (`codex … resume
     // <old-token>`), which is exactly how the 2026-08-22 wave's "fresh" successors booted 14-day-old
     // contexts. An explicit shell also resets the pane's respawn default, self-healing the pane.
+    // #5222: it is a login shell, as a fresh pane's is, so the seat's profile runs (on NixOS that is what puts node on
+    // PATH). A native Windows shell keeps its plain start.
     const blankShell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, blankShell, {
-      cwd, env, processLimitsMode: "recovery", seatEnvironment,
-    });
+    const respawned = this.tmuxAdapter.isNativeWindows
+      ? await this.tmuxAdapter.respawnPane(inputTarget, blankShell, { cwd, env, processLimitsMode: "recovery", seatEnvironment })
+      : await this.tmuxAdapter.respawnPane(inputTarget, undefined, { cwd, env, processLimitsMode: "recovery", seatEnvironment, loginShell: blankShell });
     if (!respawned.ok) {
       return {
         ok: false,
@@ -736,7 +738,8 @@ export class SuccessorSessionLauncher {
       const attention = isAttentionRequiredReadinessCode(readiness.code);
       // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines; an
       // attention code means the agent ran.
-      const unrun = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
+      const unrun = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane)
+        ?? await describeFailedLaunchScreen(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
       return {
         ok: false,
         ...passedInput,

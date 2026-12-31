@@ -148,6 +148,17 @@ describe.skipIf(process.platform === "win32")("#1178 initial-shell environment p
     } finally { await tmux(["kill-server"]).catch(()=>{}); rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:20}); }
   });
 
+  // #5222, KI-14: a login-shell respawn is never a bare respawn. Without a scoped launch it still names the shell, `-l`, so
+  // tmux never re-runs the pane's own start command.
+  it("starts a requested login shell explicitly when no scoped launch applies", async () => {
+    const calls:string[][]=[];
+    const adapter=new TmuxAdapter(async()=>"",undefined,async args=>{calls.push(args);return "";});
+    expect((await adapter.respawnPane("%1",undefined,{cwd:"/private",loginShell:"/bin/zsh"})).ok).toBe(true);
+    expect(calls.at(-1)).toEqual(["tmux","respawn-pane","-t","%1","-c","/private","/bin/zsh","-l"]);
+    expect((await adapter.respawnPane("%1","previous exact command",{cwd:"/private",loginShell:"/bin/zsh"})).ok).toBe(true);
+    expect(calls.at(-1)).toEqual(["tmux","respawn-pane","-t","%1","-c","/private","previous exact command"]);
+  });
+
   it("does not reinterpret a restart that owns its existing command and provides no new seat environment", async () => {
     const calls:string[][]=[];
     const adapter=new TmuxAdapter(async()=>"",undefined,async args=>{calls.push(args);return "";});

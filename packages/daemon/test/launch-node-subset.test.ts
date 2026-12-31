@@ -1148,7 +1148,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(tmux.createSession).not.toHaveBeenCalled();
       expect(tmux.killSession).not.toHaveBeenCalled();
       expect((tmux as any).signalPaneProcess).toHaveBeenCalledWith("%7", "TERM");
-      expect((tmux as any).respawnPane).toHaveBeenCalledWith("%7", "/bin/zsh", expect.objectContaining({
+      expect((tmux as any).respawnPane).toHaveBeenCalledWith("%7", undefined, expect.objectContaining({ loginShell: "/bin/zsh",
         env: expect.objectContaining({ OPENRIG_NODE_ID: nodeIds[0], OPENRIG_SESSION_NAME: "dev-driver@test-rig" }) }));
       expect(adapter.launchHarness).toHaveBeenCalledOnce();
       expect(sessionRegistry.getBindingForNode(nodeIds[0]!)).toMatchObject({ tmuxSession: "dev-driver@test-rig", tmuxPane: "%7" });
@@ -1170,7 +1170,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
       expect(order[0]).toBe("plan");
       // the respawn runs in recovery mode: a limit can't stop it once the process has ended
-      expect((tmux as any).respawnPane).toHaveBeenCalledWith(expect.anything(), expect.anything(),
+      expect((tmux as any).respawnPane).toHaveBeenCalledWith(expect.anything(), undefined,
         expect.objectContaining({ processLimitsMode: "recovery" }));
     });
 

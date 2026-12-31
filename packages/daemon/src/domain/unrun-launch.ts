@@ -19,20 +19,34 @@ export async function describeUnrunLaunch(
   pane?: string | null,
 ): Promise<string | undefined> {
   if (!target || tmux.stagedLaunchUnread?.(target) !== true) return undefined;
+  return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
+    + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
+    + `may have run and failed to remove itself. ${await paneLastLines(tmux, pane || target)} Look at the pane with rig capture ${target}.`;
+}
+
+/** #5222: what the pane showed when a typed launch didn't become ready and no launch script is left to say more (an inline
+ *  launch, such as a Pi runner's): its last lines, which carry the shell's own error when the start failed there. */
+export async function describeFailedLaunchScreen(
+  tmux: Partial<Pick<TmuxAdapter, "capturePaneContent">>,
+  target: string | null | undefined,
+  pane?: string | null,
+): Promise<string | undefined> {
+  if (!target || !tmux.capturePaneContent) return undefined;
+  return `${await paneLastLines(tmux, pane || target)} Look at the pane with rig capture ${target}.`;
+}
+
+async function paneLastLines(tmux: Partial<Pick<TmuxAdapter, "capturePaneContent">>, pane: string): Promise<string> {
   // capturePaneContent answers null when the capture failed (a missing pane or session included); a pane that shows
   // nothing still captures, as blank lines.
   let screen: string | null = null;
-  try { screen = (await tmux.capturePaneContent?.(pane || target, 40)) ?? null; } catch { screen = null; }
+  try { screen = (await tmux.capturePaneContent?.(pane, 40)) ?? null; } catch { screen = null; }
   const lines = (screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
     .slice(-TAIL_LINES).map((line) => line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS)}…` : line);
-  const shown = screen === null
+  return screen === null
     ? "The pane's screen couldn't be read (the pane or its shell may have exited)."
     : lines.length > 0
       ? `The pane's last lines: ${lines.map((line) => JSON.stringify(line)).join(" / ")}.`
       : "The pane's screen showed no text.";
-  return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
-    + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
-    + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
 }
 
 /** `text` with the diagnosis after it as another sentence: a period only when `text` doesn't already end one. */

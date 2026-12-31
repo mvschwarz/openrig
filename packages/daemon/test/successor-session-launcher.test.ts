@@ -116,7 +116,7 @@ describe("SuccessorSessionLauncher", () => {
     expect(result.ok).toBe(true);
     expect(signalPaneProcess).toHaveBeenCalledWith("live", "TERM");
     expect(signalPaneProcess).toHaveBeenCalledWith("live", "KILL");
-    expect(respawnPane).toHaveBeenCalledWith("live", "/bin/zsh", expect.anything());
+    expect(respawnPane).toHaveBeenCalledWith("live", undefined, expect.objectContaining({ loginShell: "/bin/zsh" }));
     expect(isPaneDead).toHaveBeenCalledWith("%7");
     expect(db.prepare("SELECT node_id, tmux_session, tmux_pane FROM bindings WHERE id = ?").get("b2"))
       .toEqual({ node_id: "old", tmux_session: "dev-old@rig", tmux_pane: "%7" });
@@ -356,9 +356,10 @@ describe("SuccessorSessionLauncher", () => {
     const [paneTarget, command, opts] = respawnPane.mock.calls[0]!;
     expect(paneTarget).toBe("%42");
     // KI-14: EXPLICIT blank shell — an undefined command re-runs the pane's creation command,
-    // which on adopted panes is a full `codex … resume <old-token>` invocation.
-    expect(command).toBe("/bin/zsh");
-    expect(opts).toMatchObject({ cwd: "/w" });
+    // which on adopted panes is a full `codex … resume <old-token>` invocation. #5222: the default shell is asked for as a
+    // login shell, which the adapter starts explicitly as `<shell> -l`.
+    expect(command).toBeUndefined();
+    expect(opts).toMatchObject({ cwd: "/w", loginShell: "/bin/zsh" });
     // Identity env carries the PRESERVED canonical session name (never a -h successor name) + the
     // daemon session env (self-identify + activity report like a launched seat).
     expect(opts.env).toMatchObject({
@@ -529,7 +530,7 @@ describe("SuccessorSessionLauncher", () => {
     const res = await l.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
     expect(res).toMatchObject({ ok: true, processLimits: notice });  // the structured warning reaches the caller
     expect(order[0]).toBe("plan");
-    expect(respawn).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ processLimitsMode: "recovery" }));
+    expect(respawn).toHaveBeenCalledWith(expect.anything(), undefined, expect.objectContaining({ processLimitsMode: "recovery", loginShell: expect.any(String) }));
   });
 
   it("#3253: readiness failure after a respawn without the limit forwards the notice", async () => {
@@ -922,21 +923,23 @@ describe("SuccessorSessionLauncher", () => {
       getDefaultShell.mockResolvedValue("/bin/zsh");
       getPaneCommand.mockImplementation(async () => {
         const call = respawnPane.mock.calls[respawnPane.mock.calls.length - 1];
-        const explicit = call?.[1] as string | undefined;
+        // #5222: the blank shell is asked for as a login shell, which the adapter starts explicitly as `<shell> -l`.
+        const explicit = (call?.[1] ?? (call?.[2] as { loginShell?: string } | undefined)?.loginShell) as string | undefined;
         if (explicit && explicit.length > 0) return explicit.split("/").pop() ?? explicit;
         return paneStartCommandRerun; // tmux re-ran the pane's original command
       });
     });
 
-    it("respawns with an EXPLICIT default shell — never `undefined`, which re-runs the pane's creation command", async () => {
+    it("respawns with an EXPLICIT default shell (as a login shell, #5222) — never a bare respawn, which re-runs the pane's creation command", async () => {
       const res = await launcher().createSuccessor({
         node: { id: "n", runtime: "codex", cwd: "/w" },
         departingSessionName: "dev-guard@rig",
       });
       expect(res.ok).toBe(true);
       // The whole defect: `undefined` here delegates the successor's identity to pane history.
-      const [, command] = respawnPane.mock.calls[0]!;
-      expect(command).toBe("/bin/zsh");
+      const [, command, respawnOpts] = respawnPane.mock.calls[0]!;
+      expect(command).toBeUndefined();
+      expect(respawnOpts).toMatchObject({ loginShell: "/bin/zsh" });
       // And the launch only proceeded because the pane was VERIFIED to be a shell.
       expect(getPaneCommand).toHaveBeenCalled();
       expect(launchHarness).toHaveBeenCalledTimes(1);
@@ -972,8 +975,9 @@ describe("SuccessorSessionLauncher", () => {
         departingSessionName: "dev-guard@rig",
       });
       expect(res.ok).toBe(true);
-      const [, command] = respawnPane.mock.calls[0]!;
-      expect(command).toBe("/bin/tcsh");
+      const [, command, respawnOpts] = respawnPane.mock.calls[0]!;
+      expect(command).toBeUndefined();
+      expect(respawnOpts).toMatchObject({ loginShell: "/bin/tcsh" });
       expect(launchHarness).toHaveBeenCalledTimes(1);
     });
 
@@ -1008,8 +1012,9 @@ describe("SuccessorSessionLauncher", () => {
         departingSessionName: "dev-guard@rig",
       });
       expect(res.ok).toBe(true);
-      const [, command] = respawnPane.mock.calls[0]!;
-      expect(command).toBe("/bin/sh");
+      const [, command, respawnOpts] = respawnPane.mock.calls[0]!;
+      expect(command).toBeUndefined();
+      expect(respawnOpts).toMatchObject({ loginShell: "/bin/sh" });
     });
   });
 

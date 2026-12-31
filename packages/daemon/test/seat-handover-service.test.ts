@@ -1125,9 +1125,10 @@ describe("SeatHandoverService", () => {
     expect(respawnPane).toHaveBeenCalledTimes(1);
     const [paneTarget, command, opts] = respawnPane.mock.calls[0]!;
     expect(paneTarget).toBe("%9"); // the departing pane resolved from listPanes
-    // KI-14: EXPLICIT blank shell (undefined would re-run the pane's baked-in creation command).
-    expect(command).toBe("/bin/zsh");
-    expect(opts).toMatchObject({ cwd: "/project" });
+    // KI-14: an EXPLICIT blank shell: the default shell as a login shell (#5222), which the adapter starts as `<shell> -l`,
+    // never a bare respawn that re-runs the pane's baked-in creation command.
+    expect(command).toBeUndefined();
+    expect(opts).toMatchObject({ cwd: "/project", loginShell: "/bin/zsh" });
     expect(opts.env).toMatchObject({
       OPENRIG_NODE_ID: node.id,
       OPENRIG_SESSION_NAME: "dev-impl@seat-rig",
@@ -3199,7 +3200,7 @@ describe("SeatHandoverService", () => {
       expect(guidance).not.toContain("didn't end the predecessor");
       if (failure === "ready") {
         expect(result).toMatchObject({ replacementStarted: true, successorPane: "%9" });
-        expect(guidance).toContain('The previous occupant was already ended, and a successor was launched in pane "%9"');
+        expect(guidance).toContain('The previous agent has stopped, and a successor was launched in pane "%9"');
       }
       expect(signalPaneProcess).toHaveBeenCalled();
       // The commit never ran: the seat's only session is still its predecessor's, bound as before, and nothing new is marked.
