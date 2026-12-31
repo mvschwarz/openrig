@@ -63,6 +63,35 @@ one read-only snapshot, without waiting on database locks, and stops it after 85
 named as not checked rather than read as empty. `rig doctor` shows a partial report with what wasn't checked; `rig down`
 shows the report only when it is complete, and otherwise prints nothing extra and stops the rig as usual.
 
+### Ordinary blocker reports
+
+A team using the factory culture can choose lead-first ordinary blocker reports with an explicit outgoing
+`escalates_to` edge to a same-rig member ID (a local-node edge) for each seat that should use that preference.
+The choice lives in the rig file's existing typed edges, visible to the agent in `rig whoami --json` under `edges`;
+there is no separate lead setting or name in guidance. Deferred address targets, including cross-rig targets, are not
+projected there and do not select this ordinary-reporting preference. Their automatic recovery behavior below is unchanged.
+The shipped factory already has `delegates_to` edges, so a parent alone does not opt a seat in. Without the explicit
+choice, today's human-first reporting stays. Direct contact with a person remains available either way.
+
+```yaml
+edges:
+  - kind: escalates_to
+    from: dev.build
+    to: orch.lead
+```
+
+Keep the task's existing owner and return route. For an opted-in ordinary report, use the existing escalation-owner
+precedence: a **single incoming `delegates_to` parent wins**, including a stopped or unbound parent and one that differs
+from the `escalates_to` target. Only without a single parent does the valid, single `escalates_to` destination supply
+the fallback. Do not infer a lead from a title or pick among ambiguous targets. The operator seat and recovery
+operator are different roles; they are not repurposed by this preference.
+
+The agent whose command was refused records its exact command, context and failure on durable work, stops that
+operation, reports with the existing queue/handoff and continues unaffected work. The lead coordinates and reaches
+the person when a decision is needed. If no lead resolves, keep the existing human reporting path. A real permission
+prompt in the agent's harness still stops its turn: this guidance cannot answer it or approve anything. No permission
+or automatic recovery routing changes, and the factory values remain upstream rather than in a per-team culture fork.
+
 ### Fallback escalation across rigs
 
 A seat with **no declared `delegates_to` parent, or several**, may declare one `escalates_to` destination. The wake ladder and
