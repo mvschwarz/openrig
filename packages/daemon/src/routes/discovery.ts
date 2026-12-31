@@ -123,6 +123,7 @@ discoveryRoutes.post("/:id/bind", async (c) => {
     case "node_not_found":
     case "pod_not_found":
       return c.json(result, 404);
+    case "rename_committed_moves_pending":
     case "address_conflict":
     case "not_active":
     case "already_bound":
@@ -167,6 +168,7 @@ discoveryRoutes.post("/:id/adopt", async (c) => {
       case "rig_not_found":
       case "node_not_found":
         return c.json(result, 404);
+      case "rename_committed_moves_pending":
       case "address_conflict":
       case "not_active":
       case "already_bound":
@@ -207,6 +209,7 @@ discoveryRoutes.post("/:id/adopt", async (c) => {
       case "rig_not_found":
       case "pod_not_found":
         return c.json(result, 404);
+      case "rename_committed_moves_pending":
       case "address_conflict":
       case "not_active":
       case "duplicate_logical_id":

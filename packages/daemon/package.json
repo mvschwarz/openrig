@@ -5,6 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
+    "./mcp-grants": { "types": "./dist/mcp-grants-surface.d.ts", "import": "./dist/mcp-grants-surface.js" },
     "./seat-scope-stop": { "types": "./dist/seat-scope-stop.d.ts", "import": "./dist/seat-scope-stop.js" },
     "./topology-trace": { "types": "./dist/topology-trace-surface.d.ts", "import": "./dist/topology-trace-surface.js" },
     "./queue-transfer-export": { "types": "./dist/queue-transfer-export-surface.d.ts", "import": "./dist/queue-transfer-export-surface.js" },
@@ -19,6 +20,7 @@
     "./windows-launch": { "types": "./dist/windows-launch-surface.d.ts", "import": "./dist/windows-launch-surface.js" },
     "./bundle-behaviour": { "types": "./dist/bundle-behaviour-surface.d.ts", "import": "./dist/bundle-behaviour-surface.js" },
     "./router-line": { "types": "./dist/router-line-surface.d.ts", "import": "./dist/router-line-surface.js" },
+    "./text-cut": { "types": "./dist/text-cut-surface.d.ts", "import": "./dist/text-cut-surface.js" },
     "./bind-plan": { "types": "./dist/bind-plan-surface.d.ts", "import": "./dist/bind-plan-surface.js" },
     "./spec-validation": {
       "types": "./dist/spec-validation-surface.d.ts",
@@ -149,17 +151,17 @@
     "dev": "tsx watch src/index.ts"
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.19",
+    "@hono/node-server": "^1.19.20",
     "@hono/node-ws": "1.3.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@openrig/work-rules": "0.3.0",
+    "@openrig/work-rules": "0.3.1",
     "better-sqlite3": "^13.0.3",
     "hono": "^4.7.0",
     "smol-toml": "^1.8.0",
     "string-width": "^8.3.0",
     "tar": "^8.1.5",
     "ulid": "^2.3.0",
-    "ws": "8.20.0",
+    "ws": "8.23.4",
     "yaml": "^2.8.3",
     "zod": "^4.3.6"
   },

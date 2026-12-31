@@ -174,8 +174,10 @@ Root: `rig`; declared option: `-V, --version`.
 |---|---|---|
 | `rig status` | — | `--json` |
 
-`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs` and `cmux`.
-`daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
+`rig status --json` prints one object: `daemon`, `kernel`, `workspaceRoot`, `rigs`, `cmux` and `version`.
+`version.installed` is the installed OpenRig as `rig --version` prints it, `version.daemon` the running daemon's in the
+same form, from the build stamp its `/healthz` reports (`null` when it reported none, or none that is a semantic version, or wasn't read), and `version.same`
+whether they're the same build (`null` when that can't be told). `daemon.reachable` has three values. `true`: the daemon answered its health probe (it may still
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
@@ -189,7 +191,16 @@ and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
 the same as one line. `rig daemon status` also prints the addresses the daemon listens on and its bind plan, and warns
 when a listener outside loopback and the tailnet has no operator or terminal bearer check, or when one is on a public
-address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. `rig daemon status`
+address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same public-address warning. Its `Version:`
+line names the running daemon's version beside the installed one. When the daemon is older and a restart from here would
+replace it (it runs on this machine, and `OPENRIG_URL` doesn't name another daemon than this home's, which
+`rig daemon restart` refuses), it says the daemon hasn't been restarted since the upgrade and how to finish it:
+`rig daemon restart` when nothing is registered to start the daemon at login or the registration matches this install,
+`rig daemon startup on` when it doesn't match, and when that couldn't be read, `rig daemon restart` and then
+`rig daemon startup on` if the daemon still runs the older version. A newer daemon is named as newer, with no restart
+advice; it adds that a restart would start the older one only when nothing is registered or the registration matches this
+install. A daemon that reports no version, or one that isn't a semantic version, reads `unknown`; a stopped one shows the
+installed version only. `rig daemon status`
 ends with `Starts at login: yes/no/unknown`, which names the launchd agent or systemd user unit for this home and says
 whether it matches this install and this shell's environment. `rig daemon startup on` registers this home's daemon with the
 OS manager (a systemd user unit or a launchd agent, plus a private environment file) and hands it the running daemon;
@@ -265,6 +276,7 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
   `groups`, `warnings` and `participantFile`. `default` with no argument prints the current default and its source
   (`chosen` or `only-person`), or `null` with the reason. See `docs/reference/gateway-participants.md`.
 - `human set <entityId> slack-subscription <value>` — sets the person's Slack subscription: `every-ask` (the default) posts every ask to them to Slack; `urgent-only` posts only asks created with `--alert`, and other asks wait on Steering and the TUI; `unset` removes the authored subscription so the default applies. `human show` prints the value with its origin, `authored` or `default` (`slack-subscription: every-ask (default)`); `--json` carries it as `record.slackSubscription` `{ value, source }`.
+- `human set <entityId> permission-alert-delay <minutes|unset>` — when a seat stops at a permission prompt, adds a minimum wait of that many minutes (a whole number, 1 or more) before OpenRig's alert posts to this person, and posts nothing if the prompt is answered first. The longer of this setting and any existing delivery deferral applies: an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10. The alert still reaches agents at once. `unset` (the default) removes only this extra minimum; existing deferrals still apply. `human show` prints `permission-alert-delay: 10 minute(s) (authored)` or `none, posts at once (default)`; `--json` carries it as `record.prefs.permissionAlertDelayMinutes` `{ value, source }` (`value` is null when unset). See `docs/reference/slack-app-setup.md`.
 - `human set <entityId> binding.<n> <spec|unset>` — replaces `binding.<n>` with a full `kind:connectorRef:secretsRef:role[:handle=<id>]` spec, or removes that slot when `<value>` is `unset`. Removing a binding keeps the person, their preferences, their other bindings and their open questions, and prints `remainingBindings` (with their shifted `binding.<n>` slot indexes; the primary's slot shifts down too when a lower-index secondary is removed) plus `note`. No replacement `primary` is chosen silently: unsetting a `primary` while secondary bindings remain is refused, teaching how to replace the primary slot in place, promote an existing secondary binding (first save that binding's full spec from `rig gateway human show <entityId> --json`, then unset that secondary slot, then find the primary's current slot in `remainingBindings` or `rig gateway human show <entityId> --json` and set it to the saved spec with role `primary` — promotion replaces the former primary binding, and its connector reference and inbound handle are not retained as a secondary), or unset the secondary slots first using their current slot indexes from `remainingBindings` or `rig gateway human show <entityId>` and finish at `binding.0` when removing every binding. Removing the last binding makes the current delivery episode inactive so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain, and the current delivery-outcome display may disappear while historical receipt notes remain); it does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.
 
 ### parked
@@ -522,7 +534,8 @@ do not establish connectivity to a live peer.
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig mcp` | — | — |
-| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp serve` | — | `--port <port>`<br>`--http`<br>`--bind <host:port>`<br>`--grant-service <url>`<br>`--grant-service-header-file <path>`<br>`--oauth-resource <url>`<br>`--oauth-issuer <url>`<br>`--front-door`<br>`--task-destination <seat>`<br>`--tool-profile <profile>`<br>`--wait-ceiling <seconds>` |
+| `rig mcp calls` | — | `--since <hour>`<br>`--json` |
 | `rig mcp token` | — | — |
 | `rig mcp token add <name>` | — | `--seat <session>` **required**<br>`--rig <name...>`<br>`--root <name...>`<br>`--workspace`<br>`--owner`<br>`--allow <object:actions>` (repeatable)<br>`--person <entity_id>`<br>`--seats <sessions...>` |
 | `rig mcp token list` | — | `--json` |
@@ -1206,7 +1219,7 @@ for input and receipt examples, rollback, and snapshot behavior.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig setup` | — | `--dry-run`<br>`--json`<br>`--full`<br>`--no-herdr`<br>`--ghostty`<br>`--no-ghostty`<br>`--providers <list>`<br>`--policy <name>`<br>`--spec <path>`<br>`--router-line <answer>` |
+| `rig setup` | — | `--dry-run`<br>`--json`<br>`--full`<br>`--no-herdr`<br>`--ghostty`<br>`--no-ghostty`<br>`--providers <list>`<br>`--policy <name>`<br>`--spec <path>`<br>`--guided`<br>`--router-line <answer>` |
 
 ### restore-check
 

@@ -20,6 +20,7 @@
 // for display.
 
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
@@ -36,7 +37,7 @@ import { parseFeedHostSubscriptionKey } from "../config-store.js";
 /** rig host dial-home turned away by Cloudflare's own refusal in front of the home (lastLink.blocked): who can let this computer through. */
 export function dialBlockedWords(home: string | undefined): string {
   const h = home || "the home machine", H = home || "The home machine";   // an address keeps its own case
-  return `${H} turned this computer away before OpenRig could answer: the web protection in front of it blocked the connection, which can happen from some data-center addresses. Nothing on this computer is wrong. If ${h} is a Hosted machine, ask support at https://app.openrig.ai/account#help and we'll let this computer through. If it's a server you run, allow this computer in its web protection.`;
+  return `${H} turned this computer away before OpenRig could answer: the web protection in front of it blocked the connection, which can happen from some data-center addresses. Nothing on this computer is wrong. If ${h} is a Hosted machine, ask support at https://app.openrig.ai/account#help and we'll let this computer through. If it's a server you run, allow this computer in its web protection. If someone else runs it, ask them to allow this computer, or try from another network. Nothing reached ${h}, so this link command is still unused: run it again while it's under 10 minutes old.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,8 +1498,7 @@ this host's operator token.`;
       const deps: DoctorDeps = doctorDepsOverride ?? defaultDoctorDeps();
       const loaded = loadHostRegistry();
       if (!loaded.ok) {
-        console.error(loaded.error);
-        process.exitCode = 1;
+        printCommandError(loaded.error, loaded.missing ? "host_registry_not_found" : "host_registry_invalid", opts.json);
         return;
       }
       const resolved = resolveHost(loaded.registry, id);

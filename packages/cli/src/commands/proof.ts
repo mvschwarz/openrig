@@ -5,6 +5,7 @@ import { Command } from "commander";
 import YAML from "yaml";
 import { inferCatalogProject, ProjectReadError } from "@openrig/daemon/project-catalog";
 import { DaemonClient } from "../client.js";
+import { renderCaughtTransportError } from "../cli-error.js";
 import { ConfigStore } from "../config-store.js";
 import { findSlice, readProjectMissionsRoot, resolveMissionsRoot } from "../lib/scope/scope-fs.js";
 import { ScopeCliError, type SliceInfo } from "../lib/scope/types.js";
@@ -207,7 +208,11 @@ checkboxes do not accept an item under the selected proof policy.
         const query = new URLSearchParams({ ...(opts.project ? { project: opts.project } : {}), ...(scope ? { scope } : {}) }).toString();
         const data = await response(await client().get(`/api/proof${query ? `?${query}` : ""}`), projectSelected(opts.project, scope));
         console.log(opts.json ? JSON.stringify(data) : JSON.stringify(data, null, 2));
-      } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; }
+      } catch (e) {
+        // A daemon transport failure gets the shared rendering, so --json prints the JSON error a script reads.
+        if (!renderCaughtTransportError(e, Boolean(opts.json))) console.error(e instanceof Error ? e.message : String(e));
+        process.exitCode = 1;
+      }
     });
   cmd.command("judge <scope-item>").description("Record one attributed item judgment and derive readiness. Use mission/slices/slice#item (index, text or ID), optionally prefixed <project>: for a catalog project. Policy inherits proofPolicy.judges from owning slice, mission or project.")
     .option("--project <id>", projectHelp)
@@ -516,13 +521,13 @@ checkboxes do not accept an item under the selected proof policy.
         const defaultName = `${opts.artifactType}-${opts.verdict}-${new Date().toISOString().replace(/[:.]/g, "-")}.md`;
         const fileName = opts.name ?? (opts.file ? `${path.parse(opts.file).name}.md` : defaultName);
         // rev1-r2 BLOCKING fix (a7dedd93 review): --name is a FILENAME, never
-        // a path. Reject separators / dot-dot / absolute shapes BEFORE any
+        // a path. Reject separators / '.' / '..' / absolute shapes BEFORE any
         // filesystem effect, so the drop can only land inside proof/ (the
         // FR-8 contract) — a traversal name like ../README.md must not reach
         // slice control files.
-        if (fileName.includes("/") || fileName.includes("\\") || fileName.startsWith("..") || path.isAbsolute(fileName)) {
+        if (fileName.includes("/") || fileName.includes("\\") || fileName === "." || fileName === ".." || path.isAbsolute(fileName)) {
           throw new ScopeCliError({
-            fact: `--name '${fileName}' is not a plain filename (path separators, '..', and absolute paths are rejected).`,
+            fact: `--name '${fileName}' is not a plain filename (path separators, '.', '..', and absolute paths are rejected).`,
             consequence: "The artifact was NOT dropped — proof drops land inside the slice proof/ dir only (FR-8).",
             action: "Pass a bare filename like qa-clear.md; the drop path owns the directory.",
           });

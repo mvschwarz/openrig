@@ -1,4 +1,7 @@
+import { resolveCurrentSessionAddress, hasOtherSeatHistory, seatReleasedAddress, isStoppedSeatPredecessor, type CurrentSessionAddress } from "./session-address-resolution.js";
+export { resolveCurrentSessionAddress, hasOtherSeatHistory, seatReleasedAddress, isStoppedSeatPredecessor, type CurrentSessionAddress } from "./session-address-resolution.js";
 import { ActivityGrantStore } from "./activity-grants.js";
+import { SessionAddressConflict } from "./session-address-conflict.js";
 import type Database from "better-sqlite3";
 import { monotonicFactory } from "ulid";
 import { randomUUID } from "node:crypto";
@@ -11,9 +14,10 @@ import type { Session, Binding } from "./types.js";
 import { boundSessionNameProblem, validateSessionName } from "./session-name.js";
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
-import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
+import { parseClaudeLaunchRecord, type ClaudeLaunchRecord, type LaunchRigVia } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
+import { assertNoPendingSeatAddressReuse, pendingSeatRenameError } from "./seat-rename-pending.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -176,70 +180,6 @@ export interface WatchdogRegistrationObserver {
   reconcileHandover?(nodeId: string, sessionName: string): unknown;
 }
 
-export interface CurrentSessionAddress {
-  nodeId: string; sessionId: string; sessionName: string; senderAddress: string;
-  logicalId: string; rigName: string;
-}
-
-const CURRENT_SESSION = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical_id AS logicalId,
-      s.id AS sessionId, s.session_name AS sessionName, s.status,
-      replace(n.logical_id, '.', '-') || '@' || r.name AS senderAddress
-    FROM nodes n JOIN rigs r ON r.id=n.rig_id
-    JOIN bindings b ON b.node_id=n.id AND b.tmux_session IS NOT NULL
-    CROSS JOIN sessions s ON s.node_id=n.id AND s.session_name=b.tmux_session
-      AND s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)`;
-const EXACT_CURRENT_SESSION = `${CURRENT_SESSION} WHERE b.tmux_session=? AND r.archived_at IS NULL
-        AND COALESCE(s.status, '') NOT IN ('superseded', 'detached', 'exited')`;
-// A derived address ends in '@' and the rig's name, so the rig is one named by the text after one of the address's '@'s
-// (the second parameter lists them). Only those rigs' seats are compared, instead of every binding ever recorded: an
-// address whose rig is gone, such as an old queue row's destination, finds no rig and reads nothing more.
-// CROSS JOIN keeps that order: those rigs first, then their seats by (rig_id, logical_id), then each seat's binding and
-// latest session.
-const DERIVED_CURRENT_SESSION = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical_id AS logicalId,
-      s.id AS sessionId, s.session_name AS sessionName, s.status,
-      replace(n.logical_id, '.', '-') || '@' || r.name AS senderAddress
-    FROM rigs r CROSS JOIN nodes n ON n.rig_id=r.id
-    CROSS JOIN bindings b ON b.node_id=n.id AND b.tmux_session IS NOT NULL
-    CROSS JOIN sessions s ON s.node_id=n.id AND s.session_name=b.tmux_session
-      AND s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)
-    WHERE r.name IN (SELECT value FROM json_each(?)) AND replace(n.logical_id, '.', '-') || '@' || r.name=?`;
-type CurrentSessionRow = CurrentSessionAddress & { name: string; archived_at?: string | null; status: string };
-
-// Inventory passes physical names for every seat. The OR with a derived alias made each lookup walk all nodes (or all
-// historical sessions). Seek the exact name first; only an absent active exact match needs the alias walk. It stays one
-// statement, so both alternatives observe the same database snapshot without a transaction: the lookup runs inside
-// callers that are iterating a cursor, where better-sqlite3 refuses a BEGIN, and on read models that offer only
-// prepare. `exact` isn't materialized, because building that table on every call was most of the old statement's cost,
-// and the statement is reused instead of compiled each time.
-const CURRENT_SESSION_ROWS = `WITH exact AS NOT MATERIALIZED (${EXACT_CURRENT_SESSION})
-    SELECT * FROM exact
-    UNION ALL
-    ${DERIVED_CURRENT_SESSION} AND NOT EXISTS (SELECT 1 FROM exact)`;
-
-/** Every text that follows an '@' in the address: the names its rig could have. */
-function rigNamesIn(address: string): string[] {
-  const names: string[] = [];
-  for (let at = address.indexOf("@"); at >= 0; at = address.indexOf("@", at + 1)) names.push(address.slice(at + 1));
-  return names;
-}
-
-/** Explicit node/binding join: never reverse-parse a flattened team address.
- * Physical names win over derived names. Archived/historical bindings cannot
- * advertise a new alias, and two current matches never pick an arbitrary seat. */
-export function resolveCurrentSessionAddress(db: Database.Database, address: string): CurrentSessionAddress | null {
-  const rows = reusedStatement(db, CURRENT_SESSION_ROWS)
-    .all(address, JSON.stringify(rigNamesIn(address)), address) as CurrentSessionRow[];
-  const active = rows.filter(row => row.archived_at == null && !['superseded', 'detached', 'exited'].includes(row.status));
-  const exact = active.filter(row => row.sessionName === address);
-  // A derived address cannot take another seat's saved spelling. The same seat
-  // can continue after the old rig generation stopped or was archived by replacement.
-  const pool = exact.length ? exact : active.filter(row => !hasOtherSeatHistory(db, address, row.nodeId));
-  if (pool.length !== 1) return null;
-  const row = pool[0]!;
-  return { nodeId: row.nodeId, sessionId: row.sessionId, sessionName: row.sessionName,
-    senderAddress: row.senderAddress, logicalId: row.logicalId, rigName: row.name };
-}
-
 /** A read pass over many seats asks for the same addresses several times: `rig ps` asks per seat for its hooks and
  *  again for its provider-failure record, and per queue destination. Inside this, each address resolves once and the
  *  later asks get that answer. The pass is synchronous, so nothing this daemon writes lands inside it (as the waiting
@@ -265,31 +205,6 @@ export function physicalSessionName(db: Database.Database, address: string): str
   return physical;
 }
 
-/** Only this predecessor may be omitted when selecting a same-seat successor.
- * Unknown state and another logical seat remain competing owners. */
-export function isStoppedSeatPredecessor(
-  previous: { rigName: string; logicalId: string; archivedAt?: string | null; latestStatus?: string | null },
-  current: { rigName: string; logicalId: string },
-): boolean {
-  return previous.rigName === current.rigName && previous.logicalId === current.logicalId
-    && (previous.archivedAt != null || ["exited", "detached", "superseded"].includes(previous.latestStatus ?? ""));
-}
-
-/** Stopped/archived generations of the same rig/logical seat are its own history;
- * every other saved owner still reserves the spelling, including archived ones. */
-export function hasOtherSeatHistory(db: Database.Database, address: string, nodeId: string): boolean {
-  const owners = reusedStatement(db, `SELECT r.*, n.logical_id AS logicalId,
-      target.logical_id AS targetLogicalId, target_rig.name AS targetRigName,
-      (SELECT status FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1) AS latestStatus
-    FROM sessions s JOIN nodes n ON n.id=s.node_id JOIN rigs r ON r.id=n.rig_id
-    JOIN nodes target ON target.id=? JOIN rigs target_rig ON target_rig.id=target.rig_id
-    WHERE s.session_name=? AND s.node_id<>?`)
-    .all(nodeId, address, nodeId) as Array<{ name: string; archived_at?: string | null; logicalId: string; targetLogicalId: string; targetRigName: string; latestStatus: string }>;
-  return owners.some(owner => !isStoppedSeatPredecessor(
-    { rigName: owner.name, logicalId: owner.logicalId, archivedAt: owner.archived_at, latestStatus: owner.latestStatus },
-    { rigName: owner.targetRigName, logicalId: owner.targetLogicalId }));
-}
-
 /** Saved transcript/native context keeps an exact session spelling, even when
  * the same node now advertises that spelling from a different physical session. */
 export function savedSessionName(db: Database.Database, address: string): string {
@@ -297,10 +212,7 @@ export function savedSessionName(db: Database.Database, address: string): string
   return physicalSessionName(db, address);
 }
 
-export class SessionAddressConflict extends Error {
-  readonly code = "address_conflict";
-  constructor(address: string) { super(`Team address '${address}' conflicts with another member. Choose another member name.`); }
-}
+export { SessionAddressConflict } from "./session-address-conflict.js";
 
 export class SessionRegistry {
   readonly db: Database.Database;
@@ -330,8 +242,9 @@ export class SessionRegistry {
     if (sender.split("@").length === 3) return true;
     try {
       if (this.resolveAddress(sender)) return true;
-      return this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-        WHERE s.session_name = ? LIMIT 1`).get(sender) !== undefined;
+      const rows = this.db.prepare(`SELECT s.node_id FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+        WHERE s.session_name = ?`).all(sender) as Array<{ node_id: string }>;
+      return rows.some(row => !seatReleasedAddress(this.db, row.node_id, sender));
     } catch {
       return true;
     }
@@ -353,6 +266,8 @@ export class SessionRegistry {
    * cannot race two launches into advertising the same address. Reconnecting
    * this same node is not a clash. No binding or record is renamed here. */
   assertAddressAvailable(nodeId: string, sessionName: string, tmux = true): void {
+    const pending = pendingSeatRenameError(this.db, nodeId, sessionName);
+    if (pending) throw pending;
     const node = this.db.prepare(`SELECT n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id=n.rig_id WHERE n.id=?`)
       .get(nodeId) as { logical_id: string; name: string } | undefined;
     if (!node) return; // the existing FK/registration error owns an unknown node
@@ -365,6 +280,7 @@ export class SessionRegistry {
       throw new SessionAddressConflict(logical);
     }
     const proposed = tmux ? [sessionName, logical] : [sessionName];
+    for (const address of proposed) assertNoPendingSeatAddressReuse(this.db, address);
     // b.* keeps registration valid before the optional external-CLI binding columns exist.
     const other = this.db.prepare(`SELECT r.*, n.id AS nodeId, n.logical_id AS logicalId,
         replace(n.logical_id, '.', '-') || '@' || r.name AS logicalAddress,
@@ -635,6 +551,21 @@ export class SessionRegistry {
     ).get(nodeId, generationUuid));
   }
 
+  /** Whether two registered generations of this node are the same occupant: only no-launch adoptions ('adopt') were
+   * registered after the earlier one, up to and including the later one. The same rule isOccupantContinuedByAdoption applies
+   * against the newest tenure, asked of two generations. Equal generations are the same occupant. False when either isn't
+   * registered for the node. Throws on ledger faults, like isOccupantContinuedByAdoption. */
+  isSameOccupantByAdoption(nodeId: string, a: string, b: string): boolean {
+    if (a === b) return this.isOccupantGenerationRegistered(nodeId, a);
+    const ordinal = (generation: string) => (this.db.prepare(
+      "SELECT generation_ordinal AS ordinal FROM occupant_tenures WHERE node_id = ? AND generation_uuid = ? LIMIT 1",
+    ).get(nodeId, generation) as { ordinal: number } | undefined)?.ordinal;
+    const first = ordinal(a), second = ordinal(b);
+    if (first === undefined || second === undefined) return false;
+    return !this.db.prepare(`SELECT 1 FROM occupant_tenures WHERE node_id = ? AND generation_ordinal > ? AND generation_ordinal <= ?
+      AND kind <> 'adopt' LIMIT 1`).get(nodeId, Math.min(first, second), Math.max(first, second));
+  }
+
   /** The occupant a count or floor condition is keyed to: the generation of the newest tenure that was a launch (initial,
    *  fresh, handover), not an adoption. A no-launch adoption keeps the same key; a real launch changes it, which is when a
    *  once-per-occupant condition arms again. Null when the node has no launch tenure. Throws on ledger faults. */
@@ -731,6 +662,20 @@ export class SessionRegistry {
   }
 
 
+  /** isSameOccupantByAdoption for the seat a session names (its newest session's node). Null when the seat can't be
+   *  resolved or the ledger can't be read: unknown, which a caller must neither take as the same occupant nor as a
+   *  replacement. */
+  isSameOccupantForSession(sessionName: string, a: string, b: string): boolean | null {
+    try {
+      sessionName = physicalSessionName(this.db, sessionName);
+      const row = this.db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
+        .get(sessionName) as { node_id: string } | undefined;
+      return row ? this.isSameOccupantByAdoption(row.node_id, a, b) : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** ghost-stage (b): the LIVE occupant generation_uuid for the node currently backing a session
    *  NAME, or null when UNKNOWN (no session row / no node / no tenure — consumers treat null as
    *  UNKNOWN, never as a match against a stale generation). This is the resolver the compaction
@@ -741,7 +686,7 @@ export class SessionRegistry {
       const row = this.db
         .prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
         .get(sessionName) as { node_id: string } | undefined;
-      if (!row) return null;
+      if (!row || seatReleasedAddress(this.db, row.node_id, sessionName)) return null;
       return this.currentOccupantTenure(row.node_id)?.generationUuid ?? null;
     } catch {
       return null; // UNKNOWN on any lookup failure (e.g. a db without the tenure ledger)
@@ -750,11 +695,12 @@ export class SessionRegistry {
 
   /** Name existence is independent of best-effort tenure recording. */
   carriesSessionName(sessionName: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    const rows = this.db.prepare(`SELECT n.id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE r.archived_at IS NULL AND (
         EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.session_name = ?)
         OR EXISTS (SELECT 1 FROM bindings b WHERE b.node_id = n.id AND (b.tmux_session = ? OR b.external_session_name = ?))
-      ) LIMIT 1`).get(sessionName, sessionName, sessionName);
+      )`).all(sessionName, sessionName, sessionName) as Array<{ id: string }>;
+    return rows.some(row => !seatReleasedAddress(this.db, row.id, sessionName));
   }
 
   private rowToTenure(row: OccupantTenureRow): OccupantTenure {
@@ -1193,6 +1139,34 @@ export class SessionRegistry {
     return null;
   }
 
+  /** Adds the `rig` a running Claude's own PATH leads to (read from its environment by `rig doctor`: the CLI's real path,
+   *  how it was found, and for a PATH lookup the `rig` found) to the launch record of the node's newest session, only when
+   *  that record names this process (pid and start time) and names no rig command yet. Only those fields are written; the
+   *  rest of the record is kept as stored. False when nothing was written, so a repeat writes nothing. */
+  recordClaudeLaunchRigCli(nodeId: string, process: { pid: number; startedAt: string },
+    rig: { rigCli: string; rigVia: LaunchRigVia; rigPath?: string }): boolean {
+    if (!this.hasClaudeLaunchColumn() || !rig.rigCli) return false;
+    const row = this.db.prepare("SELECT id, claude_launch FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { id: string; claude_launch: string | null } | undefined;
+    const record = parseClaudeLaunchRecord(row?.claude_launch);
+    if (!row?.claude_launch || !record || record.rigCli || record.pid !== process.pid || record.startedAt !== process.startedAt) return false;
+    let stored: Record<string, unknown>;
+    try { stored = JSON.parse(row.claude_launch) as Record<string, unknown>; } catch { return false; }
+    // Written only over the record just read, so a launch recorded meanwhile is never overwritten.
+    return this.db.prepare("UPDATE sessions SET claude_launch = ? WHERE id = ? AND claude_launch = ?")
+      .run(JSON.stringify({ ...stored, rigCli: rig.rigCli, rigVia: rig.rigVia, ...(rig.rigPath ? { rigPath: rig.rigPath } : {}) }), row.id, row.claude_launch).changes > 0;
+  }
+
+  /** The Claude launch record of the node's newest session row (by id), or null: the row `rig ps --nodes` reports the seat
+   *  from (node-inventory.ts), whose record is the one its `seatRig` was read from. latestClaudeLaunch picks by the record's
+   *  own time instead, which can be another row's when the clock was set back between them. */
+  newestSessionClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
+    if (!this.hasClaudeLaunchColumn()) return null;
+    const row = this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { claude_launch: string | null } | undefined;
+    return parseClaudeLaunchRecord(row?.claude_launch);
+  }
+
   /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */
   latestClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
     if (!this.hasClaudeLaunchColumn()) return null;
@@ -1220,10 +1194,12 @@ export class SessionRegistry {
     return this.launchFenceColumns;
   }
 
-  /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
-   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). While the current
-   *  generation is unknown the fence is kept: only a known mismatch retires it. Null for an unfenced seat, whose paths
-   *  are unchanged. */
+  /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant (a new occupant
+   *  retires it; the generation check already refuses the old one's waiters and hooks). A no-launch adoption that
+   *  registers the same occupant again keeps it, with its process: the occupant is the fence's, so an earlier
+   *  generation's waiter the adoption admits still meets the process check. While the current generation, or its
+   *  relation to the fence's, is unknown the fence is kept: only a known different occupant retires it. Null for an
+   *  unfenced seat, whose paths are unchanged. */
   launchFence(nodeId: string): ClaudeLaunchFence | null {
     if (!this.hasLaunchFence()) return null;
     const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
@@ -1232,10 +1208,22 @@ export class SessionRegistry {
     // Only a KNOWN different generation retires the fence. An unknown one (null: a failed mint) keeps it, so a delayed
     // report from the earlier process of the same occupant still meets the process check.
     const current = this.currentOccupantTenure(nodeId)?.generationUuid ?? null;
-    if (current !== null && current !== row.launch_fence_generation) return null;
+    let adopted = false;
+    if (current !== null && current !== row.launch_fence_generation) {
+      let sameOccupant = true; // unread: kept
+      try { sameOccupant = row.launch_fence_generation !== null && this.isSameOccupantByAdoption(nodeId, row.launch_fence_generation, current); }
+      catch { /* a ledger fault keeps the fence */ }
+      if (!sameOccupant) return null;
+      adopted = true;
+    }
     const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_launch_process: string | null } | undefined;
-    const process = launchedProcess(latest?.resume_launch_process);
+    // An adoption's own session row records no process: the occupant's canonical process is the one its launch published.
+    const published = !latest?.resume_launch_process && adopted && row.launch_fence === "required"
+      ? (this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? AND resume_launch_process IS NOT NULL ORDER BY id DESC LIMIT 1")
+        .get(nodeId) as { resume_launch_process: string | null } | undefined)
+      : latest;
+    const process = launchedProcess(published?.resume_launch_process);
     return { state: row.launch_fence, generation: row.launch_fence_generation, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
   }
 
@@ -1295,6 +1283,11 @@ export class SessionRegistry {
       "SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ? AND n.continuity_outcome = 'forked' " +
         "AND EXISTS (SELECT 1 FROM sessions o WHERE o.id != s.id AND o.resume_type = ? AND o.resume_token = ?)",
     ).get(sessionId, type, token));
+  }
+
+  /** Whether this row already holds a resume target, without returning it. */
+  hasResumeTarget(sessionId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sessions WHERE id = ? AND resume_token IS NOT NULL AND trim(resume_token) <> ''").get(sessionId));
   }
 
   /** Test durable identity without returning the stored credential or changing
@@ -1372,7 +1365,7 @@ export class SessionRegistry {
       runtime: string | null;
       resume_provenance: string | null;
     } | undefined;
-    if (!row) return null;
+    if (!row || seatReleasedAddress(this.db, row.node_id, sessionName)) return null;
     return {
       sessionId: row.session_id,
       nodeId: row.node_id,

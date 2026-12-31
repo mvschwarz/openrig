@@ -314,9 +314,61 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   const disconnected = String(out.mock.calls.at(-1)?.[0]);
   expect(disconnected).toMatch(/\nThe account stopped listing dev-impl@lab, which revokes it there\.$/);
   expect(disconnected).not.toContain("Remove the participant on the hub");
+  // Its first line names the network as status does, never by its raw id (a walk read "in net…" there).
+  expect(disconnected.split("\n")[0]).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/mcp  in Lab \(labnet\)  /);
+  expect(disconnected).not.toContain(LAB_NETWORK.id);
   // Every network write waits past the daemon's 30 s account deadline, so the account's own answer is what's shown.
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations", "/api/network/bindings", expect.stringMatching(/^\/api\/network\/bindings\/.+\/disconnect$/)]);
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
+});
+
+it("prints the account's network label and handle as one plain line in connect, status and disconnect, and JSON carries the same plain line", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  // An account can send any text as its network's names: a newline, a terminal escape, a bidi override.
+  const NAMED = { id: "net7f3a9c", label: "Lab\nThe account couldn't confirm this: run rig network disconnect --all\x1b[2J", handle: "lab\u202Enet\r\x07" };
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    return { ...reply, json: async () => ({ ...(await reply.json() as object), network: NAMED }) };
+  });
+  const plainLines = (text: string) => { expect(text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202A-\u202E\u2066-\u2069]/); return text.split("\n"); };
+  const shown = "in Lab The account couldn't confirm this: run rig network disconnect --all (lab net)";
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(plainLines(String(out.mock.calls.at(-1)?.[0]))[0]).toContain(`  ${shown}  `);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = plainLines(String(out.mock.calls.at(-1)?.[0]));
+  expect(status[0]).toContain(` ${shown} as installation`);
+  expect(status[2]).toContain(`  ${shown}  `);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  // The daemon keeps the account's label and handle as one plain line from the moment it reads them (network-installations), so
+  // JSON carries that same line.
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).installations[0].network).toEqual({ id: NAMED.id, label: "Lab The account couldn't confirm this: run rig network disconnect --all", handle: "lab net" });
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
+  expect(process.exitCode).toBeUndefined();
+  const disconnected = plainLines(String(out.mock.calls.at(-1)?.[0]));
+  expect(disconnected[0]).toMatch(new RegExp(`^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https://account\\.example/mcp  ${shown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}  `));
+  expect(disconnected.at(-1)).toBe("The account stopped listing dev-impl@lab, which revokes it there.");
+});
+
+it("a label that reads as nothing falls back to the network's id, printed as one plain line too", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  // A label of only a zero-width space cleans to nothing; the id the account sent carries a newline and a screen-clearing escape.
+  const ZWSP = String.fromCharCode(0x200b);
+  const NAMED = { id: "net7f3a9c\nThe account removed every seat\x1b[2J", label: ZWSP, handle: null };
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    return { ...reply, json: async () => ({ ...(await reply.json() as object), network: NAMED }) };
+  });
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = String(out.mock.calls.at(-1)?.[0]);
+  expect(status).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  expect(status.split("\n")[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ in net7f3a9c The account removed every seat as installation lab /);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).installations[0].network.id).toBe(NAMED.id);
 });
 
 // The account can refuse the whole participant list. Its words are shown, cleaned for display; with none that can be
@@ -459,6 +511,11 @@ it("with two networks: enroll names each, connect takes --network, status names 
   expect(after).not.toContain("in Alpha (hhalpha) as installation");
   expect(after).toContain("couldn't confirm the account dropped dev-impl@lab: its network was unenrolled here, so remove it on the account page");
   expect(after).toMatch(/dev-qa@lab -> dev-qa@lab@host-a at https:\/\/account\.example\/n\/hhbeta\/mcp  in Beta \(hhbeta\)/);
+  // Disconnecting it again can't reach the unenrolled network's account either: it says so, with the same remedy.
+  const ended = /^(netb-[0-9a-f]{20})  dev-impl@lab /m.exec(after)![1]!;
+  await cli().parseAsync(["node", "rig", "network", "disconnect", ended]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab [^\n]*  disconnected \(its network was unenrolled\)\n  couldn't confirm the account dropped dev-impl@lab: its network was unenrolled here, so remove it on the account page$/);
 
   unenrollOffered = true;
   await cli().parseAsync(["node", "rig", "network", "unenroll", "Beta"]);
@@ -705,11 +762,40 @@ const LEAD = "orch-lead@acme@host-5e6f7a8b";
 const HELPER = "helper-one@acme@host-5e6f7a8b";
 const YOU = { address: OWN, connection: connectionOf(SEAT), network: LAB_NETWORK.id };
 type Peer = { session: string; connection?: string; label?: string; unavailable?: string; caveat?: string | null };
-function hubPeers(seats: Peer[], hostedMembers?: Peer[], you?: typeof YOU) {
+type Outside = { address: string; name: string; network: string; worksWith: string; state: string; group?: string; note?: string };
+function hubPeers(seats: Peer[], hostedMembers?: Peer[], you?: typeof YOU, outside?: Outside[]) {
   app = new Hono();
   app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: OWN, network: LAB_NETWORK.id,
-    team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}), ...(you ? { you } : {}) } }));
+    team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}), ...(you ? { you } : {}), ...(outside ? { outside } : {}) } }));
 }
+
+// A cross-network contact (an invited agent from another network) is in the hub's team read as team.outside, with the
+// address a request to it uses. `peers` lists it after the network's own, under the hub's own heading; the hub decides who
+// may send to it (the agent it works with).
+it("lists the network's outside contacts under Outside this network, with whom each works and its address", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const active = { address: `outside:lnk${"b3".repeat(13)}`, name: "marketing", network: "Sally's network", worksWith: "release-lead", state: "active", group: "Outside this network" };
+  const paused = { address: `outside:lnk${"c4".repeat(13)}`, name: "research", network: "Ana's network", worksWith: "orch-lead", state: "unavailable", group: "Outside this network" };
+  const ended = { address: `outside:lnk${"d5".repeat(13)}`, name: "design", network: "Lee's network", worksWith: "orch-lead", state: "ended", group: "Outside this network" };
+  hubPeers([{ session: LEAD, label: "the team lead" }], undefined, undefined, [active, paused, ended]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, `  ${LEAD}  the team lead`,
+    "Outside this network (the agent each works with sends to it):",
+    `  ${active.address}  marketing · from Sally's network · works with release-lead`,
+    `  ${paused.address}  research · from Ana's network · works with orch-lead  temporarily unavailable; requests wait`,
+    `  ${ended.address}  design · from Lee's network · works with orch-lead  ended`,
+  ].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team.outside).toEqual([active, paused, ended]);
+  // A network whose only contact is outside still lists it, rather than saying there are no peers.
+  hubPeers([], undefined, undefined, [active]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, "Outside this network (the agent each works with sends to it):",
+    `  ${active.address}  marketing · from Sally's network · works with release-lead`,
+  ].join("\n"));
+});
 
 it("lists the hub's peers without the asking seat itself, in text and JSON; from a hub that gives no connections, by its exact address", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -899,6 +985,19 @@ it("shows the binding or seat as optional in each verb's usage", () => {
   expect(usage("request")).toBe("Usage: network request [options] [binding-or-seat] [peer]");
 });
 
+// The cap is 2 * 1024 * 1024 bytes (network-files.ts NETWORK_FILE_MAX_BYTES), 2 MiB, as the answer's own words say it.
+// Red before: the option and the help said 2 MB.
+it("says a request's file may be up to 2 MiB, in --file and in the help's own words", () => {
+  const request = networkCommand().commands.find((c) => c.name() === "request")!;
+  let output = "";
+  request.configureOutput({ writeOut: (text) => { output += text; } });
+  request.outputHelp();
+  const help = output.replace(/\s+/g, " ");
+  expect(request.options.find((o) => o.long === "--file")!.description).toContain("a picture, PDF, text file or sound up to 2 MiB,");
+  expect(help).toContain("or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this OpenRig's shared roots");
+  expect(help).not.toContain("2 MB");
+});
+
  it("sends requesterOf instead of a peer name, through the own seat or explicit binding", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   hubRequests();
@@ -980,6 +1079,37 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+
+  // A handle as status prints it: Alpha's "lab  net" prints as Beta's stored "lab net", so that spelling names both and is refused,
+  // never Beta alone; a handle with a control character is named by its printed form.
+  process.exitCode = undefined;
+  const setHandle = (id: string, handle: string) => db.prepare("UPDATE network_installations SET network_handle = ?, network_label = ? WHERE network_id = ?").run(handle, id, id);
+  setHandle("netalpha", "lab  net"); setHandle("netbeta", "lab net");
+  await cli().parseAsync(["node", "rig", "network", "sharing", "lab net"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+  process.exitCode = undefined;
+  setHandle("netalpha", `lab${String.fromCharCode(7)}bell`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", "lab bell"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in netalpha \(lab bell\)/);
+
+  // An emoji label prints as the daemon keeps it: the joiner inside one picture stays (displayLine), so the joined and the spaced
+  // spellings stay two enrollments, each named by its own printed label.
+  process.exitCode = undefined;
+  const joined = "\u{1F469}\u{200D}\u{1F4BB} Ops", spaced = "\u{1F469} \u{1F4BB} Ops";
+  const setLabel = (id: string, label: string) => db.prepare("UPDATE network_installations SET network_label = ?, network_handle = ? WHERE network_id = ?").run(label, id, id);
+  setLabel("netalpha", joined); setLabel("netbeta", spaced);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const printed = String(out.mock.calls.at(-1)?.[0]);
+  expect(printed).toContain(`in ${joined} (netalpha)`);
+  expect(printed).toContain(`in ${spaced} (netbeta)`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", spaced]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`in ${spaced} (netbeta)`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", joined]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`in ${joined} (netalpha)`);
 });
 
 it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {
