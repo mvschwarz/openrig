@@ -2110,7 +2110,7 @@ export const TMODE = Object.freeze({
   keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
   // An agent that quit (Core's Talk words, the same line), and in it the words that are the page's own Restart.
-  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
+  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again.",
   restartIt: "Restart it",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
@@ -2121,7 +2121,8 @@ export async function termModeInto(slot, ctx, signal) {
   // then runs on the machine as is); back to Talk needs no ask. Where it makes no changes: the mode in words.
   /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
   const draw = (m, { why = "", asking = false } = {}) => {
-    if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
+    // No Talk on this Core (m.talk false): every terminal is Full terminal, so there's no switch and nothing to say.
+    if (!m?.ok || m.talk === false) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
     const full = m.mode === "full", by = m.byName ?? null;
     const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
     const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;
