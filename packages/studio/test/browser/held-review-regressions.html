@@ -197,6 +197,21 @@ window.harness = { async run() {
     w.H.messages = [{ from: "me", by: "you", text: "retired Retry duplicate", at: new Date().toISOString() }]; await w.open(false, true);
     check("an identical copy preserves only the retired Retry reconciliation warning", w.saved().length === 1 && w.saved()[0]?.heldId === "guard-send-fixture-1" && /couldn't confirm.*queue/.test(w.host.textContent), JSON.stringify(w.saved()));
   } finally { w.close(); }
+  for (const unknown of [false, true]) {
+    w = world();
+    const phase = unknown ? "queueUnknown" : "failed";
+    try {
+      await w.open(true);
+      // Another tab retires an identical conversion while this first-message form remains open.
+      kept(w.ctx).set("unconfirmed:" + JSON.stringify([w.a.id, ""]), [{ text: "first-message duplicate", at: Date.now(), before: 0,
+        phase, noNativeCopy: true, ...(unknown ? { queueUnknownAt: Date.now() } : { heldId: "other-tab-retired", why: "Not queued." }) }]);
+      await w.send("first-message duplicate");
+      check(`first-message form excludes a saved ${phase} conversion from its baseline`, w.saved().find((e) => e.phase === "held")?.before === 0, JSON.stringify(w.saved()));
+      w.H.messages = [{ from: "me", by: "you", text: "first-message duplicate", at: new Date().toISOString() }]; await w.open(false, true);
+      check(`first-message native copy clears only the new send beside ${phase}`, w.saved().length === 1 && w.saved()[0]?.phase === phase, JSON.stringify(w.saved()));
+      check(`first-message native copy preserves the ${phase} recovery control`, unknown ? !!w.host.querySelector("[data-queue-unknown]") : !!w.host.querySelector("[data-failed] [data-resend]"), w.host.textContent);
+    } finally { w.close(); }
+  }
   return out;
 } };
 </script></body></html>
