@@ -102,8 +102,9 @@ export interface WriteCheckEnvelope {
 }
 export interface WriteCheckTruncation { limitBytes: number; fields: Record<string, { originalBytes: number; keptBytes: number }> }
 
-/** The text fields cut when the input is too large, in the order they are cut. */
-export const WRITE_CHECK_TRUNCATABLE_FIELDS = ["body", "text", "transitionNote", "summary", "resolution"] as const;
+/** The text fields cut when the input is too large, in the order they are cut. A send's `exactText` (the message alone, which
+ *  its `text` envelope already holds) goes before `text`, so the text the daemon will type is the last of the two cut. */
+export const WRITE_CHECK_TRUNCATABLE_FIELDS = ["body", "exactText", "text", "transitionNote", "summary", "resolution"] as const;
 
 const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
@@ -119,8 +120,9 @@ function codePointPrefix(text: string, n: number): string {
 
 /**
  * The serialized input, at most `limitBytes` long. When the whole input is larger, the text fields are cut, the largest
- * first in WRITE_CHECK_TRUNCATABLE_FIELDS order (body/text, then transitionNote, summary and resolution), each at a code-point
- * boundary, until the total (the truncation object included) fits; `truncation` names each cut field with both sizes. When
+ * first in WRITE_CHECK_TRUNCATABLE_FIELDS order (body, a send's exactText then text, then transitionNote, summary and
+ * resolution), each at a code-point boundary, until the total (the truncation object included) fits; `truncation` names
+ * each cut field with both sizes. When
  * even every such field cut to nothing leaves the input over the limit (the actor, target or other fields alone are too
  * large), the answer is `{ok: false}`: the caller refuses the write, since an oversize input never fails open.
  */

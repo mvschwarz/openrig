@@ -219,6 +219,23 @@ describe("input size (tests 18 and 21, review condition 1)", () => {
     expect(parsed.fields.resolution).toBe("r");
   });
 
+  it("a send's exactText is cut before its text, so the text the daemon will type is kept as long as it can be", () => {
+    const message = "m".repeat(300_000);
+    const text = `From: alpha@example-rig\n---\n${message}\n---\nreply line`;
+    const built = buildWriteCheckInput(envelope({ sender: "alpha@example-rig", session: "beta@example-rig", text, exactText: message },
+      { op: "transport.send", route: "/api/transport/send" }));
+    expect(built.ok).toBe(true);
+    const json = (built as { json: string }).json;
+    expect(Buffer.byteLength(json, "utf8")).toBeLessThanOrEqual(WRITE_CHECK_MAX_INPUT_BYTES);
+    const parsed = JSON.parse(json) as { fields: Record<string, string>; truncation: { fields: Record<string, { originalBytes: number; keptBytes: number }> } };
+    expect(Object.keys(parsed.truncation.fields)).toEqual(["exactText", "text"]);
+    expect(parsed.fields.exactText).toBe("");
+    expect(parsed.truncation.fields.exactText).toEqual({ originalBytes: 300_000, keptBytes: 0 });
+    expect(text.startsWith(parsed.fields.text)).toBe(true);
+    expect(parsed.fields.text.startsWith("From: alpha@example-rig\n")).toBe(true);
+    expect(parsed.truncation.fields.text!.keptBytes).toBeGreaterThan(200_000);
+  });
+
   it("holds the limit when the truncation metadata itself is large", () => {
     // Many truncatable fields with long values: the metadata's own size counts toward the limit.
     const built = buildWriteCheckInput(envelope({ body: "a".repeat(300_000), text: "b".repeat(300_000), transitionNote: "c".repeat(300_000),

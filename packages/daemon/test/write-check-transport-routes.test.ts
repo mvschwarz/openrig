@@ -14,10 +14,12 @@ const CHECKER = '["/usr/local/bin/example-write-check"]';
 const ALPHA = "alpha@example-rig";
 const GAMMA = "gamma@example-rig";
 
-interface Input { op: string; actor: { session: string | null; signed: boolean; provenance: string | null }; target: Record<string, unknown>; fields: Record<string, unknown> }
+interface Input { op: string; actor: { session: string | null; signed: boolean; provenance: string | null }; target: Record<string, unknown>; fields: Record<string, unknown>;
+  truncation: null | { limitBytes: number; fields: Record<string, { originalBytes: number; keptBytes: number }> } }
 
 let db: Database.Database;
 let calls: Input[];
+let inputBytes: number[];
 let typed: string[];
 let setting: string;
 let decide: (input: Input) => WriteCheckVerdict;
@@ -28,6 +30,7 @@ beforeEach(() => {
   setSelfHostId("host-a");
   db = createAllMigrationsTestDb();
   calls = [];
+  inputBytes = [];
   typed = [];
   setting = CHECKER;
   decide = () => ({ verdict: "allow" });
@@ -41,6 +44,7 @@ beforeEach(() => {
   const runner: WriteCheckRunner = async (_argv, json, opts) => {
     const input = JSON.parse(json) as Input;
     calls.push(input);
+    inputBytes.push(Buffer.byteLength(json, "utf8"));
     const verdict = decide(input);
     opts.onExit?.();
     return { verdict, exitCode: null, signal: null, ms: 1 };
@@ -109,6 +113,33 @@ describe("send and broadcast (tests 1, 3, 9)", () => {
     expect(res.status).toBe(200);
     expect((await res.json() as { advisories: unknown[] }).advisories).toEqual([
       { code: "write_check_failed_open", host: "host-a", message: "write check failed open on host-a: timed out after 2000 ms" }]);
+  });
+
+  it("a large local send (text and exactText over the input limit) is checked truncated, not refused, and typed whole (test 18)", async () => {
+    const message = "m".repeat(300_000);
+    const text = `From: ${ALPHA}\n---\n${message}\n---\nreply line`;
+    const res = await post("/send", { session: GAMMA, text, exactText: message }, { "X-OpenRig-Session": ALPHA });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toMatchObject({ error: "write_check_input_too_large" });
+    expect(calls).toHaveLength(1);
+    expect(inputBytes[0]).toBeLessThanOrEqual(262_144);
+    // The message alone (exactText) is cut first; the envelope the daemon types is cut only as far as it must be.
+    expect(calls[0]!.truncation).toMatchObject({ limitBytes: 262_144, fields: {
+      exactText: { originalBytes: 300_000, keptBytes: 0 },
+      text: { originalBytes: Buffer.byteLength(text, "utf8") } } });
+    expect(text.startsWith(calls[0]!.fields.text as string)).toBe(true);
+    expect(calls[0]!.truncation!.fields.text!.keptBytes).toBeGreaterThan(200_000);
+    // What is typed is the whole text: only the checker's copy was cut.
+    expect(typed).toEqual([text]);
+  });
+
+  it("a checker that refuses a truncated send refuses it: size never fails open (test 18)", async () => {
+    decide = (input) => input.truncation ? { verdict: "refuse", reason: "too long to judge" } : { verdict: "allow" };
+    const message = "m".repeat(300_000);
+    const res = await post("/send", { session: GAMMA, text: `From: ${ALPHA}\n---\n${message}`, exactText: message }, { "X-OpenRig-Session": ALPHA });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "write_check_refused", reason: "too long to judge" });
+    expect(typed).toEqual([]);
   });
 
   it("a target that moves while the check runs is refused write_check_target_changed", async () => {
