@@ -7,9 +7,10 @@ import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type DaemonState } from "../src/daemon-lifecycle.js";
 import { removeCommand } from "../src/commands/remove.js";
 import { shrinkCommand } from "../src/commands/shrink.js";
+import { printKeptSkills } from "../src/commands/kept-skills-output.js";
 import type { StatusDeps } from "../src/commands/status.js";
 
-const KEPT_HEADER = "Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):";
+const KEPT_HEADER = "Kept 1 team skill file(s) in the seats' own storage:";
 const EDITED = "/tmp/openrig-test/state/seats/rig-1/dev.impl/claude-code/skills/queue-handoff/SKILL.md";
 const HELD = "Seat skills for crew.b kept: its consumer isn't confirmed stopped (/tmp/openrig-test/state/seats/rig-1/crew.b)";
 
@@ -130,5 +131,16 @@ describe("remove/shrink human output names kept skill files and why", () => {
     expect(exitCode).toBe(1);
     expect(out).toContain(KEPT_HEADER);
     expect(out).toContain(`  ${EDITED}`);
+  });
+});
+
+describe("printKeptSkills says what was kept, not why", () => {
+  it("doesn't call a kept file edited: an older daemon's list also holds an unedited copy whose source changed", () => {
+    // As a daemon from before the kept list was split sends it: an unedited OpenRig copy kept because its source changed.
+    const stale = "/tmp/openrig-test/state/seats/rig-1/dev.impl/claude-code/skills/tdd/SKILL.md";
+    const lines: string[] = [];
+    printKeptSkills([stale], (line) => lines.push(line));
+    expect(lines).toEqual(["Kept 1 team skill file(s) in the seats' own storage:", `  ${stale}`]);
+    expect(lines.join("\n")).not.toMatch(/edited|not recorded/);
   });
 });

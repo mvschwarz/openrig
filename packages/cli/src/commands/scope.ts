@@ -1889,7 +1889,7 @@ function buildAuditCommand(): Command {
               proofFilePath: proofFile,
               proofDirExists: fs.existsSync(proofDir),
               proofDirPath: proofDir,
-              proofDirHasEntries: directoryHasEntries(proofDir),
+              proofDirHasEntries: proofDirectoryHasEntries(proofDir),
               hasProofPacket: hasProofPacketForSlice(dogfoodEvidenceRoot, entry),
               // OPR.0.4.4.19 FR-10 backstop inputs.
               proofArtifacts: listProofArtifactsForAudit(proofDir),
@@ -2018,9 +2018,9 @@ function extractFrontmatterRaw(content: string): string | null {
   return match ? match[1]! : null;
 }
 
-function directoryHasEntries(dir: string): boolean {
+function proofDirectoryHasEntries(dir: string): boolean {
   try {
-    return fs.readdirSync(dir).some((entry) => !entry.startsWith("."));
+    return fs.readdirSync(dir).some((entry) => !entry.startsWith(".") || entry.toLowerCase().endsWith(".md"));
   } catch {
     return false;
   }

@@ -370,24 +370,28 @@ describe("what a launch sends and records for denied MCP servers", () => {
   const HARD_LIMIT = 2_097_152;
   // Starts a seat through one adapter's real path, with the real composition of launch settings.
   const through = async (adapterName: "launch" | "resume", stateDir: string, input: { list: string[]; captured?: string[];
-    resume: boolean; relay?: string; events?: boolean }) => {
+    resume: boolean; relay?: string; events?: boolean; folder?: string }) => {
     const terminal = tmux(), composed: string[] = [];
+    // Claude writes outside its working directory only where a listed folder grants it, so this launch gets one.
+    const prepareSeatFolder = input.folder ? () => input.folder! : undefined;
+    if (input.folder) fs.writeFileSync(path.join(stateDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
     const launchTelemetry: ClaudeLaunchTelemetry = async material => {
       composed.push(material.args[material.args.lastIndexOf("--settings") + 1]!);
       return withClaudeLaunchTelemetry(material.args, {
         openrigHome: stateDir, session: material.session, cwd: material.cwd, configDir: stateDir, collector: undefined,
         relay: input.relay ?? "relay", events: input.events ? [{ event: "Stop" }] : undefined, throttleSeconds: null, denied: material.denied,
+        seatFolder: material.seatFolder, onSeatFolderAdded: material.onSeatFolderAdded,
       }, material.warnings);
     };
     const claudeLaunch = input.captured ? { args: input.captured, configDir: null, warnings: [] } : undefined;
     let result: Launched;
     if (adapterName === "launch") {
-      const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {}, stateDir, launchTelemetry });
+      const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {}, stateDir, launchTelemetry, prepareSeatFolder });
       result = await adapter.launchHarness({ ...binding, claudeDeniedMcpServers: input.list,
         ...(claudeLaunch ? { claudeExecutable: "/native/claude", claudeLaunch } : {}) } as never,
       { name: "seat", ...(input.resume ? { resumeToken: "same" } : {}) }) as unknown as Launched;
     } else {
-      const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry });
+      const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry, prepareSeatFolder });
       const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
       args[7] = "n1"; args[26] = input.list as never;
       if (claudeLaunch) { args[16] = "/native/claude"; args[19] = claudeLaunch as never; }
@@ -425,6 +429,108 @@ describe("what a launch sends and records for denied MCP servers", () => {
       expect((JSON.parse(sent) as { deniedMcpServers: unknown }).deniedMcpServers).toEqual([{ serverName: name }]);
       expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual([name]);
       expect(result.appliedLaunch).not.toHaveProperty("claudeDeniedMcpNotApplied");
+    }));
+  });
+
+  const FOLDER = "/topology/rigs/denied-test/seats/claude/own notes";
+  type Sent = { permissions?: { additionalDirectories?: string[] }; deniedMcpServers?: unknown };
+  const sentSettings = (file: string) => JSON.parse(fs.readFileSync(file, "utf8")) as Sent;
+  const listOf = (name: string) => [{ serverName: name }];
+
+  describe.each([
+    ["a new launch through the launch adapter", "launch", false],
+    ["a resume through the resume adapter", "resume", true],
+  ] as const)("%s of a seat with a notes folder", (_name, adapterName, resume) => {
+    it("A20.1 sends the saved list and the notes folder in one settings value and records both", () => inDirectory(async stateDir => {
+      const { result, staged } = await through(adapterName, stateDir, { list: names, resume, folder: FOLDER });
+      expect(result.ok, result.warnings?.join(" ")).toBe(true);
+      expect(staged).toHaveLength(1);
+      expect(sentSettings(staged[0]!).permissions!.additionalDirectories).toEqual([FOLDER]);
+      expect(sentSettings(staged[0]!).deniedMcpServers).toEqual(names.map(serverName => ({ serverName })));
+      expect(result.appliedLaunch).toMatchObject({ claudeDeniedMcpServers: names, claudeNotesFolder: FOLDER });
+    }));
+
+    it("A20.2 leaves out only the list when the two fit without it and not with it", () => inDirectory(async stateDir => {
+      const probe = await through(adapterName, stateDir, { list: ["x"], resume, folder: FOLDER });
+      // One byte over the limit with the folder, and under it without.
+      const name = "x".repeat(HARD_LIMIT - fs.statSync(probe.staged[0]!).size + 2);
+      const { result, staged } = await through(adapterName, stateDir, { list: [name], resume, folder: FOLDER });
+      expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+      expect(staged).toHaveLength(1);
+      expect(sentSettings(staged[0]!).permissions!.additionalDirectories).toEqual([FOLDER]);
+      expect(sentSettings(staged[0]!)).not.toHaveProperty("deniedMcpServers");
+      expect(result.appliedLaunch).toMatchObject({ claudeNotesFolder: FOLDER, claudeDeniedMcpServers: null,
+        claudeDeniedMcpNotApplied: { bytes: HARD_LIMIT + 1 } });
+      expect(result.warnings!.filter(warning => warning.includes("was not applied"))).toHaveLength(1);
+      expect(result.warnings!.filter(warning => warning.includes("added its notes folder"))).toHaveLength(1);
+    }));
+
+    it("A20.3 sends the original and records no folder when the settings are too large without the list too", () => inDirectory(async stateDir => {
+      const captured = ["--settings", JSON.stringify({ filler: "y".repeat(HARD_LIMIT) })];
+      const { result, argv, staged } = await through(adapterName, stateDir,
+        { list: ["github"], captured, resume: true, folder: FOLDER });
+      expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+      // A long inline value goes through a file, which holds the original without the list or the folder.
+      expect(staged).toHaveLength(1);
+      expect(sentSettings(staged[0]!)).toEqual({ filler: "y".repeat(HARD_LIMIT) });
+      expect(argv).not.toContain(FOLDER);
+      expect(result.appliedLaunch).not.toHaveProperty("claudeNotesFolder");
+      // Settings this large can't be read back from their file, so what was sent is recorded as unknown.
+      expect(result.appliedLaunch).toMatchObject({ claudeDeniedMcpServers: { unknown: "settings_file" },
+        claudeDeniedMcpNotApplied: { bytes: expect.any(Number) } });
+      expect(result.warnings!.join(" ")).not.toContain("added its notes folder");
+    }));
+
+    it.each(["over", "exactly at"])("A20.4 keeps the list of a person's own file when the folder takes the settings %s the limit",
+      size => inDirectory(async stateDir => {
+        const mine = path.join(stateDir, "mine.json");
+        const write = (name: string) => fs.writeFileSync(mine, JSON.stringify({ deniedMcpServers: listOf(name) }));
+        write("x");
+        const probe = await through(adapterName, stateDir, { list: ["x"], captured: ["--settings", mine], resume: true, folder: FOLDER });
+        const name = "x".repeat(HARD_LIMIT - fs.statSync(probe.staged[0]!).size + (size === "over" ? 2 : 1));
+        write(name);
+        const before = fs.readFileSync(mine, "utf8");
+        const { result, argv, staged } = await through(adapterName, stateDir,
+          { list: [name], captured: ["--settings", mine], resume: true, folder: FOLDER });
+        expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+        expect(fs.readFileSync(mine, "utf8")).toBe(before);
+        expect(result.warnings!.join(" ")).not.toContain("was not applied");
+        if (size === "over") {
+          expect(argv).toContain(mine);
+          expect(staged).toEqual([mine]);
+          expect(result.appliedLaunch).not.toHaveProperty("claudeNotesFolder");
+        } else {
+          expect(staged).toHaveLength(1);
+          expect(fs.statSync(staged[0]!).size).toBe(HARD_LIMIT);
+          expect(sentSettings(staged[0]!).permissions!.additionalDirectories).toEqual([FOLDER]);
+          expect(sentSettings(staged[0]!).deniedMcpServers).toEqual(listOf(name));
+          expect(result.appliedLaunch).toMatchObject({ claudeNotesFolder: FOLDER });
+        }
+      }));
+  });
+
+  describe.each(["the launch adapter", "the resume adapter", "an in-place restart"])("a seat started with both, then continued by %s", how => {
+    it("A20.5 still has the list and the folder, once", () => inDirectory(async stateDir => {
+      const started = await through("launch", stateDir, { list: names, resume: false, folder: FOLDER });
+      const captured = ["--settings", started.staged[0]!];
+      let file: string, folder: unknown;
+      if (how === "an in-place restart") {
+        const adapter = new ClaudeCodeAdapter({ tmux: tmux(), fsOps: files, sleep: async () => {}, stateDir, prepareSeatFolder: () => FOLDER });
+        const built = await adapter.buildRestartCommand(binding as never,
+          { args: captured, resumeToken: "same", executable: "/native/claude", configDir: stateDir });
+        if (!built.ok) throw new Error(built.error);
+        file = built.command.match(/[^\s'"=]+\.json\b/g)!.find(entry => entry.startsWith(stateDir))!;
+        folder = built.claudeNotesFolder;
+      } else {
+        const next = await through(how === "the launch adapter" ? "launch" : "resume", stateDir,
+          { list: names, captured, resume: true, folder: FOLDER });
+        expect(next.staged).toHaveLength(1);
+        file = next.staged[0]!;
+        folder = next.result.appliedLaunch!.claudeNotesFolder;
+      }
+      expect(sentSettings(file).permissions!.additionalDirectories).toEqual([FOLDER]);
+      expect(sentSettings(file).deniedMcpServers).toEqual(names.map(serverName => ({ serverName })));
+      expect(folder).toBe(FOLDER);
     }));
   });
 

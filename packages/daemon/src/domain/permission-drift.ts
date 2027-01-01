@@ -27,6 +27,8 @@ export interface AppliedLaunchObservation {
   /** Beside the list sent, never in its place: the saved list this launch left out. */
   claudeDeniedMcpNotApplied?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied;
   statusLineDecision?: import("./types.js").StatusLineDecision;
+  /** The notes directory this launch actually added, after private settings composition succeeded. */
+  claudeNotesFolder?: string | null;
 }
 
 export type TransportState = "healthy" | "connect" | "timeout" | "response";

@@ -4,7 +4,7 @@ import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/cl
 import { claudeDeniedMcpServersForLaunch, keptClaudeDeniedMcpServersWarning, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
-import { transportClaudeSettings } from "./claude-settings-transport.js";
+import { transportClaudeSettings, withClaudeSeatFolder } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
 import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
@@ -21,6 +21,7 @@ import { observeClaudePermission, type AppliedLaunchObservation } from "../domai
 import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
 
 export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: true } & (
   // `launchedProcess` (Claude): the process this resume's own identity check observed (#1077).
@@ -51,6 +52,7 @@ interface ClaudeResumeOptions {
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
+  prepareSeatFolder?: PrepareCodexSeatFolder;
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
   /** #3871: the seat's Remote Control choice, read at each restore as on a fresh launch; null when unset. */
@@ -179,6 +181,7 @@ export class ClaudeResumeAdapter {
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
+    const seatFolder = this.options.prepareSeatFolder ? () => this.options.prepareSeatFolder!(tmuxSessionName, true) : undefined;
     let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
@@ -216,14 +219,21 @@ export class ClaudeResumeAdapter {
     let deniedNotApplied: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied | undefined;
     // Only captured arguments hold a list that can stand in for a saved one that doesn't fit.
     const capturedDenied = sentNative && continuation?.args ? capturedClaudeDeniedMcpServers(continuation, settingsSeat) : null;
-    const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
-      args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
-      onStatusLineDecision: decision => { statusLineDecision = decision; },
-      configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-      executable: managed?.executable ?? executable, warnings: tokenWarnings,
-      ...(deniedMcpServers.names ? { denied: { saved: deniedMcpServers.names, previous: capturedDenied,
-        onNotApplied: result => { deniedNotApplied = result; } } } : {}),
-    }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    let claudeNotesFolder: string | null = null;
+    const transportSettings = async (args: string[]) => {
+      const denied = deniedMcpServers.names ? { saved: deniedMcpServers.names, previous: capturedDenied,
+        onNotApplied: (result: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied) => { deniedNotApplied = result; } } : undefined;
+      if (!nodeId || !this.options.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined, denied, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
+      return transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
+        args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName, seatFolder,
+        onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
+        executable: managed?.executable ?? executable, warnings: tokenWarnings,
+        ...(denied ? { denied } : {}),
+      }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");
@@ -245,7 +255,7 @@ export class ClaudeResumeAdapter {
       : managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedNotApplied ? null : deniedMcpServers.names ?? null;
     if (sentDenied && "handwritten" in sentDenied && !deniedNotApplied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(tmuxSessionName, !!deniedMcpServers.warning));
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}),
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}),
       claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,
       claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied,
       ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}) };

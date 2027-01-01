@@ -3,7 +3,7 @@
 // this ask to that person, and the recorded answer's own reply row is the gateway's Slack answer. Never from 'slack-ask-settled' timing.
 // Shapes as Core records them.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {slackAsked,slackPosted,isSlackReply,slackReplyStep,recordedViaSlack} from '../server/places/lib/items.mjs';import {actorWords,historyActor,historyLabel} from '../web/places/work/view.mjs';
+import {slackAsked,slackPosted,isSlackReply,slackReplyStep,recordedViaSlack,toItem} from '../server/places/lib/items.mjs';import {actorWords,historyActor,historyLabel,provenSeat,recordedAnswerAttribution} from '../web/places/work/view.mjs';
 const OWNER='cus-example0000002@external',ITEM='qitem-20261116085014-000000000000000b',REPLY='qitem-human-answer-75dc329e058337fc537f';
 const hist=[
   {ts:'2026-11-16T08:50:14.869Z',actorSession:'workshop-lead@bakery',state:'pending',transitionNote:'created'},
@@ -75,3 +75,18 @@ test('a colleague\'s Slack click on the owner\'s card is theirs, in Slack; the e
   assert.equal(slackPosted(hist.map((t)=>({...t,actorSession:t.actorSession==='daemon@kernel'?'someone@rig':t.actorSession}))),false,'only the daemon posts');
 });
 
+// Core stamps a person's answer that came by their urgent text route 'gateway:text:v1', with the person their phone maps to.
+// It read 'someone'. Studio names that person, by text, as it names a Slack answer's person, in Slack. A text proves a person,
+// never a seat, and its history steps keep their state's label: Core stamps texted words that answered nothing the same way.
+test('Core\'s gateway:text:v1 stamp reads as the person, by text, from Core\'s row through to the recorded answer',()=>{
+  assert.equal(actorWords({kind:'you',address:OWNER},'gateway:text:v1'),'you, by text');
+  assert.equal(actorWords({kind:'person',address:'pat@external',name:'Pat'},'gateway:text:v1'),'Pat, by text');
+  assert.equal(actorWords({kind:'agent',name:'lead'},'gateway:text:v1'),'someone','only a person answers by text');
+  assert.equal(provenSeat({kind:'unknown',address:'lead@test-rig'},'gateway:text:v1'),null,'never a seat');
+  const h={state:'done',actor:{kind:'person',name:'Pat'},provenance:'gateway:text:v1'};
+  assert.equal(`${historyLabel(h)} by ${historyActor(h,{})}`,'Done by Pat, by text');
+  const row={qitemId:'qitem-texted-answer',state:'done',destinationSession:'pat@external',sourceSession:'asker@test-rig',summary:'Approve the release now?',humanIntent:'decision',
+    answers:[{by:'pat@external',text:'yes',at:'2026-12-24T10:00:00Z',recordedIdentity:{provenance:'gateway:text:v1',principal:'pat'}}]};
+  const i=toItem(row,{who:{person:{entityId:'owner'},people:[{id:'pat',name:'Pat'}]}});
+  assert.equal(recordedAnswerAttribution(i),'Pat, by text');
+});
