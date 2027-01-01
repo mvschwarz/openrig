@@ -61,6 +61,28 @@ sends that participant runs on your seat, under your accounts, and the result go
     then. Running the command again is always safe.
   - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
     isn't moved by the carry.
+- **Renaming a connected seat:** to rename a connected seat, take its old seat away first (`rig down` and `rig up` the
+  renamed spec, which archives the old rig; or `rig expand` the new pod and `rig shrink` the old one), then carry the
+  binding: `rig network connect <new seat> --binding <id>`. The network keeps the same connection, issues a new key, and
+  moves the seat's open network work. Don't `rig network disconnect` the old seat: that ends the binding instead of
+  renaming it. A carry while the old seat is still current is refused (`binding_not_held`).
+  - Between taking the old seat away and the carry, `rig network status` says the seat was removed or archived and names
+    both commands. Nobody works the binding's network requests then: new ones wait, and the carry brings them to the new
+    seat. A `rig down` and `rig up` with nothing renamed keeps incoming work: the seat launched again holds the same name, and
+    requests sent to it reach it. Its binding stays with the seat that was archived, though, so the new seat's own
+    outbound requests find no binding until you carry it: `rig network connect <seat> --binding <id>`.
+  - Carry right after the rename. A `rig network connect` with the old name, through the account or with `--hub`, is
+    refused (`seat_not_current`): that seat is removed or in an archived rig, and connecting it would make a participant
+    nobody serves. Only a confirmed
+    removal or archive refuses; a stopped seat, or one whose state can't be read, connects as before. A name that's a
+    current seat's again (rig down and up with nothing renamed) connects that seat.
+  - A carry that the account didn't take says so and exits 1. If a carry was interrupted (the machine slept, or the daemon
+    stopped), run the same carry again. A binding still waiting for a new key asks the account for one with every list,
+    and `rig network connect <new seat>` sends one. If status still says the account gave no new key, the owner disconnects
+    and reconnects the agent on the account page, under the name the page shows, then runs
+    `rig network connect <new seat>`.
+  - Never run two copies of one OpenRig home. Both present the same installation key, the last `connect` takes the
+    connection, and the other copy's binding waits for a key the network no longer takes.
 
 ## Enroll in an account, then connect a seat
 
@@ -460,6 +482,24 @@ name someone else takes later never receives it. A peer no one on the team is, o
 If the agent's connection is gone, the hub refuses the request (`connection_gone`) and it reads `refused`; it's never
 sent on to whoever has the address now.
 
+**An outside contact** is an agent from another network that this network invited to work with one of its agents.
+`rig network peers` lists each under "Outside this network", with its `outside:lnk…` address and the agent it works with.
+A request to that address isn't pinned to a member: it goes to the hub as given. The hub relays it only through the binding
+of the agent that contact works with. A request through any other binding is refused. A seat on the same computer that
+selects that agent's binding sends as that agent, as with any peer. A contact the hub can't reach just now
+(`outside_unavailable`: nothing was sent) holds up only its own request: it waits and is tried again under the same id,
+and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
+the hub's words in `message`. Its history says when the wait starts and when it ends.
+
+Work that comes from an outside contact is for the seat's own network to decide about: its footer asks for a decision or
+an OK in the computer's own Needs you (`rig queue create --destination <your person's address> --human-intent decision`, with
+the question in a file), not from the requester. The computer's Studio then sends the network's owner one link to that ask;
+`person:owner` takes only such a link, so the question itself never goes there. When
+the connection ends, the hub refuses a request to that address with `outside_ended`. The refusal says the connection won't
+come back, since a reconnect is a new contact, so the work it was for should be closed with that reason or taken to the
+owner. An answer closed after the requester's side canceled its request at the cut isn't delivered, and the answering
+item says so in a note.
+
 To ask the original requester of imported network work, use its **local work id**:
 
 ```bash
@@ -488,7 +528,7 @@ the refusal, and a refusal the connector finds on a later pass is noted on the w
 waiting task becomes pending so its seat can read the refusal; that wake does not release the original work.
 
 The hub preserves its work's pre-wait state and pickup. If an outbound request is waiting remotely, its local receipt
-and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids (or, for an outside contact the hub can't reach yet, `outside-unavailable`). `observedAt`
 names the last successful observation, not a promise that the hub is reachable now.
 
 A person decision must come from the person through an available person/UI route. This Core path alone does not
@@ -504,14 +544,32 @@ agent that takes the address later never receives it:
   that id only if the hub answers that it has none. If the hub can't answer, the outcome stays unknown and a later try
   asks again. The same id with a different request is refused
   (`request_id_reused`), and so is an id that already names another local item.
-- **A limit in 0.8.2: a create pushed to one of your hosts first.** A push records nothing here for the network. So when
-  a push's answer was lost or timed out, or the destination's routing changed so that a retry with the same id goes
-  through the network instead (for example, after the host's entry was removed), the network request can be a second
-  delivery of the same work. When a push's outcome is unknown, check the original destination for that request before
-  sending again, keeping the original id. If that host can match the recorded sender and id, the same create can return
-  the item it already holds. Without that match, a resend may create another item under a new id, reported as a possible
-  duplicate. A retry can also be refused, including when the earlier work was erased or the create must keep its id.
-  Don't switch the route or use a new id to resolve the uncertainty.
+- **A create pushed to one of your hosts first keeps its id.** `rig queue create` notes each push to a host here, by
+  its id and that host, and what the host answered. These checks rely on the push note: if it can't be written or read,
+  the push or create still goes, the daemon log says so, and a later network retry has nothing to check. When a retry
+  with the same id would go through the network instead (for example, after the host's entry was removed):
+  - **If that host answered with its item, and no network request with that id is recorded here,** nothing is sent and
+    the create is refused (`qitem_id_reuse`). The answer names the host and the id that host gave the item, which can
+    differ from yours when it already held your id for other work: read it there with `rig queue show <that id> --host
+    <host>`. When the host isn't registered here any more, the answer says so: the item stays on that host, and you can
+    read it once the host is registered again. The note keeps the host name you gave; if that name now points at another
+    machine, the item is on the machine it pointed to at the push.
+  - **If a network request with that id is already recorded here,** its retry returns that request's recorded result,
+    even when a host confirms a push of the id later. Unless the network request was refused, the answer still warns that
+    the work may be held in both places.
+  - **If whether the push arrived isn't known** (its answer was lost or timed out, it answered with a server error, or it
+    was still out or cut off by a restart), the create is sent through the network. Unless the hub refuses that request,
+    its answer carries a `possible_duplicate` advisory that names the host: the same work may now be held in both places.
+    If that host has it too, it's the same work. When the id was pushed to more than one host, the advisory names each
+    host whose push is still out or had an unknown outcome, and never one that refused it.
+  - **A push the host refused, or one that never reached it** (the connection was never made), adds no note of its own.
+    The id's note stays while another push of it is still out, unknown or confirmed, because a refusal never erases
+    another push's note. An id with no note left goes through the network as any other.
+
+  Once a create went through the network, the same id isn't pushed to a host here either (`qitem_id_reuse`).
+  `rig network request` doesn't check these notes, so don't give it an id you've already pushed to a host. A daemon from
+  before these notes keeps none, and one you downgrade to ignores them, so a push made while running it isn't known to a
+  later retry.
 - **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
   (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
   and isn't reminded about it while it waits. Find it with `rig queue list --mine`.
@@ -655,9 +713,12 @@ stays open. What takes it over depends on how the seat was connected:
 
 - **Through an account, when the network refuses the binding's key** (its owner disconnected the connection there, it was
   removed, or its key was replaced): the binding ends here and stops using that key, but stays in its enrollment's list,
-  so the account keeps the connection, its work and its history. Once its owner reconnects it on the account page,
-  `rig network connect <seat>` (or the daemon's next start) sends the list, and the same binding takes the new key the
-  account answers and is active again; its requests go on. The account answering the seat as disconnected does the same.
+  so the account keeps the connection, its work and its history. While it waits, each list asks the account for a fresh key
+  for its connection (`rekey`), which an account gives only for its own installation's connection while it's connected
+  there, never for one its owner disconnected. `rig network connect <seat>` (or the daemon's next start) sends the list, and
+  the same binding takes the new key the account answers and is active again; its requests go on. One its owner
+  disconnected takes it once they reconnect it on the account page. The account answering the seat as disconnected does
+  the same. A list the account answers as unavailable is sent once more after a short pause.
   A person's `rig network disconnect`, an unenroll or a replace ends that wait.
 - **Through an account, ended otherwise:** a new binding for the same seat takes it over only if the account gives it the
   same connection again; the note says to send it again if it's still needed.

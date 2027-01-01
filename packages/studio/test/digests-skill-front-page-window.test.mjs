@@ -83,6 +83,21 @@ test("a page written before its window ended (00:44) doesn't stop the 07:00 run:
   assert.equal(draftFrontPage(dir, { date: SAT, author: "a@k", timeZone: LA, until: MORNING + 3600000, now: MORNING + 3600000 }, press).already, FRONT_WORDS.already);
 });
 
+// The page's own record of what it covers: a page drafted by hand before the time (its band ends then) but filed after it is still a
+// part-day page, whenever its file was written. Its header carries the band's end, so the 07:00 run writes the whole page.
+test("a page drafted before its time but filed after it doesn't stand as the day's page: its header says where its band ends", { skip }, (t) => {
+  const dir = tmp(t);
+  const handRun = Z("2026-12-19T14:50:00Z");   // Sat 06:50 PT
+  const d = draftFrontPage(dir, { date: SAT, author: "advisor-lead@kernel", timeZone: LA, until: handRun, now: handRun }, press);
+  const page = `${d.header.replace('"title":""', '"title":"A quiet day"')}<p data-band>SINCE YESTERDAY MORNING</p><p data-quiet>A quiet day: nothing new since yesterday.</p>`;
+  const filed = fileNext(dir, { kind: "front-page", date: SAT, slug: null }, page, press).file;
+  const late = new Date(Z("2026-12-19T15:05:00Z"));   // filed at 07:05 PT
+  fs.utimesSync(filed, late, late);
+  const n = draftFrontPage(dir, { date: SAT, author: "advisor-lead@kernel", timeZone: LA, until: Z("2026-12-19T15:10:00Z"), now: Z("2026-12-19T15:10:00Z") }, press);
+  assert.equal(n.already, undefined, "a 06:50 band filed at 07:05 isn't the 07:00 edition");
+  assert.ok(n.earlier); assert.ok(n.page);
+});
+
 // ---- the whole night, through the script, on a simulated clock ---------------------------------------------------------------------
 const NODES = [{ logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel", rigId: "r-kernel" }, { logicalId: "operator.agent", canonicalSessionName: "operator-agent@kernel", rigId: "r-kernel" },
   { logicalId: "crew.planner", canonicalSessionName: "planner@orchard", rigId: "r-orchard" }];

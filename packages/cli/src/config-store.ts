@@ -137,6 +137,7 @@ export interface RiggedConfig {
     readinessTimeoutSeconds: number;
     codex: {
       hooksEnabled: boolean;
+      prereviewWindowSeconds: number;
     };
   };
   // Slice 27 — Claude auto-compaction policy. Operator-configurable
@@ -154,7 +155,7 @@ export interface RiggedConfig {
   // defaults to loading the canonical restore skill plus a user-owned
   // extra instruction file path for mission-specific reading lists.
   policies: {
-    seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; protectedRigs: string; optInRigs: string };
+    seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; onDemandQuietSeconds: number; protectedRigs: string; optInRigs: string };
     claudeCompaction: {
       preparationRoot: string;
       enabled: boolean;
@@ -251,6 +252,7 @@ export interface RiggedConfig {
     watchdogKeepPerJob: number;
     streamDays: number;
     streamMaxItems: number;
+    execRunEventsDays: number;
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
@@ -380,11 +382,12 @@ const DEFAULTS = {
     readinessTimeoutSeconds: 30,
     codex: {
       hooksEnabled: true,
+      prereviewWindowSeconds: 0,
     },
   },
   // Slice 27 — opt-in default-off. Threshold default 80% per spec.
   policies: {
-    seatScale: { enabled: false, observe: true, idleThresholdMinutes: 240, maxReapsPer24h: 12, protectedRigs: '["coordination"]', optInRigs: "[]" },
+    seatScale: { enabled: false, observe: true, idleThresholdMinutes: 240, maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: '["coordination"]', optInRigs: "[]" },
     claudeCompaction: {
       preparationRoot: "",
       enabled: false,
@@ -469,6 +472,8 @@ const DEFAULTS = {
     watchdogKeepPerJob: 50,
     streamDays: 30,
     streamMaxItems: 20000,
+    // #4903: exec run events, removed this many days after the run's outcome; 0 keeps them.
+    execRunEventsDays: 30,
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
@@ -589,6 +594,8 @@ export const VALID_KEYS = [
   "feed.subscriptions.audit_log",
   // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
   "runtime.codex.hooks_enabled",
+  // Opt-in Codex PermissionRequest pre-review window; off by default (0..120 whole seconds).
+  "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
   // 8 ConfigStore keys (lockstep with daemon SETTINGS_VALID_KEYS).
@@ -611,6 +618,7 @@ export const VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -664,6 +672,7 @@ export const VALID_KEYS = [
   // Slice 22 outcome 9 — stream retention: unreferenced items older than N days or beyond the newest N.
   "retention.stream_days",
   "retention.stream_max_items",
+  "retention.exec_run_events_days",
   // The history-only event types of `events` older than N days, 0 (default) keeps them; lockstep with the daemon twin.
   "retention.events_days",
   // Closed queue work: content erased N days after it closed, then the row (only its id kept); 0 (default) keeps them;
@@ -763,6 +772,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   // Net-new key post-rename: OPENRIG_X primary only per the 5-key
   // boundary doctrine (no RIGGED_X legacy on net-new keys).
   "runtime.codex.hooks_enabled": { primary: "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED" },
+  "runtime.codex.prereview_window_seconds": { primary: "OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS" },
   "runtime.readiness_timeout_seconds": { primary: "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS" },
   // Slice 27 — Claude auto-compaction policy. OPENRIG_X primary only
   // (net-new keys, no legacy).
@@ -783,6 +793,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -823,6 +834,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
   "retention.stream_max_items": { primary: "OPENRIG_RETENTION_STREAM_MAX_ITEMS" },
+  "retention.exec_run_events_days": { primary: "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS" },
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
@@ -904,6 +916,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "feed.subscriptions.progress": ["feed", "subscriptions", "progress"],
   "feed.subscriptions.audit_log": ["feed", "subscriptions", "auditLog"],
   "runtime.codex.hooks_enabled": ["runtime", "codex", "hooksEnabled"],
+  "runtime.codex.prereview_window_seconds": ["runtime", "codex", "prereviewWindowSeconds"],
   "runtime.readiness_timeout_seconds": ["runtime", "readinessTimeoutSeconds"],
   "policies.claude_compaction.preparation_root": ["policies", "claudeCompaction", "preparationRoot"],
   "policies.claude_compaction.enabled": ["policies", "claudeCompaction", "enabled"],
@@ -922,6 +935,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -960,6 +974,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
   "retention.stream_max_items": ["retention", "streamMaxItems"],
+  "retention.exec_run_events_days": ["retention", "execRunEventsDays"],
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
@@ -1177,6 +1192,15 @@ export function ignoredOriginEntries(raw: string): string[] {
 function coerceValue(key: ValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const defaultVal = getDefaultValue(key, workspaceRoot);
   if (typeof defaultVal === "number") {
+    // This key caps rather than rejects an out-of-range whole number, so a person (or a seat
+    // launched with a hand-set env var) who overshoots the window gets the longest/shortest
+    // window instead of a failed write.
+    if (key === "runtime.codex.prereview_window_seconds") {
+      if (!/^-?\d+$/.test((raw ?? "").trim())) {
+        throw new Error(`Invalid value for ${key}: must be a whole number of seconds, got "${raw}"`);
+      }
+      return Math.min(120, Math.max(0, parseInt(raw, 10)));
+    }
     const n = parseInt(raw, 10);
     if (isNaN(n)) throw new Error(`Invalid value for ${key}: expected a number, got "${raw}"`);
     return n;
@@ -1313,6 +1337,13 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for runtime.readiness_timeout_seconds: must be an integer in [1, 600], got "${raw}"`);
     }
   },
+  // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
+  // (a hand-edited config.json) against a value of the wrong shape entirely.
+  "runtime.codex.prereview_window_seconds": (_raw, coerced) => {
+    if (typeof coerced !== "number" || !Number.isInteger(coerced)) {
+      throw new Error("Codex pre-review window must be a whole number of seconds");
+    }
+  },
   // tmux trims a full pane by a tenth of the limit, so 2000 keeps the 1000-row transcript window.
   "terminal.history_limit": (raw, coerced) => {
     if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 2000 || coerced > 1_000_000) {
@@ -1358,6 +1389,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
     // #3836 review: match the daemon reader's supported range (1..10000).
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
+  },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
   },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
@@ -1493,6 +1529,13 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for retention.closed_content_days: must be an integer >= 0 (0 keeps the content), got "${raw}"`);
     }
   },
+  "retention.exec_run_events_days": (raw, coerced) => {
+    // As retention.send_log_text_days below: a saved 1e21 reads back as the same whole number, never as the 30-day default.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.exec_run_events_days: must be an integer >= 0 (0 keeps them), got "${raw}"`);
+    }
+  },
   "retention.closed_metadata_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
@@ -1569,6 +1612,33 @@ function coerceAndValidate(key: ValidKey, raw: string, workspaceRoot: string): s
 // closure expects (raw, coerced) to drive its regex check too; pass the
 // stringified value so a string-typed file value (e.g., "80abc" written
 // directly into config.json) still trips the regex.
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: unknown; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  // Any other value keeps exactly the effect it had: the value itself, which OpenRig's own check reads by truthiness and the
+  // launcher's strict check (=== true) doesn't read as an opt-in, so Claude's own idle compaction stays. Its description
+  // never throws (a value too deep to serialize is named by its type).
+  let shown: string;
+  try { shown = JSON.stringify(value) ?? String(value); } catch { shown = Array.isArray(value) ? "an array" : `a ${typeof value}`; }
+  if (shown.length > 80) shown = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+  return { value, warning: `file value for policies.claude_compaction.enabled is ${shown}, not a JSON boolean; `
+    + `it keeps its effect from before (OpenRig's own compaction reads it as ${value ? "on" : "off"}; Claude's own idle compaction stays). `
+    + "Write true or false (rig config set policies.claude_compaction.enabled true|false)" };
+}
+
+/** The warning above, printed once per distinct text in this process, not on every policy read. */
+const warnedCompactionValues = new Set<string>();
+function warnCompactionValueOnce(prefix: string, warning: string): void {
+  if (warnedCompactionValues.has(warning)) return;
+  warnedCompactionValues.add(warning);
+  process.stderr.write(`${prefix} ${warning}\n`);
+}
+
 function validateTypedFileValue(key: ValidKey, value: string | number | boolean): void {
   const check = KEY_CONSTRAINTS[key];
   if (!check) return;
@@ -1741,6 +1811,7 @@ export class ConfigStore {
         readinessTimeoutSeconds: v("runtime.readiness_timeout_seconds") as number,
         codex: {
           hooksEnabled: v("runtime.codex.hooks_enabled") as boolean,
+          prereviewWindowSeconds: v("runtime.codex.prereview_window_seconds") as number,
         },
       },
       policies: {
@@ -1760,6 +1831,7 @@ export class ConfigStore {
           observe: v("policies.seat_scale.observe") === true,
           idleThresholdMinutes: Number(v("policies.seat_scale.idle_threshold_minutes")),
           maxReapsPer24h: Number(v("policies.seat_scale.max_reaps_per_24h")),
+          onDemandQuietSeconds: Number(v("policies.seat_scale.on_demand_quiet_seconds")),
           protectedRigs: String(v("policies.seat_scale.protected_rigs")),
           optInRigs: String(v("policies.seat_scale.opt_in_rigs")),
         },
@@ -1815,6 +1887,7 @@ export class ConfigStore {
         watchdogKeepPerJob: v("retention.watchdog_keep_per_job") as number,
         streamDays: v("retention.stream_days") as number,
         streamMaxItems: v("retention.stream_max_items") as number,
+        execRunEventsDays: v("retention.exec_run_events_days") as number,
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
@@ -1901,6 +1974,18 @@ export class ConfigStore {
     // detection in the file branch answers identically on both paths.
     const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
     return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+  }
+
+  /** #5755: the file's own daemon.port (what resolveFileValue gives) and the daemon host and port resolve() gives, from ONE
+   *  read of the config file, so a file that changes or goes away in between can't mix two versions of it. */
+  resolveDaemonFromOneRead(): { filePort: string | number | boolean | undefined; host: string; port: number } {
+    const fileConfig = this.readConfigFile();
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return {
+      filePort: this.resolveFileValueFromConfig("daemon.port", fileConfig, workspaceRoot),
+      host: this.resolveOne("daemon.host", fileConfig, workspaceRoot).value as string,
+      port: this.resolveOne("daemon.port", fileConfig, workspaceRoot).value as number,
+    };
   }
 
   /** Resolve all valid keys with sources. Convenience for the UI. */
@@ -2006,6 +2091,11 @@ export class ConfigStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return undefined;
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) warnCompactionValueOnce("[openrig-config]", read.warning);
+        return read.value as string | number | boolean;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back

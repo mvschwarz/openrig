@@ -81,7 +81,7 @@ import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/re
 import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
-import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
+import { resolveReadinessTimeoutMs, resolveCodexPrereviewWindowSeconds } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import {
   CODEX_CONVERSATION_PLUGIN_KEY, CODEX_CONVERSATION_PLUGIN_OFF, CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY,
@@ -140,7 +140,7 @@ const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/open
 import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProcess, observeCodexForkProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { codexPluginContentHash, shippedCodexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { platformPluginFile } from "../domain/windows-claude-plugin-hooks.js";
-import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
+import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 import { CODEX_TOOL_HOOKS_RESOURCE, CODEX_TOOL_HOOK_LABEL, OPENRIG_ACTIVITY_HOOK_EVENTS, codexToolHookRecordPath, parseCodexToolHookRecord, parseCodexToolHooks, planCodexToolHooks, withoutDeclaredToolHooks, type CodexToolHook, type ToolHookEventPlan } from "../domain/codex-tool-hooks.js";
@@ -803,7 +803,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
             };
             if (!hasChoice(parseToml(content)) && !grantLayers.some(layer => layer.state === "read" && hasChoice(parseToml(layer.content)))) {
               content = upsertCodexHookTrust(content, key, hash);
-              if (off.has(event) && handler.command.includes("hooks/scripts/activity-relay.cjs")) {
+              if (off.has(event) && groupIndex === 0 && handlerIndex === 0) {
                 content = upsertCodexHookDisabled(content, key);
                 mirrors[key] = event;
               }
@@ -1630,7 +1630,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
-  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, _sendInteractiveText?: (text: string) => Promise<void>,
+  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
     beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult> {
     try { this.ensureManagedBootstrap(binding); } catch (err) {
       console.error(`[openrig] codex bootstrap warning: ${(err as Error).message}`);
@@ -1667,6 +1667,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           case "send_text": {
             if (binding.tmuxSession) {
               await beforeTyping?.();
+              if (sendInteractiveText) { await sendInteractiveText(content); break; }
               const textResult = await this.tmux.sendText(binding.tmuxSession, content);
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);
@@ -2415,7 +2416,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
     return this.seatLaunchEnvironment
-      ? await this.seatLaunchEnvironment.command(binding.tmuxSession!, cmd, { codexCwd: binding.cwd, nodeId: binding.nodeId, generation: binding.launchGeneration, runtime: this.runtime, ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}), ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(launchShell !== undefined ? { launchShell } : {}), ...this.ownHomeCommandOpt(binding) })
+      ? await this.seatLaunchEnvironment.command(binding.tmuxSession!, cmd, { codexCwd: binding.cwd, nodeId: binding.nodeId, generation: binding.launchGeneration, runtime: this.runtime, prereviewWindowSeconds: resolveCodexPrereviewWindowSeconds(this.readinessSettings), ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}), ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(launchShell !== undefined ? { launchShell } : {}), ...this.ownHomeCommandOpt(binding) })
       : this.launchCommand(cmd, this.homeFor(binding));
   }
 
@@ -2828,6 +2829,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(src, dest);
           record(dest, src, content);
         }
+        // Copied whole: a file its source gains later makes the copy behind it (seatSkillsBehindSource).
+        if (seatSkillsRoot && entry.category === "skill" && notProjected.length === 0) recordSeatSkillFolderCopied(seatSkillsRoot, targetDir, entry.absolutePath);
         const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
         if (pluginLoss) warnings.push(pluginLoss);
       } else {
@@ -4786,28 +4789,32 @@ export async function defaultListProcessesOrThrow(): Promise<CodexProcess[]> {
 }
 
 function findCodexDescendantPids(
-  processes: Array<{ pid: number; ppid: number; command: string }>,
+  processes: CodexProcess[],
   parentPid: number
 ): number[] {
-  const childrenByParent = new Map<number, Array<{ pid: number; command: string }>>();
+  const childrenByParent = new Map<number, CodexProcess[]>();
   for (const proc of processes) {
     const siblings = childrenByParent.get(proc.ppid) ?? [];
-    siblings.push({ pid: proc.pid, command: proc.command });
+    siblings.push(proc);
     childrenByParent.set(proc.ppid, siblings);
   }
 
   const matches: number[] = [];
-  const visit = (pid: number): void => {
-    for (const child of childrenByParent.get(pid) ?? []) {
-      visit(child.pid);
-      if (commandLooksLikeCodex(child.command)) {
-        matches.push(child.pid);
-      }
+  const seen = new Set([parentPid]);
+  const root = processes.find(row => row.pid === parentPid);
+  const stack = [root ?? { pid: parentPid, command: "", startedAt: undefined }];
+  // Visit siblings right to left, then reverse for child-first lookup in census order.
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    if (parent.pid !== parentPid && commandLooksLikeCodex(parent.command)) matches.push(parent.pid);
+    for (const child of childrenByParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
+      stack.push(child);
     }
-  };
-
-  visit(parentPid);
-  return matches;
+  }
+  return matches.reverse();
 }
 
 /** #3385: the version folders Codex keeps for openrig-core in `cacheRoot` other than `version`: none when there's no cache

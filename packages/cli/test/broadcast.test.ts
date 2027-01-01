@@ -28,6 +28,13 @@ describe("Broadcast CLI", () => {
     expect(podOption?.description).toContain("unless --rig is set");
   });
 
+  it("says --force changes nothing, as rig send's help does, instead of promising a send to busy targets", () => {
+    const force = broadcastCommand().options.find((option) => option.long === "--force");
+    expect(force?.description).not.toContain("Send even if targets appear mid-task");
+    expect(force?.description).toContain("no-op");
+    expect(force?.description).toContain("never bypasses");
+  });
+
   let server: http.Server;
   let port: number;
   let broadcastPosts = 0;
@@ -57,6 +64,16 @@ describe("Broadcast CLI", () => {
               results: [
                 { ok: true, sessionName: "dev-impl@fail-rig" },
                 { ok: false, sessionName: "dev-qa@fail-rig", error: "send failed" },
+              ],
+            }));
+          } else if (parsed.rig === "busy-rig") {
+            // A busy pane is sent to with an advisory on that recipient's own result.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              total: 2, sent: 2, failed: 0,
+              results: [
+                { ok: true, sessionName: "a@busy-rig", warning: "a@busy-rig was busy (mid-turn); the message was sent and lands when its turn ends." },
+                { ok: true, sessionName: "b@busy-rig" },
               ],
             }));
           } else if (parsed.rig === "notice-rig") {
@@ -193,6 +210,21 @@ describe("Broadcast CLI", () => {
     expect(output).toContain("Advisory:");
     expect(output).toMatch(/no way of knowing who sent/i);
     expect(output).toMatch(/sign/i);
+  });
+
+  // A recipient's own advisory (a busy pane sent to with one) is printed under its line, as rig send prints it: --force's
+  // help says a busy pane is sent to with an advisory, so the person sees it, not only "sent".
+  it("broadcast prints each recipient's own advisory under that recipient's line", async () => {
+    const { stdout, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "busy-rig", "hello"]);
+    });
+    expect(stdout).toEqual([
+      "a@busy-rig: sent",
+      "a@busy-rig: Advisory: a@busy-rig was busy (mid-turn); the message was sent and lands when its turn ends.",
+      "b@busy-rig: sent",
+      "2/2 delivered",
+    ]);
+    expect(exitCode).not.toBe(1);
   });
 
   it("broadcast prints each recipient's compaction notice under that recipient's line, exit code unchanged", async () => {

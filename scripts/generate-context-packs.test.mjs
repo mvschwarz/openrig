@@ -87,6 +87,7 @@ test("generates a valid, daemon-parseable pack per skill; SKILL.md is the instru
         "notes..md": "# Literal filename dots\n",
         "helper.sh": "#!/bin/sh\necho no\n",
         "example.ts": "export const x = 1;\n",
+        "helper.cjs": 'throw new Error("pack helpers must remain inert text");\n',
         "feedback.md": "internal\n",       // mirror EXCLUDE
         "notes.local.md": "local\n",        // mirror EXCLUDE (*.local.md)
       },
@@ -115,6 +116,8 @@ test("generates a valid, daemon-parseable pack per skill; SKILL.md is the instru
     assert.equal(readFileSync(join(out, "skills/process/tdd/notes..md"), "utf8"), "# Literal filename dots\n");
     assert.ok(paths.includes("helper.sh"), "helper.sh must be packed (mirror ship set)");
     assert.ok(paths.includes("example.ts"), "example.ts must be packed (mirror ship set)");
+    assert.ok(paths.includes("helper.cjs"), "CommonJS helpers must be packed as inert text");
+    assert.equal(readFileSync(join(out, "skills/process/tdd/helper.cjs"), "utf8"), 'throw new Error("pack helpers must remain inert text");\n');
     assert.ok(existsSync(join(out, "skills/process/tdd/helper.sh")), "helper.sh must be copied");
     assert.ok(!paths.includes("feedback.md"), "feedback.md is a mirror EXCLUDE");
     assert.ok(!paths.includes("notes.local.md"), "*.local.md is a mirror EXCLUDE");

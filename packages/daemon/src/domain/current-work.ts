@@ -364,7 +364,9 @@ export interface CreateScopeAdvisory {
 
 export interface CreateScopeAdvisoryContext {
   verb: "handoff" | "handoff-and-complete";
-  tagSource: "inherited" | "explicit" | "unknown";
+  /** "mixed": the handoff named a place and kept the source item's place tags above it (keptFromSource). */
+  tagSource: "inherited" | "explicit" | "mixed" | "unknown";
+  keptFromSource?: string[];
   delivery?: "forwarded" | "in-process";
 }
 
@@ -476,7 +478,11 @@ export function toCreateScopeAdvisory(check: CreateScopeCheck, context?: CreateS
     ? "requested effective scope tags were inherited from the source item"
     : context.tagSource === "explicit"
       ? "requested effective scope tags came from explicit tags supplied on this handoff"
-      : "effective scope tag provenance is unknown";
+      : context.tagSource === "mixed"
+        ? `requested effective scope tags came from explicit tags supplied on this handoff, with ${
+          (context.keptFromSource ?? []).map((tag) => tag.replace(/[\x00-\x1f\x7f]+/g, "").trim()).join(", ") || "higher place tags"
+        } kept from the source item`
+        : "effective scope tag provenance is unknown";
   const message = advisory.message.replace(/^queue create/, `queue ${context.verb}`);
   return {
     ...advisory,

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as enableApp from "../src/domain/studio-enable-app.js";
-import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
+import { announceTurningOn, checkShippedAppPage, readStudioConfig, TURN_ON_NOTICE_MS, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
 import { runtimeReport } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
@@ -48,8 +48,8 @@ describe("shippedStudioApps", () => {
 describe("shippedStudioApp", () => {
   it("refuses an id the release doesn't ship, naming the ones it does; says so plainly with no release", () => {
     const workspace = studio(SHIPPED, BASE);
-    expect(() => shippedStudioApp(workspace, "herdr")).toThrow(StudioAppNotShipped);
-    expect(() => shippedStudioApp(workspace, "herdr")).toThrow("This Studio doesn't ship an app called herdr. It ships: files, notes, observatory.");
+    expect(() => shippedStudioApp(workspace, "board")).toThrow(StudioAppNotShipped);
+    expect(() => shippedStudioApp(workspace, "board")).toThrow("This Studio doesn't ship an app called board. It ships: files, notes, observatory.");
     expect(shippedStudioApp(workspace, "observatory")).toEqual({ id: "observatory", name: "Observatory", on: false });
     const bare = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-studio-bare-")); dirs.push(bare);
     expect(() => shippedStudioApp(bare, "observatory")).toThrow("This Studio has no installed release, so it ships no apps to turn on.");
@@ -105,14 +105,14 @@ describe("runtimeReport after a restart", () => {
 describe("checks before a turn-on stops anything (CodeRabbit round 1 on #5681)", () => {
   it("refuses an app whose page isn't in the installed release, by Studio's own rule; an app with its page, or with a url, passes", () => {
     const workspace = studio({ observatory: { id: "observatory", name: "Observatory", surface: { entry: "app/observatory.html" } },
-      herdr: { id: "herdr", name: "Herdr", surface: { entry: "../shared/herdr.html" } }, notes: { id: "notes", name: "Notes", surface: { entry: "app/notes.html" } },
+      board: { id: "board", name: "Board", surface: { entry: "../shared/board.html" } }, notes: { id: "notes", name: "Notes", surface: { entry: "app/notes.html" } },
       web: { id: "web", name: "Web", surface: { url: "https://web.example.test/" } }, bare: { id: "bare", name: "Bare" } }, BASE);
     const apps = path.join(workspace, ".studio-release", "current", "studioApps", "apps");
     fs.mkdirSync(path.join(apps, "notes", "app"), { recursive: true }); fs.writeFileSync(path.join(apps, "notes", "app", "notes.html"), "<p>notes</p>");
-    fs.mkdirSync(path.join(apps, "shared"), { recursive: true }); fs.writeFileSync(path.join(apps, "shared", "herdr.html"), "<p>herdr</p>");
+    fs.mkdirSync(path.join(apps, "shared"), { recursive: true }); fs.writeFileSync(path.join(apps, "shared", "board.html"), "<p>board</p>");
     expect(() => checkShippedAppPage(workspace, "observatory")).toThrow(StudioAppIncomplete);
     expect(() => checkShippedAppPage(workspace, "observatory")).toThrow("Observatory can't be turned on here: its page isn't in this Studio's release. Nothing was changed.");
-    expect(() => checkShippedAppPage(workspace, "herdr")).not.toThrow();   // Studio joins the entry to the folder with no containment rule
+    expect(() => checkShippedAppPage(workspace, "board")).not.toThrow();   // Studio joins the entry to the folder with no containment rule
     expect(() => checkShippedAppPage(workspace, "notes")).not.toThrow();
     expect(() => checkShippedAppPage(workspace, "web")).not.toThrow();     // a surface url needs no file
     expect(() => checkShippedAppPage(workspace, "bare")).toThrow(StudioAppIncomplete);   // no url and no entry: Studio's start would fail on it
@@ -167,5 +167,34 @@ describe("checks before a turn-on is queued, and the report while it runs (CodeR
     entry = { state: "starting" };
     expect(await enableApp.reportWhileStudioRuns(() => entry, poll)).toEqual({ state: "pending" });
     expect(polled, "never polled while Studio isn't running").toBe(0);
+  });
+});
+
+describe("what a person sees while a turn-on restarts Studio", () => {
+  it("lists each app's own one-line summary when its manifest has one, and none when it doesn't", () => {
+    const workspace = studio({
+      observatory: { id: "observatory", name: "Observatory", summary: "Watch a team of agents work, live.", surface: { entry: "index.html" } },
+      herdr: { id: "herdr", name: "Herdr", summary: "  ", surface: { entry: "index.html" } },
+      notes: { id: "notes", name: "Notes", summary: 7, surface: { entry: "index.html" } },
+    }, { apps: [], profileKeep: [] });
+    expect(shippedStudioApps(workspace)).toEqual([
+      { id: "herdr", name: "Herdr", on: false },
+      { id: "notes", name: "Notes", on: false },
+      { id: "observatory", name: "Observatory", on: false, summary: "Watch a team of agents work, live." },
+    ]);
+  });
+  it("says a turn-on is about to restart Studio, on the event stream open pages hear, then waits so they hear it before Studio stops", async () => {
+    const order: string[] = [];
+    const emitted: unknown[] = [];
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false },
+      (event) => { emitted.push(event); order.push("emit"); },
+      async (ms) => { order.push(`wait ${ms}`); });
+    expect(emitted).toEqual([{ type: "studio.app_turning_on", id: "observatory", name: "Observatory" }]);
+    expect(order).toEqual(["emit", `wait ${TURN_ON_NOTICE_MS}`]);
+    expect(TURN_ON_NOTICE_MS).toBe(1_000);
+    // An event that can't be recorded never stops the turn-on: the pages then say only that Studio isn't answering.
+    order.length = 0;
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false }, () => { throw new Error("db busy"); }, async (ms) => { order.push(`wait ${ms}`); });
+    expect(order).toEqual([`wait ${TURN_ON_NOTICE_MS}`]);
   });
 });

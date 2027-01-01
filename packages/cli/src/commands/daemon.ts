@@ -39,8 +39,13 @@ import {
   statusBearerChecks,
   buildDaemonEnv,
   getDaemonPath,
+  addressesAnotherDaemon,
+  readRecordedDaemonBuild,
+  type DaemonState,
 } from "../daemon-lifecycle.js";
-import type { StartupInstall } from "../daemon-startup.js";
+import type { StartupInstall, StartupRegistration } from "../daemon-startup.js";
+import { compareSemver, installedVersionLine, runningVersionLines } from "../daemon-running-version.js";
+import { CLI_SEMVER } from "../version.js";
 
 interface ProcessAliveDeps {
   signalCheck: (pid: number) => boolean;
@@ -319,6 +324,31 @@ async function waitForKernel(host: string | undefined, port: number, timeoutMs: 
   }
 }
 
+/** When a start finds this home's daemon already running and it runs an older version than this install (an upgrade not yet
+ *  finished), the lines `rig daemon status` prints for it: which version runs, and how to finish the upgrade. Nothing when
+ *  it runs this version or a newer one; one line saying so when its version can't be read. */
+async function olderDaemonLines(deps: LifecycleDeps, running: DaemonState): Promise<string[]> {
+  try {
+    // The recorded daemon that blocked this start, read at its own address: never the one an OPENRIG_URL names.
+    const read = await readRecordedDaemonBuild(deps, running);
+    // Its version can't be read: said in one line, with no upgrade advice; the start's result is unchanged.
+    if ("unread" in read) return [read.unread === "no_stamp"
+      ? "  Version: the recorded daemon's /healthz carried no version stamp; no upgrade advice was added."
+      : "  Version: the recorded daemon's version couldn't be read from its /healthz; no upgrade advice was added."];
+    const version = read.build;
+    const order = compareSemver(CLI_SEMVER, version.semver);
+    if (order === null || order <= 0) return [];
+    let registration: StartupRegistration | undefined;
+    if (deps.startupRegistration) { try { registration = await deps.startupRegistration(); } catch { registration = undefined; } }
+    // Restart advice only where `rig daemon restart` would act on this daemon: on this machine, and with no OPENRIG_URL that
+    // names another one (restart refuses that mismatch). The version line itself is said either way.
+    const local = interfacesWhenLocal(running.host ?? "127.0.0.1", networkInterfaces()) !== undefined && !addressesAnotherDaemon(deps);
+    // As rig daemon status says it: a restart may refuse when this shell can't see the recorded daemon's process.
+    const unseen = deps.processLiveness?.(running.pid) === "unknown";
+    return runningVersionLines(version, { local, registration, ...(unseen ? { restartMayRefuse: "pid-unseen" as const } : {}) });
+  } catch { return []; }
+}
+
 /** What `rig daemon start` says after asking a running daemon to start its team. Exit 0 only when the answer shows the team
  *  starting or running; an answer that shows neither keeps the "already running" exit 1. With `waiting` (--wait-for-kernel)
  *  it returns true when the caller should go on to wait for the kernel's own state, which then decides the outcome. */
@@ -509,13 +539,21 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           // started, start the team now, with no stop; otherwise this fails on "already running" as before. A start that
           // asks for another daemon (a flag the manager can't carry: another port, host or database) isn't asking about
           // that one, so it fails as before too.
-          if (!(error instanceof DaemonAlreadyRunningError) || skipKernel || byHandFlags.length) throw error;
+          if (!(error instanceof DaemonAlreadyRunningError)) throw error;
+          // An upgrade's own start meets the daemon it hasn't restarted yet: "already running" says which version runs, and
+          // how to finish the upgrade, never only that it runs.
+          const older = await olderDaemonLines(getDeps(), error.running);
+          if (older.length) error.message = [error.message, ...older].join("\n");
+          if (skipKernel || byHandFlags.length) throw error;
           const { running } = error;
           // --wait-for-kernel also waits out another start or setup holding the request off, up to the same timeout.
           const kernelStart = await startKernelOnRunningDaemon(`http://${formatDaemonHostForUrl(running.host ?? "127.0.0.1")}:${running.port}`,
             opts.waitForKernel ? { busyWaitMs: kernelWaitMs(opts.waitForKernelMs) } : {});
           if (!kernelStart) throw error;
-          if (reportKernelStart(error.message, kernelStart, opts.waitForKernel === true)) {
+          const alreadyRunning = error.message.split("\n")[0]!;
+          const waitForTeam = reportKernelStart(alreadyRunning, kernelStart, opts.waitForKernel === true);
+          for (const line of older) console.error(line);
+          if (waitForTeam) {
             await waitForKernel(running.host, running.port, kernelWaitMs(opts.waitForKernelMs));
           }
           return;
@@ -608,9 +646,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .action(async () => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps);
+      // Read once: the upgrade's finish line depends on how the daemon is started, and the startup lines end the output.
+      let registration: StartupRegistration | { unread: unknown } | undefined;
+      if (deps.startupRegistration) {
+        try { registration = await deps.startupRegistration(); } catch (error) { registration = { unread: error }; }
+      }
       const pidSuffix = status.pid !== undefined ? ` (pid ${status.pid})` : "";
       switch (status.state) {
-        case "running":
+        case "running": {
           if (status.healthy === false) {
             // OPR.0.4.3.21 — process-present but unhealthy: name the real
             // cause (wedged control plane), not a bare "healthz failed", and
@@ -632,19 +675,27 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
+          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
+          const interfaces = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces());
+          const read = registration && !("unread" in registration) ? registration : undefined;
+          // rig daemon restart refuses an OPENRIG_URL that names another daemon than this home's record: that one gets no restart advice.
+          const local = interfaces !== undefined && !addressesAnotherDaemon(deps);
+          for (const line of runningVersionLines(status.version, { local, registration: read, restartMayRefuse: status.restartMayRefuse })) console.log(line);
           for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
           if (warning) console.log(`  ${warning}`);
-          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
-          const exposure = daemonExposure(status.listeners, interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()));
+          const exposure = daemonExposure(status.listeners, interfaces);
           if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
+        }
         case "stopped":
           console.log("Daemon stopped");
+          console.log(installedVersionLine());
           break;
         case "stale":
           console.log("Daemon PID is absent (stale state)");
+          console.log(installedVersionLine());
           break;
         case "unverified":
           // T2: a live start reservation names a launch in progress (listener not up yet).
@@ -685,11 +736,12 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           break;
       }
       // Whatever the daemon's state: whether a launchd agent or systemd user unit starts this install at login.
-      if (deps.startupRegistration) {
+      if (registration) {
         const { startupStatusLines } = await import("../daemon-startup.js");
         try {
+          if ("unread" in registration) throw registration.unread;
           const pid = status.state === "running" ? status.pid : undefined;
-          for (const line of startupStatusLines(await deps.startupRegistration(), currentUser(), { pid })) console.log(line);
+          for (const line of startupStatusLines(registration, currentUser(), { pid })) console.log(line);
         } catch (error) {
           console.log(`Starts at login: unknown (it couldn't be read: ${error instanceof Error ? error.message : String(error)}). This isn't evidence that it isn't set up.`);
         }
@@ -767,6 +819,45 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 1;
       }
+    });
+
+  cmd
+    .command("rig-links")
+    .description("Show where the seats' rig links in this OpenRig home lead, or point them at another installed OpenRig CLI")
+    .option("--point-to <path>", "Point every rig link OpenRig made here at that OpenRig CLI: its package folder or its rig entry file")
+    .option("--json", "Print the links (or what was done) as JSON")
+    .addHelpText("after", "\nA seat launch puts a folder first on the seat's PATH holding one rig link to the CLI that launched it. When the\n"
+      + "daemon starts, it points the links OpenRig made at its own CLI, so seats it keeps running follow it.\n"
+      + "Rolling back to a release that doesn't do that (0.8.5 or earlier): stop the daemon, run this with --point-to that\n"
+      + "release's CLI before you remove the current release (this command is the current one's), then start that release.\n"
+      + "Without this step, that release's seat launches find their link pointing\n"
+      + "elsewhere and fall back to the previous launch command, and a seat with a launch wrapper or its own account starts no agent.\n"
+      + "A link something else changed, or a folder holding anything besides rig, is left as it is and named. Nothing is removed.\n")
+    .action(async (opts: { pointTo?: string; json?: boolean }) => {
+      const { listSeatRigLinks, openrigCliEntry, pointSeatRigLinks, seatRigLinkLines } = await import("@openrig/daemon/seat-rig-links");
+      const home = path.resolve(OPENRIG_DIR);
+      if (opts.pointTo === undefined) {
+        const links = listSeatRigLinks(home);
+        if (opts.json) { console.log(JSON.stringify({ home, links }, null, 2)); return; }
+        if (links.length === 0) { console.log(`No seat rig links in ${home}.`); return; }
+        for (const link of links) {
+          console.log(`${link.folder}: rig -> ${link.target ?? "(no readable link)"}${link.owned ? "" : ` (left as it is: ${link.why})`}`);
+        }
+        return;
+      }
+      const cli = openrigCliEntry(opts.pointTo);
+      if (!cli) {
+        console.error(`${opts.pointTo} isn't an OpenRig CLI: give its package folder (the one whose package.json is named @openrig/cli) or the rig entry file that package names. Nothing was changed.`);
+        process.exitCode = 1;
+        return;
+      }
+      const results = pointSeatRigLinks(home, cli);
+      const failed = results.filter((result) => result.outcome === "failed").length;
+      if (failed > 0) process.exitCode = 1;
+      if (opts.json) { console.log(JSON.stringify({ home, cli, results }, null, 2)); return; }
+      const count = (outcome: string) => results.filter((result) => result.outcome === outcome).length;
+      for (const line of seatRigLinkLines(results)) console.log(line);
+      console.log(`Rig links in ${home}: ${count("pointed")} pointed at ${cli}, ${count("current")} already there, ${count("kept")} left as they are, ${failed} not pointed.`);
     });
 
   cmd

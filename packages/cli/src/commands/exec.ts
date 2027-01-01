@@ -1,20 +1,22 @@
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.js";
 import { daemonStatusGuard, getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf } from "../session-name.js";
-import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
+import { describeUsage, runAcpAssignment, type AcpOutcome, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
+import { runOutcome } from "../acp/run-events.js";
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
 import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { resolveAcpAgentCommand } from "../acp/agent-command.js";
 import { readPlatformEnv } from "@openrig/daemon/windows-launch";
-import { daemonAcpQueue, newId, processStart, runsDir } from "./acp.js";
+import { daemonAcpQueue, newId, processStart, replaceRunFile, runsDir, type ReplaceIo } from "./acp.js";
 import { canonicalRunId } from "./run-id.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -252,14 +254,14 @@ function printedRun(run: ExecRun): ExecRun {
   return printed;
 }
 
-function writeRun(run: ExecRun): void {
+function writeRun(run: ExecRun, io?: Partial<ReplaceIo>): void {
   const { connectorId, ...rest } = run;
   // Keep the connector id on the record so the next lookup's liveness check still matches the marker it registered.
   const persisted: ExecRun = connectorId ? { ...rest, runId: connectorId } : rest;
   const target = runPath(run.runId);
   const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
   writeFileSync(tmp, `${JSON.stringify(persisted)}\n`, { flag: "wx", mode: 0o600 });
-  renameSync(tmp, target);
+  replaceRunFile(tmp, target, io);
 }
 
 function topClaim(qitemId: string): { generation: number; runId?: string } | undefined {
@@ -345,8 +347,12 @@ export function describeRun(run: ExecRun): string {
   ].filter((line) => line !== undefined).join("\n");
 }
 
-/** Tests only: points where a test acts as a concurrent reconciler would. */
-export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void> }
+/** #4903: a run's terminal event, from how it ended (and the turn's stop reason or error, which the record doesn't keep). */
+const outcomeEvent = (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}) =>
+  runOutcome({ kind: ended.outcome ?? "unknown", summary: ended.summary, usage: ended.usage, ...turn });
+
+/** Tests only: points where a test acts as a concurrent reconciler would, and what the run file's replace uses. */
+export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void>; replace?: Partial<ReplaceIo> }
 
 /** The detached connector: claims the run's start, runs the turn as `rig acp run` does, then claims its end. */
 export async function runExecConnector(runId: string, queue: AcpQueue | undefined, hooks: ConnectorHooks = {}): Promise<number> {
@@ -374,18 +380,45 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     return 1;
   }
   const started = readRun(runId)!;
-  writeRun(started);
+  // The run file is a copy of what the slots hold, for its readers, and may lag. A copy that can't be written is told in
+  // the connector log; it doesn't stop the run. The start and end are already recorded, so the turn still goes, and a
+  // run ends once: a failed copy of the end must not reach the catch below and end the run again as failed.
+  const copy = (done: string, after: string, current = readRun(runId)) => {
+    try {
+      if (!current) throw new Error("its record couldn't be read back");
+      writeRun(current, hooks.replace);
+    } catch (error) {
+      console.error(`${runId} ${done}, but its run file couldn't be updated (${(error as Error).message}). ${after}`);
+    }
+  };
+  copy("started", "The turn goes ahead; rig exec status still shows the run's state.", started);
+  // #4903: the run's events, from its start slot to its end slot.
+  const events = queue?.runEvents?.(runId, run.qitemId);
+  // The run record's states, as the issue has them: requested when rig exec run recorded it, then started.
+  events?.emit("run.state", { state: "requested" }, run.requestedAt);
+  events?.emit("run.state", { state: "started" });
   await hooks.afterStart?.();
   /** Records the end only if nothing recorded one first; a reconciler's record stands, and the row hears what happened. */
-  const end = async (ended: Partial<ExecRun>): Promise<void> => {
+  const end = async (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}): Promise<void> => {
     await hooks.beforeEnd?.();
-    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) { writeRun(readRun(runId)!); return; }
+    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) {
+      copy(`ended with outcome ${ended.outcome}`, "rig exec status still shows the outcome.");
+      events?.emit("run.state", { state: ended.state ?? "finished" });
+      events?.emit("run.outcome", outcomeEvent(ended, turn));
+      await events?.close();
+      return;
+    }
+    // Recorded first by a reconciler: its record stands, and the run's stream ends with what this connector saw.
     const recorded = readRun(runId);
+    if (recorded && recorded.state !== "started") events?.emit("run.state", { state: recorded.state });
+    events?.emit("run.outcome", outcomeEvent(ended, turn));
+    await events?.close();
     console.error(`${runId} was recorded ${recorded?.state} before this connector finished; its own outcome was ${ended.outcome}`);
     await queue?.update(run.qitemId, { note: `rig exec run ${runId}: its connector finished with outcome ${ended.outcome} (${ended.summary}) after the run had been recorded ${recorded?.state}; that record stands` }).catch(() => {});
   };
   if (!queue) {
-    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() });
+    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() },
+      { error: { code: "daemon_unreachable", message: "the OpenRig daemon couldn't be reached, so no turn was sent" } });
     return 1;
   }
   let settle: string | undefined;
@@ -396,10 +429,11 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     const outcome = await runAcpAssignment(queue, {
       qitemId: run.qitemId, agent: run.agent, cwd: run.cwd, self: run.self, permissionsTo: run.permissionsTo,
       loadSession: run.loadSession, runId, logPath: run.transcript, pollMs: run.pollMs,
-      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested,
+      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
       missingSession: HARNESSES[run.harness]?.missingSession, onSettled: (report) => { settle = report; },
     });
-    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() });
+    await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() },
+      { stopReason: outcome.stopReason, error: outcome.error });
     return outcome.kind === "completed" ? 0 : 2;
   } catch (error) {
     await end({ state: "finished", outcome: "failed", summary: (error as Error).message, settle, endedAt: now() });
@@ -429,11 +463,15 @@ type Waiter = { left: boolean; leave: () => void };
 
 export function execCommand(deps: ExecDeps = {}): Command {
   const cmd = new Command("exec").description("Run a queue row's task on a named harness (Claude Code or Codex over ACP) in a connector that outlives the command, with the outcome kept on the row");
-  const queueFor = deps.queue ?? (async () => {
+  const queueWith = (guard?: { json: boolean }) => deps.queue ?? (async () => {
     const d = deps.status ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
     const status = await getDaemonStatus(d.lifecycleDeps);
-    return daemonStatusGuard(status) ? daemonAcpQueue(d.clientFactory(getDaemonUrl(status))) : undefined;
+    return daemonStatusGuard(status, guard) ? daemonAcpQueue(d.clientFactory(getDaemonUrl(status))) : undefined;
   });
+  const queueFor = queueWith();
+  // Settling a run notes its row on the side. When the daemon can't answer that note, the guard's words go to stderr, so
+  // `rig exec status --json` (and its --wait) keep the run as the one JSON document on stdout.
+  const noteQueue = queueWith({ json: false });
   const connectorCommand = deps.connectorCommand
     ?? ((runId: string) => [process.execPath, fileURLToPath(new URL("../index.js", import.meta.url)), "exec", "connector", runId]);
   const pollMs = deps.pollMs ?? 1000;
@@ -454,7 +492,7 @@ export function execCommand(deps: ExecDeps = {}): Command {
       if (!run) throw new Error(`the record of ${runId} is gone`);
       if (run.endedAt) return run;
       if (waiter.left) return "left";
-      if (polls % 5 === 0) { const checked = await reconcileRun(run, queueFor); if (checked.endedAt) return checked; }
+      if (polls % 5 === 0) { const checked = await reconcileRun(run, noteQueue); if (checked.endedAt) return checked; }
       await sleep(pollMs);
     }
   };
@@ -656,8 +694,7 @@ Guide: rig context get reference/acp-agents.md`)
       const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
       const rig = opts.rig ?? (seat && sessionRigOf(seat));
       if (!rig) {
-        console.error("No current rig. Use rig exec history --rig <name> outside a managed seat.");
-        process.exitCode = 1;
+        printCommandError("No current rig. Use rig exec history --rig <name> outside a managed seat.", "no_current_rig", opts.json);
         return;
       }
       let files: string[];
@@ -683,10 +720,10 @@ Guide: rig context get reference/acp-agents.md`)
     .action(async (target: string, opts: { json?: boolean; wait?: boolean }) => {
       const runId = readRun(target) ? target : rowRun(target);
       const run = runId ? readRun(runId) : undefined;
-      if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
+      if (!run) { printCommandError(`No rig exec run for ${target} on this machine`, "exec_run_not_found", opts.json); return; }
       const waiter = armWait(opts.wait);
       try {
-        const current = await reconcileRun(run, queueFor);
+        const current = await reconcileRun(run, noteQueue);
         if (!waiter) {
           printRun(current, opts.json);
           return;

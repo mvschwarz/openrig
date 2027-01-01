@@ -23,7 +23,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createDaemonShutdown } from "../src/daemon-shutdown.js";
 import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type NetworkBinding } from "../src/domain/network/network-bindings.js";
-import { ACCOUNT_DEADLINE_MS, awaitingReconnectWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { ACCOUNT_DEADLINE_MS, awaitingReconnectWords, noKeyWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { HubError } from "../src/domain/network/hub-client.js";
 import { ACCOUNT_STOP_GRACE_MS, ACCOUNT_STOP_MARGIN_MS, NetworkConnectorService, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -39,7 +39,15 @@ const MARGIN_MS = 2_000;
 /** What a list the stop cut short says, after its enrollment and network. */
 const STOPPED = "This daemon is stopping, so this list was cut short: nothing the account answered was stored here, and the daemon's next start sends the list again.";
 /** What a binding waiting for its owner's Reconnect says when the account lists it with no new key. */
-const NO_KEY = "The account lists dev-a@lab, but its answer gave no new key for it, and the network refused the last one, so it still takes no network work here. OpenRig keeps it listed, with its connection, work and history, and takes a new key when the account gives one.";
+// The words the product sets, from the one function that makes them, so a wording change can't split the two. They fit the 500 characters
+// a binding's last error keeps, whole (the merge with main found them cut mid-word).
+const NO_KEY = noKeyWords("dev-a@lab");
+it("the no-key words fit the stored last error whole, and with the longest seat name allowed (128) the way back still does", () => {
+  expect(NO_KEY.length).toBeLessThanOrEqual(500);
+  const longest = noKeyWords(`${"a".repeat(100)}@${"b".repeat(27)}`);
+  expect(longest.indexOf("then runs that command again.") + "then runs that command again.".length).toBeLessThanOrEqual(500);
+  expect(longest.slice(0, 500)).toContain(`Run rig network connect ${"a".repeat(100)}@${"b".repeat(27)} to ask`);
+});
 const WAIT = { timeout: 5_000, interval: 10 };
 /** How long the real-HTTP stop may take: its 200 ms grace and the abort, far inside the daemon's budget. */
 const PROMPT_MS = 2_000;

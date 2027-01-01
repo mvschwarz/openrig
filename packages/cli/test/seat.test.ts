@@ -161,6 +161,47 @@ describe("seat typing guard commands", () => {
     expect(human.logs).toContain('Codex tool hook "guards" PostToolUse "audit.sh" (runs after the call and can\'t prevent it): written yes, trusted no, turned on yes, in effect unknown');
     expect(human.logs).toContain("  Codex skips it until a person trusts it");
   });
+  // #99: a seat held at its usage limit says so, with its reset and when the limit was seen: pending, passed, not stated.
+  it.each([
+    ["pending", "2026-12-30T19:00:00.000Z", "Activity: usage limit (resets 2026-12-30 19:00Z); seen 2026-12-30T17:00:00.000Z"],
+    ["passed", "2026-12-30T19:00:00.000Z", "Activity: usage limit (reset 2026-12-30 19:00Z passed; not seen working since); seen 2026-12-30T17:00:00.000Z"],
+    ["unknown", null, "Activity: usage limit (reset not stated); seen 2026-12-30T17:00:00.000Z"],
+  ] as const)("names a held usage limit and its reset (%s) in human seat status, and serves it in JSON", async (reset, resetsAt, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt, reset };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
+    expect(JSON.parse(json.logs.join("\n")).activityState.usageLimit).toEqual(usageLimit);
+  });
+  // A current sign-in or billing failure the daemon serves beside the held limit is the activity, since the reset won't fix it;
+  // the reset prints on its own line, and JSON carries both.
+  it.each([
+    ["provider_auth_error", "authentication_failed", "Activity: sign-in failed (provider_auth_error, authentication_failed); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+    ["provider_billing_error", "billing_error", "Activity: billing failed (provider_billing_error, billing_error); seen 2026-12-30T17:30:00.000Z; waiting for the usage limit's reset won't fix it"],
+  ] as const)("names a %s served beside a held usage limit, with the reset on its own line", async (reason, raw, line) => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "unknown", needsInput: { count: 0, reason: null }, usageLimit };
+    const agentActivity = { state: "unknown", reason, rawSubtype: raw, eventAt: "2026-12-30T17:30:00.000Z" };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState, agentActivity } }, []);
+    const human = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain(line);
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+    expect(human.logs.join("\n")).not.toContain("Activity: usage limit");
+    const json = JSON.parse((await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined))).logs.join("\n"));
+    expect(json.agentActivity).toMatchObject({ reason });
+    expect(json.activityState.usageLimit).toEqual(usageLimit);
+  });
+  // A question the oracle counts shows as the activity; the held limit stays recorded and prints on its own line.
+  it("keeps a held usage limit on its own line beside a counted question in human seat status", async () => {
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2099-01-01T09:00:00.000Z", reset: "pending" };
+    const activityState = { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, usageLimit };
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, activityState } }, []))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain("Activity: needs-input (permission_prompt)");
+    expect(human.logs).toContain("Usage limit: resets 2099-01-01 09:00Z; seen 2026-12-30T17:00:00.000Z");
+  });
   it("shows the served hook-review reason in human and JSON seat status", async () => {
     const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
     const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
@@ -667,6 +708,20 @@ describe("rig seat status", () => {
     expect(logs.join("\n")).toContain("Runtime switch: claude-code -> codex (switch sw4, started 2026-12-11T06:00:00.000Z): not committed; the claude-code occupant holds the seat, preparing");
   });
 
+  it.each(["/topology/rigs/lab/seats/worker", null, undefined])("names only an actually added notes folder: %s", async folder => {
+    const data = { ...STATUS, permissions: { selectionState: "inherit", desired: null,
+      lastLaunchArguments: { value: "acceptEdits", ...(folder === undefined ? {} : { claudeNotesFolder: folder }) }, nativeEffect: "unverified" } };
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    const lines = logs.filter(line => line.startsWith("Notes folder added at launch:"));
+    expect(lines).toEqual(folder ? [`Notes folder added at launch: ${JSON.stringify(folder)}`] : []);
+    const json = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]);
+    });
+    expect(JSON.parse(json.logs.join("\n")).permissions.lastLaunchArguments.claudeNotesFolder).toBe(folder);
+  });
+
   it("prints the planned permission account as planned, with its unknowns and the controls, in place of the old mode line", async () => {
     const account = {
       summary: "Next launch: --permission-mode acceptEdits, from OpenRig's team default (no policy or seat choice is recorded); OpenRig adds 2 allowances and asks before 1 lifecycle commands.",
@@ -842,8 +897,8 @@ describe("rig seat status", () => {
     };
     const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
     expect(shown).toContain("Startup: ready");
-    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
-      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the seat is running, but the conversation it was asked to "
+      + "resume isn't proven. A later proof of that conversation marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
     expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
   });
 
@@ -1960,9 +2015,10 @@ describe("seat request deadlines (#260)", () => {
     expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_refused" });
   });
 
+  // set-model left this list: it waits for a restart already holding the seat, so it takes the restart's deadline.
   it.each([
     ["dry-run handover", [...HANDOVER, "--dry-run"]],
-    ["set-model", ["seat", "set-model", "dev-impl@seat-rig", "--model", "m", "--reason", "r", "--json"]],
+    ["set-effort", ["seat", "set-effort", "dev-impl@seat-rig", "--effort", "high", "--reason", "r", "--json"]],
   ])("%s keeps the 5 s default deadline", async (_name, argv) => {
     vi.useFakeTimers();
     const { deps } = slowClient(null, () => Response.json({}));
@@ -1992,6 +2048,27 @@ describe("seat request deadlines (#260)", () => {
 
 });
 
+
+describe("stopped-seat rename", () => {
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it("previews without an apply id and sends a stable id and reason only on apply", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, dryRun: true, willMutate: false } }, paths, bodies);
+    const preview = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--dry-run", "--json"]).then(() => undefined));
+    expect(preview.errors).toEqual([]);
+    expect(bodies).toEqual([{ source: "dev-impl@seat-rig", to: "build.impl", dryRun: true }]);
+    const applied = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--reason", "new role", "--rename-id", "rename-one", "--operator", "owner@seat-rig", "--json"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/rename", "/api/seat/rename"]);
+    expect(bodies[1]).toEqual({ source: "dev-impl@seat-rig", to: "build.impl", dryRun: false, renameId: "rename-one", reason: "new role", operator: "owner@seat-rig" });
+    expect(applied.errors.join(" ")).toContain("--rename-id rename-one");
+    expect(JSON.parse(applied.logs.join("\n"))).toMatchObject({ ok: true });
+  });
+  it("refuses apply without a reason before sending anything", async () => {
+    const paths: string[] = [];
+    const output = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, paths)).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--json"]).then(() => undefined));
+    expect(paths).toEqual([]); expect(output.exitCode).toBe(1); expect(output.errors.join(" ")).toContain("--reason");
+  });
+});
 
 describe("#4265 checked handover", () => {
   const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";

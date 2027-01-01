@@ -74,8 +74,11 @@ describe("auto-mode startup content requires the launched Claude identity", () =
     expect(calls.filter(c => c.kind === "launch")).toEqual([{ kind: "launch", text: `claude --permission-mode auto ${resumes ? "--resume" : "--session-id"} ${token} --name ${name}` }]);
     if (mode === "resume-missing") expect(result.startupStatus).toBe("attention_required");
     expect({ ok: result.ok, content: calls.filter(c => c.kind === "content"), submit: calls.filter(c => c.kind === "submit") }, JSON.stringify(result)).toEqual({
-      ok: good, content: good ? [{ kind: "content", text: payload }] : [], submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
+      // A resume's notice leads its first input (startup-orchestrator.test.ts covers the notice itself).
+      ok: good, content: good ? [{ kind: "content", text: resumes ? expect.stringMatching(/^Your existing conversation has resumed\./) : payload }] : [],
+      submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
     });
+    if (good && resumes) expect(calls.find(c => c.kind === "content")?.text?.endsWith(`\n\n${payload}`)).toBe(true);
     // Readiness brackets content; the completion identity observation takes a fresh pair too, and so does the launch's
     // own record of what it started (#3766). The content's own check that the agent hasn't exited to its shell reads the
     // table once more, as tmux names the launch script's shell in front.

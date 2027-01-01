@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { Command } from "commander";
@@ -48,6 +48,10 @@ function fakeDaemonDeps(daemon: FakeDaemon): StatusDeps {
     const runtime = url.searchParams.get("runtime");
     if (runtime === "missing-example") return { status: 400, data: { error: "invalid_runtime", message: "Unknown context profile runtime 'missing-example'" } };
     if (ref === "onboarding-width" || ref === "plain-world") return { status: 422, data: { error: "no_atoms", message: `pack '${ref}' declares no atoms` } };
+    const project = url.searchParams.get("project");
+    if (project !== null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(project)) {
+      return { status: 400, data: { error: "invalid_project_param", message: "project must be a single bounded segment" } };
+    }
     const profile = url.searchParams.get("profile");
     const mission = url.searchParams.get("mission");
     const slice = url.searchParams.get("slice");
@@ -645,6 +649,63 @@ ${worlds}`);
       expect(text.logs).toContain("(warning: a provenance note)");
     });
 
+    it("keeps workspace work for a non-segment inferred project id", async () => {
+      const saved = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+      process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(catalogRoot, "missions");
+      try {
+        rmSync(join(catalogRoot, "workspace.yaml"));
+        writeFileSync(join(catalogRoot, "project.yaml"), `id: My Project\ninstall:\n  worlds:\n    - ref: work-world\n      profiles: { claude: work-guided }\n`);
+        writeFileSync(join(catalogRoot, "SPEC.md"), "# Workspace project\n");
+        const mission = join(catalogRoot, "missions", "release");
+        mkdirSync(join(mission, "slices", "01-work"), { recursive: true });
+        writeFileSync(join(mission, "SPEC.md"), "# Workspace mission\n");
+        writeFileSync(join(mission, "slices", "01-work", "SPEC.md"), "# Workspace slice\n");
+        daemon.packs.push("work-world");
+        const result = await captureLogs(async () => {
+          await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--mission", "release", "--slice", "01-work", "--deliver", "--json"]);
+        });
+        expect(result.exitCode).toBeUndefined();
+        const plan = JSON.parse(result.logs.join(""));
+        expect(plan.position.projectId).toBe("My Project");
+        expect(worldsOf(result.logs).find(world => world.ref === "work-world")).toMatchObject({
+          profile: "work-guided", pieces: [{ text: "work-world for claude via work-guided on release/01-work" }],
+        });
+        expect(profileRequests().filter(request => request.ref === "work-world")).toEqual([
+          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", mission: "release", slice: "01-work" },
+        ]);
+      } finally {
+        if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+        else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = saved;
+      }
+    });
+
+    it("keeps the world without another mission for a non-segment inferred project id outside the workspace", async () => {
+      const saved = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+      process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(catalogRoot, "missions");
+      process.env["OPENRIG_SESSION_NAME"] = "driver@dev-rig";
+      try {
+        writeFileSync(join(catalogRoot, "workspace.yaml"), `projects:\n  - { id: My Project, root: ${alphaRoot}, rigs: [dev-rig] }\n  - { id: beta, root: ${betaRoot} }\n`);
+        writeFileSync(join(alphaRoot, "project.yaml"), `id: My Project\ninstall:\n  worlds:\n    - ref: work-world\n      profiles: { claude: work-guided }\n`);
+        const other = join(catalogRoot, "missions", "alpha-active", "slices", "01-live-work");
+        mkdirSync(other, { recursive: true });
+        writeFileSync(join(other, "SPEC.md"), "# Wrong workspace slice\n");
+        daemon.packs.push("work-world");
+        const result = await captureLogs(async () => {
+          await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--mission", "alpha-active", "--slice", "01-live-work", "--deliver", "--json"]);
+        });
+        expect(result.exitCode).toBeUndefined();
+        const world = worldsOf(result.logs).find(world => world.ref === "work-world")!;
+        expect(world).toMatchObject({ profile: null, pieces: [{ text: "work-world for claude" }] });
+        expect(world.note).toContain("project 'My Project' has an id the profile route cannot accept");
+        expect(world.note).toContain(`the selected mission is at ${join(alphaRoot, "missions", "alpha-active")}`);
+        const requests = profileRequests().filter(request => request.ref === "work-world");
+        expect(requests.every(request => request.project === undefined && request.mission === undefined && request.slice === undefined)).toBe(true);
+      } finally {
+        if (saved === undefined) delete process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
+        else process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = saved;
+      }
+    });
+
     it("a declared profile composes with the selected mission and slice when the profile route can read them", async () => {
       const saved = process.env["OPENRIG_WORKSPACE_SLICES_ROOT"];
       process.env["OPENRIG_WORKSPACE_SLICES_ROOT"] = join(catalogRoot, "missions");
@@ -674,10 +735,11 @@ install:
         expect(world.note).toBeUndefined();
         const requests = profileRequests();
         expect(requests.filter((request) => request.ref === "work-world")).toEqual([
-          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", mission: "home-m", slice: "01-s" },
+          { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", project: "home", mission: "home-m", slice: "01-s" },
         ]);
-        // The System World's guided profile still falls back here (no seat); its fallback request carries no work.
+        // The System World's guided profile retries the legacy work first, then falls back here (no seat).
         expect(requests.filter((request) => request.ref === "world-public")).toEqual([
+          { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", project: "home", mission: "home-m", slice: "01-s" },
           { ref: "world-public", situation: "fresh", runtime: "claude", profile: "guided", mission: "home-m", slice: "01-s" },
           { ref: "world-public", situation: "fresh", runtime: "claude" },
         ]);
@@ -687,7 +749,17 @@ install:
       }
     });
 
-    it("a selected mission the profile route can't read, or one without a slice, is named as the limit", async () => {
+    it("delivers a linked mission using the selected name rather than its target's basename", async () => {
+      alphaWithWorlds("    - ref: work-world\n      profiles: { claude: work-guided }\n");
+      daemon.packs.push("work-world");
+      symlinkSync(join(alphaRoot, "missions", "alpha-active"), join(alphaRoot, "missions", "release"), "dir");
+      const result = await deliver("--mission", "release", "--slice", "01-live-work", "--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(profileRequests().find(request => request.ref === "work-world")).toMatchObject({ mission: "release" });
+      expect(worldsOf(result.logs).find(entry => entry.ref === "work-world")!.pieces[0]?.text).toContain("on release/01-live-work");
+    });
+
+    it("passes catalog work to the declared profile, while a mission without a slice is still named as the limit", async () => {
       alphaWithWorlds("    - ref: work-world\n      profiles: { claude: work-guided }\n");
       daemon.packs.push("work-world");
       const elsewhere = await captureLogs(async () => {
@@ -695,9 +767,12 @@ install:
       });
       expect(elsewhere.exitCode).toBeUndefined();
       const world = worldsOf(elsewhere.logs).find((entry) => entry.ref === "work-world")!;
-      expect(world.profile).toBeNull();
-      expect(world.note).toContain(`the profile route reads missions only under ${join(catalogRoot, "missions")}, and the selected mission is at ${join(alphaRoot, "missions", "alpha-active")}`);
-      expect(profileRequests().filter((request) => request.ref === "work-world").every((request) => !("mission" in request))).toBe(true);
+      expect(world.profile).toBe("work-guided");
+      expect(world.note).toBeUndefined();
+      expect(world.pieces[0]?.text).toBe("work-world for claude via work-guided on alpha-active/01-live-work");
+      expect(profileRequests().filter((request) => request.ref === "work-world")).toEqual([
+        { ref: "work-world", situation: "fresh", runtime: "claude", profile: "work-guided", project: "alpha", mission: "alpha-active", slice: "01-live-work" },
+      ]);
 
       daemon.requests = [];
       const noSlice = await captureLogs(async () => {

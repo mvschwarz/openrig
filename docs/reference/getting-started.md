@@ -225,15 +225,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.6` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.7` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -262,11 +262,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. On its own,
 `rig setup` checks both Claude Code and Codex and may install a missing one, as described below. To set up only the
@@ -763,6 +763,30 @@ own machine, connect over SSH with the known host and account, then attach:
 
 No new account or credential provisioning is part of this. **Agents:** the `rigs` skill gives the person this as one
 filled-in command.
+
+### Herdr with a remote machine
+
+Herdr can show a machine you reach over SSH beside your local one; see Herdr's machine-connection guide at
+[herdr.dev](https://herdr.dev). These steps were checked on December 14, 2026 with Herdr 0.9.5 on a Mac, OpenRig 0.7.32
+locally and one Linux machine over SSH with no Herdr server running. They haven't been rerun on a later version, so
+each step is as of that check. They assume Herdr and OpenRig are already installed locally. If `rig setup` reported
+Herdr at a path such as `~/.local/bin/herdr` rather than as `herdr`, add that directory to your local `PATH`, or use
+that path for `herdr` in steps 2 and 3.
+
+1. Check that `ssh workbox` works with a key, where `workbox` is the remote's name in your SSH config.
+2. On your local machine, in an interactive terminal, run `herdr machine add workbox`. In that check it offered to
+   install the matching Herdr version to `~/.local/bin/herdr` on the remote (answered `y`), warned that the remote
+   shell didn't resolve `herdr` to that path, and finished with "Remote server is ready." Add `~/.local/bin` to the
+   remote's `PATH` only if you also want to run that binary there by hand. A prompt to replace an already-running
+   server is different: it stops that server's panes, and it wasn't part of the check.
+3. Run `herdr` locally and dismiss the first-run card if it's shown. The sidebar showed Local and `workbox`, each with
+   a `~` workspace.
+4. Select the Local workspace and run `rig tui`: OpenRig's dashboard opened inside the Herdr pane, beside the machines
+   sidebar.
+5. Select `workbox`'s workspace. That pane is a shell on the remote machine.
+
+Not checked: `rig tui` inside the remote workspace, replacing a running Herdr server, password or MFA SSH, and the
+Herdr Mac app's own machine support.
 
 ### Installing-agent handoff
 

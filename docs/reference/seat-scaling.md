@@ -29,17 +29,17 @@ resets that seat's idle clock.
 | Resumes its conversation | the seat's `restore_policy` (else its latest session's) is `resume_if_possible`, the default | skip (a `relaunch_fresh` or `checkpoint_only` seat is never stopped by the reaper) |
 | Running agent seat | node kind `agent`, runtime not `terminal`, lifecycle state `running`, not a seat-pool agent | skip permanently |
 | Rig opted in, not protected | `opt_in_rigs` includes the rig; `protected_rigs` does not; `coordination` is always protected | skip permanently |
-| Clean workspace | for every repo in the rig's workspace block (plus each seat's working directory): `git status --porcelain` empty **and** no commits ahead of the upstream | skip the **whole rig** this pass, decision `dirty-workspace`; a probe failure is `defer-probe-failed` |
+| Clean workspace | for the rig's declared repositories or knowledge path and each seat's own working directory: `git status --porcelain` empty **and** no commits ahead of the upstream | a dirty or unreadable declared path defers the rig; a seat's own path defers that seat |
 
-All seats in a rig share one workspace, so the git guard is **rig-granularity**:
-untracked files count as dirty, and one dirty repository defers every seat in the
-rig. This is the destructive-delete guard applied to processes — a seat whose
+The rig's declared repositories and knowledge path are shared guards: one dirty
+or unreadable declared path holds back every seat in that rig. A seat's own working directory
+guards that seat alone. Untracked files count as dirty, and a seat whose
 worktree holds uncommitted or unpushed work stays up.
 
 The idle clock is durable but deliberately fragile across doubt: it is stored per
 seat in the `seat_reap_state` table, and a daemon restart, a missed sampling
-window, an activity-sequence change, or any failed probe clears it. Clocks reset
-in the safe direction; they are never carried across a restart.
+window, an activity-sequence change, or a failed probe for that seat clears it.
+Clocks reset in the safe direction; they are never carried across a restart.
 
 ## Reap protocol
 
@@ -68,20 +68,22 @@ only standby seats reports zero running seats, but queued work can still resume 
 ## Configuration
 
 Keys live in the daemon user-settings store and in the CLI config store (both
-lists carry the same six keys):
+lists carry the same seven keys):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `policies.seat_scale.enabled` | `false` | Master kill switch. While it is `false`, no seat is examined and no clock is kept. |
 | `policies.seat_scale.observe` | `true` | OBSERVE mode: log `decision: "would-reap-observe"` and stop nothing. |
 | `policies.seat_scale.idle_threshold_minutes` | `240` | How long every predicate must hold before a reap (60–525600). |
-| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on stops that consumed effect (complete or partial) (1–10000). |
+| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on idle-reaping stops that consumed effect (complete or partial) (1–10000). An `on_demand` seat's sleep after its work doesn't count. |
+| `policies.seat_scale.on_demand_quiet_seconds` | `120` | How long an `on_demand` seat waits, idle with no pending or in-progress work, before it sleeps (30–86400). It replaces the idle threshold for those seats only; see [rig-spec.md, On-demand seats](rig-spec.md#on-demand-seats). |
 | `policies.seat_scale.protected_rigs` | `["coordination"]` | Rigs that are never reaped. `coordination` is always protected. |
-| `policies.seat_scale.opt_in_rigs` | `[]` | Rigs the reaper may manage. Empty means nothing is touched. |
+| `policies.seat_scale.opt_in_rigs` | `[]` | Rigs whose idle seats the reaper may reap. Empty means no idle reaping; `on_demand` seats sleep after their work without it. |
 
 A fresh install is unchanged: `enabled` is off, so the reaper performs no probe and
-writes no state. A rig is only managed once it is named in `opt_in_rigs` **and**
-`enabled` is on, and a seat is only stopped once `observe` is off as well: with
+writes no state. A rig's idle seats are only reaped once it is named in `opt_in_rigs` **and**
+`enabled` is on (an `on_demand` seat needs only `enabled`; see rig-spec.md, On-demand seats), and a seat is only stopped
+once `observe` is off as well: with
 `observe` on, the default, the reaper only logs `would-reap-observe`.
 
 ## Receipts
@@ -93,27 +95,29 @@ Every pass writes to the append-only `events` table as `seat.reaped`:
 | `decision` | a seat was considered but not reaped, or observe mode would reap | `decision`, plus the idle/threshold minutes and the eligibility snapshot when eligible |
 | `capture` | the resume snapshot was persisted, immediately before any stop | `sessionId`, `resumeToken`, `resumeType` |
 | `effect` | a checked stop was attempted | `result`, `stopPhase`, `budgetConsumed`, `attentionRequired` |
-| `terminal` | the reaper self-terminated | `decision`: `reap-cap`, `failed-passes` or `stop_uncertain` |
+| `terminal` | the reaper self-terminated | `decision`: `failed-passes` or `stop_uncertain`; older ledgers may also hold `reap-cap` |
 
 Decision values are `would-reap-observe`, `pending-work`, `dirty-workspace`,
-`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and the terminal
-reasons above. The same `events` ledger that records `session.stopped` carries
+`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and `reap-cap` when
+the rolling limit first pauses reaping. The same `events` ledger that records `session.stopped` carries
 the receipts; no separate notification is sent per seat in this slice.
 
 ## Circuit breaker and escalation
 
-- After `max_reaps_per_24h` stops that consumed effect (a completed stop or a
-  partial effect) in the rolling 24 hours, the reaper ends its pass, records a
-  `terminal` receipt with `reap-cap`, and stops its job. The terminal state is
-  durable across restarts.
-- Three consecutive failed passes (repeated probe or stop failures) similarly
-  self-disable with a `failed-passes` terminal receipt, so the job never loops on
-  a broken precondition.
+- After `max_reaps_per_24h` stops that consumed effect in the rolling 24 hours,
+  the reaper pauses further stops and records a `decision` receipt with `reap-cap`.
+  A partial effect consumes budget, but ends the pass with `stop_uncertain`
+  before any cap-pause receipt. Reaping resumes when earlier effects
+  leave that window, if still enabled and not stopped for another reason. The
+  idle clock starts fresh; time spent paused does not make a seat reapable.
+- Three consecutive failed passes (such as a shared workspace probe or stop
+  failure) self-disable with a `failed-passes` terminal receipt. A seat-only
+  workspace probe failure defers that seat but does not count as a failed pass.
 - A `stop_uncertain` result, a stop with a partial effect, or an error after the
   stop was tried ends the pass immediately with a `stop_uncertain` terminal
   receipt and marks that seat `attention_required`.
 
-Self-termination is a safety stop, not a crash. To restore reaping after an
+Self-termination for `failed-passes` or `stop_uncertain` is a safety stop, not a crash. To restore reaping after an
 operator has investigated, clear the control row in the daemon database
 **while the daemon is down**, then start the daemon again — the terminal
 reason is read once per pass and latches an in-memory `ended` flag that the

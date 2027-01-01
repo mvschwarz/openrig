@@ -40,6 +40,12 @@ export interface StandbySignalWitness {
   /** Every pre-signal observation this stop accepted, earliest first; the exit check reads all of them so a runner
    *  first seen in a later look is still required to be gone. */
   readonly observations?: StandbyProcesses[];
+  /** The caller's last check, run synchronously at the final point before the signal, after every awaited read: it
+   *  throws to refuse, and then nothing is signalled. */
+  readonly finalCheck?: () => void;
+  /** The caller's awaited proof at the same final point, before finalCheck (a positive-empty read of the seat's input
+   *  box, say): it rejects to refuse, and then nothing is signalled. */
+  readonly finalProof?: () => Promise<void>;
 }
 
 /** A non-tmux control operation may select a deadline of its own (systemd stop waits for scope termination). */
@@ -683,6 +689,17 @@ const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on
 /** #80: why a grouped launch started again on its ungrouped path. */
 const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
 const NOT_USER_SERVICE_REASON = "the daemon is not a systemd user service: MANAGERPID is unset";
+/** A server-wide user option on a tmux server OpenRig started with `tmux -D`, which turns tmux's `exit-empty` off so the
+ *  server is there before the first seat and stays while the daemon runs. Its value is that server's own process id
+ *  (`#{pid}`), set only on proof that the start made it (startedServer). It tells the daemon's stop which server it may
+ *  end when empty (endEmptyStartedServer). */
+const STARTED_SERVER_OPTION = "@openrig-started-server";
+/** True on the server that evaluates it when that server carries STARTED_SERVER_OPTION with its own process id and has
+ *  no session (`#{S:…}` repeats once per session, so it expands to nothing on a server with none). tmux 3.2+ (`-D`). */
+const STARTED_SERVER_EMPTY = `#{&&:#{==:#{${STARTED_SERVER_OPTION}},#{pid}},#{==:#{S:1},}}`;
+/** What the stop's request (endEmptyStartedServer) always leaves of the daemon's shutdown budget for the steps after
+ *  it: the slow-operation recorder's drain, the database checkpointer's stop and the clean-stop record. */
+export const STARTED_SERVER_STOP_MARGIN_MS = 2_000;
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -2124,6 +2141,26 @@ export class TmuxAdapter {
     await (this.argvExec as Partial<TmuxControlExec> | undefined)?.close?.();
   }
 
+  /** At daemon stop, after the control client: a server OpenRig started (marked with STARTED_SERVER_OPTION) with no
+   *  session left gets tmux's default `exit-empty on` back, and tmux ends it once no client is attached either. A server
+   *  with any session on it, or one OpenRig didn't start, is left as it is. One request decides and acts: the server
+   *  that answers it checks its own mark, process id and sessions before it sets the option, so a server that took the
+   *  socket's place meanwhile is never changed on another server's reading. Native Windows (psmux) keeps its own server.
+   *
+   *  `budgetMs`: what's left of the daemon's shutdown budget. The request's client is ended once all of it but
+   *  STARTED_SERVER_STOP_MARGIN_MS is spent, so a server that doesn't answer never holds the steps after this one, and
+   *  with no more than the margin left nothing is sent. Nor is it sent through the shell transport (no argv exec), which
+   *  can't end a tmux client before tmux's usual deadline. The server is then left running, as before the stop ended any.
+   *  A request ended unanswered may still run once tmux answers again; the server it reaches then decides on itself. */
+  async endEmptyStartedServer(stop: { budgetMs?: number } = {}): Promise<void> {
+    if (process.platform === "win32" || !this.argvExec) return;
+    const timeoutMs = Math.floor((stop.budgetMs ?? Infinity) - STARTED_SERVER_STOP_MARGIN_MS);
+    if (timeoutMs <= 0) return;
+    // No server, or one that doesn't answer: nothing to end. Sent as run() sends a call, with this deadline instead.
+    await this.argvExec(["tmux", ...this.serverArgs, "if-shell", "-F", STARTED_SERVER_EMPTY, "set-option -g exit-empty on"],
+      Number.isFinite(timeoutMs) ? { timeoutMs } : undefined).catch(() => undefined);
+  }
+
   /** Start an empty native terminal server, without inventing a seat/session. */
   async startServer(): Promise<TmuxResult> {
     this.serverStarting ??= this.startServerOnce().finally(() => { this.serverStarting = undefined; });
@@ -2145,8 +2182,9 @@ export class TmuxAdapter {
       // #2710: on Linux, the server (and with it every seat) goes into a transient systemd --user scope of its own,
       // so stopping or restarting the daemon's unit no longer takes the seats with it. Any failure keeps the start below.
       this.sessionBusRestorePending = process.platform === "linux";
-      if (await this.startServerInUserScope()) {
-        if (await awaitServer()) return await this.restoreSessionBusForPanes();
+      const scoped = await this.startServerInUserScope();
+      if (scoped !== false) {
+        if (await awaitServer()) return await this.startedServer(scoped);
         console.warn("[tmux] The systemd user scope was made but the seat terminal server did not answer in time; starting it in the daemon's cgroup as before.");
       }
       // tmux -D keeps an empty server alive. Stays on the shell-string path
@@ -2154,12 +2192,26 @@ export class TmuxAdapter {
       // and server bootstrap is POSIX-specific (psmux auto-starts its own).
       // Native socket ownership arbitrates
       // concurrent starts; the readback below, not shell exit, proves availability.
-      await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 &"));
-      if (await awaitServer()) return await this.restoreSessionBusForPanes();
+      // `$!` is the started tmux's process id, which with -D is the server's when this start made it (startedServer).
+      const launched = await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 & echo $!"));
+      if (await awaitServer()) return await this.startedServer(launched);
       return { ok: false, code: "tmux_unavailable", message: "The terminal server did not become available. Check tmux and its socket permissions." };
     } catch (error) {
       return { ok: false, code: "tmux_unavailable", message: `Terminal server unavailable: ${(error as Error).message}` };
     }
+  }
+
+  /** A server answers after this adapter's `tmux -D` start: marked as OpenRig's, so the daemon's stop may end it once
+   *  it's empty (endEmptyStartedServer), only on proof that this start made it. `launched` is what the start printed: the
+   *  process id of the `tmux -D` it ran (`$!`), which with -D runs the server itself. Another program can start a server
+   *  on the socket between the check that found none and this start; the `tmux -D` is then only a client of that server
+   *  and exits. So the mark is set in one request, by the server that answers, only when its own `#{pid}` is that id. A
+   *  start that printed no id leaves the server unmarked, and so does a mark that can't be set: either way the server
+   *  keeps running at stop, as before. */
+  private async startedServer(launched: string): Promise<TmuxResult> {
+    const pid = /^\s*([1-9]\d*)\s*$/.exec(launched)?.[1];
+    if (pid) await this.run(["tmux", "if-shell", "-F", `#{==:#{pid},${pid}}`, `set-option -g ${STARTED_SERVER_OPTION} ${pid}`]).catch(() => undefined);
+    return this.restoreSessionBusForPanes();
   }
 
   /** #3253: the server this start made has no session bus in its own process (TMUX_SERVER_NO_SESSION_BUS), and tmux
@@ -2189,12 +2241,14 @@ export class TmuxAdapter {
   }
 
   /** Linux only: run `tmux -D` as the command of a transient `systemd-run --user --scope`. systemd-run exits once the
-   *  scope holds the backgrounded server, so its exit status says whether the scope was made. True when it was; false,
-   *  with a log line giving the reason, when the start must fall back to the daemon's own cgroup. A start where no scope
-   *  is tried (not a user service, no user manager) says why once per adapter, not at every server start. */
-  private async startServerInUserScope(): Promise<boolean> {
+   *  scope holds the backgrounded server, so its exit status says whether the scope was made. When it was, what the
+   *  scope's shell printed: the started tmux's process id (`$!`; systemd-run runs a scope's command in its own place, so
+   *  its output is the scope's), for startedServer. False, with a log line giving the reason, when the start must fall
+   *  back to the daemon's own cgroup. A start where no scope is tried (not a user service, no user manager) says why
+   *  once per adapter, not at every server start. */
+  private async startServerInUserScope(): Promise<string | false> {
     if (process.platform !== "linux") return false;
-    const fallback = (reason: string) => {
+    const fallback = (reason: string): false => {
       console.warn(`[tmux] Seat terminal server not in a systemd user scope (${reason}); starting it in the daemon's cgroup as before.`);
       return false;
     };
@@ -2214,17 +2268,17 @@ export class TmuxAdapter {
       "--description", "OpenRig seat terminal server", ...(literal ? ["--expand-environment=no"] : []),
       // A scope's default OOM policy stops every process in it when the kernel OOM-kills one: one seat would take all.
       ...(oomPolicy ? ["-p", "OOMPolicy=continue"] : []),
-      "--", "/bin/sh", "-c", `${server} </dev/null >/dev/null 2>&1 &`]);
+      "--", "/bin/sh", "-c", `${server} </dev/null >/dev/null 2>&1 & echo $!`]);
     let oomPolicy = true;
     let literal = true;
     const dropped: string[] = [];
     for (;;) {
       try {
-        await this.exec(scoped(oomPolicy, literal));
+        const started = await this.exec(scoped(oomPolicy, literal));
         if (!oomPolicy) {
           console.warn(`[tmux] Seat terminal server in a systemd user scope without OOMPolicy=continue (${dropped.join("; ")}).`);
         }
-        return true;
+        return started;
       } catch (error) {
         const reason = execFailureReason(error);
         // Only systemd's own message on stderr drops an option: a timeout or an unknown failure echoes the whole
@@ -2392,8 +2446,9 @@ export class TmuxAdapter {
    * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
    * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
    * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
-   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
-   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer or the original server's
+   * explicit zero session count. A missing server or socket is `transport_unavailable`, which proves nothing
+   * either way. Anything else rethrows.
    * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
    * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
    */
@@ -2401,16 +2456,21 @@ export class TmuxAdapter {
     if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
     const startedIn = this.readServerEpoch();
     const changed = "openrig-probe-server-changed";
+    const empty = "openrig-probe-server-empty";
+    // With exit-empty off, the last session can leave list-panes with "no current target". Ask the
+    // same server about its count first. An unavailable format still takes the ordinary pane read.
+    const probe = `if-shell -F '#{==:#{server_sessions},0}' 'display-message -p ${empty}' 'list-panes -t ${target}'`;
     try {
       const out = await this.run(server
         ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
-          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+          probe, `display-message -p ${changed}`]
         : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
         server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
       this.noteServer({ reachable: true }, startedIn);
       if (server && out.includes(changed)) {
         return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
       }
+      if (server && out.trim() === empty) return { state: "absent" };
       return { state: "present" };
     } catch (err) {
       const error = tmuxReportedError(err);
@@ -2794,7 +2854,7 @@ export class TmuxAdapter {
 
   /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
   protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void, _onDispatch: () => void,
-    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
+    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, _length?: number): Promise<TmuxResult | null> {
     return null;
   }
 
@@ -2809,7 +2869,7 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy, text.length);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -3332,7 +3392,10 @@ export class TmuxAdapter {
        *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
       launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
-      seatEnvironment?: SeatEnvironmentReconciliation },
+      seatEnvironment?: SeatEnvironmentReconciliation;
+      /** #5222: `command` is the pane's default shell (getDefaultShell), started as a login shell (`<shell> -l`) as a
+       *  fresh pane's is, so it reads the same startup files. A native Windows host keeps the explicit shell. */
+      loginShell?: boolean },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       const warnings: string[] = [];
@@ -3364,7 +3427,10 @@ export class TmuxAdapter {
         }
       }
       beforeWrite();
-      const result = await this.respawnPaneUnchecked(pane, command, opts);
+      // #5222: an empty command makes the scoped wrapper end in `<shell> -l`, as a fresh pane's does; without the wrapper,
+      // the shell starts with `-l` as a retry's does. tmux still gets an explicit argv either way (KI-14).
+      const loginShell = opts?.loginShell && process.platform !== "win32" ? command : undefined;
+      const result = await this.respawnPaneUnchecked(pane, loginShell ? "" : command, loginShell ? { ...opts, retryLoginShell: loginShell } : opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
@@ -3395,7 +3461,7 @@ export class TmuxAdapter {
         ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
         : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices, (file, recoveryEnv) => { bootstrap = file; Object.assign(launchEnv, recoveryEnv); });
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
-    // A configured command remains one argument for tmux's shell. An explicit login shell on retry
+    // A configured command remains one argument for tmux's shell. An explicit login shell (a retry, or a login respawn)
     // replaces the failed wrapper even when the scoped launch environment could not be prepared.
     const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
     for (const [key, value] of Object.entries(launchEnv)) argv.push("-e", `${key}=${value}`);
@@ -3605,6 +3671,10 @@ export class TmuxAdapter {
     }
     // This observation was accepted by the checks above and is what the signal uses: keep it for the exit check too.
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
+    // The caller's awaited proof after this signal's own reads, then its last synchronous check, with no await between that
+    // and the signal: a refusal at either is before any attempt.
+    await standby?.finalProof?.();
+    standby?.finalCheck?.();
     try {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.

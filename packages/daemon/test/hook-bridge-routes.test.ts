@@ -38,7 +38,8 @@ function fixture() {
     isRegisteredOccupantGeneration: (id, generation) => sessions.isOccupantGenerationRegistered(id, generation) });
   const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name), async () => {});
   const clock = { now: Date.now() };
-  const newBridge = () => new HookBridge(db, { now: () => clock.now, lease: (id, fn) => guard.exclusive(id, fn) });
+  const newBridge = () => new HookBridge(db, { now: () => clock.now, lease: (id, fn) => guard.exclusive(id, fn),
+    sameOccupant: (nodeId, a, b) => sessions.isSameOccupantByAdoption(nodeId, a, b) });
   let bridge = newBridge();
   const app = new Hono();
   app.use("*", async (c, next) => {
@@ -567,5 +568,199 @@ describe("successor early waiter (#4340)", () => {
       expect(await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation, hookEvent: "SessionStart" }))
         .toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
     } finally { spy.mockRestore(); }
+  });
+});
+
+// An opted-in seat whose native process is registered again by a no-launch adoption (reconcile, bind, self-attach) keeps
+// its bridge: the waiter still carries the generation it launched with, which the adopt continued. A launch after it (a real
+// replacement) still stops the waiter.
+describe("a waiter continued by adoption", () => {
+  const queueFor = (f: ReturnType<typeof fixture>, id: string) => f.bridge.deposit({ nodeId: f.seat.id, session: SEAT, occupant: f.generation(f.seat.id), pane: "%1" },
+    SEAT, `body ${id}`, { actorSession: "peer@team" }, [id]);
+
+  it("arms and is delivered to once after an adopt, with the generation it launched with", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    expect(f.generation(f.seat.id)).not.toBe(launched);
+    queueFor(f, "m1");
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    expect(armed).toMatchObject({ status: 200 });
+    const polled = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(polled).toMatchObject({ status: 200, body: { action: "deliver" } });
+    expect((polled.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1"]);
+    // An unacknowledged batch is handed out again as the same batch (the existing retry); once acked, it isn't returned.
+    const retry = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(retry.body).toMatchObject({ action: "deliver", batchId: polled.body.batchId });
+    const acked = await f.post("ack", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, armId: armed.body.armId, batchId: polled.body.batchId });
+    expect(acked.body).toMatchObject({ ok: true, outboxIds: ["m1"] });
+    const rearmed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    const after = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: rearmed.body.armId });
+    expect((after.body.messages as Array<{ outboxId: string }> | undefined ?? []).map((m) => m.outboxId)).not.toContain("m1");
+  });
+
+  // An adopt while the bridge already holds the occupant's arm, claim or lease.
+  const holdSeatLease = (f: ReturnType<typeof fixture>) => {
+    let release!: () => void;
+    const held = f.guard.exclusive(f.seat.id, () => new Promise<void>((r) => { release = r; }));
+    return { release: async () => { release(); await held; } };
+  };
+  const target = (f: ReturnType<typeof fixture>) => ({ nodeId: f.seat.id, session: SEAT, occupant: f.generation(f.seat.id), pane: "%1" });
+
+  it("an arm from before an adopt still routes the seat's next send to the bridge; a launch after it doesn't", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    expect(f.bridge.routes(target(f))).toBe(true);
+    f.replace();
+    expect(f.bridge.routes(target(f))).toBe(false);
+  });
+
+  it("a batch claimed before an adopt is acked after it: its messages are handed to the hook, not left uncertain", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    queueFor(f, "m1");
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    const polled = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(polled.body).toMatchObject({ action: "deliver" });
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    const acked = await f.post("ack", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, armId: armed.body.armId, batchId: polled.body.batchId });
+    expect(acked.body).toMatchObject({ ok: true, outboxIds: ["m1"] });
+  });
+
+  // A relation the ledger can't read is unknown, not a replacement. Only the relation lookup fails here;
+  // the seat and its current generation still read.
+  const unreadRelation = (f: ReturnType<typeof fixture>) => {
+    const real = f.sessions.isSameOccupantByAdoption.bind(f.sessions);
+    let failing = true;
+    vi.spyOn(f.sessions, "isSameOccupantByAdoption").mockImplementation((nodeId: string, a: string, b: string) => {
+      if (failing) throw new Error("ledger read failed");
+      return real(nodeId, a, b);
+    });
+    return { restore: () => { failing = false; } };
+  };
+
+  it("a poll whose occupant relation can't be read after an adopt during its lease wait keeps polling, then delivers once", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    queueFor(f, "m1");
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    const lease = holdSeatLease(f);
+    const polling = f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    await new Promise((r) => setTimeout(r, 30));
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    const relation = unreadRelation(f);
+    await lease.release();
+    const answer = await polling;
+    expect(answer).toMatchObject({ status: 503, body: { code: "generation_resolver_error", retryAfterMs: 1000 } });
+    expect(answer.body).not.toHaveProperty("stop");
+    relation.restore();
+    const again = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(again.body).toMatchObject({ action: "deliver", messages: [expect.objectContaining({ outboxId: "m1" })] });
+  });
+
+  it("an armed seat whose occupant relation can't be read keeps its sends on the bridge, not typed for that alone", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    unreadRelation(f);
+    expect(f.bridge.routes(target(f))).toBe(true);
+    queueFor(f, "m1");
+    expect(f.bridge.dueForFallback().flatMap((due) => due.outboxIds)).not.toContain("m1");
+  });
+
+  it("an ack whose batch's occupant relation can't be read records nothing and asks again; it records the batch once it reads", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    queueFor(f, "m1");
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    const polled = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    const relation = unreadRelation(f);
+    const ack = { sessionName: SEAT, generation: launched, armId: armed.body.armId, batchId: polled.body.batchId };
+    // The route rewrites the waiter's generation to the current one only when the relation reads; unread, it answers 503.
+    const unread = await f.post("ack", INSTALL_TOKEN, ack);
+    expect(unread).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id = 'm1'").get()).toEqual({ delivery_state: "sending" });
+    relation.restore();
+    expect((await f.post("ack", INSTALL_TOKEN, ack)).body).toMatchObject({ ok: true, outboxIds: ["m1"] });
+  });
+
+  // A claimed batch is handed out again whole or not at all, and an ack reads each row's relation once.
+  it("a lost poll's mixed-generation batch waits intact while unread, then goes again whole and is acked whole", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    queueFor(f, "m1");
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    queueFor(f, "m2");
+    const first = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect((first.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1", "m2"]);
+    // The answer is lost; the retry comes while the relation can't be read: no subset, no newer claim.
+    const relation = unreadRelation(f);
+    const retry = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(retry.body).toEqual({ ok: true, action: "wait" });
+    relation.restore();
+    const whole = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    expect(whole.body).toMatchObject({ action: "deliver", batchId: first.body.batchId });
+    expect((whole.body.messages as Array<{ outboxId: string }>).map((m) => m.outboxId)).toEqual(["m1", "m2"]);
+    const acked = await f.post("ack", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, armId: armed.body.armId, batchId: first.body.batchId });
+    expect(acked.body).toMatchObject({ ok: true, outboxIds: ["m1", "m2"] });
+  });
+
+  it("an ack reads each row's relation once: a read that would fail the second time doesn't make a partial ack", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    queueFor(f, "m1");
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    queueFor(f, "m2");
+    const polled = await f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+    const real = f.sessions.isSameOccupantByAdoption.bind(f.sessions);
+    let reads = 0;
+    vi.spyOn(f.sessions, "isSameOccupantByAdoption").mockImplementation((nodeId: string, a: string, b: string) => {
+      if (++reads > 1) throw new Error("ledger read failed");
+      return real(nodeId, a, b);
+    });
+    const acked = await f.post("ack", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, armId: armed.body.armId, batchId: polled.body.batchId });
+    expect(acked.body).toMatchObject({ ok: true, outboxIds: ["m1", "m2"] });
+  });
+
+  it("a poll that waited for the seat's lease while an adopt happened still delivers; a launch meanwhile stops it", async () => {
+    for (const change of ["adopt", "launch"] as const) {
+      const f = fixture();
+      f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+      const launched = f.generation(f.seat.id);
+      queueFor(f, "m1");
+      const armed = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+      const lease = holdSeatLease(f);
+      const polling = f.post("poll", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop", armId: armed.body.armId });
+      await new Promise((r) => setTimeout(r, 30));
+      if (change === "adopt") f.sessions.mintOccupantTenure(f.seat.id, "adopt"); else f.replace();
+      await lease.release();
+      const answer = await polling;
+      if (change === "adopt") expect(answer, change).toMatchObject({ status: 200, body: { action: "deliver" } });
+      else expect(answer, change).toMatchObject({ status: 409, body: { code: "hook_bridge_stale_occupant", stop: true } });
+    }
+  });
+
+  it("still stops a waiter whose occupant was replaced by a launch after the adopt", async () => {
+    const f = fixture();
+    f.bridge.setPreference(f.seat.id, true, "human@team", "on");
+    const launched = f.generation(f.seat.id);
+    f.sessions.mintOccupantTenure(f.seat.id, "adopt");
+    f.replace();
+    const answer = await f.post("arm", INSTALL_TOKEN, { sessionName: SEAT, generation: launched, hookEvent: "Stop" });
+    expect(answer).toMatchObject({ status: 409, body: { code: "hook_bridge_stale_occupant", stop: true } });
   });
 });

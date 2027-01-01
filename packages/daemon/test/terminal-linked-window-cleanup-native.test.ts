@@ -72,6 +72,31 @@ describe.skipIf(!available)("terminal cleanup on a window linked into another se
     await tmux("kill-server").catch(() => {});
   });
 
+  it("proves the attached pipe gone when the last pane exits and the same server stays up", async (ctx) => {
+    await tmux("new-session", "-d", "-s", "last", "exec cat");
+    await tmux("set-option", "-s", "exit-empty", "off");
+    const count = await tmux("display-message", "-p", "#{server_sessions}");
+    if (count === "") ctx.skip("this tmux does not report server_sessions");
+    expect(count).toBe("1");
+    const identity = await tmux("display-message", "-p", "#{pid}:#{start_time}");
+    const pane = await tmux("display-message", "-p", "-t", "last", "#{pane_id}");
+    const adapter = new TmuxAdapter(exec);
+    registry = new TerminalBrokerRegistry(adapter, { fixedGeometry: false, livenessMs: 100 });
+    let closed!: (close: [number, string]) => void;
+    const end = new Promise<[number, string]>((resolve) => { closed = resolve; });
+    await registry.attach("last", { send() {}, close(code, reason) { closed([code, reason]); } });
+    expect(await tmux("display-message", "-p", "-t", "last", "#{pane_pipe}")).toBe("1");
+    await tmux("send-keys", "-t", "last", "C-d");
+    expect(await end).toEqual([1001, "tmux session terminated"]);
+    expect(await tmux("display-message", "-p", "#{pid}:#{start_time}:#{server_sessions}")).toBe(`${identity}:0`);
+    // A different server with zero sessions still cannot vouch for the pipe.
+    expect((await adapter.probeTarget(pane, { pid: "0", start: "0" })).state).toBe("transport_unavailable");
+    const result = await shutdown(registry);
+    expect(result.receipt.outcome, JSON.stringify(result.receipt.failures)).toBe("clean");
+    expect(result.markClean).toBe(true);
+    expect(result.code).toBe(0);
+  });
+
   it("the adapter classifies a linked pane and window by themselves, not by the session that made them", async () => {
     const adapter = new TmuxAdapter(exec);
     const { window, pane } = await linkedWindow();

@@ -171,6 +171,12 @@
       ],
       "category": null
     },
+    "needs-notes": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "office-hours": {
       "edges": [
         "canonical",
@@ -325,6 +331,13 @@
       "category": null
     },
     "session-source-fork": {
+      "edges": [
+        "canonical",
+        "spec"
+      ],
+      "category": "core"
+    },
+    "setting-up-urgent-texts": {
       "edges": [
         "canonical",
         "spec"

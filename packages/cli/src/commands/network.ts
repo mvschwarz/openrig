@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { displayLine } from "@openrig/daemon/text-cut";
 import { DaemonClient, operatorAuthHeaders, type DaemonResponse } from "../client.js";
 import { renderCaughtTransportError } from "../cli-error.js";
 import { shellQuote, shellWord } from "../cross-host-executor.js";
@@ -43,13 +44,15 @@ interface Binding {
   instructions?: { item: string | null; state: "not_given" | "given" | "read" | "closed"; at: string | null; closedAs?: string | null; withoutGuidance?: boolean } | null;
   /** A seat on an account's network whose name breaks the network's rule: why, in the rule's words. */
   held?: string | null;
+  /** An active binding whose seat was removed or archived here: what to do, carry it or end it. */
+  retired?: string | null;
 }
 
 /** Where an active binding's standing instructions stand, on their own line: given isn't read. */
 function instructionsNote(b: Binding): string {
   const i = b.instructions;
   // A held seat takes no network work until it's renamed, and its last error says why.
-  if (!i || b.state !== "active" || b.held) return "";
+  if (!i || b.state !== "active" || b.held || b.retired) return "";
   const at = i.at ? ` ${i.at}` : "";
   if (i.state === "not_given") return "\n  standing instructions: not given yet; OpenRig gives them on the connector's next pass";
   // Given without the network's sharing guidance, because the hub's answer couldn't be read: OpenRig reads it again.
@@ -61,8 +64,16 @@ function instructionsNote(b: Binding): string {
 
 interface Network { id: string; handle: string | null; label: string | null }
 
-/** A network as a person reads it: its label and handle. */
-const networkName = (network: Network): string => `${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
+/** Account-sent text as one plain line: terminal escapes gone, and control, format (bidi) and line-break characters read as a
+ *  space, so a network's names can't split or restyle the line OpenRig prints them on. It is the daemon's own rule (text-cut.ts
+ *  displayLine), so an emoji keeps its joiner and the name printed here is the name the daemon matches. */
+const plainLine = (text: string): string => displayLine(text);
+/** A network as a person reads it: its label and handle, else its id. Each is the account's text, so each prints as a plain line;
+ *  the daemon matches a name copied from here (displayLine). */
+const networkName = (network: Network): string => {
+  const handle = network.handle ? plainLine(network.handle) : "";
+  return `${plainLine(network.label ?? "") || plainLine(network.id)}${handle ? ` (${handle})` : ""}`;
+};
 /** " in <network>" when the network is known; nothing otherwise, so one enrollment reads as it always has. */
 const inNetwork = (network: Network | null | undefined): string => (network ? ` in ${networkName(network)}` : "");
 
@@ -177,7 +188,9 @@ function line(b: Binding): string {
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : b.networkId ? `  in ${b.networkId}` : "";
   // A binding the hub hasn't given its ids yet takes no work: said where the person reads the binding.
   const ids = b.state === "active" && (b.connectionId === null || b.networkId === null) ? "  waiting for the hub's ids" : "";
-  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
+  // A seat removed or archived here (a rename's rig down and up) works none of its requests until the binding is carried.
+  const retired = b.retired ? `\n  ${b.retired}` : "";
+  return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}${ids}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${retired}${instructionsNote(b)}${conflicts}${accountNote(b)}${cleanup}`;
 }
 
 /** An exact local connection identity, never a display name or a claim about the hub's thread: the participant is its
@@ -354,12 +367,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         if (!daemon) return;
         const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
           { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
+        // A carry the account didn't take isn't done: it moved here, but the network doesn't list it under this seat's name
+        // yet, so it says so and exits 1, in text and JSON alike.
+        const unlisted = res.status < 400 && (res.data as { carried?: Carry } | undefined)?.carried?.listed !== true;
         finish(res.status, res.data, opts.json, (raw) => {
-          type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
           const carried: Carry = b.carried ?? { from: null };
           const moved = carried.moved ?? [];
-          const lines = [`Carried ${line(b)}`];
+          const lines = [carried.listed ? `Carried ${line(b)}` : `Moved here, but not on the network under ${seat} yet: ${line(b)}`];
           if (carried.from === null) lines.push(`It was on ${seat} already, so nothing moved.`);
           else lines.push(moved.length
             ? `Its open work moved from ${carried.from}: ${moved.map((m) => `${m.from === m.to ? `${m.from} (still waiting)` : `${m.from} is ${m.to} now`}${m.wake ? ` (${m.wake})` : ""}`).join(", ")}.`
@@ -370,9 +386,11 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
             ? `The network lists it as ${b.hubSeat}, on the same connection: its work goes on from ${seat}.`
             : b.state === "active"
               ? `The account didn't confirm it under ${seat}'s name yet (${carried.problem ?? "no answer"}). It keeps working with its key; run this command again to list it.`
-              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its held key isn't used. Run this command again once the account answers, or restart the daemon: either lists it again.`);
+              : `The account didn't give it a new key yet (${carried.problem ?? "no answer"}), so it takes no network work, and its earlier key isn't used.${
+                carried.problem?.includes("rig network connect") ? "" : ` Run this command again once the account can answer, or restart the daemon: either lists it again.`}`);
           return lines.join("\n");
         });
+        if (unlisted) process.exitCode = 1;
         return;
       }
       if (!opts.hub !== !opts.tokenFile) {
@@ -483,11 +501,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (choice === undefined) {
         const res = await daemon.get<{ installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
         if (res.status >= 400) return finish(res.status, res.data, opts.json, () => "");
-        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has.
+        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has; a handle or
+        // label matches as stored or as printed (plainLine), so a name copied from status names the enrollment it was printed for.
         const among = res.data.installations ?? [];
         const own = among.find((i) => i.id === network);
-        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network);
-        const labeled = among.filter((i) => i.network?.label === network);
+        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network || (!!i.network?.handle && plainLine(i.network.handle) === network));
+        const labeled = among.filter((i) => i.network?.label === network || (!!i.network?.label && plainLine(i.network.label) === network));
         const found = named.length === 1 ? named : named.length === 0 && labeled.length === 1 ? labeled : [];
         if (found.length !== 1) {
           console.error(named.length > 1 || (named.length === 0 && labeled.length > 1)
@@ -540,13 +559,20 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       const res = await daemon.get<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/peers`, { timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.status < 400 ? withoutOwnSeat(res.data) : res.data, opts.json, (d) => {
         type Peer = { session?: string; label?: string | null; unavailable?: string | null; caveat?: string | null };
-        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[] };
+        // A cross-network contact (an agent invited from another network): the hub relays a request to its address only
+        // from the agent it works with.
+        type Outside = { address?: string; name?: string; network?: string; worksWith?: string; state?: string };
+        const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[]; outside?: Outside[] };
         const peers = [...(team.seats ?? []), ...(team.hostedMembers ?? [])].filter((p) => typeof p.session === "string");
-        if (!peers.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
+        const outside = (Array.isArray(team.outside) ? team.outside : []).filter((o) => typeof o?.address === "string");
+        if (!peers.length && !outside.length) return `The hub lists no peers for ${String(d.hubSeat)}.`;
         return [`Peers ${String(d.hubSeat)} can send to:`, ...peers.map((p) => {
           const note = p.unavailable || p.caveat;
           return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
-        })].join("\n");
+        }), ...(outside.length ? ["Outside this network (the agent each works with sends to it):", ...outside.map((o) =>
+          `  ${o.address}  ${[o.name, o.network ? `from ${o.network}` : "", o.worksWith ? `works with ${o.worksWith}` : ""].filter(Boolean).join(" · ")}`
+          // The hub's own states: "unavailable" for now (its work stays queued); any other state shows as the hub names it.
+          + (!o.state || o.state === "active" ? "" : o.state === "unavailable" ? "  temporarily unavailable; requests wait" : `  ${o.state}`))] : [])].join("\n");
       });
     });
 
@@ -560,7 +586,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
-    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
+    .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MiB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
@@ -611,7 +637,7 @@ rig whoami names your connection.
 To send a file with the request:
   rig network request <peer> --id <request-id> --body-file <file> --file <absolute path>
 One file: a picture (PNG, JPEG, GIF or WebP), a PDF, a text file (CSV, TSV, TXT,
-MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MB, inside one of this
+MD or JSON) or a sound (WAV, MP3 or M4A), up to 2 MiB, inside one of this
 OpenRig's shared roots (rig config get files.allowlist). A file that can't go
 stops the request, and nothing is sent. Files that come back with the answer are
 saved on this machine, and the request's resolution names each by its path.`)

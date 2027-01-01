@@ -644,12 +644,312 @@ describe("GET /api/sessions/:sessionName/generation-record — the consumption-b
     expect(suf.truncated).toBe(false);
   });
 
+  describe("untilBytes: an end bound on the suffix", () => {
+    const seat = "dev-until@r";
+    const url = (query: string) => `/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`;
+    const lines = ["{\"n\":1}\n", "{\"n\":2,\"t\":\"…\"}\n", "{\"n\":3}\n"];
+    const record = lines.join("");
+    const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+
+    it("serves exactly [sinceBytes, untilBytes) and names the served end", async () => {
+      seedSidecar(seat, "gen-until", record);
+      const res = await app.request(url(`?sinceBytes=${at(1)}&untilBytes=${at(2)}`));
+      expect(res.status).toBe(200);
+      const body = await res.json() as Record<string, unknown>;
+      expect(body).toMatchObject({ sessionId: "gen-until", totalBytes: at(3), suffix: lines[1], truncated: false, untilBytes: at(2) });
+    });
+
+    it("clamps the bound to the record's size", async () => {
+      seedSidecar(seat, "gen-until", record);
+      const body = await (await app.request(url(`?sinceBytes=${at(2)}&untilBytes=${at(3) + 1000}`))).json();
+      expect(body).toMatchObject({ suffix: lines[2], truncated: false, untilBytes: at(3) });
+    });
+
+    it("keeps the 8 MiB cap inside the bound, and says more follows before the bound", async () => {
+      const cap = 8 * 1024 * 1024;
+      seedSidecar(seat, "gen-until", "x".repeat(cap + 4096));
+      const capped = await (await app.request(url(`?sinceBytes=10&untilBytes=${cap + 2048}`))).json() as { suffix: string; truncated: boolean; untilBytes: number };
+      expect(capped.suffix.length).toBe(cap);
+      expect(capped).toMatchObject({ truncated: true, untilBytes: 10 + cap });
+      const rest = await (await app.request(url(`?sinceBytes=${capped.untilBytes}&untilBytes=${cap + 2048}`))).json() as { suffix: string; truncated: boolean; untilBytes: number };
+      expect(rest).toMatchObject({ suffix: "x".repeat(2038), truncated: false, untilBytes: cap + 2048 });
+    });
+
+    it("an omitted bound leaves the answer as it was: no untilBytes, the suffix to the end", async () => {
+      seedSidecar(seat, "gen-until", record);
+      const head = await (await app.request(url(""))).json() as { generationId: string };
+      expect(head).toEqual({ generationId: expect.any(String), sessionId: "gen-until", runtime: "claude-code", totalBytes: at(3) });
+      expect(await (await app.request(url(`?sinceBytes=${at(1)}`))).json()).toEqual({
+        generationId: head.generationId, sessionId: "gen-until", runtime: "claude-code", totalBytes: at(3), suffix: lines[1] + lines[2], truncated: false });
+    });
+
+    it.each([
+      ["equal to sinceBytes", `?sinceBytes=${5}&untilBytes=5`],
+      ["below sinceBytes", "?sinceBytes=5&untilBytes=4"],
+      ["negative", "?sinceBytes=0&untilBytes=-1"],
+      ["fractional", "?sinceBytes=0&untilBytes=1.5"],
+      ["not a number", "?sinceBytes=0&untilBytes=abc"],
+      ["empty", "?sinceBytes=0&untilBytes="],
+      ["unsafe", `?sinceBytes=0&untilBytes=${Number.MAX_SAFE_INTEGER}0`],
+      ["without sinceBytes", "?untilBytes=10"],
+    ])("refuses an untilBytes %s with 400 invalid_until_bytes", async (_label, query) => {
+      seedSidecar(seat, "gen-until", record);
+      const res = await app.request(url(query));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_until_bytes" });
+    });
+
+    it("still answers record_truncated when sinceBytes is past the end, bound or not", async () => {
+      seedSidecar(seat, "gen-until", record);
+      const res = await app.request(url(`?sinceBytes=${at(3) + 1}&untilBytes=${at(3) + 10}`));
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: "record_truncated" });
+    });
+  });
+
   it("refuses LOUD (409 unsupported_runtime) when no sidecar record resolves — never an empty success", async () => {
     const res = await app.request(`/api/sessions/${encodeURIComponent("ghost@r")}/generation-record`);
     expect(res.status).toBe(409);
     const body = await res.json() as { error: string; message: string };
     expect(body.error).toBe("unsupported_runtime");
     expect(body.message).toContain("ghost@r");
+  });
+
+  describe("omit: leave out whole lines of some types, keeping every offset", () => {
+    const seat = "dev-omit@r";
+    const url = (query: string) => `/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`;
+    const snap = (n: number) => JSON.stringify({ type: "file-history-snapshot", messageId: `m${n}`, snapshot: { files: "é".repeat(400) } }) + "\n";
+    const say = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-omit", message: { role: "user", content: `hello ${n}, a file-history-snapshot is mentioned` } }) + "\n";
+    const lines = [say(0), snap(1), say(2), snap(3), say(4)];
+    const record = lines.join("");
+    const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+    // A caller pads each marker back to the length it names; the result must be the record's own bytes, offset for offset.
+    const restore = (suffix: string) => suffix.split("\n").map((l) => {
+      try { const m = JSON.parse(l); if (m?.type === "openrig.omitted") return "#".repeat(m.bytes); } catch { /* a real line */ }
+      return l;
+    }).join("\n");
+    const blank = (text: string, from: number, keep: number[]) => text.split("\n").map((l, k) => keep.includes(k + from) ? l : "#".repeat(Buffer.byteLength(l))).join("\n");
+
+    it("serves each whole line of an omitted type as a short same-offset marker, and names what it left out", async () => {
+      seedSidecar(seat, "gen-omit", record);
+      const res = await app.request(url(`?sinceBytes=0&omit=file-history-snapshot`));
+      expect(res.status).toBe(200);
+      const body = await res.json() as { suffix: string; omit: string[]; totalBytes: number; truncated: boolean };
+      expect(body).toMatchObject({ omit: ["file-history-snapshot"], totalBytes: at(5), truncated: false });
+      const served = body.suffix.split("\n");
+      expect(served[0]).toBe(say(0).trimEnd());
+      expect(JSON.parse(served[1])).toEqual({ type: "openrig.omitted", omittedType: "file-history-snapshot", bytes: Buffer.byteLength(snap(1)) - 1 });
+      expect(served[2]).toBe(say(2).trimEnd());
+      expect(Buffer.byteLength(body.suffix)).toBeLessThan(at(5));
+      // Padding the markers back gives the record's byte length line for line: every later offset is unchanged.
+      const back = restore(body.suffix);
+      expect(Buffer.byteLength(back)).toBe(at(5));
+      expect(back).toBe(blank(record, 0, [0, 2, 4, 5]));
+    });
+
+    it("leaves the first segment of a read that starts mid-record, and an unterminated last line, as they are", async () => {
+      const tail = snap(5).trimEnd();   // the record's last line, still being written
+      seedSidecar(seat, "gen-omit", record + snap(9) + tail);
+      // From the start of line 1 (a snapshot): the first segment could be a cut line, so it stays.
+      const body = await (await app.request(url(`?sinceBytes=${at(1)}&omit=file-history-snapshot`))).json() as { suffix: string };
+      const served = body.suffix.split("\n");
+      expect(served[0]).toBe(snap(1).trimEnd());
+      expect(JSON.parse(served[2]).type).toBe("openrig.omitted");   // line 3, whole inside the read
+      expect(served.at(-1)).toBe(tail);
+      expect(Buffer.byteLength(restore(body.suffix))).toBe(Buffer.byteLength(record + snap(9) + tail) - at(1));
+    });
+
+    it("keeps lines of other types, lines that only mention the type, and lines a marker wouldn't shorten", async () => {
+      const short = JSON.stringify({ type: "attachment" }) + "\n";
+      seedSidecar(seat, "gen-omit", say(0) + short + snap(1));
+      const body = await (await app.request(url(`?sinceBytes=0&omit=attachment,file-history-snapshot`))).json() as { suffix: string; omit: string[] };
+      const served = body.suffix.split("\n");
+      expect(body.omit).toEqual(["attachment", "file-history-snapshot"]);
+      expect(served[0]).toBe(say(0).trimEnd());     // mentions file-history-snapshot in its text; its type is user
+      expect(served[1]).toBe(short.trimEnd());      // shorter than its marker would be
+      expect(JSON.parse(served[2]).type).toBe("openrig.omitted");
+    });
+
+    it("works with untilBytes: the window and the served end stay in record bytes", async () => {
+      seedSidecar(seat, "gen-omit", record);
+      const body = await (await app.request(url(`?sinceBytes=${at(2)}&untilBytes=${at(4)}&omit=file-history-snapshot`))).json() as { suffix: string; untilBytes: number };
+      expect(body.untilBytes).toBe(at(4));
+      expect(Buffer.byteLength(restore(body.suffix))).toBe(at(4) - at(2));
+    });
+
+    it("without omit the answer has no omit field and every line as it is", async () => {
+      seedSidecar(seat, "gen-omit", record);
+      const body = await (await app.request(url(`?sinceBytes=0`))).json() as Record<string, unknown>;
+      expect(body.omit).toBeUndefined();
+      expect(body.suffix).toBe(record);
+    });
+
+    it.each([
+      ["without sinceBytes", "?omit=attachment"],
+      ["empty", "?sinceBytes=0&omit="],
+      ["with an empty type", "?sinceBytes=0&omit=attachment,"],
+      ["uppercase", "?sinceBytes=0&omit=Attachment"],
+      ["with a space", "?sinceBytes=0&omit=a%20b"],
+      ["too many types", `?sinceBytes=0&omit=${Array.from({ length: 9 }, (_, i) => `t${i}`).join(",")}`],
+    ])("refuses an omit %s with 400 invalid_omit", async (_label, query) => {
+      seedSidecar(seat, "gen-omit", record);
+      const res = await app.request(url(query));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_omit" });
+    });
+  });
+
+  describe("find: the lines that hold a literal, newest first, in bounded scans", () => {
+    const seat = "dev-find@r";
+    const url = (query: string) => `/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`;
+    const say = (n: number, t: string) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: `${n}: ${t} — 🦊` } }) + "\n";
+    type Found = { find: string; hits: { offset: number; bytes: number; line?: string; head?: string; long?: true }[]; scannedFrom: number; done: boolean; totalBytes: number };
+
+    it("answers each line holding it, either case, newest first, whole, with its offset; echoes find", async () => {
+      const lines = [say(0, "a Zebra here"), say(1, "nothing"), say(2, "zebra twice zEBRA"), say(3, "zeb"), say(4, "ra")];
+      const record = lines.join(""), at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", record);
+      const res = await app.request(url(`?sinceBytes=0&find=zebra`));
+      expect(res.status).toBe(200);
+      const body = await res.json() as Found;
+      expect(body).toMatchObject({ find: "zebra", scannedFrom: 0, done: true, totalBytes: at(5) });
+      expect(body.hits).toEqual([
+        { offset: at(2), bytes: Buffer.byteLength(lines[2]) - 1, line: lines[2].trimEnd() },
+        { offset: at(0), bytes: Buffer.byteLength(lines[0]) - 1, line: lines[0].trimEnd() },
+      ]);
+    });
+
+    it("scans only below untilBytes (a resumed search), and stops at 60 lines with where to go on", async () => {
+      const lines = Array.from({ length: 65 }, (_, i) => say(i, "zebra"));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const first = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(first.hits.map((h) => h.offset)).toEqual(Array.from({ length: 60 }, (_, k) => at(64 - k)));
+      expect(first).toMatchObject({ done: false, scannedFrom: at(5) });
+      expect(first.scannedAt).toBeUndefined();   // say() writes no timestamp
+      const rest = await (await app.request(url(`?sinceBytes=0&untilBytes=${first.scannedFrom}&find=zebra`))).json() as Found;
+      expect(rest.hits.map((h) => h.offset)).toEqual([at(4), at(3), at(2), at(1), at(0)]);
+      expect(rest).toMatchObject({ done: true, scannedFrom: 0 });
+    });
+
+    it("stops a walk back through one very long line as soon as its reader has gone, unfinished", async () => {
+      const { findInRecord } = await import("../src/routes/sessions.js");
+      const { open } = await import("node:fs/promises");
+      const dir = mkdtempSync(join(tmpdir(), "find-abort-")), file = join(dir, "long.jsonl");
+      writeFileSync(file, `zebra ${"x".repeat(13 * 1024 * 1024)}\n`);
+      const real = await open(file, "r"), size = (await real.stat()).size, ac = new AbortController();
+      let reads = 0;
+      const handle = { read: (...a: Parameters<typeof real.read>) => { if (++reads === 2) ac.abort(); return real.read(...a); } } as Pick<typeof real, "read">;
+      try {
+        const r = await findInRecord(handle, { since: 0, end: size, literal: "zebra", signal: ac.signal });
+        expect(r).toMatchObject({ hits: [], done: false, scannedFrom: size });
+        expect(reads).toBe(2);   // the chunk, then one piece of the walk: no more once it was aborted
+      } finally { await real.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("never passes its 4 MiB of lines: the hit that would is left for the next scan, which finds it", async () => {
+      // 17 lines of about 250 KiB each, every one a hit: 16 fit in 4 MiB, the 17th would pass it.
+      const big = (n: number) => say(n, `zebra ${"x".repeat(250 * 1024 - 80)}`);
+      const lines = Array.from({ length: 17 }, (_, i) => big(i));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const first = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(first.hits.reduce((n, h) => n + (h.line !== undefined ? h.bytes : 4096), 0)).toBeLessThanOrEqual(4 * 1024 * 1024);
+      expect(first.hits.length).toBe(16);
+      expect(first).toMatchObject({ done: false, scannedFrom: at(1) });
+      const rest = await (await app.request(url(`?sinceBytes=0&untilBytes=${first.scannedFrom}&find=zebra`))).json() as Found;
+      expect(rest.hits.map((h) => h.offset)).toEqual([at(0)]);
+      expect(rest).toMatchObject({ done: true });
+    });
+
+    it("says when the line it stopped at was written, so a page can say how far back it has looked", async () => {
+      const dated = (n: number, t: string) => JSON.stringify({ type: "user", sessionId: "gen-find", timestamp: `2026-12-${String(10 + n).padStart(2, "0")}T08:00:00.000Z`, message: { role: "user", content: `${n}: ${t}` } }) + "\n";
+      const lines = Array.from({ length: 65 }, (_, i) => dated(i % 20, "zebra"));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found & { scannedAt?: string };
+      expect(body.done).toBe(false);
+      expect(body.scannedAt).toBe("2026-12-15T08:00:00.000Z");   // line 5: 5 % 20 = 5
+    });
+
+    it("takes the next line's time when the line it stopped at has none", async () => {
+      const dated = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", timestamp: `2026-12-${String(10 + n).padStart(2, "0")}T08:00:00.000Z`, message: { role: "user", content: `${n}: zebra` } }) + "\n";
+      const undated = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: `${n}: zebra` } }) + "\n";
+      const lines = Array.from({ length: 65 }, (_, i) => (i === 5 ? undated(i) : dated(i % 20)));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found & { scannedAt?: string };
+      expect(body.scannedAt).toBe("2026-12-16T08:00:00.000Z");   // line 5 has none; line 6's
+    });
+
+    it("a hit that doesn't fit the budget ends the scan at once: the record isn't read again until the clock runs out", async () => {
+      const { findInRecord } = await import("../src/routes/sessions.js");
+      const { open } = await import("node:fs/promises");
+      const dir = mkdtempSync(join(tmpdir(), "find-budget-")), file = join(dir, "big.jsonl");
+      // 17 lines of about 250 KiB, every one a hit: 16 fit in 4 MiB, and the 17th ends the scan.
+      writeFileSync(file, Array.from({ length: 17 }, (_, i) => `${i} zebra ${"x".repeat(250 * 1024 - 80)}\n`).join(""));
+      const real = await open(file, "r"), size = (await real.stat()).size;
+      let reads = 0;
+      const handle = { read: (...a: Parameters<typeof real.read>) => { reads++; return real.read(...a); } } as Pick<typeof real, "read">;
+      try {
+        const t0 = Date.now();
+        const r = await findInRecord(handle, { since: 0, end: size, literal: "zebra" });
+        expect(r.hits.length).toBe(16); expect(r.done).toBe(false);
+        expect(reads).toBeLessThanOrEqual(3);   // one read a chunk of this 4.25 MB record; before the stop flag, about 200 of the same chunk, for 2 s
+        expect(Date.now() - t0).toBeLessThan(1500);
+      } finally { await real.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("keeps one answer within 4 MiB of lines (a slow link carries it in seconds) and goes on from there; nothing lost or twice", async () => {
+      const big = (n: number) => JSON.stringify({ type: "user", sessionId: "gen-find", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: `deploy ${n} ` + "x".repeat(250 * 1024) }] } }) + "\n";
+      const lines = Array.from({ length: 40 }, (_, i) => big(i));
+      const at = (i: number) => Buffer.byteLength(lines.slice(0, i).join(""));
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const seen: number[] = [];
+      let until: number | undefined, answers = 0;
+      for (;;) {
+        const body = await (await app.request(url(`?sinceBytes=0${until !== undefined ? `&untilBytes=${until}` : ""}&find=deploy`))).json() as Found;
+        answers++;
+        expect(body.hits.reduce((n, h) => n + (h.line !== undefined ? h.bytes : 4096), 0)).toBeLessThanOrEqual(4 * 1024 * 1024 + 256 * 1024);
+        seen.push(...body.hits.map((h) => h.offset));
+        if (body.done) break;
+        until = body.scannedFrom;
+      }
+      expect(seen).toEqual(Array.from({ length: 40 }, (_, k) => at(39 - k)));
+      expect(answers).toBeGreaterThan(1);
+    });
+
+    it("answers a line too long to send by its offset, size and head, never skipping it", async () => {
+      const long = JSON.stringify({ type: "assistant", sessionId: "gen-find", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(300 * 1024) + " zebra" }] } }) + "\n";
+      const lines = [say(0, "zebra"), long, say(2, "horse")];
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const body = await (await app.request(url(`?sinceBytes=0&find=zebra`))).json() as Found;
+      expect(body.hits[0]).toMatchObject({ offset: Buffer.byteLength(lines[0]), bytes: Buffer.byteLength(long) - 1, long: true });
+      expect(body.hits[0].line).toBeUndefined();
+      expect(body.hits[0].head).toBe(long.slice(0, 4096));
+      expect(body.hits[1]).toMatchObject({ offset: 0, line: lines[0].trimEnd() });
+    });
+
+    it("matches the literal's bytes, multi-byte and JSON-escaped text included", async () => {
+      const lines = [say(0, 'a "quoted" word'), say(1, "ünï 🦊")];
+      seedSidecar(seat, "gen-find", lines.join(""));
+      const quoted = await (await app.request(url(`?sinceBytes=0&find=${encodeURIComponent('\\"quoted\\"')}`))).json() as Found;
+      expect(quoted.hits.map((h) => h.offset)).toEqual([0]);
+      const accents = await (await app.request(url(`?sinceBytes=0&find=${encodeURIComponent("ÜNÏ")}`))).json() as Found;
+      expect(accents.hits).toEqual([]);   // ASCII letters fold; others match as written
+    });
+
+    it.each([
+      ["without sinceBytes", "?find=zebra"],
+      ["empty", "?sinceBytes=0&find="],
+      ["too long", `?sinceBytes=0&find=${"z".repeat(257)}`],
+      ["with omit", "?sinceBytes=0&omit=attachment&find=zebra"],
+      ["with a line break", `?sinceBytes=0&find=${encodeURIComponent("zeb\nra")}`],
+      ["with a carriage return", `?sinceBytes=0&find=${encodeURIComponent("zeb\rra")}`],
+    ])("refuses a find %s with 400 invalid_find", async (_label, query) => {
+      seedSidecar(seat, "gen-find", say(0, "zebra"));
+      const res = await app.request(url(query));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "invalid_find" });
+    });
   });
 
   // ROUND-2 (r2 R1 HIGH-2, row 66e74676): the raw generation-record read is a TERMINAL-CLASS

@@ -111,5 +111,36 @@ it.each(["valid", "unknown path", "wrong token", "no token", "PID reused", "logi
     }
     expect(db.prepare("SELECT * FROM events WHERE type IN ('restore.started', 'restore.completed')").all()).toEqual(historical);
     expect(sendText).not.toHaveBeenCalled(); expect(sendKeys).not.toHaveBeenCalled();
+    if (mode !== "valid") {
+      // --reason acknowledges what the live check couldn't settle, and nothing records a resume. An identity it
+      // couldn't prove keeps its own class.
+      // The check positively shows another conversation's process for a wrong token or a reused PID (a pane-identity
+      // mismatch): that is not acknowledged. An identity it couldn't prove (an unknown path) is, with that class kept.
+      const positive = ["wrong token", "PID reused"].includes(mode);
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const logged = output.mock.calls.length;
+      const again = new Command().exitOverride().addCommand(seatCommand({ lifecycleDeps, clientFactory }));
+      try { await again.parseAsync(["node", "rig", "seat", "clear-attention", name, "--reason", "checked the pane myself"]); }
+      finally { process.exitCode = undefined; }
+      const acks = db.prepare("SELECT count(*) AS n FROM events WHERE type = 'restore.outcome_acknowledged'").get();
+      if (positive) {
+        expect(output.mock.calls.length).toBe(logged);
+        expect(errors.mock.calls.map((call) => String(call[0])).join("\n")).toContain("Not acknowledged: the pane identity is positively mismatched or missing");
+        expect(acks).toEqual({ n: 0 });
+        expect(getNodeInventory(db, rig.id)[0]?.restoreAcknowledgment).toBeUndefined();
+      } else {
+        const line = String(output.mock.calls.at(-1)?.[0]);
+        expect(line.startsWith(`Acknowledged ${name}'s full-restore attention (attempt ${attempt.seq}, failed): recovery not proven (`)).toBe(true);
+        const unverified = mode === "unknown path";
+        expect(line.endsWith("only live evidence clears that.")).toBe(unverified);
+        expect(getNodeInventory(db, rig.id)[0]).toMatchObject({ restoreOutcome: "failed", continuityOutcome: "failed",
+          restoreAcknowledgment: { attemptId: attempt.seq, reason: "checked the pane myself" } });
+        if (!unverified) expect(getNodeInventory(db, rig.id)[0]?.lifecycleState).toBe("running");
+        expect(acks).toEqual({ n: 1 });
+      }
+      errors.mockRestore();
+      expect(db.prepare("SELECT * FROM events WHERE type = 'restore.outcome_reconciled'").all()).toHaveLength(0);
+      expect(sendText).not.toHaveBeenCalled(); expect(sendKeys).not.toHaveBeenCalled();
+    }
   } finally { db.close(); }
 });

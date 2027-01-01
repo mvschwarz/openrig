@@ -65,10 +65,10 @@ const lockChildren: Array<{ kill(signal?: NodeJS.Signals): boolean; exitCode: nu
 afterEach(() => { for (const child of lockChildren.splice(0)) if (child.exitCode === null) child.kill("SIGKILL"); });
 
 /** One finished, published packet build for a session, as the finisher leaves it: a result file and a packet folder of five files. */
-function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean; summary?: boolean; summarySession?: string; transcriptPath?: string; transcript?: { sessionId?: string; plain?: boolean; padTo?: number; snakeCase?: boolean }; noSessionId?: boolean; coverage?: { fromByte: number; bytes: number }; without?: string[]; jobId?: string; markerLacksSessionId?: boolean } = {}): { jobId: string; dir: string } {
+function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean; summary?: boolean; summarySession?: string; transcriptPath?: string; transcript?: { sessionId?: string; plain?: boolean; padTo?: number; snakeCase?: boolean }; noSessionId?: boolean; coverage?: { fromByte: number; bytes: number }; without?: string[]; jobId?: string; markerLacksSessionId?: boolean } = {}, packetRoot = rootDir()): { jobId: string; dir: string } {
   stamp += 1;
   const jobId = opts.jobId ?? `job-${session}-${stamp}`;
-  const dir = join(rootDir(), `${session}-${String(stamp).padStart(4, "0")}`);
+  const dir = join(packetRoot, `${session}-${String(stamp).padStart(4, "0")}`);
   mkdirSync(dir, { recursive: true });
   // The files the writer publishes before its completion file (restore-from-jsonl.mjs, writeOutputs).
   for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) if (!opts.without?.includes(f)) writeFileSync(join(dir, f), `${f} of ${jobId}\n`.repeat(20));
@@ -101,6 +101,24 @@ const claim = (session: string, jobId: string, extra: Partial<ClaimInput> = {}):
 const keptReasons = (p: Preview, session: string, jobId: string) => p.sessions[session]?.kept.filter((k) => k.jobId === jobId).map((k) => k.reason) ?? [];
 
 describe("retention is opt-in and shows its work before it changes anything", () => {
+  it("claims, releases and limits project-local packets for two seats without removing another seat's held or latest packet", () => {
+    const local = join(home, "launch", ".openrig", "compaction", "packets");
+    const a = publishPacket("s1", {}, local);
+    const b = publishPacket("s2", {}, local);
+    publishPacket("s1", {}, local);
+    const latest = publishPacket("s2", {}, local);
+    const hold = claim("s1", a.jobId);
+    if (!hold.ok) throw new Error(hold.reason);
+    expect(hold.outputDir).toBe(a.dir);
+    expect(retention.preview({ home, limit: 1 }).roots).toEqual([local]);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s2", jobId: b.jobId }]);
+    expect(readFileSync(join(a.dir, "restore-instructions.md"), "utf8")).toContain(a.jobId);
+    expect(readFileSync(join(latest.dir, "restore-instructions.md"), "utf8")).toContain(latest.jobId);
+    expect(retention.releaseClaim({ home, session: "s1", jobId: a.jobId, claimId: hold.claimId, attemptId: "attempt-1", occupant: "s1#gen1" }).ok).toBe(true);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+    expect(existsSync(a.dir)).toBe(false);
+    expect(existsSync(latest.dir)).toBe(true);
+  });
   it("with no limit set, preview says it is off and apply removes nothing", () => {
     const a = publishPacket("s1"); publishPacket("s1"); publishPacket("s1");
     expect(retention.preview({ home }).enabled).toBe(false);

@@ -48,6 +48,7 @@ import { humanAnswerId, isStepQuestion, isBlockerLive, isTypedGateBlocker, mcOpe
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
+  FEEDBACK_SIGNALS,
   MissionControlActionLog,
   MissionControlActionLogError,
   type MissionControlVerb,
@@ -56,6 +57,7 @@ import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
+import { TEXT_PROVENANCE, textIdentityPrincipal } from "../gateway/text-route-store.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
@@ -98,8 +100,10 @@ export interface MissionControlActionInput {
   destinationSession?: string;
   /** Body for the new packet on `route`/`handoff`; defaults to source body. */
   body?: string;
-  /** Required for `annotate`. */
+  /** Required for `annotate`; for `feedback`, the person's own words, when they gave any. */
   annotation?: string;
+  /** Required for `feedback`: one of FEEDBACK_SIGNALS. */
+  signal?: string;
   /** Required for `hold` and `drop`; optional advisory text otherwise. */
   reason?: string;
   /** OPR.0.4.4.19 FR-7 — required for `resolve`: the human's non-empty
@@ -254,6 +258,9 @@ export class MissionControlWriteContract {
   private async actOn(input: MissionControlActionInput): Promise<MissionControlActionResult> {
     if (input.verb === "annotate") {
       return this.annotateOnly(input);
+    }
+    if (input.verb === "feedback") {
+      return this.feedbackOnly(input);
     }
     if (input.verb === "resolve") {
       return this.resolveParked(input);
@@ -469,6 +476,41 @@ export class MissionControlWriteContract {
       notifyResult,
       auditedAt: evaluatedAt,
     };
+  }
+
+  /** A person's signal about a card (feedback): an audit record and an event, no queue mutation. Unlike annotate, a closed card takes
+   *  it: most signals come as or after the card closes (answered, declined, already done). */
+  private async feedbackOnly(input: MissionControlActionInput): Promise<MissionControlActionResult> {
+    const signal = input.signal;
+    if (!signal || !(FEEDBACK_SIGNALS as readonly string[]).includes(signal)) {
+      throw new MissionControlWriteContractError("signal_required", `verb=feedback requires a signal: ${FEEDBACK_SIGNALS.join(", ")}`, { verb: input.verb });
+    }
+    const source = this.queueRepo.getById(input.qitemId);
+    if (!source) throw new MissionControlWriteContractError("qitem_not_found", `qitem ${input.qitemId} not found`, { qitemId: input.qitemId });
+    input = this.asActor(input, null, source).input;
+    const snapshot = snapshotQitem(source);
+    const evaluatedAt = this.now().toISOString();
+    // The record's own time: this request's, or the first signal's when it's that one again (nothing is written).
+    let auditedAt = evaluatedAt;
+    const words = typeof input.annotation === "string" && input.annotation.trim() ? input.annotation.trim().slice(0, 600) : null;
+    let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
+    const persistedEvents: PersistedEvent[] = [];
+    this.db.transaction(() => {
+      // One signal of a kind per person and card: a second tap (a reload shows the pair again) is the same signal, answered with the first.
+      const earlier = this.db.prepare(`SELECT action_id, acted_at FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ? AND action_verb = 'feedback'
+        AND json_extract(audit_notes_json, '$.signal') = ? ORDER BY acted_at LIMIT 1`).get(input.qitemId, input.actorSession, signal) as { action_id: string; acted_at: string } | undefined;
+      if (earlier) { actionEntry = { actionId: earlier.action_id } as ReturnType<MissionControlActionLog["record"]>; auditedAt = earlier.acted_at; return; }
+      actionEntry = this.actionLog.record({
+        actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession, actedAt: evaluatedAt,
+        beforeState: snapshot, afterState: snapshot, annotation: words, auditNotes: { ...(input.auditNotes ?? {}), signal },
+        identityProvenance: input.identityProvenance ?? null,
+      });
+      persistedEvents.push(this.eventBus.persistWithinTransaction({ type: "mission_control.action_executed", actionId: actionEntry.actionId,
+        actionVerb: "feedback", qitemId: input.qitemId, actorSession: input.actorSession }));
+    })();
+    for (const e of persistedEvents) this.eventBus.notifySubscribers(e);
+    return { actionId: actionEntry!.actionId, verb: "feedback", qitemId: input.qitemId, closedQitem: this.queueRepo.getById(input.qitemId),
+      createdQitemId: null, notifyAttempted: false, notifyResult: null, auditedAt };
   }
 
   /**
@@ -907,6 +949,8 @@ export class MissionControlWriteContract {
         inboundReplyTo: input.qitemId, ...(input.notify === false ? { nudge: false } : {}),
         // A park's answer is that park's (its ID carries the park), as Slack's is.
         ...(park ? { episodeKey: park.key } : {}),
+        // An answer that came by text records that, and the person it was mapped to, on the answer and its close.
+        ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: textIdentityPrincipal(input.actorSession) } : {}),
       });
     } catch (error) {
       throw new MissionControlWriteContractError("answer_not_closed",
@@ -1087,7 +1131,9 @@ export class MissionControlWriteContract {
       choice = { optionId: input.optionId };
       shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
     } else if (words) {
-      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
+      // Words that came by text are judged by the agent even when they're a plain yes or no (as passRunnerAnswerToDecider
+      // does for a chosen person's ask): a text is easily mistyped or autocorrected.
+      if (!plainYesOrNo(words) || input.identityProvenance === TEXT_PROVENANCE) return this.passNativeWords(input, ask, words);
       choice = { text: words };
       shown = words;
     } else {
@@ -1268,6 +1314,9 @@ export class MissionControlWriteContract {
             decision: reason,
             primaryUser: closePending.primaryUser,
             ...(closePending.park ? { park: closePending.park } : {}),
+            // A person's words by text never take a permission ask's plain yes/no shortcut (passRunnerAnswerToDecider). A close
+            // with no answer row of theirs (an answer kept on the ask) records the person too, as the answer row does.
+            ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: textIdentityPrincipal(input.actorSession) } : {}),
           });
           if (!closed && (!closePending.allowAlreadyDone || this.queueRepo.getById(input.qitemId)?.state !== "done")) {
             throw closePending.onUnclosed();
@@ -1491,6 +1540,8 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
         closureTarget: input.destinationSession!,
         handedOffTo: input.destinationSession!,
       };
+    case "feedback":
+      throw new MissionControlWriteContractError("internal_invariant", "feedback verb should have been routed to feedbackOnly");
     case "annotate":
       // Should never reach here — annotate is handled by annotateOnly().
       throw new MissionControlWriteContractError(

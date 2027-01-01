@@ -29,7 +29,12 @@ import { parseSourceRef, SourceResolutionError } from "./profile-source-resolver
 // served prose references — inert text content, never executed. An unlisted
 // suffix still rejects loud, so a genuinely new pack file type fails at ingest
 // rather than serving a silently-incomplete bundle.
-const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".py"];
+const ALLOWED_FILE_SUFFIXES = [".md", ".markdown", ".yaml", ".yml", ".txt", ".sh", ".ts", ".mjs", ".cjs", ".py"];
+
+function hasAllowedSuffix(path: string, allowed: readonly string[]): boolean {
+  const lower = path.toLowerCase();
+  return allowed.some((suffix) => lower.endsWith(suffix));
+}
 
 export function parseManifest(rawYaml: string, sourcePath: string): ContextPackManifest {
   let parsed: unknown;
@@ -150,7 +155,7 @@ export function parseManifest(rawYaml: string, sourcePath: string): ContextPackM
         { sourcePath, index: i, path },
       );
     }
-    if (!ALLOWED_FILE_SUFFIXES.some((s) => path.endsWith(s))) {
+    if (!hasAllowedSuffix(path, ALLOWED_FILE_SUFFIXES)) {
       throw new ContextPackError(
         "manifest_invalid",
         `manifest at ${sourcePath} files[${i}].path '${path}' has an unsupported suffix; allowed: ${ALLOWED_FILE_SUFFIXES.join(", ")}`,
@@ -273,7 +278,7 @@ function parseAtoms(raw: unknown, files: ContextPackManifestFile[], sourcePath: 
     if (sourceRef.kind === "library" && !declaredFiles.has(parsedAddr.ref)) {
       throw atomError(sourcePath, i, `'address' references '${parsedAddr.ref}', which is not a declared pack file — a library atom addresses INTO the pack's own files (tree sources use the project:/seat:/mission: prefix)`);
     }
-    if (parsedAddr.headerPath.length > 0 && !MARKDOWN_SUFFIXES.some((s) => sourceRef.rel.endsWith(s))) {
+    if (parsedAddr.headerPath.length > 0 && !hasAllowedSuffix(sourceRef.rel, MARKDOWN_SUFFIXES)) {
       throw atomError(sourcePath, i, `'address' uses a header path on '${parsedAddr.ref}' — header addressing only applies to markdown files (${MARKDOWN_SUFFIXES.join(", ")})`);
     }
 

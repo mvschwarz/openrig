@@ -9,6 +9,31 @@ import { codexPluginContentHash, shippedCodexPluginContentHash } from "../src/do
 
 const manifestPath = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json");
 const source = fs.readFileSync(manifestPath, "utf8");
+const codexManifestPath = path.join(path.dirname(manifestPath), "codex.json");
+const codexSource = fs.readFileSync(codexManifestPath, "utf8");
+
+it("projects the complete shipped Codex event/group vocabulary for Windows", () => {
+  const original = JSON.parse(codexSource);
+  const native = JSON.parse(windowsCodexPluginHooks(codexSource));
+  let count = 0;
+  expect(Object.keys(native.hooks)).toEqual(Object.keys(original.hooks));
+  for (const event of Object.keys(original.hooks)) {
+    expect(native.hooks[event]).toHaveLength(original.hooks[event].length);
+    original.hooks[event].forEach((group: any, index: number) => {
+      const projected = native.hooks[event][index];
+      expect(projected.hooks).toHaveLength(group.hooks.length);
+      group.hooks.forEach((hook: any, h: number) => {
+        expect(projected.hooks[h].command).toContain("node -e");
+        count++;
+      });
+    });
+  }
+  const shipped = Object.values(original.hooks as Record<string, Array<{ hooks: unknown[] }>>)
+    .flatMap((groups) => groups.flatMap((group) => group.hooks)).length;
+  expect(count).toBe(shipped);
+  expect(shipped).toBeGreaterThan(0);
+  expect(fs.readFileSync(codexManifestPath, "utf8")).toBe(codexSource);
+});
 
 it.runIf(process.platform === "win32")("runs the native Codex plugin command with stdin and preserves exit status", () => {
   const original = fs.readFileSync(path.join(path.dirname(manifestPath), "codex.json"), "utf8");

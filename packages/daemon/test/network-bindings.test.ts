@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { goneSeatWords } from "../src/domain/network/network-installations.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("network bindings", () => {
@@ -455,6 +456,45 @@ describe("network bindings", () => {
       const bound = await post(a, "/api/network/bindings", { session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: HUB_SEAT, token: "tok-9" });
       expect(bound.status).toBe(201);
       expect(await bound.json()).toMatchObject({ localSession: "dev-impl@lab", hubSeat: HUB_SEAT });
+    });
+
+    // Controlled: the seat's rig is archived while the hub's first contact waits. Red before: the check ran only before the
+    // contact, so the binding was saved active for the archived seat and the route answered 201.
+    it("with a hub URL, a seat archived while the hub's first contact waits is refused seat_not_current, and nothing is stored", async () => {
+      podSeat("dev", "ivy", "late");
+      const router = new Hono();
+      router.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+      const hubConnect = async () => {
+        rigs.archiveRig(rigs.listRigs().find((r) => r.name === "late")!.id);
+        return { offers: async () => true, end: async () => {} };
+      };
+      router.route("/api/network", networkRoutes({ bearerToken: null, home, selfHostId: () => SELF, hubConnect: hubConnect as never }));
+      const res = await post(router, "/api/network/bindings", { session: "dev-ivy@late", hubUrl: "https://hub.example/mcp", token: "tok-9", hubSeat: "dev-ivy@late@host-1a2b3c4d" });
+      expect({ status: res.status, body: await res.json() }).toEqual({ status: 409, body: { error: "seat_not_current", message: goneSeatWords("dev-ivy@late", "archived") } });
+      expect(store.list()).toHaveLength(0);
+    });
+
+    // The direct form refuses on the same evidence as the account's: only a seat confirmed removed or in an archived rig.
+    it("with a hub URL, a seat confirmed removed or in an archived rig is refused before anything is stored; a stopped seat connects", async () => {
+      const a = app();
+      const direct = async (session: string) => {
+        const res = await post(a, "/api/network/bindings", { session, hubUrl: "https://hub.example/mcp", token: "tok-9", hubSeat: `${session}@host-1a2b3c4d` });
+        return { status: res.status, body: await res.json() as Record<string, unknown> };
+      };
+      podSeat("dev", "lee", "arch");
+      rigs.archiveRig(rigs.listRigs().find((r) => r.name === "arch")!.id);
+      expect(await direct("dev-lee@arch")).toEqual({ status: 409, body: { error: "seat_not_current", message: goneSeatWords("dev-lee@arch", "archived") } });
+      const kim = podSeat("dev", "kim", "shrink");
+      db.pragma("foreign_keys = OFF");
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(kim.id);
+      db.pragma("foreign_keys = ON");
+      expect(await direct("dev-kim@shrink")).toEqual({ status: 409, body: { error: "seat_not_current", message: goneSeatWords("dev-kim@shrink", "removed") } });
+      expect(store.list()).toHaveLength(0);
+      const sam = podSeat("dev", "sam", "ops");
+      db.prepare("UPDATE sessions SET status = 'exited' WHERE node_id = ?").run(sam.id);
+      const ok = await direct("dev-sam@ops");
+      expect(ok.status).toBe(201);
+      expect(ok.body).toMatchObject({ nodeId: sam.id, localSession: "dev-sam@ops" });
     });
 
     it("without a hub URL or token the connect goes through the account as the seat's own name: a participant name or an address given there is refused, and nothing is sent", async () => {
