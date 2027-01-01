@@ -23,6 +23,8 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
   it("turns # and ## headings into a bold line", () => {
     expect(md("# Title\ntext\n## Next step ##")).toBe("*Title*\ntext\n*Next step*");
     expect(md("## **Plan**\n# __Done__")).toBe("*Plan*\n*Done*");
+    // A heading holding inline bold is not wrapped in a second, crossing bold pair.
+    expect(md("## Heading with **bold**")).toBe("Heading with *bold*");
   });
 
   it("turns a safe https [text](url) into <url|text>", () => {
@@ -39,8 +41,24 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
     expect(md("- one\n* two\n+ three\n  - nested\n    * deeper")).toBe("- one\n- two\n- three\n  - nested\n    - deeper");
   });
 
-  it("does not read a *bold* line as a list item", () => {
-    expect(md("*bold* start\n* item")).toBe("*bold* start\n- item");
+  it("does not read an *italic* line as a list item", () => {
+    expect(md("*italic* start\n* item")).toBe("_italic_ start\n- item");
+  });
+
+  it("turns *italic* and _italic_ into _italic_, ***both*** into *_both_*, and ~~strike~~ into ~strike~", () => {
+    expect(md("*asterisk italic* and _underscore italic_ and ***both*** and ~~gone~~")).toBe("_asterisk italic_ and _underscore italic_ and *_both_* and ~gone~");
+    expect(md("**bold** and __bold__ and *italic* and ***both***")).toBe("*bold* and *bold* and _italic_ and *_both_*");
+    // A multiplication sign or a lone tilde is left alone.
+    expect(md("2 * 3 * 4 and ~one~ and ~~two~~")).toBe("2 * 3 * 4 and ~one~ and ~two~");
+  });
+
+  it("writes a task item's checkbox as ☐ or ☑", () => {
+    expect(md("- [ ] todo\n- [x] done\n- [X] also done\n- [ ]not a box")).toBe("- ☐ todo\n- ☑ done\n- ☑ also done\n- [ ]not a box");
+  });
+
+  it("drops a fence language, which Slack would show as the code block's first line", () => {
+    expect(md("```python\nprint(1)\n```\n**after**")).toBe("```\nprint(1)\n```\n*after*");
+    expect(md("``` ts extra\ntype A = 1\n```")).toBe("```\ntype A = 1\n```");
   });
 
   it("keeps numbered lists as text", () => {
@@ -76,8 +94,35 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
   it("is applied to the body section and the fallback text of a posted message", () => {
     const m = buildOutboundMessage({ qitemId: "q", summary: "s", body: "## Plan\n- **ship** [it](https://example.com)" }, { sourceLabel: "host" });
     expect(m.text).toContain("*Plan*\n- *ship* <https://example.com|it>");
-    expect(m.blocks).toContainEqual({ type: "section", text: { type: "mrkdwn", text: "*Plan*" } });
+    expect(m.blocks).toContainEqual({ type: "header", text: { type: "plain_text", text: "Plan", emoji: true } });
     expect(m.blocks).toContainEqual(list([{ style: "bullet", indent: 0, items: [[{ type: "text", text: "ship", style: { bold: true } }, { type: "text", text: " " }, { type: "link", url: "https://example.com", text: "it" }]] }]));
+  });
+
+  it("renders a heading as a header block, plain text only, and falls back to a bold line past Slack's 150-character cap", () => {
+    expect(buildBodyBlocks("## **Plan** now\nBody")).toEqual([
+      { type: "header", text: { type: "plain_text", text: "Plan now", emoji: true } },
+      { type: "section", text: { type: "mrkdwn", text: "Body" } },
+    ]);
+    expect(buildBodyBlocks("# See [docs](https://example.com)")).toEqual([
+      { type: "header", text: { type: "plain_text", text: "See docs", emoji: true } },
+    ]);
+    const long = "# " + "H".repeat(151);
+    expect(buildBodyBlocks(long)).toEqual([{ type: "section", text: { type: "mrkdwn", text: `*${"H".repeat(151)}*` } }]);
+    expect(buildBodyBlocks(`# ${"H".repeat(150)}`)[0]).toMatchObject({ type: "header" });
+    // Inside a code fence a heading stays code text.
+    expect(buildBodyBlocks("```\n## not a heading\n```")).toEqual([{ type: "section", text: { type: "mrkdwn", text: "```\n## not a heading\n```" } }]);
+  });
+
+  it("renders a Markdown rule as a divider block outside code fences", () => {
+    expect(buildBodyBlocks("above\n---\nbelow")).toEqual([
+      { type: "section", text: { type: "mrkdwn", text: "above" } },
+      { type: "divider" },
+      { type: "section", text: { type: "mrkdwn", text: "below" } },
+    ]);
+    for (const rule of ["***", "___", "- - -", "  -----  "]) expect(buildBodyBlocks(`a\n${rule}\nb`).map((b) => (b as { type: string }).type)).toEqual(["section", "divider", "section"]);
+    // Inside a code fence, and a table's delimiter row, are not dividers.
+    expect(buildBodyBlocks("```\n---\n```").some((b) => (b as { type: string }).type === "divider")).toBe(false);
+    expect(buildBodyBlocks("| a | b |\n| --- | --- |\n| c | d |").some((b) => (b as { type: string }).type === "divider")).toBe(false);
   });
 
   it("keeps input that looks like an internal marker literal, without growing the body", () => {
@@ -130,7 +175,8 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
         const code = p.blocks.map((b) => b.text?.text ?? "").join("\n").split("```").length - 1;
         expect(code % 2).toBe(0);
       }
-      expect(last.map((b) => b.text?.text ?? "").join("\n")).toContain("# literal\n- literal\n**literal**\n```\n*Next*");
+      expect(last.map((b) => b.text?.text ?? "").join("\n")).toContain("# literal\n- literal\n**literal**\n```");
+      expect(last).toContainEqual({ type: "header", text: { type: "plain_text", text: "Next", emoji: true } });
       expect(last.find((b) => b.text?.text.includes("# literal"))!.text!.text.startsWith("```\n")).toBe(true);
       expect(last).toContainEqual(list([{ style: "bullet", indent: 0, items: [[{ type: "text", text: "item" }]] }]));
     } finally {
@@ -166,10 +212,18 @@ describe("list items in a row body render as native Slack lists", () => {
   it("styles bold and code, and links only safe https URLs", () => {
     const [block] = buildBodyBlocks("- **a** __b__ *c* `**d**` [e](https://e.com) <https://f.com|f> <https://g.com> [h](http://h.com) <https://u:p@i.com|i>") as Array<{ elements: Array<{ elements: Array<{ elements: unknown[] }> }> }>;
     expect(block!.elements[0]!.elements[0]!.elements).toEqual([
-      t("a", { bold: true }), t(" "), t("b", { bold: true }), t(" "), t("c", { bold: true }), t(" "), t("**d**", { code: true }), t(" "),
+      t("a", { bold: true }), t(" "), t("b", { bold: true }), t(" "), t("c", { italic: true }), t(" "), t("**d**", { code: true }), t(" "),
       { type: "link", url: "https://e.com", text: "e" }, t(" "), { type: "link", url: "https://f.com", text: "f" }, t(" "),
       { type: "link", url: "https://g.com" }, t(" [h](http://h.com) <https://u:p@i.com|i>"),
     ]);
+  });
+
+  it("styles italic, bold italic and strikethrough, and writes task checkboxes as ☐ or ☑", () => {
+    expect(buildBodyBlocks("- *i* _also_ ***both*** ~~gone~~ **bold _nested_**\n- [ ] open\n- [x] done")).toEqual([list([{ style: "bullet", indent: 0, items: [
+      [t("i", { italic: true }), t(" "), t("also", { italic: true }), t(" "), t("both", { bold: true, italic: true }), t(" "), t("gone", { strike: true }), t(" "), t("bold ", { bold: true }), t("nested", { bold: true, italic: true })],
+      [t("☐ open")],
+      [t("☑ done")],
+    ] }])]);
   });
 
   it("keeps mentions as literal text, redacts secrets, and never emits empty text", () => {
