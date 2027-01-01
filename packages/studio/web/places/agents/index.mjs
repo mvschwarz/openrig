@@ -639,6 +639,8 @@ export function foldedHits(t, needle) {
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
 export const UNCONFIRMED_MAX_MS = 6 * 60 * 60_000;
+// Conversion uncertainty starts when the held message is retired, independently of its original matching time.
+const unconfirmedAt = (e) => e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at;
 // A network message whose delivery isn't known (the network module's unknown answer): said under the box, and kept with it across a reload.
 const NET_UNCONFIRMED = "Delivery isn’t confirmed. Check this conversation before sending again.";
 let echoIds = 0;
@@ -1125,17 +1127,17 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const unconfirmedKey = "unconfirmed:" + key;
   if (!state.echoes) {
     const saved = drafts.get(unconfirmedKey, null);
-    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - e.at < UNCONFIRMED_MAX_MS))
+    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))
       .slice(-UNCONFIRMED_KEPT).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
           ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}) }
         : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
           code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about) }
-        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", durable: true }
+        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true }
         : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
   }
   const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
-    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}) }
-      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase } : { text, at, before }));
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}) }
+      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
@@ -1776,7 +1778,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     shown = messages;
     // The record's copy stands in for a bubble (each waits for its own copy: see before, at send).
     const slid = mayHaveSlid ? state.echoes.filter((e) => echoSlide(messages, e)).length : 0;
-    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queueUnknown") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
+    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queueUnknown") && Date.now() - unconfirmedAt(e) >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
@@ -1998,7 +2000,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         else if (r?.status === 404 || r?.status === 409) { drop(); state.status = HELD_WORDS.gone; }
         // Let go but refused by the queue: it won't be typed, so the bubble keeps its words as Not sent, with Retry, which files the same request
         // again. Maybe filed: the words stay, with no way to send them again from here.
-        else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; delete held.heldId; state.status = ""; }
+        else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
         else if (r?.retired) { held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
         else if (asReq && (!r || !r.status || r.status >= 500)) { held.phase = "held"; held.durable = true; held.heldLine = HELD_WORDS.maybeQueued(a.name); state.status = held.heldLine; }
         else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
