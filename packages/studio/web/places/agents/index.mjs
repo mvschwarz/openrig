@@ -28,7 +28,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
-import { base64Of, sendablePicture, picturesOf, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM } from "./pictures.mjs";   // pictures sent with a message
+import { base64Of, sendablePicture, picturesOf, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -1112,13 +1112,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   const form = cmp.querySelector("#send"), out = cmp.querySelector("#sent"), readStatus = cmp.querySelector("#read-status");
   const drafts = kept(ctx);
-  // The pictures sent with each message (the words they went with -> their names), in this browser, so the agent's recorded copy can show them
-  // where its runtime dropped the paths (Claude Code's "[Image #N]"). The newest 30 are kept.
-  const picsKey = "pics:" + a.id;
-  const sentPictures = (/** @type {string} */ words) => { if (!words) return null; try { const l = JSON.parse(drafts.get(picsKey, "") || "[]"); return Array.isArray(l) ? (l.findLast((x) => x?.words === words)?.names ?? null) : null; } catch { return null; } };
-  const rememberPictures = (/** @type {string} */ text) => { const p = picturesOf(text); if (!p.names.length) return;
-    let l = []; try { l = JSON.parse(drafts.get(picsKey, "") || "[]"); } catch { l = []; } if (!Array.isArray(l)) l = [];
-    drafts.set(picsKey, JSON.stringify([...l, { words: recordedWords(text), names: p.names }].slice(-30))); };
+  // Browser-only associations name a native occurrence and its record, never the latest equal caption. Legacy caption maps
+  // cannot say which message owns a picture and are deliberately not imported.
+  const picsKey = "picture-records:" + a.id;
+  let pictureVersion = 0;
+  let pictureScope = "", pictureSends = /** @type {any[]} */ ([]), pictureBindings = /** @type {any[]} */ ([]);
+  try { const saved = JSON.parse(drafts.get(picsKey, "") || "[]");
+    if (Array.isArray(saved)) pictureBindings = saved.filter((b) => typeof b?.scope === "string" && typeof b.id === "string" && Array.isArray(b.names) && b.names.every((n) => typeof n === "string"));
+  } catch { /* unavailable browser storage: the native record still has its plain picture marker */ }
+  const pictureScopes = new WeakMap();
+  const sentPictures = (/** @type {any} */ m) => pictureBindings.find((b) => b.scope === pictureScopes.get(m) && b.id === m.id)?.names ?? null;
   // A message waiting for the record: its pictures and words, never the bare paths.
   const echoBody = (/** @type {string} */ text) => { const p = api.pictureUrl ? picturesOf(text) : { words: text, names: [] };
     return html`${p.names.length ? shownTpl(p.names, api.pictureUrl) : nothing}${p.words ? html`<span style="white-space:pre-wrap">${p.words}</span>` : nothing}`; };
@@ -1217,8 +1220,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const body = (m) => bannerWords(a.app, m) ? html`<span class="sub" data-banner>${bannerWords(a.app, m)}</span>`
     // The person's own message with pictures it carries (their paths, as the composer sends them): the pictures, then its words.
     : m.from === "me" && api.pictureUrl && picturesOf(m.text).names.length ? (() => { const p = picturesOf(m.text); return html`${shownTpl(p.names, api.pictureUrl)}${p.words ? html`<span style="white-space:pre-wrap">${p.words}</span>` : nothing}`; })()
-    // Claude Code's copy: "[Image #N]" where the path was. The pictures this browser sent with those words, else a plain line per picture.
-    : m.from === "me" && imageTokens(m.text) ? (() => { const words = recordedWords(m.text), names = api.pictureUrl ? sentPictures(words) : null;
+    // Claude Code's copy: "[Image #N]" where the path was. Only this native occurrence's own association, else a plain line per picture.
+    : m.from === "me" && imageTokens(m.text) ? (() => { const words = recordedWords(m.text), names = api.pictureUrl ? sentPictures(m) : null;
       return html`${names?.length ? shownTpl(names, api.pictureUrl) : html`<span class="sub" data-msg-pic-word>${imageTokens(m.text) === 1 ? PIC_WORDS.shown : `${imageTokens(m.text)} pictures`}</span>`}${words ? html`<span style="white-space:pre-wrap">${words}</span>` : nothing}`; })()
     : m.from === "other"
     ? html`<span style="white-space:pre-wrap">${m.text}</span>${m.original ? html`<details class="orig"><summary>Show details</summary><pre>${m.original}</pre></details>` : nothing}`
@@ -1774,6 +1777,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // What the thread shows: the pages read above the newest window, then the window. Send matching keeps to the window (messages).
     const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
     const view = loaded.length ? [...loaded, ...messages] : messages;
+    if (!local) {
+      const scope = typeof r.generation === "string" && r.generation ? JSON.stringify([a.conversation ?? null, r.generation]) : typeof a.conversation === "string" && a.conversation ? JSON.stringify([a.conversation, null]) : "";
+      pictureScope = scope;
+    }
+    if (pictureScope) {
+      for (const m of view) pictureScopes.set(m, pictureScope);
+      const bound = bindPictureRecords(view, pictureSends, pictureScope, pictureBindings);
+      if (JSON.stringify(bound) !== JSON.stringify(pictureBindings)) { pictureBindings = bound; pictureVersion++; drafts.set(picsKey, JSON.stringify(bound)); }
+    }
     // Only a read that's at least as long as the last one can have slid (a full window keeps its length); a short or
     // empty answer isn't a slide, or its old copy coming back would read as the bubble's arrival.
     const mayHaveSlid = messages.length > 0 && messages.length >= shown.length;
@@ -1786,7 +1798,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const isLate = (e) => Date.now() - e.at >= lateMs;
     const ready = view.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
     const today = new Date().toDateString();   // day lines and times say "Today": a new day draws again
-    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
+    const next = JSON.stringify([pictureScope, pictureVersion, canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
@@ -1837,7 +1849,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       parts[ends.length].push(...held); }
     // What a block draws from: each item's key, whether it continues the one before, its messages, how many have their Markdown, the
     // newest banner (its hint) and the asks' version. A block whose signature is unchanged isn't rendered again.
-    const sigOf = (/** @type {any[]} */ items) => items.map((e) => {
+    const sigOf = (/** @type {any[]} */ items) => pictureScope + ":" + pictureVersion + ":" + items.map((e) => {
       if (e.day) return e.key;
       if (e.ask) return `${e.key}@${asks?.version ?? 0}`;
       const ms = ofEntry(e); let done = 0, banner = "";
@@ -1882,10 +1894,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!canSend || state.pending || !text) return;
     // boxWas: the box as it was when Send was pressed (a picture send uploads first, and words typed meanwhile are new, never cleared).
     const sentDraft = fromBox ? boxWas ?? form.text.value : null;
+    let consumedDraft = false;
+    const pictures = picturesOf(text);
+    const pictureSend = pictures.names.length && pictureScope ? { text, names: pictures.names, scope: pictureScope, at: Date.now(),
+      seen: shown.map((m) => m.id).filter((id) => typeof id === "string"), after: shown.length ? shown.at(-1)?.id : null, phase: "sending" } : null;
+    if (pictureSend) pictureSends = [...pictureSends, pictureSend].slice(-30);
     // A Retry of a refused message sends it again as itself (the same bubble), from the start.
     if (again?.phase === "failed") { again.why = ""; }
     const clearBox = () => {
-      if (!fromBox) return;
+      if (!fromBox || consumedDraft) return;
+      consumedDraft = true;
       if (drafts.get(draftKey, "") === sentDraft) { drafts.set(draftKey, ""); opts.onDraft?.(""); }
       if (!signal.aborted && form.text.value === sentDraft) form.text.value = "";
       // Words added after the sent ones while its pictures saved stay; the sent words themselves go (never left to be sent twice).
@@ -1910,6 +1928,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!signal.aborted) await draw({ local: true });   // the bubble shows now, before the send answers
     const s = await api.send({ text, about });
     state.pending = false;
+    if (pictureSend) pictureSend.phase = s.unknown || s.ok === false && (s.status === 0 || s.status >= 500) || s.ok !== false && typeof s.delivered !== "boolean" ? "unconfirmed" : s.ok === false ? "failed" : "sent";
     echo.phase = "sent";
     const drop = () => { state.echoes = state.echoes.filter((e) => e !== echo); };
     if (s.unknown || s.ok === false && (s.status === 0 || s.status >= 500) || s.ok !== false && typeof s.delivered !== "boolean") {
@@ -2011,7 +2030,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     savingPics = false;
     // Sent only if the box can still send now; otherwise everything stays (the words and the pictures) and it says why.
     if (!canSend || state.pending) { sayPic(PIC_WORDS.notNow); controls(); return; }
-    const sent = withPictures(t, paths); rememberPictures(sent);
+    const sent = withPictures(t, paths);
     sayPic(""); void send(sent, true, null, boxWas);
     for (const p of taking) URL.revokeObjectURL(p.url);
     pics = pics.filter((p) => !taking.includes(p)); drawPics();
@@ -2868,7 +2887,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   if (!send.unsent) {
     const readSaved = (key, legacy) => {
       return occurrences(savedRows(key)).map(({ row: k, identity }) => {
-        const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy };
+        const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy, ...(k.hadPic === true ? { hadPic: true } : {}) };
         if (legacy) legacySeen.set(identity, value.key);
         return value;
       });
@@ -2888,11 +2907,12 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       if (known !== undefined) { if (old.some((u) => u.key === known)) previous = known; continue; }
       const next = incoming.slice(i + 1).map((x) => legacySeen.get(x.identity)).find((key) => old.some((u) => u.key === key));
       const at = previous !== undefined ? old.findIndex((u) => u.key === previous) + 1 : next !== undefined ? old.findIndex((u) => u.key === next) : old.length;
-      const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy: true };
+      const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy: true, ...(k.hadPic === true ? { hadPic: true } : {}) };
       old.splice(at, 0, value); legacySeen.set(identity, value.key); previous = value.key;
     }
     const keptOld = old.slice(-UNCONFIRMED_KEPT);
     send.unsent = [...keptOld, ...current];
+    for (const key of netPics.keys()) if (!send.unsent.some((u) => u.key === key)) netPics.delete(key);
     for (const [key, items] of [[legacyUnsentKey, keptOld], [unsentKey, current]]) if (key) {
       const pending = items.filter((x) => x.phase !== "sending");
       const saved = pending.map(({ text, phase, why, at, hadPic }) => ({ text, phase, why, at, ...(hadPic ? { hadPic: true } : {}) }));
@@ -2913,6 +2933,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     send.unsent = unsentList().filter((u) => u.phase !== "unconfirmed"
       || !sent.some((q) => q.text.trim() === u.text.trim() && (!q.at || (Date.parse(q.at) || 0) >= u.at - 60_000)));
     if (send.unsent.length === before) return false;
+    for (const key of netPics.keys()) if (!send.unsent.some((u) => u.key === key)) netPics.delete(key);
     keepUnsent(); return true; };
   f.text.value = readDraft();
   f.text.oninput = () => { saveDraft(f.text.value); opts.onDraft?.(); };
@@ -3026,37 +3047,57 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
     if (send.pending || !text) return;
-    if (again?.hadPic && !netPics.has(again.key)) { send.status = PIC_WORDS.gone; controls(); return; }
-    // On its way: never kept (a reload can't offer Retry for words that may land). A Retry sends from its own bubble, which stops being kept.
-    send.pending = true; send.status = "";
-    if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
-    if (sentDraft !== null) { if (readDraft() === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
-    controls(); paint(); toThreadEnd(history);
-    const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
-    // A Retry sends the picture its message went with (kept in memory with its bubble); one that's gone since (a reload) isn't sent without it.
-    const pic = again ? (netPics.get(again.key) ?? null) : npicData; npicData = null;
-    const r = await ctx.api(reqUrl, { method: "POST", body: { text, ...(pic ? { picture: pic } : {}) } });
-    send.pending = false;
-    // The picture leaves the box once it went; refused or unknown, it stays to send again.
-    if (pic && r?.ok === true && r.id || pic && r?.saved === true) { npic = null; drawNpic(); }
-    // A refusal keeps the message, marked Not sent with why; anything that may have gone leaves the thread to the request's own row.
-    // A Retry's own bubble takes the answer: refused, it stays where it was; accepted, it's gone. An unconfirmed one is dated from this send.
-    const settle = (/** @type {"failed" | "unconfirmed" | null} */ phase, why = "") => {
-      if (!again) { if (phase) addUnsent(text, phase, why, sentAt, pic); return; }
-      if (phase) Object.assign(again, { phase, why, at: sentAt }); else { send.unsent = unsentList().filter((x) => x !== again); netPics.delete(again.key); }
-      keepUnsent(); };
-    const failed = (why) => { send.echo = null; send.status = ""; settle("failed", why); };
-    // Saved by Core under one id, not yet confirmed by the hub (Core's connector delivers it later without a resend):
-    // it's this request now, so the draft clears and it waits like a sent one; sending it again would be the duplicate.
-    if (r.unknown === true && r.saved === true && typeof r.id === "string" && r.id) { send.echo = null; send.status = NET_SAVED; send.id = r.id; settle(null); }
-    else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
-      send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
-    else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
-    else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
-    if (!signal.aborted) { controls(); paint(); await refresh(); }
+    // A reload/return keeps the requirement, not the bytes. Picking again explicitly reattaches to this failed bubble on Retry.
+    const taken = again ? (again.hadPic && !netPics.has(again.key) ? npic : null) : npic;
+    if (again?.hadPic && !netPics.has(again.key) && !taken) { send.status = PIC_WORDS.gone; controls(); return; }
+    if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
+    // Hold from the first await, including conversion. New typing/pictures belong to the next send, not this one.
+    send.pending = true; send.status = ""; controls();
+    let pic = again ? (netPics.get(again.key) ?? null) : null;
+    try {
+      if (taken) {
+        const fit = await fitForNetwork(taken.file);
+        if (!fit) { send.status = NET_PICTURE_TOO_BIG; return; }
+        pic = { name: taken.name.replace(/\.[a-z0-9]+$/i, "") + (fit.type === "image/jpeg" && fit !== taken.file ? ".jpg" : (taken.name.match(/\.[a-z0-9]+$/i)?.[0] ?? ".png")), mimeType: fit.type, data: await base64Of(fit) };
+      }
+      if (signal.aborted) return;
+      // On its way: never kept (a reload cannot offer Retry for a message that may land).
+      if (again) { again.phase = "sending"; again.why = ""; if (pic) netPics.set(again.key, pic); keepUnsent(); }
+      else send.echo = { text, phase: "sending" };
+      if (sentDraft !== null) { if (readDraft() === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
+      controls(); paint(); toThreadEnd(history);
+      const sentAt = Date.now();
+      // An absent/lost request response stays unconfirmed; no automatic resend.
+      const r = await Promise.resolve().then(() => ctx.api(reqUrl, { method: "POST", body: { text, ...(pic ? { picture: pic } : {}) } })).catch(() => ({ unknown: true }));
+      if (pic && (r?.ok === true && r.id || r?.saved === true) && taken && npic === taken) {
+        URL.revokeObjectURL(taken.url); npic = null; drawNpic();
+      }
+      // A refusal keeps the message, marked Not sent with why; anything that may have gone leaves the thread to the request's own row.
+      // A Retry's own bubble takes the answer: refused, it stays where it was; accepted, it's gone. An unconfirmed one is dated from this send.
+      const settle = (/** @type {"failed" | "unconfirmed" | null} */ phase, why = "") => {
+        if (!again) { if (phase) addUnsent(text, phase, why, sentAt, pic); return; }
+        if (phase) Object.assign(again, { phase, why, at: sentAt }); else { send.unsent = unsentList().filter((x) => x !== again); netPics.delete(again.key); }
+        keepUnsent(); };
+      const failed = (why) => { send.echo = null; send.status = ""; settle("failed", why); };
+      // Saved by Core under one id, not yet confirmed by the hub (Core's connector delivers it later without a resend):
+      // it's this request now, so the draft clears and it waits like a sent one; sending it again would be the duplicate.
+      if (r.unknown === true && r.saved === true && typeof r.id === "string" && r.id) { send.echo = null; send.status = NET_SAVED; send.id = r.id; settle(null); }
+      else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
+        send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
+      else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
+      else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
+      if (!signal.aborted) await refresh().catch(() => null);
+    } catch {
+      // Preparation failed before the request: its own words and selected picture are still available.
+      send.status = NET_PICTURE_TOO_BIG;
+    } finally {
+      send.pending = false;
+      if (!signal.aborted) { controls(); paint(); }
+    }
   };
   // One picture with a network message (one hub attachment, fitted to its 2 MB): pasted, dropped or picked; shown above the box until it went.
-  let npic = /** @type {{ id: string, url: string, name: string, file: Blob } | null} */ (null), npicData = /** @type {any} */ (null);
+  let npic = /** @type {{ id: string, url: string, name: string, file: Blob } | null} */ (null);
+  signal.addEventListener("abort", () => { if (npic) URL.revokeObjectURL(npic.url); netPics.clear(); }, { once: true });
   const npicSlot = /** @type {HTMLElement} */ (f.querySelector("[data-npic-slot]"));
   const drawNpic = () => render(pendingTpl(npic ? [npic] : [], () => { if (npic) URL.revokeObjectURL(npic.url); npic = null; drawNpic(); }), npicSlot);
   const takeNpic = (/** @type {File[]} */ files) => {
@@ -3071,15 +3112,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   f.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; if (files.length) { e.preventDefault(); takeNpic(files); } });
   /** @type {HTMLInputElement} */ (f.querySelector("[data-npic-input]")).onchange = (e) => { const i = /** @type {HTMLInputElement} */ (e.target); takeNpic([...(i.files ?? [])]); i.value = ""; };
   f.onsubmit = async (e) => {
-    e.preventDefault(); const typed = f.text.value.trim(); const text = typed || (npic ? PICTURE_ALONE : ""); if (send.pending || !text) return;
-    if (npic) {
-      const taken = npic;   // removed while it's made to fit: this one still goes, as it was when Send was pressed
-      const fit = await fitForNetwork(taken.file);
-      if (!fit) { send.status = NET_PICTURE_TOO_BIG; controls(); return; }
-      npicData = { name: taken.name.replace(/\.[a-z0-9]+$/i, "") + (fit.type === "image/jpeg" && fit !== taken.file ? ".jpg" : (taken.name.match(/\.[a-z0-9]+$/i)?.[0] ?? ".png")), mimeType: fit.type, data: await base64Of(fit) };
-    }
-    if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
-    await sendNow(text, f.text.value);
+    e.preventDefault(); const sentDraft = f.text.value, typed = sentDraft.trim();
+    await sendNow(typed || (npic ? PICTURE_ALONE : ""), sentDraft);
   };
   // A messages or requests read that lands redraws beside the latest requests read, settling nothing.
   lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d, work: workNow }, { settles: false });

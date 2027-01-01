@@ -4683,6 +4683,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (r?.status === 200 && out?.delivered === true) return json(res, 200, { delivered: true, path: String(out.path ?? "") });
           if (out?.error === "image_delivery_unconfirmed") return json(res, 409, { ok: false, unconfirmed: true, path: String(out.path ?? ""),
             why: `The picture was saved, but typing its path wasn't confirmed. Check the terminal before trying again: ${String(out.path ?? "")}` });
+          // Once the request has left, a lost/unreadable answer cannot prove that Core didn't type. A retry could type twice.
+          if (!r || !out || out.inputIssued !== false && !["image_too_large", "image_not_supported", "image_required", "session_not_found"].includes(out.error))
+            return json(res, 409, { ok: false, unconfirmed: true, ...(typeof out?.path === "string" && out.path ? { path: out.path } : {}),
+              why: `Picture delivery wasn't confirmed. Check the terminal before trying again.${typeof out?.path === "string" && out.path ? ` Saved path: ${out.path}` : ""}` });
           const why = { image_too_large: "That picture is too big. The limit is 10 MB.", image_not_supported: "Only PNG, JPEG, GIF and WebP pictures can be sent.",
             image_required: "That isn't a picture this can send.", session_not_found: "This agent isn't running.",
             // Written, but the typing guard refused the path at the prompt: say where it was saved, never that it didn't arrive.

@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { picturesOf, withPictures } from "../web/places/agents/pictures.mjs";
+import { picturesOf, withPictures, bindPictureRecords } from "../web/places/agents/pictures.mjs";
 import { createHost } from "../server/host.mjs";
 
 const P1 = "/home/ana/.openrig/uploads/lead@team/pasted-20260101T120000-abc123.png";
@@ -167,4 +167,45 @@ test("terminal pictures distinguish a refused paste from unconfirmed typing", as
   uncertain = false;
   const second = await send(), refused = await second.json(); assert.equal(second.status, 409);
   assert.match(refused.why, /couldn't be typed/); assert.notEqual(refused.unconfirmed, true);
+});
+
+test("a lost or unreadable terminal-picture response stays unconfirmed after Core may have typed", async (t) => {
+  let mode = "lost", issued = 0;
+  const agents = [{ key: "agent-aaa", seat: "lead@team", name: "Lead", runtime: "claude-code", available: true, state: "running" }];
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents }] }] : [403, {}] };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", terminalWs: true, workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl: async () => {
+    issued++;
+    if (mode === "lost") throw new Error("response lost after typing");
+    return new Response("not JSON", { status: 200 });
+  } });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const base = `http://127.0.0.1:${cfg.port}`;
+  for (mode of ["lost", "unreadable"]) {
+    const r = await fetch(`${base}/api/studio/agents/lead%40team/terminal-image`, { method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify({ data: "iVBORw0KGgo=" }) });
+    const out = await r.json();
+    assert.equal(r.status, 409, mode); assert.equal(out.unconfirmed, true, mode);
+    assert.match(out.why, /Check the terminal before trying again/);
+    assert.doesNotMatch(out.why, /didn't reach|was saved/);
+    assert.equal(out.path, undefined, "no saved path was received, so none is invented");
+  }
+  assert.equal(issued, 2);
+});
+
+test("recorded picture associations require a new native occurrence in the send's own conversation", () => {
+  const at = Date.parse("2026-01-01T12:00:00Z"), scope = "conversation-one";
+  const row = (id, text = "[Image #1] Look") => ({ id, from: "me", text, at: new Date(at + 100).toISOString() });
+  const sent = (names = ["a.png"], extra = {}) => ({ scope, text: "Look", names, at, seen: ["old"], after: "old", phase: "sent", ...extra });
+  const first = sent(), rows = [row("old"), row("one")];
+  const a = bindPictureRecords(rows, [first], scope, []);
+  assert.deepEqual(a, [{ scope, id: "one", names: ["a.png"] }]);
+  const second = sent(["b.png"], { seen: ["old", "one"], after: "one" });
+  const b = bindPictureRecords([...rows, row("two")], [first, second], scope, a);
+  assert.deepEqual(b.map((x) => [x.id, x.names]), [["one", ["a.png"]], ["two", ["b.png"]]], "same caption, different native occurrences");
+  assert.deepEqual(bindPictureRecords([...rows, row("two")], [sent(["refused.png"], { phase: "failed" })], scope, a), a);
+  assert.deepEqual(bindPictureRecords(rows, [sent()], "other-record", []), [], "record scope is part of identity");
+  for (const unknown of [[row(undefined)], [row("old")], [row("other"), row("one")], [...rows, row("two")]])
+    assert.deepEqual(bindPictureRecords(unknown, [sent()], scope, []), [], "missing boundary/id or ambiguous new records never borrow a picture");
+  assert.deepEqual(bindPictureRecords(rows, [sent(), sent(["b.png"])], scope, []), [], "two pending sends cannot claim one native row");
+  assert.deepEqual(bindPictureRecords([row("old"), row("alone", "[Image #1]")], [sent(["alone.png"], { text: P1 })], scope, []).map((x) => x.id), ["alone"]);
 });

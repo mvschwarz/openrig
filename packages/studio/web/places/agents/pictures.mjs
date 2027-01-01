@@ -19,7 +19,7 @@ export const PIC_WORDS = Object.freeze({
   tooLong: (/** @type {number} */ n) => `With its pictures this message would pass ${n.toLocaleString("en-US")} characters. Shorten it and try again.`,
   notWithRequest: "Pictures can't go with a queue request. Untick it to send them, or remove them.",
   notNow: "The pictures are saved, but the message can't be sent right now. Press Send again.",
-  gone: "The picture isn't here any more. Add it again to send it.",
+  gone: "The picture isn't here any more. Add it again, then press Retry on this message.",
 });
 /** Room a saved picture's path takes in a message (its working folder and name), counted before anything is saved. */
 export const PATH_ROOM = 200;
@@ -64,6 +64,30 @@ export const imageTokens = (text) => (String(text ?? "").match(TOKEN_RE) ?? []).
  * @param {string} text
  */
 export const recordedWords = (text) => picturesOf(String(text ?? "")).words.replace(TOKEN_RE, " ").replace(/\s+/g, " ").trim();   // pictures first: Codex's tag holds a token
+
+/** Associate this browser's accepted send with a new, stable native occurrence in the same record. A caption is only a
+ * consistency check: the read boundary, native id and record scope identify the occurrence. Ambiguous/missing identities stay unknown.
+ * Exact paths in the record need no browser association at all.
+ * @param {any[]} messages @param {any[]} sends @param {string} scope @param {any[]} bindings
+ * @returns {any[]} */
+export function bindPictureRecords(messages, sends, scope, bindings) {
+  const ids = new Set(bindings.filter((b) => b.scope === scope).map((b) => b.id));
+  const rows = messages.filter((m) => m.from === "me" && typeof m.id === "string" && m.id && imageTokens(m.text) && !picturesOf(m.text).names.length && !ids.has(m.id));
+  const offers = sends.filter((s) => s.scope === scope && s.phase !== "sending" && s.phase !== "failed" && !s.bound).map((s) => {
+    const after = s.after === null ? -1 : messages.findIndex((m) => m.id === s.after);
+    const matches = s.after !== null && after < 0 ? [] : rows.filter((m) => !s.seen.includes(m.id) && messages.indexOf(m) > after
+      && recordedWords(m.text) === recordedWords(s.text) && imageTokens(m.text) === s.names.length
+      && Number.isFinite(Date.parse(m.at)) && Date.parse(m.at) >= s.at - 1000);
+    return { s, matches };
+  });
+  const added = [];
+  for (const { s, matches } of offers) {
+    if (matches.length !== 1 || offers.filter((o) => o.matches.some((m) => m.id === matches[0].id)).length !== 1) continue;
+    s.bound = matches[0].id;
+    added.push({ scope, id: s.bound, names: s.names });
+  }
+  return [...bindings, ...added].slice(-30);
+}
 
 /** The message that goes: the person's words, then each picture's path on its own line. @param {string} words @param {string[]} paths */
 export const withPictures = (words, paths) => [String(words ?? "").trim(), paths.join("\n")].filter(Boolean).join("\n\n");
