@@ -1623,11 +1623,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // skills.core_leave_out: the skills this machine keeps out of its copy (a digests skill it maintains itself, say), every start.
     const leaveOut = coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value);
     await vendorService.ensureVendored("openrig-core", leaveOut);
+    // Global skills go under the account home skill discovery scans (profile-resolver.ts), even when HOME is empty.
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
@@ -1641,8 +1642,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
@@ -1655,8 +1656,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     try {
       const { getDaemonVersion } = await import("./domain/daemon-version.js");
       vendorService.ensureSkillDirGlobally(nodePath.resolve(import.meta.dirname, "../assets/skills/rigs"), "rigs", getDaemonVersion(), [
-        nodePath.join(os.homedir(), ".claude", "skills"),
-        nodePath.join(os.homedir(), ".agents", "skills"),
+        nodePath.join(daemonHome, ".claude", "skills"),
+        nodePath.join(daemonHome, ".agents", "skills"),
       ]);
     } catch (err) {
       console.error(`[openrig] global rigs skill setup warning: ${(err as Error).message}`);

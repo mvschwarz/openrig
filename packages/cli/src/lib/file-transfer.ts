@@ -40,7 +40,6 @@
 // broad: /srv/backup/.ssh/x is still a credentials dir; false positives are
 // loud + revisitable, false negatives are the corruption class).
 
-import os from "node:os";
 import { isIPv6 } from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -108,9 +107,10 @@ export function parseFilePathArg(raw: string, isRegisteredHost: (id: string) => 
 
 // ── the deny wall + normalization ──────────────────────────────────────────
 
+/** "~" is the account home by the shared rule, the same home the deny wall below checks against. */
 function expandLocalTilde(p: string): string {
-  if (p === "~") return os.homedir();
-  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(os.homedir(), p.slice(2));
+  if (p === "~") return userHome();
+  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(userHome(), p.slice(2));
   return p;
 }
 

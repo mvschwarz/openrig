@@ -1,9 +1,9 @@
 import { ANTHROPIC_PROFILE_ENV, OUTRANKING_TOKEN_ENV } from "./claude-credential-precedence.js";
-import os from "node:os";
 import path from "node:path";
 import { readPlatformEnv } from "./platform-env.js";
 import type Database from "better-sqlite3";
 import { parseStoredSeatEnv, type SeatEnv } from "./seat-env.js";
+import { userHome } from "../openrig-compat.js";
 
 /** The native variable that selects each runtime's home, and with it the account that home is logged in to. */
 export const RUNTIME_HOME_VAR = { "claude-code": "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME", pi: "PI_CODING_AGENT_DIR" } as const;
@@ -194,6 +194,6 @@ export function withoutRuntimeHomes(env: SeatEnv): SeatEnv {
 /** The Claude config root OpenRig reads for a seat: its own home when it declares one, else the daemon's selection, else
  *  `~/.claude`. */
 export function claudeConfigRootFor(db: Database.Database, nodeId: string | null | undefined,
-  env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): string {
+  env: NodeJS.ProcessEnv = process.env, homeDir = userHome()): string {
   return seatRuntimeHome(db, nodeId, "claude-code").home ?? readPlatformEnv(env, "CLAUDE_CONFIG_DIR") ?? path.join(homeDir, ".claude");
 }

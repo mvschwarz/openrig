@@ -145,7 +145,8 @@ const m = await import(${JSON.stringify(studio)}); process.stdout.write(m.userHo
         if (entry.isDirectory()) { if (entry.name !== "node_modules" && entry.name !== "dist") walk(file); continue; }
         if (!/\.(c|m)?[jt]s$/.test(entry.name) || /\.d\.c?ts$/.test(entry.name)) continue;
         const rel = relative(REPO, file);
-        const text = readFileSync(file, "utf8").replace(allowed.has(rel) ? RULE : /$^/, "");
+        const source = readFileSync(file, "utf8");
+        const text = allowed.has(rel) ? source.replace(RULE, "") : source;
         text.split("\n").forEach((line, i) => {
           for (const [re, why] of banned) if (re.test(line)) found.push(`${rel}:${i + 1} ${why}`);
         });
