@@ -403,10 +403,11 @@ so a list there has nothing to deny and `rig spec validate` says so.
 
 Claude Code doesn't start with settings over 2 MiB (2,097,152 bytes, measured on Claude Code 2.1.358),
 so OpenRig checks the settings it is about to send, with everything else in them. When the list would take
-them over that, the seat launches without it, and every other setting is sent as usual. A relaunch that
-reuses the running Claude's arguments keeps the list already in them: a handwritten one always, and
-OpenRig's own when it fits. The launch warns, and `rig seat status` shows what was sent and why the saved
-list wasn't applied. A shorter list, or clearing it, is the way out.
+them over that, the seat launches without it, and every other setting is sent as usual. A person's own
+settings file that is too large once OpenRig's additions are in is sent as it is, without those
+additions. A relaunch that reuses the running Claude's arguments keeps the list already in them: a
+handwritten one always, and OpenRig's own when it fits. The launch warns, and `rig seat status` shows
+what was sent and why the saved list wasn't applied. A shorter list, or clearing it, is the way out.
 
 For an existing seat, give the complete replacement list, quoting a name that has spaces:
 
