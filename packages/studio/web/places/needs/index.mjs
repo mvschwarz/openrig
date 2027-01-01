@@ -119,8 +119,8 @@ const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
  *  still unfinished, up to BADGE_REREADS_MAX (a read that never finishes still stops). */
 export const REREAD_MS = [4000, 9000, 15000];
 const BADGE_REREADS_MAX = 40;
-/** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
-const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
+/** The badge's answer as the nav shows it: "?" unread or a failed read, "n+" partial, a sure count, or none. @param {any} d */
+const badgeOf = (d) => (d?.ok === false || d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
 /** A badge answer the nav can show: a count, or unread. A failed read (ctx.api's { ok: false, status } for an HTTP or network error) or one with
  *  no usable count isn't one: it never clears an uncertain badge. @param {any} d */
 const usableBadge = (d) => !!d && typeof d === "object" && d.ok !== false && (typeof d.count === "number" || d.unread === true);
@@ -1675,7 +1675,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (oi && decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {})?.kind === "standing") reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
     };
     // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
-    const badge = (data) => ctx.badge(data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
+    // A failed read is the unread "?": a null here would read as a confirmed nothing in the title and the icon.
+    const badge = (data) => ctx.badge(data.ok === false || data.failed === true ? "?" : data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
     /** Draw again in place, from the current read and view state. */
     const redraw = async () => { await prepare(); if (!signal.aborted) draw(); };
     // New items never move the page: on Current, a newer read's cards this entry hasn't shown wait behind "N new · Show".
@@ -1735,6 +1736,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     if (d.ok === false || !d.known) {
       draw();
+      if (d.ok === false || d.failed === true) badge(d);   // only a failed read: a plain unknown (an older host) writes nothing, leaving the last badge as it was
       // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
       // poll below starts only after a good read. Keep asking at the poll's pace while the page is visible; once a read answers, the route is
       // entered again through the router and draws (no reload, no leaving and coming back).
@@ -1910,7 +1912,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           await ctx.refreshSidebar?.();
           const newer = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
           summary = summaryFor(newer); draw();
-          badge(newer);
+          if (newer.ok !== false && newer.known) badge(newer);   // a failed re-read keeps the last badge - the title's own reader may have just written its "?"
         } catch { /* The confirmed card stays moved; the next ordinary read can retry the sidebar. */ }
         return;
       }
@@ -2453,7 +2455,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });
   },
 
-  // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
+  // A failed read is "?" (the unread unknown), never no badge: no badge means nothing is waiting.
   async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); if (d?.refreshing === true) void settleBadge(ctx); return badgeOf(d); },
 });
 
