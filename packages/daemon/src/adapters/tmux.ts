@@ -683,6 +683,17 @@ const INHERIT_TMUX_ENVIRONMENT_REASON = "terminal.inherit_tmux_environment is on
 /** #80: why a grouped launch started again on its ungrouped path. */
 const GROUPED_START_FAILED = "the seat's scope beneath the rig's slice did not start: its pane's command exited before entering it";
 const NOT_USER_SERVICE_REASON = "the daemon is not a systemd user service: MANAGERPID is unset";
+/** A server-wide user option on a tmux server OpenRig started with `tmux -D`, which turns tmux's `exit-empty` off so the
+ *  server is there before the first seat and stays while the daemon runs. Its value is that server's own process id
+ *  (`#{pid}`), set only on proof that the start made it (startedServer). It tells the daemon's stop which server it may
+ *  end when empty (endEmptyStartedServer). */
+const STARTED_SERVER_OPTION = "@openrig-started-server";
+/** True on the server that evaluates it when that server carries STARTED_SERVER_OPTION with its own process id and has
+ *  no session (`#{S:…}` repeats once per session, so it expands to nothing on a server with none). tmux 3.2+ (`-D`). */
+const STARTED_SERVER_EMPTY = `#{&&:#{==:#{${STARTED_SERVER_OPTION}},#{pid}},#{==:#{S:1},}}`;
+/** What the stop's request (endEmptyStartedServer) always leaves of the daemon's shutdown budget for the steps after
+ *  it: the slow-operation recorder's drain, the database checkpointer's stop and the clean-stop record. */
+export const STARTED_SERVER_STOP_MARGIN_MS = 2_000;
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -2124,6 +2135,26 @@ export class TmuxAdapter {
     await (this.argvExec as Partial<TmuxControlExec> | undefined)?.close?.();
   }
 
+  /** At daemon stop, after the control client: a server OpenRig started (marked with STARTED_SERVER_OPTION) with no
+   *  session left gets tmux's default `exit-empty on` back, and tmux ends it once no client is attached either. A server
+   *  with any session on it, or one OpenRig didn't start, is left as it is. One request decides and acts: the server
+   *  that answers it checks its own mark, process id and sessions before it sets the option, so a server that took the
+   *  socket's place meanwhile is never changed on another server's reading. Native Windows (psmux) keeps its own server.
+   *
+   *  `budgetMs`: what's left of the daemon's shutdown budget. The request's client is ended once all of it but
+   *  STARTED_SERVER_STOP_MARGIN_MS is spent, so a server that doesn't answer never holds the steps after this one, and
+   *  with no more than the margin left nothing is sent. Nor is it sent through the shell transport (no argv exec), which
+   *  can't end a tmux client before tmux's usual deadline. The server is then left running, as before the stop ended any.
+   *  A request ended unanswered may still run once tmux answers again; the server it reaches then decides on itself. */
+  async endEmptyStartedServer(stop: { budgetMs?: number } = {}): Promise<void> {
+    if (process.platform === "win32" || !this.argvExec) return;
+    const timeoutMs = Math.floor((stop.budgetMs ?? Infinity) - STARTED_SERVER_STOP_MARGIN_MS);
+    if (timeoutMs <= 0) return;
+    // No server, or one that doesn't answer: nothing to end. Sent as run() sends a call, with this deadline instead.
+    await this.argvExec(["tmux", ...this.serverArgs, "if-shell", "-F", STARTED_SERVER_EMPTY, "set-option -g exit-empty on"],
+      Number.isFinite(timeoutMs) ? { timeoutMs } : undefined).catch(() => undefined);
+  }
+
   /** Start an empty native terminal server, without inventing a seat/session. */
   async startServer(): Promise<TmuxResult> {
     this.serverStarting ??= this.startServerOnce().finally(() => { this.serverStarting = undefined; });
@@ -2145,8 +2176,9 @@ export class TmuxAdapter {
       // #2710: on Linux, the server (and with it every seat) goes into a transient systemd --user scope of its own,
       // so stopping or restarting the daemon's unit no longer takes the seats with it. Any failure keeps the start below.
       this.sessionBusRestorePending = process.platform === "linux";
-      if (await this.startServerInUserScope()) {
-        if (await awaitServer()) return await this.restoreSessionBusForPanes();
+      const scoped = await this.startServerInUserScope();
+      if (scoped !== false) {
+        if (await awaitServer()) return await this.startedServer(scoped);
         console.warn("[tmux] The systemd user scope was made but the seat terminal server did not answer in time; starting it in the daemon's cgroup as before.");
       }
       // tmux -D keeps an empty server alive. Stays on the shell-string path
@@ -2154,12 +2186,26 @@ export class TmuxAdapter {
       // and server bootstrap is POSIX-specific (psmux auto-starts its own).
       // Native socket ownership arbitrates
       // concurrent starts; the readback below, not shell exit, proves availability.
-      await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 &"));
-      if (await awaitServer()) return await this.restoreSessionBusForPanes();
+      // `$!` is the started tmux's process id, which with -D is the server's when this start made it (startedServer).
+      const launched = await this.exec(this.onServer("tmux -D </dev/null >/dev/null 2>&1 & echo $!"));
+      if (await awaitServer()) return await this.startedServer(launched);
       return { ok: false, code: "tmux_unavailable", message: "The terminal server did not become available. Check tmux and its socket permissions." };
     } catch (error) {
       return { ok: false, code: "tmux_unavailable", message: `Terminal server unavailable: ${(error as Error).message}` };
     }
+  }
+
+  /** A server answers after this adapter's `tmux -D` start: marked as OpenRig's, so the daemon's stop may end it once
+   *  it's empty (endEmptyStartedServer), only on proof that this start made it. `launched` is what the start printed: the
+   *  process id of the `tmux -D` it ran (`$!`), which with -D runs the server itself. Another program can start a server
+   *  on the socket between the check that found none and this start; the `tmux -D` is then only a client of that server
+   *  and exits. So the mark is set in one request, by the server that answers, only when its own `#{pid}` is that id. A
+   *  start that printed no id leaves the server unmarked, and so does a mark that can't be set: either way the server
+   *  keeps running at stop, as before. */
+  private async startedServer(launched: string): Promise<TmuxResult> {
+    const pid = /^\s*([1-9]\d*)\s*$/.exec(launched)?.[1];
+    if (pid) await this.run(["tmux", "if-shell", "-F", `#{==:#{pid},${pid}}`, `set-option -g ${STARTED_SERVER_OPTION} ${pid}`]).catch(() => undefined);
+    return this.restoreSessionBusForPanes();
   }
 
   /** #3253: the server this start made has no session bus in its own process (TMUX_SERVER_NO_SESSION_BUS), and tmux
@@ -2189,12 +2235,14 @@ export class TmuxAdapter {
   }
 
   /** Linux only: run `tmux -D` as the command of a transient `systemd-run --user --scope`. systemd-run exits once the
-   *  scope holds the backgrounded server, so its exit status says whether the scope was made. True when it was; false,
-   *  with a log line giving the reason, when the start must fall back to the daemon's own cgroup. A start where no scope
-   *  is tried (not a user service, no user manager) says why once per adapter, not at every server start. */
-  private async startServerInUserScope(): Promise<boolean> {
+   *  scope holds the backgrounded server, so its exit status says whether the scope was made. When it was, what the
+   *  scope's shell printed: the started tmux's process id (`$!`; systemd-run runs a scope's command in its own place, so
+   *  its output is the scope's), for startedServer. False, with a log line giving the reason, when the start must fall
+   *  back to the daemon's own cgroup. A start where no scope is tried (not a user service, no user manager) says why
+   *  once per adapter, not at every server start. */
+  private async startServerInUserScope(): Promise<string | false> {
     if (process.platform !== "linux") return false;
-    const fallback = (reason: string) => {
+    const fallback = (reason: string): false => {
       console.warn(`[tmux] Seat terminal server not in a systemd user scope (${reason}); starting it in the daemon's cgroup as before.`);
       return false;
     };
@@ -2214,17 +2262,17 @@ export class TmuxAdapter {
       "--description", "OpenRig seat terminal server", ...(literal ? ["--expand-environment=no"] : []),
       // A scope's default OOM policy stops every process in it when the kernel OOM-kills one: one seat would take all.
       ...(oomPolicy ? ["-p", "OOMPolicy=continue"] : []),
-      "--", "/bin/sh", "-c", `${server} </dev/null >/dev/null 2>&1 &`]);
+      "--", "/bin/sh", "-c", `${server} </dev/null >/dev/null 2>&1 & echo $!`]);
     let oomPolicy = true;
     let literal = true;
     const dropped: string[] = [];
     for (;;) {
       try {
-        await this.exec(scoped(oomPolicy, literal));
+        const started = await this.exec(scoped(oomPolicy, literal));
         if (!oomPolicy) {
           console.warn(`[tmux] Seat terminal server in a systemd user scope without OOMPolicy=continue (${dropped.join("; ")}).`);
         }
-        return true;
+        return started;
       } catch (error) {
         const reason = execFailureReason(error);
         // Only systemd's own message on stderr drops an option: a timeout or an unknown failure echoes the whole
