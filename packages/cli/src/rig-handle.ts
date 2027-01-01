@@ -82,7 +82,9 @@ export async function resolveRigHandle(
   // 2. name-filter over ACTIVE (non-archived) rigs only, symmetric with `up`.
   const activeNameMatches = summaries.filter((r) => r?.name === handle && (opts.archived ? r?.archivedAt != null : r?.archivedAt == null));
   if (activeNameMatches.length === 1) {
-    return { kind: "resolved", id: activeNameMatches[0]!.id, byName: true };
+    const id = activeNameMatches[0]!.id;
+    if (typeof id !== "string") return { kind: "passthrough", handle };
+    return { kind: "resolved", id, byName: true };
   }
   if (activeNameMatches.length > 1) {
     return { kind: "ambiguous", name: handle, ids: activeNameMatches.map((r) => r.id) };

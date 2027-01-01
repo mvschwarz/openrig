@@ -61,6 +61,28 @@ describe("PsmuxAdapter staged launch", () => {
     expect(adapter.stagedLaunchUnread("owned-session")).toBe(false);
   });
 
+  it("reports the line it types to its caller before typing it, as the base adapter does", async () => {
+    dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
+    const names: string[] = [];
+    const events: string[] = [];
+    const adapter = new PsmuxAdapter(async () => { throw new Error("no shell"); }, {
+      ...defaultPsmuxFileOps(),
+      tmpName: () => { names.push(join(dir!, `staged-${names.length}`)); return names.at(-1)!; },
+      // The second temporary file is the paste buffer that carries the typed line to the pane.
+      writeFile: async (path, content) => { if (path === names[1]) events.push(`pasted ${String(content)}`); writeFileSync(path, content, { flag: "wx" }); },
+    }, async argv => argv.includes("#{pane_current_command}") ? "pwsh\n" : "");
+    // The caller's own record, as a fresh in-place Claude launch keeps the line to tell its echo from the pane's old frame.
+    let reported: string | undefined;
+    const onInvocation = (invocation: string) => { reported = invocation; events.push("reported"); };
+    expect(await adapter.sendShellCommand("owned-session", "claude", undefined, { onInvocation })).toEqual({ ok: true });
+    const typed = adapter.stagedLaunchTypedLine("owned-session");
+    expect(typed).toBe(`& ([scriptblock]::Create([IO.File]::ReadAllText('${names[0]}')))`);
+    expect(reported).toBe(typed);
+    // Reported before the paste that carries it.
+    expect(events[0]).toBe("reported");
+    expect(events[1]).toContain(typed);
+  });
+
   describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
     // `screen` is what the pane shows once the invocation is typed; `failKey` makes that key's send fail; `refuses` is
     // whether the caller's check refuses the Enter.

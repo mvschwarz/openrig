@@ -196,6 +196,9 @@ describe("scanWorkflowSpecFolder (slice 11)", () => {
   });
 
   it("hashes the same-second check the way the cache hashes (UTF-8 text)", () => {
+    // As in #5305, put the cache clock ahead of the real ctime; mtime then selects the hash branch.
+    const cachedAt = new Date(Date.now() + 3_600_000);
+    cache = new WorkflowSpecCache(db, () => cachedAt);
     const file = join(folder, "wf.yaml");
     // A lone 0xFF byte hashes differently as raw bytes vs UTF-8 text; the
     // cache stores the text digest, so the check must compare the text digest.

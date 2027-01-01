@@ -223,6 +223,30 @@ describe("GET /api/skills/:id/files/list (slice 28)", () => {
     expect(names).toContain("advanced.md");
   });
 
+  it("sorts dirs, then files, then other entries (symlinks) alphabetically", async () => {
+    const skillDir = makeSkill(env.sharedSkillsDir, "core/openrig-user", [{ name: "SKILL.md", content: "# body" }]);
+    const mixed = join(skillDir, "mixed");
+    mkdirSync(join(mixed, "z-dir"), { recursive: true });
+    mkdirSync(join(mixed, "a-dir"), { recursive: true });
+    writeFileSync(join(mixed, "z-file.txt"), "z");
+    writeFileSync(join(mixed, "a-file.txt"), "a");
+    symlinkSync(join(mixed, "a-file.txt"), join(mixed, "m-link"));
+    symlinkSync(join(mixed, "z-file.txt"), join(mixed, "a-link"));
+
+    const id = "openrig-managed:core/openrig-user";
+    const res = await createApp(env.service).request(`/api/skills/${encodeURIComponent(id)}/files/list?path=mixed`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { entries: Array<{ name: string; type: string }> };
+    expect(body.entries.map((e) => [e.type, e.name])).toEqual([
+      ["dir", "a-dir"],
+      ["dir", "z-dir"],
+      ["file", "a-file.txt"],
+      ["file", "z-file.txt"],
+      ["other", "a-link"],
+      ["other", "m-link"],
+    ]);
+  });
+
   it("returns 404 when skill id unknown", async () => {
     const res = await createApp(env.service).request("/api/skills/missing-skill/files/list?path=");
     expect(res.status).toBe(404);

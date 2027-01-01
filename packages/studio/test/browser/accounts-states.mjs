@@ -30,6 +30,12 @@ export const SCENARIOS = {
   // The Sign in provider not set up on the box (503 + kind not_set_up), and a sign-in read that failed.
   "signin-not-set-up": base({ "/api/signin": { ok: false, status: 503, kind: "not_set_up", why: "Sign-in isn't set up on this box: SIGNIN_HOME isn't set as it must be. Nothing was started." } }),
   "signin-down": base({ "/api/signin": { ok: false, status: 503, why: "This couldn't be loaded right now." } }),
+  // Claude's own sign-in unknown (signedIn null), with a verified sign-in whose switch for the agents stopped part way (placingOf): the
+  // placement leads, chip included. Without that evidence, the unknown chip stays (CodeRabbit on #5331).
+  "claude-placing-unknown": base({ "/api/signin": { ...OUT, current: { claude: { signedIn: null }, codex: { signedIn: false } },
+    attempts: [{ provider: "claude", attemptId: "a9", status: "verified", createdAt: new Date().toISOString(), accountId: "claude-aaaaaaaaaaaa", account: "pat@example.com", activation: "unfinished" }],
+    accounts: { claude: [{ accountId: "claude-aaaaaaaaaaaa", label: "pat@example.com", active: false }], codex: [] } } }),
+  "claude-unknown": base({ "/api/signin": { ...OUT, current: { claude: { signedIn: null }, codex: { signedIn: false } } } }),
 };
 function world(state, onPost = () => ({ ok: true })) {
   const ctx = { posts: [], href: () => "/", go: () => {}, live: () => {} };
@@ -77,6 +83,12 @@ window.harness = { run: async () => {
     for (const k of ["claude", "codex"]) { const chip = $(`#acct-${k} .acct-head .or-status`)?.textContent.trim(), t = $(`#acct-${k}`).textContent;
       check(`${k}: a failed read has a short chip and Try again`, chip === "Couldn't check" && t.includes("Couldn't check this account just now.") && t.includes("Try again"), chip); }
     c.abort(); }
+  // CodeRabbit on #5331: a recognized placement decides the chip before the unknown fallback; with no placement evidence it stays.
+  { const { c } = await draw(SCENARIOS["claude-placing-unknown"]); const card = $("#acct-claude"), chip = $("#acct-claude .acct-head .or-status")?.textContent.trim() ?? "";
+    check("Claude unknown, a placement under way: the placement's line and Finish, never 'Couldn't check'", !!$("#acct-claude [data-placing]") && !!$("#acct-claude [data-act='placing']") && chip !== "Couldn't check" && !card.textContent.includes("Couldn't check"), chip || card.textContent.slice(0, 160));
+    c.abort(); }
+  { const { c } = await draw(SCENARIOS["claude-unknown"]); const chip = $("#acct-claude .acct-head .or-status")?.textContent.trim();
+    check("Claude unknown, no placement: the unknown chip stays", chip === "Couldn't check" && !$("#acct-claude [data-placing]"), chip); c.abort(); }
   // A waiting Tailscale login keeps the auth key and a way to start again (tailscale logout drops the pending login).
   { const { ctx, c } = await draw(SCENARIOS["ts-approve"]);
     check("Tailscale waiting: the key is still offered", !!$$("#acct-ts button").find((b) => b.textContent.trim() === "Use an auth key instead"));

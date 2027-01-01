@@ -131,6 +131,15 @@ describe("a seat's terminal on a registered machine", () => {
     expect(seen.at(-1)?.path).toContain("geometry=1");
   });
 
+  it("asks the seat's own machine for Talk's frames when this viewer opted in (S5: paired terminals get Talk)", async () => {
+    vi.stubEnv("PAIR_BEARER", TARGET_TOKEN);
+    useRegistry([{ id: "pair", transport: "http", url: `http://127.0.0.1:${tokenTarget}`, bearer_env: "PAIR_BEARER" }]);
+    await openTerminal("/api/terminal/s1?host=pair&geometry=1&talk=1", [], (frames) => frames.length >= 1);
+    expect(seen.at(-1)?.path).toMatch(/\?geometry=1&talk=1$/);
+    await openTerminal("/api/terminal/s1?host=pair&talk=1", [], (frames) => frames.length >= 1);
+    expect(seen.at(-1)?.path).toMatch(/\?talk=1$/);
+  });
+
   it("works with no token at all on a tokenless machine with a URL-only entry", async () => {
     useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
     const got = await openTerminal("/api/terminal/s2?host=open", [], (frames) => frames.length >= 1);

@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.8.5
+## Released in 0.8.7
 
-[0.8.5 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5): OpenRig 0.8.5 brings three Studio apps you can turn on (Rig Architect, Observatory and Herdr's Studio app) and shows what each agent was told when it started. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. Three defaults change, so read its Before you upgrade first. See its release notes for what shipped, known limits and upgrade instructions.
+[0.8.7 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.7): OpenRig 0.8.7 is a patch with two database updates. Studio can now turn on the apps it ships, and its Needs you lets you mark a card already done or tick off a request's steps. A network request can carry a file. Fixes include a second OpenRig home's kernel failing on a shared tmux server. Read the release notes' **Before you upgrade** section first for three changes you may notice. The notes also cover known limits and upgrade instructions.
 
 ## How to help
 

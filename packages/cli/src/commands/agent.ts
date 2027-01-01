@@ -5,6 +5,7 @@ import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { printCommandError } from "../cli-error.js";
 
 export interface AgentDeps extends StatusDeps {
   readFile: (path: string) => string;
@@ -36,8 +37,7 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
       try {
         yaml = deps.readFile(filePath);
       } catch {
-        console.error(`Cannot read file: ${filePath}`);
-        process.exitCode = 1;
+        printCommandError(`Cannot read file: ${filePath}`, "file_unreadable", opts.json);
         return;
       }
 

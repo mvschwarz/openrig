@@ -1596,13 +1596,21 @@ export class SliceIndexer {
     if (Object.keys(merged).length > 0) return merged;
 
     // Some slices only have a planner-brief at this point.
-    // Best-effort: any planner-brief shape.
+    // Best-effort: any planner-brief shape. Prefer lowercase .md first so
+    // uppercase/mixed-case siblings cannot displace an existing lowercase brief.
     try {
-      const entries = fs.readdirSync(slicePath, { withFileTypes: true });
-      for (const e of entries) {
-        if (!e.isFile() || !e.name.endsWith(".md")) continue;
-        const fm = parseFrontmatter(fs.readFileSync(path.join(slicePath, e.name), "utf8"));
-        if (Object.keys(fm).length > 0) return fm;
+      const entries = fs.readdirSync(slicePath, { withFileTypes: true }).filter((e) => e.isFile());
+      const ordered = [
+        ...entries.filter((e) => e.name.endsWith(".md")),
+        ...entries.filter((e) => !e.name.endsWith(".md") && e.name.toLowerCase().endsWith(".md")),
+      ];
+      for (const e of ordered) {
+        try {
+          const fm = parseFrontmatter(fs.readFileSync(path.join(slicePath, e.name), "utf8"));
+          if (Object.keys(fm).length > 0) return fm;
+        } catch {
+          // Single unreadable file — continue to remaining markdown entries.
+        }
       }
     } catch {
       // Slice folder unreadable — return empty.
