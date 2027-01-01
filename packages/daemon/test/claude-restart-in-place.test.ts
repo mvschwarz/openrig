@@ -69,6 +69,7 @@ interface WorldOptions {
   roleMcp?: RoleMcpReader;
   openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
+  claudeDenyInsteadOfPrompting?: boolean | null;
   claudeNotesFolder?: string | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
@@ -286,7 +287,8 @@ function world(options: WorldOptions = {}) {
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
   const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string;
-    mcpEnv?: Readonly<Record<string, string>>; claudeMcp?: "none" }> = [];
+    mcpEnv?: Readonly<Record<string, string>>; claudeMcp?: "none"; claudeSideload?: false }> = [];
+  const respawns: Array<Record<string, unknown>> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -402,9 +404,10 @@ function world(options: WorldOptions = {}) {
     restorePaneOption: async (_pane: string, _option: string, value: string | null): Promise<TmuxResult> => {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
-    respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
+    respawnPane: async (_pane: string, command?: string, respawnOpts?: Record<string, unknown>): Promise<TmuxResult> => {
       await options.onDispatch?.();
       calls.push(`respawn ${command}`);
+      respawns.push(respawnOpts ?? {});
       runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
       relaunch();
@@ -427,10 +430,12 @@ function world(options: WorldOptions = {}) {
         rows = rows.map((row) => row.pid === verifiedPid ? { ...row, startedAt: LATER } : row);
       }
       if (options.changesBeforeStop === "terminal") terminal = { ...terminal, sessionId: "$7" };
-      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}), ...(binding.claudeMcp ? { claudeMcp: binding.claudeMcp } : {}) });
+      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}), ...(binding.claudeMcp ? { claudeMcp: binding.claudeMcp } : {}),
+        ...(binding.claudeSideload === false ? { claudeSideload: false as const } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
         ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
+        ...(options.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: options.claudeDenyInsteadOfPrompting }),
         ...(options.claudeNotesFolder === undefined ? {} : { claudeNotesFolder: options.claudeNotesFolder }),
         ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
@@ -522,7 +527,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, rig, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, rig, node, session, sessionRegistry, calls, builds, respawns, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
@@ -538,6 +543,17 @@ async function planThenRun(w: ReturnType<typeof world>, extra: { restartAnyway?:
 const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections" && !call.startsWith("retireArm "));
 
 describe("rig seat restart --keep-conversation, Claude: the plan", () => {
+  it.each([true, false, null])("records only the dispatched restart's prompt choice (%s), preserving the current mode", async value => {
+    const w = world({ claudeDenyInsteadOfPrompting: value });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeDenyInsteadOfPrompting: false };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.claudeDenyInsteadOfPrompting).toBe(false);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toMatchObject({ value: "auto", claudeDenyInsteadOfPrompting: value });
+  });
   it.each(["restarted", "attention", "not-sent"].flatMap(result => ["/new-own", null].map(folder => ({ result, folder }))))(
     "records only the dispatched replacement's notes folder ($result, $folder)", async ({ result, folder }) => {
       const w = world({ claudeNotesFolder: folder,
@@ -590,6 +606,33 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
     expect(store.readCurrent(w.node.id)).toBeNull();
     expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+  });
+
+  it.each([true, false])("records a known prompt choice without a prior observation and avoids another restart (%s)", async value => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: value });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(Number(value), w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const recorded = store.readCurrent(w.node.id);
+    expect(recorded).toMatchObject({ generationUuid: w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      runtime: "claude-code", axis: "permission", state: "unknown", value: null, claudeDenyInsteadOfPrompting: value });
+    expect(recorded).not.toHaveProperty("claudeAutoMode");
+    expect(recorded).not.toHaveProperty("approvalPolicy");
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, unknown: [], reasons: [] } });
+  });
+
+  it("does not recreate an invalidated observation after a successful restart with a known prompt choice", async () => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: true });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 1 WHERE id = ?").run(w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    expect(store.invalidateGeneration(generation)).toBe(true);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ change: { applies: true,
+      unknown: [expect.stringContaining("last launch's denyInsteadOfPrompting")] } });
   });
 
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
@@ -966,6 +1009,69 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
 });
 
 describe("rig seat restart --keep-conversation, Claude: nothing to change", () => {
+  it.each([true, false, null])("shows the saved prompt choice (%s) and how to apply it without predicting effective settings", async value => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: value });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(value === null ? null : Number(value), w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    store.recordGeneration(generation, { ...observeClaudePermission(""), claudeDenyInsteadOfPrompting: value === null ? true : null });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ change: { applies: false, reasons: [], unknown: [] }, savedNotApplied: expect.arrayContaining([
+      expect.stringContaining(`Saved denyInsteadOfPrompting: ${value ?? "inherit"}`),
+    ]) });
+    expect(plan.savedNotApplied.join(" ")).toContain("--keep-conversation --restart-anyway");
+    expect(plan.savedNotApplied.join(" ")).toContain("true in user, managed or authored --settings still wins");
+    expect(w.builds).toEqual([]);
+    expect(effects(w.calls)).toEqual([]);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change" });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)?.claudeDenyInsteadOfPrompting).toBe(value);
+  });
+
+  it.each([[1, 0], [0, null], [null, 1]])("refuses a stale plan when the saved prompt choice changes from %s to %s", async (before, after) => {
+    const w = world({ launchRecord: {} });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(before, w.node.id);
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(after, w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "apply choice", fingerprint: plan.fingerprint, restartAnyway: true }))
+      .toMatchObject({ ok: false, code: "plan_changed" });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.events()).toEqual([]);
+  });
+
+  it.each([undefined, { unknown: "settings_file" as const }])("keeps an unobserved last prompt choice under unknown (%j)", async applied => {
+    const w = world({ launchRecord: {} });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 1 WHERE id = ?").run(w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    store.recordGeneration(w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      { ...observeClaudePermission(""), ...(applied === undefined ? {} : { claudeDenyInsteadOfPrompting: applied }) });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ change: { applies: true, reasons: [], unknown: [expect.stringContaining("last launch's denyInsteadOfPrompting")] } });
+    expect(w.builds).toEqual([]);
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it.each([0, null])("doesn't infer a recurring change from saved %s when an authored true was passed", async saved => {
+    const w = world({ launchRecord: {}, runningOptions: ["--settings", '{"permissions":{"denyInsteadOfPrompting":true}}'] });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(saved, w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    store.recordGeneration(w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      { ...observeClaudePermission(""), claudeDenyInsteadOfPrompting: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] } });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it("shows an unreadable saved prompt choice without refusing the plan or repairing its bytes", async () => {
+    const w = world({ launchRecord: {} });
+    w.db.pragma("ignore_check_constraints = ON");
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 2 WHERE id = ?").run(w.node.id);
+    w.db.pragma("ignore_check_constraints = OFF");
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, savedNotApplied: expect.arrayContaining([expect.stringContaining("Saved denyInsteadOfPrompting: unavailable")]) });
+    expect(w.db.prepare("SELECT claude_deny_instead_of_prompting AS choice FROM nodes WHERE id = ?").get(w.node.id)).toEqual({ choice: 2 });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
   it("conclusive: the version recorded at the running Claude's launch is the target's; no restart", async () => {
     const w = world({ launchRecord: {} });
     const result = await planThenRun(w);
@@ -974,6 +1080,32 @@ describe("rig seat restart --keep-conversation, Claude: nothing to change", () =
       versions: { runningBefore: { value: "2.1.300", detail: expect.stringContaining("read at this Claude's launch") }, target: { value: "2.1.300" } } });
     expect(effects(w.calls)).toEqual([]);
     expect(w.events()).toEqual([]);
+  });
+
+  // #3245: with launch.claude_sideload off, what the relaunch leaves off is a change; nothing left off stays a no-op.
+  it("with launch.claude_sideload off, a plugin-backed option or CLAUDE_CODE_PLUGIN_DIRS the running Claude has is a change", async () => {
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      const agent = world({ launchRecord: {}, seatEnv: {}, runningOptions: ["--agent", "openrig:reviewer", "--model", "opus", "--permission-mode", "auto"] });
+      expect(await planThenRun(agent)).toMatchObject({ outcome: "restarted",
+        change: { applies: true, reasons: ["launch.claude_sideload is off: the relaunch leaves off --agent"] } });
+      const env = world({ launchRecord: {}, seatEnv: { CLAUDE_CODE_PLUGIN_DIRS: "/plugins/openrig-core" } });
+      expect(await planThenRun(env)).toMatchObject({ outcome: "restarted",
+        change: { applies: true, reasons: ["launch.claude_sideload is off: the relaunch leaves off the running Claude's CLAUDE_CODE_PLUGIN_DIRS"] } });
+      const unread = world({ launchRecord: {}, seatEnv: null });
+      expect(await planThenRun(unread)).toMatchObject({ outcome: "restarted", change: { applies: true, unknown: [expect.stringContaining("CLAUDE_CODE_PLUGIN_DIRS")] } });
+      expect(await planThenRun(world({ launchRecord: {}, seatEnv: {} }))).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] } });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("a plan shown before launch.claude_sideload changed is refused, though the arguments are the same", async () => {
+    const w = world({ launchRecord: {}, seatEnv: {} });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint, restartAnyway: true })).toMatchObject({ ok: false, code: "plan_changed" });
+      expect(effects(w.calls)).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("--restart-anyway restarts a conclusive no-op", async () => {
@@ -1449,6 +1581,24 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
 
 
 describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --keep-conversation, Claude (%s)", (shape) => {
+  // #3245: with launch.claude_sideload off the relaunch leaves off what a fresh launch would (the seat's own agent, which only
+  // its generated plugin registers), and gets no CLAUDE_CODE_PLUGIN_DIRS from the pane's shell or session, which a launch with
+  // the setting on left there. (A running --plugin-dir isn't read as a Claude resume, so such a seat isn't restarted in place.)
+  it("with launch.claude_sideload off, relaunches without the seat's plugin-backed agent or CLAUDE_CODE_PLUGIN_DIRS", async () => {
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      const running = ["--agent", "openrig:reviewer", "--model", "opus", "--permission-mode", "auto"];
+      const w = world({ shape, runningOptions: running });
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(plan.launch.notCarried).toEqual(["--agent"]);
+      expect(plan.warnings).toContain("claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: --agent openrig:reviewer");
+      expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+      expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"],
+        liveArgs: running, configDir: "/home/u/.claude-seat", claudeSideload: false }]);
+      if (shape === "direct_native") expect(w.respawns).toEqual([expect.objectContaining({ removeEnv: ["CLAUDE_CODE_PLUGIN_DIRS"] })]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("stops Claude once and resumes the same conversation in the same pane, with the same occupant", async () => {
     const w = world({ shape });
     const rowsBefore = w.sessionRows();

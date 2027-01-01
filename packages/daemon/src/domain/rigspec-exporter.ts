@@ -1,4 +1,4 @@
-import { readClaudePermissionRules } from "./claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting } from "./claude-permission-rules.js";
 import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
 import { readCodexMemberPermissions } from "./codex-member-permissions.js";
 import { isLaunchWrapperRuntime } from "./launch-wrapper.js";
@@ -275,6 +275,8 @@ export class RigSpecExporter {
       if (rules !== undefined) specNode.claudePermissions = rules;
       const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
       if (autoMode !== undefined) specNode.claudeAutoMode = autoMode;
+      const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+      if (promptChoice !== undefined) specNode.claudeDenyInsteadOfPrompting = promptChoice;
       if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") specNode.claudeTokenRef = node.claudeTokenRef;
       const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.db, node.id) : undefined;
       if (envelope !== undefined) specNode.codexPermissions = envelope;
@@ -367,7 +369,7 @@ export class RigSpecExporter {
     if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") member.claudeRemoteControl = node.claudeRemoteControl;
     // #2044: unlike the copied files, a seat's plugin channels are names the record keeps as the spec gave them, so
     // an export carries the ones its launch passes.
-    const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id).additions?.pluginChannels : undefined;
+    const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id, true).additions?.pluginChannels : undefined;
     if (channels?.length) member.pluginChannels = channels;
     // OPR.0.4.6.FAC1: a declared seat role exports with the pod
     // member (round-trip fidelity — export→import keeps the role).
@@ -379,6 +381,8 @@ export class RigSpecExporter {
     if (rules !== undefined) member.claudePermissions = rules;
     const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
     if (autoMode !== undefined) member.claudeAutoMode = autoMode;
+    const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+    if (promptChoice !== undefined) member.claudeDenyInsteadOfPrompting = promptChoice;
     if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") member.claudeTokenRef = node.claudeTokenRef;
     const envelope = node.runtime === "codex" ? readCodexMemberPermissions(this.rigRepo.db, node.id) : undefined;
     if (envelope !== undefined) member.codexPermissions = envelope;

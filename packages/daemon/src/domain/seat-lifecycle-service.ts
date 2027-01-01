@@ -76,6 +76,7 @@ import {
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -553,7 +554,7 @@ export class SeatLifecycleService {
     }
   }
 
-  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown;
+  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown; ownTeamOnly?: unknown;
     reason: string; actor: string; rigDefault?: boolean }) {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -576,7 +577,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return { ok: true as const, seat, config,
         effect: input.rigDefault ? "Saved for newly added seats in this rig only; existing seats are unchanged."
-          : "Saved for managed compaction and future saved model/effort changes. No input, relaunch, native permission or interruption-level change.",
+          : "Saved for managed compaction, future saved model/effort changes and this caller's team start/stop scope. No input, relaunch, native permission or interruption-level change.",
         account: store.account(seat.nodeId, resolved.entry.runtime ?? null) };
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };
@@ -1387,7 +1388,7 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; denyInsteadOfPrompting?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
     | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
@@ -1399,12 +1400,13 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions or codex profile." };
+    const choices = [input.mode, input.rules, input.autoMode, input.denyInsteadOfPrompting, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, codex permissions or codex profile." };
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
       input.actor.trim(), input.reason.trim(), input.nodeId !== undefined);
+    if (input.denyInsteadOfPrompting !== undefined) return this.setClaudeDenyInsteadOfPrompting(seat, runtime, input.denyInsteadOfPrompting, input.actor.trim(), input.reason.trim());
     if (input.rules !== undefined) {
       if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_permissions is only supported for claude-code seats." };
       try {
@@ -1473,6 +1475,31 @@ export class SeatLifecycleService {
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: (error as Error).message };
     }
+  }
+
+  private setClaudeDenyInsteadOfPrompting(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: boolean | null; changed: boolean; effect: string } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting is only supported for claude-code seats." };
+    if (value !== null && typeof value !== "boolean") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting: expected true, false or null (inherit)" };
+    try {
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        const row = this.db.prepare("SELECT claude_deny_instead_of_prompting FROM nodes WHERE id=? AND runtime='claude-code'").get(seat.nodeId) as { claude_deny_instead_of_prompting: number | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; prompt handling was not changed.");
+        const raw = row.claude_deny_instead_of_prompting;
+        const from = raw === null ? null : raw === 0 ? false : raw === 1 ? true : { state: "invalid", stored: raw };
+        const changed = from !== value;
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=? WHERE id=?").run(value === null ? null : value ? 1 : 0, seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_prompt_handling_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to: value, actor, reason, effect: "future_launches_only" });
+        }
+        return { ok: true as const, seat, from, to: value, changed,
+          effect: "Saved for the next separately authorized managed launch; the running process, mode, rules and history are unchanged. Requires Claude 2.1.319+. False or inherit cannot cancel true in user, managed or authored --settings sources." };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
   }
 
   /** Replaces the seat's Claude autoMode block, or clears it when `value` is null. */
@@ -2055,6 +2082,9 @@ export class SeatLifecycleService {
     const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
+      // #3245: the continuation delivers to the launch's running Claude, so it keeps the setting that launch read (an event
+      // from before it was recorded has none; it's read here then).
+      claudeSideload: pending.claudeSideload ?? claudeSideloadEnabled(),
       binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
@@ -2716,6 +2746,7 @@ export class SeatLifecycleService {
       rigId: seat.rigId,
       nodeId: node.id,
       sessionId: launch.session.id,
+      claudeSideload: launch.claudeSideload,
       binding: {
         ...launch.binding,
         cwd: node.cwd ?? ".",

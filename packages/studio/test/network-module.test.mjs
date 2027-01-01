@@ -961,3 +961,23 @@ test("a kernel member here is named as the Core network module names one: '<Name
   assert.equal(r.ownNames?.[KOWN], "Advisor", "this Studio's own kernel agent: its kernel name alone");
   assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the Operator")?.agentName, "Operator · Mac mini");
 });
+
+// Exercise the documented adapter, not a send stub: its text-only transport must tell Studio when it omitted the picture.
+test("the dedicated adapter reports an omitted picture through Host while still delivering the words", async (t) => {
+  const { createHost } = await import("../server/host.mjs"); const http = await import("node:http");
+  const hub = fakeHub({ tools: { rig_team: ok(TEAM), rig_queue_create: (args) => ok({ qitemId: args.qitemId }) } });
+  const b = binding(); t.after(() => fs.rmSync(path.dirname(b.keyFile), { recursive: true, force: true }));
+  const network = createNetwork({}, { binding: b, fetchImpl: hub.fetchImpl, log: () => {} });
+  const id = (await network.agents()).agents.find((a) => a.name === "lead").id;
+  const cfg = { port:0, daemon:"http://daemon.invalid", workspace:"W", lead:"lead@team", customer:"maya@team", owner:{name:"Maya"}, writes:true, appsRoot:null, roots:{}, origins:[] };
+  const server = http.createServer(await createHost(cfg, { network, fetchImpl:async()=>Response.json({}, {status:404}) }));
+  await new Promise((r) => server.listen(0,"127.0.0.1",r)); t.after(()=>server.close()); cfg.port=server.address().port;
+  const base=`http://127.0.0.1:${cfg.port}`;
+  const send=async(body)=>{ const response=await fetch(`${base}/api/studio/network/${id}/requests`,{method:"POST",headers:{origin:base,"content-type":"application/json"},body:JSON.stringify(body)});assert.equal(response.status,200);return response.json(); };
+  const pictured=await send({text:"Look here",picture:{name:"screen.png",mimeType:"image/png",data:"iVBORw0KGgo="}});
+  assert.equal(pictured.ok,true); assert.equal(pictured.pictureNotSent,true,"the words went, but the adapter cannot carry this picture");
+  const words=await send({text:"Words only"});assert.equal(words.ok,true);assert.equal(words.pictureNotSent,undefined);
+  const sent=hub.calls.filter((c)=>c.name==="rig_queue_create").map((c)=>c.args);
+  assert.deepEqual(sent.map((a)=>a.body),["Look here","Words only"]);
+  assert.ok(sent.every((a)=>!Object.hasOwn(a,"attachments")&&!Object.hasOwn(a,"picture")));
+});

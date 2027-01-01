@@ -78,7 +78,7 @@ test("Restart in About: Core's forecast first; 'Keep it running' then 'Start a n
   assert.equal(RWORDS.cantResume("lead"), "lead's conversation can't be picked up, so restarting starts a new session.");
   assert.deepEqual([RWORDS.keepRunning, RWORDS.startNew], ["Keep it running", "Start a new session"]);
   assert.match(page, /return p\?\.ok === true && \(p\.intended === "awaiting-decision" \|\| p\.intended === "fresh-primed"\);/, "only Core's forecast of no resume");
-  assert.match(page, /ask = \(await forecast\(\)\) \? "fresh" : "restart";/);
+  assert.match(page, /const f = await forecast\(\); if \(ask !== null\) return; ask = f \? "fresh" : "restart";/, "the forecast first; a confirm opened meanwhile (Remove) stays");
   assert.match(page, /ask === "fresh" \? html`\$\{btn\("", OFFLINE\.has\(a\?\.state\) \? RWORDS\.cancel : RWORDS\.keepRunning, \(\) => \{ ask = null; draw\(\); \}\)\}\$\{btn\("", RWORDS\.startNew, \(\) => act\("fresh"\), "go"\)\}`/, "Keep it running first; not red");
   assert.match(page, /entry\.offerFresh = r\?\.ok !== true && r\?\.stopped === true && \/unresumable\/i\.test/, "after a stop that couldn't pick it up");
   assert.match(page, /body: what === "fresh" \? \{ fresh: true \} : \{\}/, "a new session only on the person's click");

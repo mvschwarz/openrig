@@ -7,6 +7,7 @@ import { locatedGuidanceContext } from "../src/domain/restore-guidance.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
@@ -94,6 +95,7 @@ describe("live seat runtime switch", () => {
     unsetSessionEnv: vi.fn(async (name: string, key: string) => { const { [key]: _gone, ...rest } = sessionEnvs.get(name) ?? {}; sessionEnvs.set(name, rest); }),
     getDefaultShell: vi.fn(async () => "/bin/zsh"),
     getPaneCommand: vi.fn(async () => "zsh"),
+    getPanePid: vi.fn(async (): Promise<number | null> => null),
     sendText: vi.fn(async (target: string, text: string) => { typed.push({ target, text }); return { ok: true }; }),
     sendKeys: vi.fn(async () => ({ ok: true })),
     swapRuntimeSwitchPanes: vi.fn(async (input: { stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string }) => {
@@ -1076,6 +1078,133 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(row.claude_token_ref ? JSON.parse(row.claude_token_ref) : null).toEqual(to.token ? token : null);
     });
 
+  it.each(["populated", "empty", "zombie", "unavailable", "permission-hidden", "hidden-child", "nested", "ambiguous"] as const)("previews %s retiring child processes without switching", async (scenario) => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const startedAt = "Sat Jan  1 12:00:00 2000";
+    const rows: NativeProcessRow[] = [
+      { pid: 10, ppid: 1, pgid: 10, tpgid: 11, executableName: "zsh", command: "-zsh", startedAt },
+      { pid: 11, ppid: 10, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
+        argv: ["/fixture/codex"], startedAt },
+    ];
+    if (scenario === "populated") {
+      rows.push(
+        { pid: 12, ppid: 11, pgid: 12, tpgid: 11, executableName: "build", command: "build private-argument", startedAt },
+        { pid: 13, ppid: 10, pgid: 13, tpgid: 11, executableName: "unrelated", command: "unrelated", startedAt },
+      );
+    }
+    if (scenario === "zombie") rows.push(
+      { pid: 12, ppid: 11, pgid: 12, tpgid: 11, executableName: "build", command: "build <defunct>", startedAt, state: "Z" },
+    );
+    if (scenario === "nested") rows.push(
+      { pid: 12, ppid: 11, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt },
+      { pid: 13, ppid: 12, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
+        argv: ["/fixture/codex"], startedAt },
+      { pid: 14, ppid: 11, pgid: 14, tpgid: 11, executableName: "build", command: "build private-argument", startedAt },
+    );
+    if (scenario === "ambiguous") {
+      rows[1] = { ...rows[1]!, ppid: 12 };
+      rows.push({ pid: 12, ppid: 10, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt });
+    }
+    const listProcesses = vi.fn(async () => {
+      if (scenario === "unavailable") throw new Error("process table unavailable");
+      return rows;
+    });
+    const observations = {
+      readProcessCensus: async () => ({ rows: await listProcesses(), permissionHiddenPids: scenario === "permission-hidden" ? [99] : [] }),
+      readProcessChildren: async (pid: number) => scenario === "hidden-child" && pid === 11
+        ? [99] : rows.filter(row => row.ppid === pid).map(row => row.pid),
+    };
+    const result = await service(observations).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true,
+    });
+    expect(result).toMatchObject({
+      ok: true, dryRun: true, retiringChildProcesses: scenario === "populated" ? [{ pid: 12, name: "build" }]
+        : scenario === "nested" ? [{ pid: 12, name: "sh" }, { pid: 14, name: "build" }, { pid: 13, name: "codex" }]
+        : scenario === "empty" || scenario === "zombie" ? [] : null,
+    });
+    expect(JSON.stringify(result)).not.toContain("private-argument");
+    expect(openSwitch()).toBeUndefined();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { runtime: "claude-code", name: "bash", argv: ["/bin/sh", "/tmp/openrig-tmux-send-42-5b249a92-40d6-40c4-b424-57b3b6980529.txt"], known: true },
+    { runtime: "claude-code", name: "sh", argv: ["/bin/sh", "/tmp/other.sh"], known: false },
+    { runtime: "codex", name: "node", argv: ["/usr/bin/node", "/usr/local/bin/codex"], known: true },
+    { runtime: "codex", name: "MainThread", exe: "/usr/bin/node", argv: ["node", "/opt/codex/bin/codex.js"], known: true },
+    { runtime: "codex", name: "MainThread", argv: ["node", "/opt/codex/bin/codex.js"], known: false },
+    { runtime: "codex", name: "node", argv: ["node", "/opt/supervisor.js", "/usr/local/bin/codex"], known: false },
+  ])("previews retiring children only through a recognized $runtime launcher ($name, known=$known)", async ({ runtime, name, argv, exe, known }) => {
+    if (runtime === "claude-code") {
+      db.prepare("UPDATE nodes SET runtime = 'claude-code', codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    }
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const group = { pgid: 11, tpgid: 11, startedAt: "Sat Jan  1 12:00:00 2000" };
+    const binary = runtime === "codex" ? "codex" : "claude";
+    const rows = [
+      { ...group, pid: 10, ppid: 1, pgid: 10, executableName: "zsh", command: "-zsh" },
+      { ...group, pid: 11, ppid: 10, executableName: name, executablePath: exe, command: argv.join(" "), argv },
+      { ...group, pid: 12, ppid: 11, executableName: binary, command: binary, argv: [binary] },
+      { ...group, pid: 13, ppid: 12, executableName: "build", command: "build private-argument" },
+    ];
+    const result = await service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: runtime === "codex" ? "claude-code" : "codex", reason: "Switch runtime", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, retiringChildProcesses: known ? [{ pid: 13, name: "build" }] : null });
+    expect(JSON.stringify(result)).not.toContain("private-argument");
+    expect(openSwitch()).toBeUndefined();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
+
+  it("includes work branching off a staged npm launcher and checks its children for hidden PIDs", async () => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    const group = { pgid: 11, tpgid: 11, startedAt: "Sat Jan  1 12:00:00 2000" };
+    const rows = [
+      { ...group, pid: 10, ppid: 1, pgid: 10, executableName: "zsh", command: "-zsh" },
+      { ...group, pid: 11, ppid: 10, executableName: "sh", command: "/bin/sh /tmp/openrig-tmux-send-42-5b249a92-40d6-40c4-b424-57b3b6980529.txt" },
+      { ...group, pid: 12, ppid: 11, executableName: "node", command: "node /opt/bin/codex", argv: ["node", "/opt/bin/codex"] },
+      { ...group, pid: 13, ppid: 12, executableName: "codex", command: "codex", argv: ["codex"] },
+      { ...group, pid: 14, ppid: 12, executableName: "build", command: "build" },
+      { ...group, pid: 15, ppid: 13, executableName: "worker", command: "worker" },
+      { ...group, pid: 16, ppid: 13, executableName: "exited", command: "[exited]", state: "Z" },
+    ];
+    const preview = (hidden: boolean) => service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => hidden && pid === 12 ? [13, 14, 99] : rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true });
+    expect(await preview(false)).toMatchObject({ ok: true, retiringChildProcesses: [{ pid: 14, name: "build" }, { pid: 15, name: "worker" }] });
+    expect(await preview(true)).toMatchObject({ ok: true, retiringChildProcesses: null });
+  });
+
+  it.each([
+    { scenario: "ordered", buildStart: "2026-01-01T00:00:03.000Z", verified: true },
+    { scenario: "reused intermediate PID", buildStart: "2026-01-01T00:00:01.000Z", verified: false },
+    { scenario: "unknown creation time", buildStart: "", verified: false },
+  ])("checks every Windows parent link in the retiring tree ($scenario)", async ({ buildStart, verified }) => {
+    fakeTmux.getPanePid.mockResolvedValue(10);
+    fakeTmux.getPaneCommand.mockResolvedValue("codex");
+    const windowsRow = (pid: number, ppid: number, name: string, startedAt: string) => ({
+      platform: "win32" as const, pid, ppid, startedAt, executableName: name,
+      executablePath: `C:\\bin\\${name}`, command: `C:\\bin\\${name}`,
+    });
+    const rows = [
+      windowsRow(10, 1, "codex.exe", "2026-01-01T00:00:00.000Z"),
+      windowsRow(11, 10, "worker.exe", "2026-01-01T00:00:02.000Z"),
+      windowsRow(12, 11, "build.exe", buildStart),
+    ];
+    const result = await service({
+      readProcessCensus: async () => ({ rows, permissionHiddenPids: [] }),
+      readProcessChildren: async pid => rows.filter(row => row.ppid === pid).map(row => row.pid),
+    }).setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, retiringChildProcesses: verified
+      ? [{ pid: 11, name: "worker.exe" }, { pid: 12, name: "build.exe" }] : null });
+    if (!verified) expect(JSON.stringify(result)).not.toContain("build.exe");
+    expect(fakeTmux.signalPaneProcess).not.toHaveBeenCalled();
+  });
+
   it("the preview shows the target's settings and where each comes from, what is cleared, and the costs; nothing changes", async () => {
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "full_bypass" }, "operator@test", "earlier choice");
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Codex usage limit", dryRun: true });
@@ -1280,6 +1409,33 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(fs.readFileSync(path.join(paths.skillsRoot, "edited", "SKILL.md"), "utf8")).toBe("My own notes.\n");
     } finally {
       if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+    }
+  });
+
+  it("#3245: with launch.claude_sideload off, a Claude successor starts without plugin folders, is listed openrig-core's skills where the plugin keeps them, and the switch names what it doesn't get", async () => {
+    const saved = { home: process.env["OPENRIG_HOME"], sideload: process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] };
+    process.env["OPENRIG_HOME"] = home;
+    process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] = "false";
+    try {
+      const { paths, svc } = coreCopies(SEAT, ["alpha"], "codex");
+      const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Codex usage limit" });
+      expect(result).toMatchObject({ ok: true, to: "claude-code", warnings: expect.arrayContaining([
+        "claude_sideload_off: openrig-core isn't loaded (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run; its skills are in this seat's skill list instead",
+      ]) });
+      // The seat doesn't load the plugin, so its list names the plugin's own copy of the skill to read.
+      expect(fs.readFileSync(paths.catalogPath, "utf8")).toContain(`Read before you use it: \`${path.join(home, "plugins", "openrig-core", "skills", "alpha", "SKILL.md")}\``);
+      expect(fs.readFileSync(paths.catalogPath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
+      // Its router, a file it reads too, lists the same copy and says it isn't an installed skill.
+      const router = fs.readFileSync(path.join(paths.skillsRoot, "openrig-seat-router", "SKILL.md"), "utf8");
+      expect(router).toContain(`Read before you use it: \`${path.join(home, "plugins", "openrig-core", "skills", "alpha", "SKILL.md")}\``);
+      expect(router).toContain("files to read, not Claude Code skills");
+      const stagedEnv = fakeTmux.createSession.mock.calls.at(-1)![2]!;
+      expect(stagedEnv).not.toHaveProperty("CLAUDE_CODE_PLUGIN_DIRS");
+      expect(stagedEnv).not.toHaveProperty("OPENRIG_SEAT_PROJECT_DIR");
+    } finally {
+      for (const [key, value] of [["OPENRIG_HOME", saved.home], ["OPENRIG_LAUNCH_CLAUDE_SIDELOAD", saved.sideload]] as const) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
     }
   });
 
