@@ -63,6 +63,26 @@ describe("wake records: inline review controls", () => {
       .toEqual({ fact: "not-delivered", reporter: "openrig-observed", done: 1 });
   });
 
+  it("a queue wake whose terminal send throws after the input route was called is completed as uncertain, not as not delivered (M1)", async () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const registry = new SessionRegistry(db);
+    const node = rigRepo.addNode(rigRepo.createRig("my-rig").id, "dev.impl", { role: "worker", runtime: "synth" });
+    const session = registry.registerSession(node.id, "dev-impl@my-rig");
+    registry.updateStatus(session.id, "running");
+    registry.updateBinding(node.id, { tmuxSession: "dev-impl@my-rig" });
+    // The send fails partway (not a timeout): the queue route folds it into `failed:`, but input may have been written.
+    const transport = { send: vi.fn(async () => { throw new Error("pane write broke"); }) };
+    const queue = new QueueRepository(db, new EventBus(db), { transport: transport as never, validateRig: () => true });
+    queue.attachWakeGate(gateFor(() => ({ nodeId: node.id, generation: null, sessionName: "dev-impl@my-rig" })));
+    const item = await queue.create({ sourceSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "task", nudge: false });
+    await queue.maybeNudge(item.qitemId, item.destinationSession, true, item.sourceSession);
+    expect(transport.send).toHaveBeenCalledTimes(1);
+    expect(queue.getById(item.qitemId)!.lastNudgeResult).toBe("failed:pane write broke");
+    expect(db.prepare("SELECT fact, reporter, completed_at IS NOT NULL AS done FROM wake_attempts").get())
+      .toEqual({ fact: "failed-effect-unknown", reporter: "openrig-observed", done: 1 });
+  });
+
   it("the bridge's settlement finds the deposit through an outbox index, not a scan", () => {
     db = cloneAllMigrationsTestDb();
     const plan = db.prepare(

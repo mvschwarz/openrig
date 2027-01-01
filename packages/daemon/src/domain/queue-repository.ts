@@ -4141,7 +4141,10 @@ export class QueueRepository {
       }
       const read = readWakeOutcome(outcome.nudgeResult);
       if (read) {
-        gate.complete(attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
+        // A terminal send that threw after the input route was called left no result of its own, and the route folds the
+        // error into `failed:`: input may still have been written, so the attempt is uncertain, never not delivered.
+        const threwAfterInput = inputRouteCalled && read.route === "terminal" && read.fact === "not-delivered";
+        gate.complete(attemptId, { fact: threwAfterInput ? "failed-effect-unknown" : read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
           outboxId, transportAttemptId,
           route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
       }
