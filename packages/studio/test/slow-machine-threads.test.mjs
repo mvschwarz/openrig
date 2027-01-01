@@ -111,3 +111,44 @@ test("a machine that stays slow but keeps listing its rigs is heard from: after 
   assert.equal(await run(true), false, "it listed its rigs just now (their reads timed out): heard from, so its silence still counts");
   assert.equal(await run(false), true, "its list of rigs timed out too: nothing answered, so after a day it's off");
 });
+
+test("a load read still out when the machine is linked again never lands on the machine linked since: the first high reading stays", async () => {
+  const timedOut = { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+  let loads = 0, releaseOld = () => {};
+  const daemon = async (/** @type {string} */ p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts } };
+    if (p.startsWith("/api/ps/resources")) {
+      loads++;
+      if (loads === 1) { await new Promise((r) => { releaseOld = r; }); return { status: 200, body: { loadPerCpu: [9], cpu: { busyPercent: 99 } } }; }
+      return { status: 200, body: { loadPerCpu: [2], cpu: { busyPercent: 90 } } };
+    }
+    if (p.includes("host=laptop")) return timedOut;   // every agents read is slow
+    return { status: 404, body: null };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  const m = createMachines({ now: () => 1_000_000 });
+  assert.equal((await m.agents(daemon, "laptop")).body.slow, true); await settle();   // the old link's load read is out
+  m.linked("laptop");                                                                 // another machine under the same id
+  assert.equal((await m.agents(daemon, "laptop")).body.slow, true); await settle();
+  assert.deepEqual((await m.agents(daemon, "laptop")).body.busy, { load: 2, cpu: 90 }, "the machine linked since, read on its own");
+  releaseOld(); await settle();
+  assert.deepEqual((await m.agents(daemon, "laptop")).body.busy, { load: 2, cpu: 90 }, "the old link's answer, landing late, never replaces it");
+});
+
+test("a busy machine is busy by the reading that's high: CPU 97% with a low load says its CPU, never 'load 0.4 per CPU'", async () => {
+  const { LWORDS } = await import("../web/places/agents/locations.mjs");
+  const { MWORDS } = await import("../web/places/agents/machines.mjs");
+  const timedOut = { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+  const daemon = async (/** @type {string} */ p) => {
+    if (p === "/api/hosts") return { status: 200, body: { hosts } };
+    if (p.startsWith("/api/ps/resources")) return { status: 200, body: { loadPerCpu: [0.4], cpu: { busyPercent: 97 } } };
+    if (p.includes("host=laptop")) return timedOut;
+    return { status: 404, body: null };
+  };
+  const m = createMachines({ now: () => 1_000_000 });
+  await m.agents(daemon, "laptop"); await new Promise((r) => setTimeout(r, 20));
+  const busy = (await m.agents(daemon, "laptop")).body.busy;
+  assert.deepEqual(busy, { cpu: 97 }, "only the high reading is kept");
+  assert.match(LWORDS.slowNote("Laptop", "09:00", busy), /It's busy: its CPU is 97% busy\.$/);
+  assert.equal(MWORDS.busy(busy), " It's busy: its CPU is 97% busy.");
+});

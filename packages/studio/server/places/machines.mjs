@@ -568,13 +568,17 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
 
   /** A slow machine's load (Core's GET /api/ps/resources through home's read-through), asked with each slow read until known: kept as busy when the last minute's load is
    *  at least 1.5 per CPU or the CPU is at least 85% busy. Memory isn't judged here (macOS counts its reclaimable cache as used). A read that
-   *  fails, or a machine that isn't busy, leaves nothing. @param {any} daemon @param {any} m */
+   *  fails, or a machine that isn't busy, leaves nothing; only the reading that is high is kept. @param {any} daemon @param {any} m */
   async function readBusy(daemon, m) {
+    // The link it asks for: an answer that lands after a Forget or a new link under the same id is the old machine's, and never replaces
+    // what the machine linked since says. The first high reading kept stays (a second load read may be out alongside it).
+    const lgen = linkGen.get(m.id) ?? 0;
     const r = await Promise.resolve().then(() => daemon(`/api/ps/resources?host=${enc(m.id)}`)).catch(() => null);
     const load = Number(r?.body?.loadPerCpu?.[0]), cpu = Number(r?.body?.cpu?.busyPercent);
-    if (r?.status !== 200 || !slowness.has(m.id)) return;
-    const high = (Number.isFinite(load) && load >= 1.5) || (Number.isFinite(cpu) && cpu >= 85);
-    if (high) busyOf.set(m.id, { ...(Number.isFinite(load) ? { load: Math.round(load * 10) / 10 } : {}), ...(Number.isFinite(cpu) ? { cpu: Math.round(cpu) } : {}) });
+    if (r?.status !== 200 || !slowness.has(m.id) || (linkGen.get(m.id) ?? 0) !== lgen || busyOf.has(m.id)) return;
+    // Only a high reading is kept, so the words say what's high (CPU 97% with a low load is its CPU, never "load 0.4 per CPU").
+    const loadHigh = Number.isFinite(load) && load >= 1.5, cpuHigh = Number.isFinite(cpu) && cpu >= 85;
+    if (loadHigh || cpuHigh) busyOf.set(m.id, { ...(loadHigh ? { load: Math.round(load * 10) / 10 } : {}), ...(cpuHigh ? { cpu: Math.round(cpu) } : {}) });
   }
 
   async function agents(daemon, id) {
