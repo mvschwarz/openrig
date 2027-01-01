@@ -122,7 +122,9 @@ describe("the installer's setup boundary", () => {
     const deps: SetupDeps = { platform: "darwin", env: {}, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn() };
     await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
     const output = logs.join("\n");
-    return { exitCode: process.exitCode, output, attention: output.slice(output.indexOf("Some steps need attention:")) };
+    // The list itself, up to the line after it: setup's closing lines repeat each item's Fix at the very end.
+    const attention = output.slice(output.indexOf("Some steps need attention:"), output.indexOf("A harness needs a login only"));
+    return { exitCode: process.exitCode, output, attention };
   };
   const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
 
