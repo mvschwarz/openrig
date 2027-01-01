@@ -186,6 +186,17 @@ window.harness = { async run() {
       }
     } finally { w.close(); }
   }
+  w = world();
+  try {
+    await w.open(); await w.send("retired Retry duplicate");
+    w.H.answer = { ok: false, status: 502, retired: true }; await w.act(0, true);
+    w.H.answer = { ok: false, status: 0 }; await w.retry(); await w.open(false, true);
+    check("a lost conversion Retry preserves known retirement across reload", w.saved()[0]?.noNativeCopy === true, JSON.stringify(w.saved()));
+    await w.send("retired Retry duplicate");
+    check("a later send excludes the reloaded retired Retry from its baseline", w.saved().at(-1)?.before === 0, JSON.stringify(w.saved()));
+    w.H.messages = [{ from: "me", by: "you", text: "retired Retry duplicate", at: new Date().toISOString() }]; await w.open(false, true);
+    check("an identical copy preserves only the retired Retry reconciliation warning", w.saved().length === 1 && w.saved()[0]?.heldId === "guard-send-fixture-1" && /couldn't confirm.*queue/.test(w.host.textContent), JSON.stringify(w.saved()));
+  } finally { w.close(); }
   return out;
 } };
 </script></body></html>
