@@ -1350,3 +1350,15 @@ test("a kernel member whose network label is its seat with whose it is reads its
   // Whose it is still comes from the label, never from the name.
   assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
 });
+
+test("which binding, when the lead has none: this Studio's one bound kernel seat's (a Studio led by its unbound Advisor shows the Operator's network); two kernel seats on two networks is still no guess", async () => {
+  const advisor = "advisor-lead@kernel";
+  const operator = binding({ id: "netb-op", localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-1a2b3c4d", networkId: "netop" });
+  const other = binding({ id: "netb-x", localSession: "x-1@r", hubSeat: "x-1@r@host-1a2b3c4d", networkId: "netx" });
+  const c = fakeCore({ bindings: [other, operator] });
+  const n = await createCoreNetwork({}, { ...c.deps, lead: advisor }).network();
+  assert.equal(n.network?.id, "netop", "the bound kernel seat's network, not 'more than one network'");
+  assert.ok(c.calls.some(([m, p]) => m === "GET" && p === "/api/network/bindings/netb-op/peers"));
+  const twoKernel = [operator, binding({ id: "netb-k2", localSession: "other-seat@kernel", hubSeat: "other-seat@kernel@host-1a2b3c4d", networkId: "netk2" })];
+  assert.equal((await createCoreNetwork({}, { ...fakeCore({ bindings: twoKernel }).deps, lead: advisor }).agents()).why, WHY.several);
+});
