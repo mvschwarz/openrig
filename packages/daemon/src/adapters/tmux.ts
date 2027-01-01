@@ -691,6 +691,9 @@ const STARTED_SERVER_OPTION = "@openrig-started-server";
 /** True on the server that evaluates it when that server carries STARTED_SERVER_OPTION with its own process id and has
  *  no session (`#{S:…}` repeats once per session, so it expands to nothing on a server with none). tmux 3.2+ (`-D`). */
 const STARTED_SERVER_EMPTY = `#{&&:#{==:#{${STARTED_SERVER_OPTION}},#{pid}},#{==:#{S:1},}}`;
+/** What the stop's request (endEmptyStartedServer) always leaves of the daemon's shutdown budget for the steps after
+ *  it: the slow-operation recorder's drain, the database checkpointer's stop and the clean-stop record. */
+export const STARTED_SERVER_STOP_MARGIN_MS = 2_000;
 /** How long a launch skips asking again after a failed check (it reads as `unverified`, with the observation's age). */
 const SEAT_SCOPE_RETRY_MS = 60_000;
 
@@ -2136,11 +2139,20 @@ export class TmuxAdapter {
    *  session left gets tmux's default `exit-empty on` back, and tmux ends it once no client is attached either. A server
    *  with any session on it, or one OpenRig didn't start, is left as it is. One request decides and acts: the server
    *  that answers it checks its own mark, process id and sessions before it sets the option, so a server that took the
-   *  socket's place meanwhile is never changed on another server's reading. Native Windows (psmux) keeps its own server. */
-  async endEmptyStartedServer(): Promise<void> {
-    if (process.platform === "win32") return;
-    // No server, or one that doesn't answer: nothing to end.
-    await this.run(["tmux", "if-shell", "-F", STARTED_SERVER_EMPTY, "set-option -g exit-empty on"]).catch(() => undefined);
+   *  socket's place meanwhile is never changed on another server's reading. Native Windows (psmux) keeps its own server.
+   *
+   *  `budgetMs`: what's left of the daemon's shutdown budget. The request's client is ended once all of it but
+   *  STARTED_SERVER_STOP_MARGIN_MS is spent, so a server that doesn't answer never holds the steps after this one, and
+   *  with no more than the margin left nothing is sent. Nor is it sent through the shell transport (no argv exec), which
+   *  can't end a tmux client before tmux's usual deadline. The server is then left running, as before the stop ended any.
+   *  A request ended unanswered may still run once tmux answers again; the server it reaches then decides on itself. */
+  async endEmptyStartedServer(stop: { budgetMs?: number } = {}): Promise<void> {
+    if (process.platform === "win32" || !this.argvExec) return;
+    const timeoutMs = Math.floor((stop.budgetMs ?? Infinity) - STARTED_SERVER_STOP_MARGIN_MS);
+    if (timeoutMs <= 0) return;
+    // No server, or one that doesn't answer: nothing to end. Sent as run() sends a call, with this deadline instead.
+    await this.argvExec(["tmux", ...this.serverArgs, "if-shell", "-F", STARTED_SERVER_EMPTY, "set-option -g exit-empty on"],
+      Number.isFinite(timeoutMs) ? { timeoutMs } : undefined).catch(() => undefined);
   }
 
   /** Start an empty native terminal server, without inventing a seat/session. */

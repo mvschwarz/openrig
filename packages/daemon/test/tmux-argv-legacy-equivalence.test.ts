@@ -128,7 +128,6 @@ async function driveEveryMethod(): Promise<RunCall[]> {
     if (saved.bus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = saved.bus;
     if (saved.manager === undefined) delete process.env.MANAGERPID; else process.env.MANAGERPID = saved.manager;
   }
-  await a.endEmptyStartedServer();
   await a.listSessions();
   await a.listWindows(SESSION);
   await a.listSessionWindows(SESSION);

@@ -67,7 +67,9 @@ the first seat, and it stays with no session on it after `rig down`, keeping the
 marks that server with the user option `@openrig-started-server`, set to the server's process id, and only when the
 server that answers is the one its own start made: a server another program started first gets no mark. When the daemon
 stops and no session is left on a server it marked, it sets `exit-empty` back on, and tmux ends the server once no
-client is attached. A server with any session on it, and one OpenRig didn't start, keep running. To end an empty server
+client is attached. A server with any session on it, and one OpenRig didn't start, keep running. So does a server that
+hasn't answered by the time 2 seconds are left of the stop's 10-second budget, so that the stop still ends cleanly.
+With `OPENRIG_TMUX_SHELL=1` (tmux run through `/bin/sh`), the stop leaves every server running. To end an empty server
 yourself, run `tmux <serverArgs> set-option -g exit-empty on`, with the server arguments `rig terminal status --json`
 reports (`tmux.serverArgs`): tmux ends it only when no session is left on it.
 
