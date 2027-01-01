@@ -1285,14 +1285,13 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             tags: [`network-binding:${binding.id}`, `network-undelivered:${end.qitemId}`],
           });
         } catch (error) {
-          // Made already (an earlier pass, or a restart after it): that's the notice. Anything else leaves the receipt open
-          // with the reason, so the next pass (or a restart) makes it, under the same id, before anything is settled.
-          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_id_reuse") {
-            const why = `couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered: ${error instanceof Error ? error.message : String(error)}`;
-            deps.log?.(`network ${binding.id}: ${why}`);
-            deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run(why.slice(0, 500), receipt.binding_id, receipt.hub_qitem_id);
-            continue;
-          }
+          // Every error leaves the receipt open with the reason, so the next pass (or a restart) tries again under the same
+          // id before anything is settled. A notice already saved comes back from that retry as the matching row; an id
+          // held by another row (a different source or destination) is refused, and stays unsettled rather than counted.
+          const why = `couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered (${notice}): ${error instanceof Error ? error.message : String(error)}`;
+          deps.log?.(`network ${binding.id}: ${why}`);
+          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run(why.slice(0, 500), receipt.binding_id, receipt.hub_qitem_id);
+          continue;
         }
         try {
           deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE,
