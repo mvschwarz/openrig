@@ -88,7 +88,7 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
     if (req.url.startsWith("/api/terminal/status")) { if (statusDelay) await new Promise((r) => setTimeout(r, statusDelay)); return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] })); }
     if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
     if (req.url === "/api/ps") return res.end(JSON.stringify(ps ?? [{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
-    if (req.url === "/api/terminal/open") return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }] }));
+    if (req.url === "/api/terminal/open") { const fs = JSON.parse(body || "{}").focusSeat; return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }], ...(fs === "a@research" ? { focusedSeat: "a@research" } : {}) })); }
     res.end("{}");
   });
   await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
@@ -174,6 +174,29 @@ test("one rig: { rig } opens view rig:<id> through Core's open with the terminal
   const off = await desk(t, { herdr: { available: true, alive: false } });
   assert.equal((await off.open({}, JSON.stringify({ rig: "team" }))).status, 409);
   assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open"));
+});
+
+test("an agent's button: { rig, seat } asks Core for that agent alone (its pane focused where it's open, else it alone), and says whether it focused; a seat that isn't a session name is refused, never widened to the rig", async (t) => {
+  const w = await desk(t, { strict: true });
+  const r = await w.open({}, JSON.stringify({ rig: "research", seat: "a@research" }));
+  assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1, focused: true });
+  const opens = () => w.seen.filter((x) => x.url === "/api/terminal/open").map((x) => JSON.parse(x.body));
+  assert.deepEqual(opens()[0], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research", alone: true });
+  assert.deepEqual((await w.open({}, JSON.stringify({ rig: "research", seat: "b@team" }))).body, { ok: true, opened: 3, absent: 1, focused: false });
+  // Not a seat's session name (<name>@<rig>, the same check as every agent route): refused, and nothing opens.
+  for (const seat of ["a b;rm", "a", ""]) {
+    const bad = await w.open({}, JSON.stringify({ rig: "research", seat }));
+    assert.equal(bad.status, 400, JSON.stringify(seat));
+    assert.equal(bad.body.ok, false);
+  }
+  assert.equal(opens().length, 2, "a refused seat opens nothing, not the whole rig");
+  // Core's longest seat name (a 40-character pod, a dash, a 40-character member) is still one agent.
+  const longest = `${"p".repeat(40)}-${"m".repeat(40)}@research`;
+  await w.open({}, JSON.stringify({ rig: "research", seat: longest }));
+  assert.deepEqual(opens()[2], { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: longest, alone: true });
+  // No seat: the whole rig (Everything's group action).
+  await w.open({}, JSON.stringify({ rig: "research" }));
+  assert.deepEqual(opens()[3], { provider: "herdr", view: "rig:rig-02", reuseLive: true });
 });
 
 test("open-all: Core's failure is passed on as its reason; a partial open counts the absent", async (t) => {
@@ -262,9 +285,9 @@ test("the Herdr app on this Studio: /api/studio/terminal/herdr says app, beside 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-app-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files", "herdr"] }));
   const on = await desk(t, { herdr: { available: false, alive: false }, extra: { studioDir: dir } });
-  assert.deepEqual(await (await fetch(`http://127.0.0.1:${on.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: null, app: true });
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${on.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: null, installed: null, running: false, app: true }, "the app, Herdr silent (stopped or not installed: unknown, never false): shown nowhere");
   const off = await desk(t);
-  assert.deepEqual(await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: "desktop" }, "no Studio folder: no app flag");
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: "desktop", installed: true, running: true }, "no Studio folder: no app flag");
 });
 
 test("terminalLayout matches leaves to the page's panes by order, so two panes with one label draw their own seats; degraded seats are 'not shown'", () => {

@@ -1,6 +1,6 @@
 name: advisor.lead
 version: "1.0"
-description: Advisor lead — pilots user intent; figures out what to do, asks the operator or queue worker to actually do it
+description: Advisor lead — pilots user intent; does a small task itself, and asks the operator or queue worker to do the rest
 
 defaults:
   runtime: claude-code

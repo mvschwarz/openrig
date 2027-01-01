@@ -58,3 +58,31 @@ it("CR a complete catalog is required to conclude a tool is absent", async () =>
     expect(fixture.listTools).toHaveBeenLastCalledWith({ cursor: "second" });
   } finally { await hub.end(); }
 });
+
+it("reads a carried request's person by the hub's name, cleaned and short; without one, none", async () => {
+  const shown = (through: unknown) => ({ content: [{ type: "text", text: JSON.stringify({ item: { qitemId: "hub-1", sourceSession: "person-rowan@n-team", destinationSession: "lead@n-team", state: "pending", through } }) }] });
+  const callTool = vi.fn().mockResolvedValueOnce(shown({ session: "rowan-claudecode1@n-team", name: "Claude Code 1", forName: " Rowan\u0007 Hale " }))
+    .mockResolvedValueOnce(shown({ session: "rowan-claudecode1@n-team", name: "Claude Code 1" }));
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  try {
+    expect((await hub.show("hub-1")).through).toEqual({ session: "rowan-claudecode1@n-team", name: "Claude Code 1", forName: "Rowan Hale" });
+    expect((await hub.show("hub-1")).through).toEqual({ session: "rowan-claudecode1@n-team", name: "Claude Code 1" });
+  } finally { await hub.end(); }
+});
+
+it("reads our own label for an outside contact, and nothing else of its outside record", async () => {
+  const shown = (outside: unknown) => ({ content: [{ type: "text", text: JSON.stringify({ item: { qitemId: "hub-2", sourceSession: `outside:lnk${"b3".repeat(13)}`, destinationSession: "lead@n-team", state: "pending", outside } }) }] });
+  const callTool = vi.fn().mockResolvedValueOnce(shown({ label: " Lee's brand\u0007 writer ", name: "Their Own Name", agentName: "Their Agent", person: "Their Person" }))
+    .mockResolvedValueOnce(shown({ name: "Their Own Name", agentName: "Their Agent" }));
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  try {
+    const a = await hub.show("hub-2");
+    expect(a.outsideLabel).toBe("Lee's brand writer");
+    expect(JSON.stringify(a)).not.toMatch(/Their/);
+    expect((await hub.show("hub-2")).outsideLabel).toBeUndefined();
+  } finally { await hub.end(); }
+});

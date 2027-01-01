@@ -1611,6 +1611,15 @@ describe("SessionTransport", () => {
     expect(result.outcome).toBeUndefined();
   });
 
+  // The adapter's note on a text it delivered (psmux: a Windows Codex pane whose reader it couldn't confirm) reaches the
+  // sender with the result. Red when a delivered text's warnings are dropped.
+  it("passes the adapter's warning on a delivered text to the sender", async () => {
+    seedCanonicalRig("codex");
+    const transport = createTransport(mockTmux({ sendText: async () => ({ ok: true, warnings: ["reader not confirmed"] }) }));
+    const result = await transport.send("dev-impl@my-rig", "hello");
+    expect(result).toMatchObject({ ok: true, warning: expect.stringContaining("reader not confirmed") });
+  });
+
   // Test 7: send with mid-work detected → DELIVER WITH ADVISORY (OPR.0.4.3.28 fast-follow —
   // mid_work downgraded from a hard refuse to a non-blocking advisory; busy is not a block).
   it.each(["codex", "claude-code"])("%s send with mid-work detected DELIVERS with a non-blocking advisory (not a refusal)", async (runtime) => {

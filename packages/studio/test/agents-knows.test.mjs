@@ -1,7 +1,7 @@
 // An agent page's Knows tab shows what its seat knows (RECAP.md and
 // LEARNED.md, the seat's own level only), read through one adapter where Core runs on this machine, and says so plainly anywhere else.
 import test, { beforeEach } from 'node:test'; import assert from 'node:assert/strict';
-import { seatKnowledge, seatOf, localDaemon, _resetSeatKnow, seatFile } from '../server/places/lib/seatknow.mjs';
+import { seatKnowledge, seatOf, localDaemon, _resetSeatKnow, seatFile, filesRefOf } from '../server/places/lib/seatknow.mjs';
 import { knowsTab } from '../web/places/agents/index.mjs';
 import fs from 'node:fs';
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/decisions-api.json', import.meta.url), 'utf8'));   // the decisions fixture
@@ -292,4 +292,16 @@ test('launchLabel: restore maps and restore notes get plain words; anything else
   assert.match(launchLabel({ name: 'launch/0e10/RESTORE-MAP.md', at: '2026-11-23T16:06:00Z' }), /^Restore map · 23 Nov, \d{1,2}:\d\d/, 'day first');
   assert.match(launchLabel({ name: 'launch/0e10/RESTORED-20261123-1610.md', at: '2026-11-24T00:00:00Z' }), /^Restored · 23 Nov, \d{1,2}:\d\d/, 'the time in the name wins');
   assert.equal(launchLabel({ name: 'RESTORE-MAP-20261121-2203.md', at: '2026-11-21T22:03:00Z' }), null, 'a seat-folder file keeps its own name');
+});
+
+test('filesRefOf accepts ..-prefixed folders inside a Files root while rejecting parent and sibling escapes', async () => {
+  const path = await import('node:path');
+  const base = path.resolve('/srv/studio-root');
+  const roots = { work: base };
+  assert.deepEqual(filesRefOf(base, roots), { root: 'work', path: '' });
+  assert.deepEqual(filesRefOf(path.join(base, '..seat'), roots), { root: 'work', path: '..seat' });
+  assert.deepEqual(filesRefOf(path.join(base, '..team', 'seats', 'builder'), roots), { root: 'work', path: path.join('..team', 'seats', 'builder') });
+  assert.equal(filesRefOf(path.dirname(base), roots), null, 'parent directory is outside root');
+  assert.equal(filesRefOf(path.join(path.dirname(base), '..outside'), roots), null, '..-prefixed parent sibling is outside root');
+  assert.equal(filesRefOf(`${base}-other`, roots), null, 'same-prefix sibling directory is outside root');
 });

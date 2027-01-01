@@ -149,6 +149,18 @@ Unreadable observations cannot revoke a grant. Confirmed exit/replacement or int
 For builtin Pi/OMP, a foreground shell proves exit only after a current-attempt runner sidecar is ready or exited.
 Missing, unreadable, stale or pending launch evidence retains the grant; this limits cleanup, not launch or report admission.
 
+The built-in Pi runner also ends a launch with a conversation record. On SIGHUP or SIGTERM, when its pane input ends or
+fails, or when Pi exits by itself, it ends Pi's input, waits up to five seconds for Pi to exit and close its output, and
+then writes `exited` and `final` to the sidecar as one synced write. `final` holds the launch id, the occupant
+generation, how the launch began (`fresh`, `resume` or `fork`), the outcome (`unused`, `used` or `unknown`), what began
+the stop, the runner's pid and the time. A repeated SIGTERM or a SIGINT ends the runner at once, and keeps a record
+already written. From the moment a stop begins, the runner replaces the sidecar only while it still holds this launch's
+id, and leaves a missing, unreadable or newer one as it is. An abort is not an input here: a launch whose only input was
+one still reads `unused`. A runner that is killed,
+can't confirm Pi's exit, or can't write leaves no `final`, and no input is ever held back for this record. An input Pi
+answered "handled", one it never answered and an automatically cancelled dialog read `unknown`. OMP and community
+harness runners write no such record.
+
 Core activates a pending credential after dispatch against its selected session, pane and recorded runner. A staged
 successor waits for the existing binding cutover; pending posts receive `activity_grant_pending` and must retry.
 An unreadable binding is `activity_grant_unverified` (409, retryable): it could not be verified now, not proven stale.
@@ -191,7 +203,11 @@ Stored values, JSON/API payloads and identity
 comparisons retain the original spelling. Observation Pi paths opt into format characters without changing ordinary
 launch/resume validation; their absolute-path, traversal, length and `.jsonl` checks remain.
 Their source is `runner_reported`, displayed as “runner-reported”; existing Claude/Codex/Pi native model
-readers retain their evidence paths and labels. Omitted components retain their own sample times.
+readers retain their evidence paths and labels. A plain preset that opts into `context_reports` gets a credential for
+context observations only, in `OPENRIG_CONTEXT_REPORT_TOKEN` and `OPENRIG_CONTEXT_REPORT_RUN_ID`; its reading is
+labelled **harness-reported** and carries `reporter: "harness"`, while the source stays `runner_reported`. That
+credential cannot post turns, results, identity, model or session observations, cannot reach permission or runner
+channel routes, and cannot use the Pi usage routes. Omitted components retain their own sample times.
 An unreadable binding or report is unknown (`binding_unverified`), not evidence of replacement. The grant and
 existing receipt remain intact; retrying after verification recovers the same accepted receipt. A standing that becomes
 unverified during observation admission, including a failed standing read, returns retryable `409 runner_observation_unverified`.

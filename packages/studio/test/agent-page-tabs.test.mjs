@@ -82,13 +82,13 @@ test("Terminal: the Live line says the connection, not the state again; the foot
 });
 
 test("Conversation: a day line where the day changes; each open ask sits where it came up, one with no time at the end", () => {
-  // Anchored at today's local noon, so "30 minutes ago" is today and "a day ago" yesterday whatever time the suite runs (from local
-  // midnight to 00:30 it read "30 minutes ago" as yesterday).
-  const noon = new Date(); noon.setHours(12, 0, 0, 0);
+  // A fixed local noon keeps the five-days-ago case in the same year, even when the suite runs in early January.
+  const noon = new Date(2026, 11, 4, 12);
   const NOON = noon.getTime(), at = (/** @type {number} */ m) => new Date(NOON - m * 60000).toISOString();
   const now = new Date(NOON), y = new Date(NOON - 86400000);
   assert.equal(dayWords(now.toISOString(), now), "Today"); assert.equal(dayWords(y.toISOString(), now), "Yesterday"); assert.equal(dayWords("nope", now), "");
   assert.match(dayWords(new Date(NOON - 5 * 86400000).toISOString(), now), /^\d{1,2} [A-Z][a-z]{2,}$/);
+  assert.equal(dayWords(new Date(2025, 11, 28, 12).toISOString(), new Date(2026, 0, 2, 12)), "28 Dec 2025", "across New Year the year is shown");
   const e = (k, t) => ({ key: k, m: { at: t, from: "agent", text: k } });
   const flow = threadFlow([e("a", y.toISOString()), e("b", at(30)), e("c", at(5))], [{ i: { id: "q" }, at: at(12) }, { i: { id: "z" }, at: null }], now);
   assert.deepEqual(flow.map((x) => x.key), ["day:Yesterday", "a", "day:Today", "b", "ask:q", "c", "ask:z"]);
@@ -126,7 +126,8 @@ test("dates read day first everywhere: '3 Dec, 12:21 AM', never 'Dec 3'; a recap
 });
 
 // ---- a fresh agent's Terminal: the LIVE line names its working folder and when it started, where Core reports them --------------
-test("the Live line is '● Live · ~/code/site · started <time>' where Core reports them; else the name, app and state; About's Started", async () => {
+test("the Live line is '● Live · ~/code/site · started <time>' where Core reports them; else the name, app and state; About's Started", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 4, 12) }); // Keep the rendering clock in the fixture year.
   const { startedWords } = await import("../web/places/agents/index.mjs");
   const { aboutRows, AWORDS } = await import("../web/places/agents/agent-page.mjs");
   const live = agent({ activity: "needs-input", lastActivity: ago(1), workdir: "~/code/harbor-site", startedAt: ago(30) });

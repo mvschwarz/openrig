@@ -302,7 +302,7 @@ describe("FR-5 check #4 — daemon points at this workspace", () => {
       expect(result.status).toBe("fail");
       expect(result.message).toContain(otherDir);
       expect(result.message).toContain(dir);
-      expect(result.fixHint).toContain("rig daemon restart");
+      expect(result.fixHint).toContain("rig daemon stop`, then `rig daemon start");
       expect(result.fixHint).toContain("OPENRIG_WORKSPACE_ROOT");
     } finally {
       fs.rmSync(otherDir, { recursive: true, force: true });
@@ -343,7 +343,7 @@ describe("FR-5 check #5 — daemon reload needed", () => {
     const start = new Date(Date.now() - 60_000);
     const result = checkDaemonReload({ configFilePath: cfg, daemonStartTime: start });
     expect(result.status).toBe("warn");
-    expect(result.fixHint).toContain("rig daemon restart");
+    expect(result.fixHint).toContain("rig daemon stop`, then `rig daemon start");
     expect(result.evidence?.staleMs).toBeGreaterThan(0);
   });
 
@@ -586,7 +586,30 @@ describe("OPR.0.4.4.23 check #8 — SDLC convention sections", () => {
     const offenders = result.evidence?.offenders as Array<{ slice: string; missing: string[] }>;
     expect(offenders).toHaveLength(1);
     expect(offenders[0]?.slice).toBe("old-shape");
-    expect(offenders[0]?.missing).toEqual(["## Intent", "## Mini-requirements", "## Proof contract"]);
+    expect(offenders[0]?.missing).toEqual(["## Intent", "## Requirements"]);
+  });
+
+  // Studio's plan shape: `## Requirements` stands in for the older pair; a half-written older slice still names its missing list.
+  it("passes a slice in Studio's shape, and names the older list a half-written older slice lacks", () => {
+    const missions = path.join(dir, "missions");
+    for (const s of ["new-shape", "new-no-intent", "half-old"]) fs.mkdirSync(path.join(missions, "m1", "slices", s), { recursive: true });
+    fs.writeFileSync(path.join(missions, "m1", "slices", "new-shape", "SPEC.md"), "# S\n## Intent\nx\n## Requirements\n- R1. y. Observable: z.\n## Out of scope\n- n\n");
+    fs.writeFileSync(path.join(missions, "m1", "slices", "new-no-intent", "SPEC.md"), "# S\n## Requirements\n- R1. y. Observable: z.\n");
+    fs.writeFileSync(path.join(missions, "m1", "slices", "half-old", "SPEC.md"), "# S\n## Intent\nx\n## Mini-requirements\n1. y\n");
+    const result = checkSdlcConventionSections({ missionsRoot: missions });
+    const offenders = (result.evidence?.offenders as Array<{ slice: string; missing: string[] }>).sort((a, b) => a.slice.localeCompare(b.slice));
+    expect(offenders.map((o) => [o.slice, o.missing])).toEqual([
+      ["half-old", ["## Proof contract"]],
+      ["new-no-intent", ["## Intent"]],
+    ]);
+  });
+
+  it("names the per-slice audit in the form the CLI takes", () => {
+    const missions = path.join(dir, "missions");
+    fs.mkdirSync(path.join(missions, "m1", "slices", "old-shape"), { recursive: true });
+    fs.writeFileSync(path.join(missions, "m1", "slices", "old-shape", "README.md"), "# S\n## Goal\nx\n");
+    const result = checkSdlcConventionSections({ missionsRoot: missions });
+    expect(result.fixHint).toContain("run rig scope audit --mission <mission> for per-slice findings");
   });
 
   // Fail-open boundary: a slice with NO README is check #6's finding, not
