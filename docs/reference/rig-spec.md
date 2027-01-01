@@ -1593,7 +1593,10 @@ resume it: queued work (a queue row) and a watchdog reminder. A plain single-sea
 message is kept for delivery once the seat is awake, and the send answers that the seat is waking. If the wake can't
 start, or this sleep's wake has already failed, the send says why. A wake that fails after the send has answered isn't
 reported by that send: `rig ps --nodes --json --rig <rig>` shows `wakeState: "wake_failed"` with its `wakeReason`, and
-the next send to that seat reports it. The same command shows `onDemand: true`; in the plain `rig ps --nodes --rig <rig>`
+the next send to that seat reports it. A wake the seat's typing guard holds (mode `hold`) isn't a failure and isn't
+recorded: the send still answers that the seat is waking, `wakeState` stays empty, the seat stays asleep with the
+message kept, and the next send or queue row asks for the wake again. `rig seat status <seat> --json` shows the guard
+as `typingGuard`. The same `rig ps` command shows `onDemand: true`; in the plain `rig ps --nodes --rig <rig>`
 table, a seat the daemon put to sleep reads `asleep`. Name the seat's own rig: without `--rig`, `--nodes` lists the
 current session's rig, and outside a managed session it asks for one.
 
