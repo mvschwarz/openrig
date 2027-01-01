@@ -510,7 +510,9 @@ export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
 export const isPrincipal = (p) => p !== null && typeof p === "object";
 /** The registered Core person a principal names, for acting as them: its `person` (a Core person id, the people list's entityId shape;
  *  optional), or null. The door maps its own sign-in to a person; this host only checks the id is registered. */
-export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= 160 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
+export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= PERSON_ID_MAX && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
+/** The longest person id this host names anywhere: a door's `person`, and who an app is shown to (the SDK reads the same bound). */
+export const PERSON_ID_MAX = 160;
 /** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
 export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
 // Keep existing short attribution tags and the display fallback, while admitting the full normalized email shape the door accepts.
@@ -2363,16 +2365,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Whom this Studio removed (its history, and each removal since): one of them stays gone even when Core lists no one now.
   const removedHere = removedIds(cfg.dataDir);
   let doorMissAt = 0;
+  // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
+  // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
+  // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
+  // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
+  const doorLookup = (req) => {
+    const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
+    const given = principal?.person != null && principal.person !== "";
+    const find = (/** @type {any[] | null | undefined} */ list) => (person ? list?.find((x) => x.id === person)
+      : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+    return { person, email, find };
+  };
   const actorOf = async (req) => {
-    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
-    // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
-    // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
-    // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
     if (theDoor) {
-      const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
-      const given = principal?.person != null && principal.person !== "";
-      const find = (list) => (person ? list?.find((x) => x.id === person)
-        : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+      const { person, email, find } = doorLookup(req);
       let h = person || email ? find(await humans()) : null;
       // A person the door just registered isn't in the kept list yet: read Core's list again (at most every 5 s), so they act as
       // themselves within moments rather than after the list's 30 s.
@@ -2384,6 +2390,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (cfg.person) return { id: cfg.person, source: "config" };
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
+  };
+  // The person an app's API read is shown to, by actorOf's rules, without making app requests wait on Core's people read: behind a door the
+  // person it admitted (doorLookup; an admitted principal who isn't a registered person names no one); else the configured person, unless
+  // Core's list shows them gone (configGone, as actorOf); else Core's only person. It reads the last list Core gave, refreshed in the
+  // background. Until Core's people list has been read once, an app's API request waits for it at most ACTOR_WAIT_MS (each such request,
+  // while Core can't be read); a configured person then stands (a list that couldn't be read is unknown, not gone), and anyone else is no
+  // one: the app reads null. An id longer than PERSON_ID_MAX is never sent; it names no one.
+  const ACTOR_WAIT_MS = 250;
+  let peopleKnown = /** @type {any[] | null} */ (null), peopleFlight = /** @type {Promise<void> | null} */ (null);
+  const knownPeople = async () => {
+    peopleFlight ??= Promise.resolve().then(() => humans()).then((l) => { if (Array.isArray(l)) peopleKnown = l; }, () => {}).finally(() => { peopleFlight = null; });
+    if (!peopleKnown) await Promise.race([peopleFlight, new Promise((ok) => setTimeout(ok, ACTOR_WAIT_MS))]);
+    return peopleKnown;
+  };
+  const appViewer = async (/** @type {any} */ req) => {
+    const list = await knownPeople();
+    const id = theDoor ? doorLookup(req).find(list)?.id
+      : cfg.person ? (configGone(list, cfg.person, removedHere) ? null : String(cfg.person))
+      : list && list.length === 1 ? list[0]?.id : null;
+    return typeof id === "string" && id && id.length <= PERSON_ID_MAX ? id : null;
   };
   // A person's name as Core knows them (People), for a line that says who did something; null when unknown or not a person here.
   // The computer's own account (Core's person at the terminal is named after it) isn't a person's name: said as no one in particular.
@@ -3528,11 +3554,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
    *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
    *  page's read stays. A save with no base goes to the runtime as it came. */
-  const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url) => {
+  const pageBoardSave = async (/** @type {any} */ req, /** @type {any} */ res, /** @type {URL} */ url, /** @type {string | null} */ person = null) => {
     // A save is written even if its page has gone while it waited (its tab closed): it carries only that page's own change, applied by
     // mark id to the board as it is in its turn, so it can't bring back or erase anyone else's mark, and dropping it would lose the
     // person's last mark. (An agent's write is dropped in that case only because its caller was already told nothing was written.)
-    const viewer = viewerOf(req, cfg);
+    const viewer = { ...viewerOf(req, cfg), ...(person ? { person } : {}) };
     // The save carries what the page last read (base) and its list now, each up to a board's size: room for both, so a board up to 4 MB
     // saves from a page as it does from an agent.
     const raw = await readBody(req, 2 * AGENT_BOARD_MAX).catch(() => null);
@@ -3546,6 +3572,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Both of the merge's requests carry the page's own forwarded headers (its door credentials too, behind a door), as any page request
     // does through sdkProxy: an apps runtime behind a cookie door admits them as that person.
     const fwd = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+    // And who the page is shown to, as every app request through sdkProxy names them (PERSON_HEADER), so the runtime records the marks as theirs.
+    if (person) fwd[PERSON_HEADER] = encodeURIComponent(person);
     return inBoardTurn(scope, async () => {
       const held = await readBoard(scope, fwd);
       if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
@@ -3664,7 +3692,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     /** The request to the runtime and its whole answer, or the 502 to give. */
     const forward = async (/** @type {string | undefined} */ sent) => {
       let r; try {
-        r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
+        // The seat as the apps runtime's identity header (PERSON_HEADER): Core starts it with that header verified, which wins over the
+        // body's `by`, and with none the runtime records no one. Percent-encoded (a seat has an "@"); the runtime decodes it back.
+        r = await fetch(target, { method: req.method, headers: { ...(sent ? { "content-type": "application/json" } : {}), [PERSON_HEADER]: encodeURIComponent(seat) }, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
       // A board, read or answering a write, is carried up to the size of a board a merge reads (4 MB); any other answer up to 1 MB.
       const max = merge || verb === "annotations" ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
@@ -3785,8 +3815,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
-      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url);
-      return sdkProxy(req, res, cfg, url, viewerOf(req, cfg));
+      // Every app API request names who it's shown to (appViewer); a page's marks save, merged here in its board's turn, too.
+      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url, await appViewer(req));
+      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), ...(p.startsWith("/api/") ? { person: await appViewer(req) } : {}) });
     }
     if (!p.startsWith("/api/")) {
       const bad = requestGuard(req, cfg);
@@ -5140,6 +5171,11 @@ export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
 export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer|annotations)\.js$|annotations\.css$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
+// Who an app is being shown to: the person this request acts as (the configured person, else Core's only person), sent to the SDK on an
+// app's API reads (never its pages or assets, which don't read it) and never taken from the browser (SDK_FORWARD leaves it out, so a
+// browser's copy never passes). An agent's write through agentWrite carries its checked seat here instead. Core starts the SDK with this name as its identity header, so an app's GET /api/context names
+// them. Percent-encoded, since header values are bytes. It names; it grants nothing: the SDK's port is reachable by local processes too.
+export const PERSON_HEADER = "x-openrig-person";
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 // Behind a door the SDK loads the same door and asks it again (contract/server-hooks.md), so the credentials a door reads go on too: the
 // browser's cookie and Authorization, and x-openrig-signin (the signed pass a sign-in proxy in front of the machine adds, in the SDK's
@@ -5193,6 +5229,8 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
   // sign-in.
   const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+  const person = typeof viewer?.person === "string" && viewer.person ? viewer.person : null;
+  if (person) headers[PERSON_HEADER] = encodeURIComponent(person);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : preread !== undefined ? preread : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and

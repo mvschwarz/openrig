@@ -257,6 +257,9 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     sdkEnvironment: {
       OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined, OPENRIG_STUDIO_DAEMON_KEY: undefined,
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: "1",
+      // Who each app request is shown to: Studio's host sets this header from the person the request acts as (host.mjs PERSON_HEADER),
+      // and the SDK reads it as its identity header (an app's GET /api/context, and focus.by).
+      OPENRIG_STUDIO_IDENTITY_HEADER: "x-openrig-person",
       // The apps' marks (annotations) are kept in a file in Studio's own data, so a person's and an agent's marks survive a restart;
       // without it the SDK keeps them in memory and its panel says they aren't saved. An operator who already names a file in Core's
       // environment keeps it (an upgrade never moves their marks out of sight).
