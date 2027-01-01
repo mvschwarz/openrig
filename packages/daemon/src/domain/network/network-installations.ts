@@ -1312,8 +1312,10 @@ export class NetworkInstallationStore {
    *    and otherwise once a minute after the account last acknowledged them, each time read fresh, with `observedAt` the time of
    *    that read. The account acknowledges them by answering `providerHolds: { accepted: true, observedAt }` with the same
    *    time. An answer with no providerHolds at all (an account from before holds) isn't an acknowledgement, and the same holds wait
-   *    the runtimes' hour; one that acknowledges another time is never taken for this one, and they go again in a minute. Changed
-   *    holds go at once either way. Holds that can't be read aren't sent.
+   *    the runtimes' hour; one that acknowledges another time is never taken for this one, and they go again in a minute. While the
+   *    account's refusal of the same runtimes lasts, the same holds wait its hour too, whether or not the refused call carried
+   *    them: every call carries the runtimes, so it would send the refused ones again. Changed holds go at once in every case.
+   *    Holds that can't be read aren't sent.
    *  The call carries no participant list, so the account changes no membership and no key for it; nothing here changes
    *  either. An enrollment whose list is changing now is left for the next call: that change carries the runtimes itself. An
    *  account is never answered by sending a list. */
@@ -1329,20 +1331,24 @@ export class NetworkInstallationStore {
       return !(last && last.account === current.installationId && (last.runtimes === text || last.unsupported === true)
         && (last.retryAt === undefined || last.retryAt > Date.now()));
     };
-    const holdsDue = (current: NetworkInstallation, seats: Record<string, ProviderHoldShown | null> | null, now: Date): boolean => {
+    const holdsDue = (current: NetworkInstallation, listed: Listed[], seats: Record<string, ProviderHoldShown | null> | null, now: Date): boolean => {
       if (!seats) return false;
-      // An account that takes nothing without a participant list (bad_names) isn't asked again before its hour, changed or not.
       const runtimes = runtimesSent.get(current.id);
-      if (runtimes?.unsupported === true && runtimes.account === current.installationId && (runtimes.retryAt ?? 0) > Date.now()) return false;
+      const refusal = runtimes?.refused === true && runtimes.account === current.installationId && (runtimes.retryAt ?? 0) > Date.now() ? runtimes : undefined;
+      // An account that takes nothing without a participant list (bad_names) isn't asked again before its hour, changed or not.
+      if (refusal?.unsupported === true) return false;
       const last = holdsSent.get(current.id);
       // First time from this process, another account installation, or changed holds: they go now.
       if (!last || last.account !== current.installationId || last.seats !== JSON.stringify(seats)) return true;
+      // The same holds wait the hour of the runtimes the account refused, whether or not that call carried holds: this call
+      // would carry those runtimes again.
+      if (refusal && refusal.runtimes === JSON.stringify(this.runtimesFor(listed))) return false;
       if (last.retryAt !== undefined) return last.retryAt <= now.getTime();
       return now.getTime() - (last.ackedAt ?? 0) >= HOLDS_FRESH_MS;
     };
     {
       const listed = this.listParticipants(bindings, installation), now = clock();
-      if (!runtimesDue(installation, listed) && !holdsDue(installation, this.holdsFor(listed, now), now)) {
+      if (!runtimesDue(installation, listed) && !holdsDue(installation, listed, this.holdsFor(listed, now), now)) {
         return runtimesSent.has(installation.id) || holdsSent.has(installation.id) ? "unchanged" : "none";
       }
     }
@@ -1356,7 +1362,7 @@ export class NetworkInstallationStore {
       if (current.endedAt) return "none";
       const listed = this.listParticipants(bindings, current), now = clock();
       const seats = this.holdsFor(listed, now);
-      const sendHolds = holdsDue(current, seats, now);
+      const sendHolds = holdsDue(current, listed, seats, now);
       if (!runtimesDue(current, listed) && !sendHolds) return "unchanged";
       const runtimes = this.runtimesFor(listed);
       const text = JSON.stringify(runtimes);

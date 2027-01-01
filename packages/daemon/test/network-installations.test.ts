@@ -1249,6 +1249,43 @@ describe("each listed seat's provider hold", () => {
     expect(account.runtimeOnly.length).toBe(calls);
   });
 
+  it("a refused call that carried no holds keeps its hour: the unchanged holds wait it too, so the refused runtimes aren't sent again; changed holds go at once", async () => {
+    const { a, bindings } = await twoSeats();
+    account.holdsAck = "echo";
+    const s = await store();
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
+    // Inside the holds' minute only a runtime changes: that call carries no holds, and the account refuses it.
+    later(15_000);
+    const b = db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.b'").get() as { id: string };
+    db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(b.id);
+    account.runtimesAnswer = { status: 429, body: { error: "rate_limited" } };
+    await expect(s.refreshRuntimes(bindings, enrolled(s))).rejects.toMatchObject({ code: "rate_limited" });
+    expect(account.runtimeOnly.at(-1)).not.toHaveProperty("providerHolds");
+    const calls = account.runtimeOnly.length;
+    // The holds' minute comes round with nothing changed. Red before: they went, and the refused runtimes with them.
+    later(45_000);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
+    later(58 * 60_000);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
+    expect(account.runtimeOnly.length).toBe(calls);
+    // At the hour, they go again, asked once more and not thrown again.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_001 });
+    try {
+      later(60_000);
+      expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("refused");
+    } finally { vi.useRealTimers(); }
+    expect(account.runtimeOnly.length).toBe(calls + 1);
+    expect(account.holdsSeen.at(-1)).toMatchObject({ seats: { "dev-a@lab": LIMIT, "dev-b@lab": null } });
+    // A changed hold still goes at once, inside the new hour, with the runtimes beside it.
+    account.runtimesAnswer = null;
+    later(15_000);
+    holds.delete(a);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
+    expect(account.runtimeOnly.length).toBe(calls + 2);
+    expect(account.holdsSeen.at(-1)).toMatchObject({ seats: { "dev-a@lab": null, "dev-b@lab": null } });
+    expect(account.runtimeOnly.at(-1)!.runtimes).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "codex" });
+  });
+
   it("a seat whose hold Core can't say is left out of the map, never sent as a clear; with none it can say, no holds go", async () => {
     const { a, bindings } = await twoSeats();
     const b = db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.b'").get() as { id: string };
