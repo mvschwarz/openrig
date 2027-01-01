@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import nodePath from "node:path";
-import { homedir } from "node:os";
 import type Database from "better-sqlite3";
 import type { AgentSpec, Node, RigSpec, RigSpecPod, RigSpecPodMember, StartupAction } from "./types.js";
 import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "./runtime-adapter.js";
@@ -20,7 +19,7 @@ import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
 import { readSeatEffort } from "./seat-effort.js";
 import { reconcileAppOwner } from "./seat-skill-apply.js";
 import { AppAgentStore, appOfOwner, appSkillsOf } from "./studio-app-skills.js";
-import { getOpenRigHome } from "../openrig-compat.js";
+import { getDefaultOpenRigPath, getOpenRigHome } from "../openrig-compat.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
@@ -232,7 +231,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       if (!isCommunityHarnessRuntime(runtime) && runtime !== "pi" && runtime !== "omp") {
         const skillRuntime = runtime as SkillRuntime, location = seatSkillLocation(seatSkills, skillRuntime);
         const base = skillLoadout ?? (() => {
-          const r = resolveSkillLoadout({ catalogRoot: input.resolution?.skillsRoot ?? nodePath.join(input.resolution?.homedir ?? homedir(), ".openrig", "skills"),
+          const r = resolveSkillLoadout({ catalogRoot: input.resolution?.skillsRoot ?? (input.resolution?.homedir ? nodePath.join(input.resolution.homedir, ".openrig", "skills") : getDefaultOpenRigPath("skills")),
             ...(input.resolution?.systemSkills !== undefined ? { systemSkills: input.resolution.systemSkills } : {}) });
           return r.ok ? r.loadout : null;
         })();

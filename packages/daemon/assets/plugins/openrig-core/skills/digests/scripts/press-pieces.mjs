@@ -8,6 +8,22 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 /** The skill's starter front pages (templates/): the default page a writer fills, or sets aside for its own. */
 export const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
 /** The starter page for a day, with the draft's header, band and dateline (the day and its writer) in: busy or quiet. null when the
@@ -720,7 +736,7 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alo
 
 /** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
  *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
-const DEFAULT_SOCKETS = () => [path.join(os.homedir(), ".studio-ui", "local.sock"), path.join(os.homedir(), ".openrig", "studio", "run", "local.sock")];
+const DEFAULT_SOCKETS = () => [path.join(userHomeOf(), ".studio-ui", "local.sock"), path.join(userHomeOf(), ".openrig", "studio", "run", "local.sock")];
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first

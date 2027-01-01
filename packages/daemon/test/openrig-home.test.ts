@@ -117,6 +117,8 @@ const m = await import(${JSON.stringify(studio)}); process.stdout.write(m.userHo
     "packages/daemon/assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/precompact-hook.mjs",
     "packages/daemon/assets/plugins/openrig-core/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs",
     "packages/daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs",
+    "packages/daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs",
+    "packages/daemon/assets/plugins/openrig-core/skills/needs-notes/scripts/needs-notes.mjs",
     "packages/studio/server/openrig-home.mjs",
     "packages/cli/src/bin-wrapper.ts",
   ];
