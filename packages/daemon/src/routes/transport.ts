@@ -23,6 +23,7 @@ import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/h
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
 import { loadDialHomeConfig, type DialHomeConfig } from "../domain/hosts/home-dialer.js";
+import { writeCheckAdvisoryMiddleware, writeCheckGate } from "./write-check-gate.js";
 
 /** A registered machine a request names with `host`, other than this one; null for this machine or none. */
 function remoteHost(value: unknown): string | null {
@@ -115,6 +116,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
 
   const terminalToken = opts?.bearerToken ?? null;
   router.use("*", authBearerTokenMiddleware({ expectedToken: terminalToken, diagnosticContext: "terminal" }));
+  // The optional write check's fail-open advisories (queue.write_check), added to a send's or broadcast's answer. Nothing is
+  // added when no check ran or every check allowed.
+  for (const path of ["/send", "/send-expected", "/broadcast"]) router.use(path, writeCheckAdvisoryMiddleware);
 
   const send = async (c: Context) => {
     const transport = c.get("sessionTransport" as never) as SessionTransport;
@@ -224,11 +228,22 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
           error: "A send to another machine's seat can't take submitOnly or an activity condition: they apply to this machine's seats only. No text was sent." }, 400);
       }
+      // The optional write check (off unless queue.write_check is set): this daemon checks the message it forwards, before it
+      // goes; that machine checks its own final text if it is configured too.
+      const hostCheck = await writeCheckGate(c, { op: "transport.send", route: "/api/transport/send",
+        actor: { session: derivedActor, signed: !!derivedActor, provenance: derivedActor ? "transport:v1" : null },
+        target: { session: body.session, host }, fields: { sender: derivedActor, session: body.session, host, text: body.text ?? "" } });
+      if (hostCheck.kind === "refused") return hostCheck.response;
+      if (hostCheck.kind === "checked") {
+        const held = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
+        if (held) return c.json(held.body, held.status);
+      }
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
-        raw: body.raw === true, deliverNowOrNotAtAll: body.deliverNowOrNotAtAll === true, deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
+        raw: body.raw === true, deliverNowOrNotAtAll: body.deliverNowOrNotAtAll === true, deliveryId: body.deliveryId, expectedIdentity,
+        ...(hostCheck.forwardMarker ? { writeCheckRun: hostCheck.forwardMarker } : {}) }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -282,6 +297,38 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     }
 
     const exactText = typeof body.exactText === "string" ? body.exactText : undefined;
+    // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
+    // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
+    // Computed once, where it was always computed, unless the write check reads it first (a pure step).
+    let correctedText: string | undefined;
+    const corrected = (): string => correctedText ??= correctReplyRouteHint({
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
+      loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
+      loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+      loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
+    });
+    // The optional write check (off unless queue.write_check is set): after custody and target resolution, before the hold,
+    // the standby keep and the send. It sees the text this daemon will type, after the reply-line correction.
+    const resolvedNames = resolved.sessions.map((s) => s.sessionName);
+    const sendCheck = await writeCheckGate(c, { op: "transport.send", route: "/api/transport/send",
+      actor: { session: derivedActor, signed: !!derivedActor, provenance: derivedActor ? "transport:v1" : null },
+      target: { session: body.session, resolved: resolvedNames },
+      fields: () => ({ sender: derivedActor, session: body.session, resolved: resolvedNames, text: corrected(),
+        ...(exactText !== undefined ? { exactText } : {}) }) });
+    if (sendCheck.kind === "refused") return sendCheck.response;
+    if (sendCheck.kind === "checked") {
+      // After the wait: custody again, the target resolved again and the text corrected again, each compared.
+      const held = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (held) return c.json(held.body, held.status);
+      const checkedText = corrected();
+      const again = await transport.resolveSessions({ session: body.session });
+      const namesNow = again.ok ? again.sessions.map((s) => s.sessionName) : [];
+      correctedText = undefined;
+      if (!again.ok || JSON.stringify(namesNow) !== JSON.stringify(resolvedNames) || corrected() !== checkedText) {
+        return c.json({ ok: false, sent: false, error: "write_check_target_changed",
+          message: "The send's target or text changed while the write check ran; nothing was sent." }, 409);
+      }
+    }
     // Slice 16: a seat that is switching runtime takes no input until its switch ends. Rather than wait behind the
     // switch's lease (its whole confirmation window), the send is held at once, like any held send, and says why.
     const target = resolved.sessions.length === 1 ? resolved.sessions[0]!.sessionName : null;
@@ -296,14 +343,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     }
     const sendStartedAt = new Date().toISOString();
 
-    // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
-    // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
-    const text = correctReplyRouteHint({
-      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
-      loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
-      loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
-      loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
-    });
+    const text = corrected();
 
     // Wake on a send: a seat the idle reaper stopped (asleep, `standbyStopped`) can't take input yet. The message is kept for
     // it, its wake starts, and the answer comes now: kept, and waking (or why it can't be woken). Keys for a prompt, a bare
@@ -638,12 +678,28 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // A broadcast naming another registered machine is that machine's to resolve and send, with this relay's typing_off
     // list held. It never falls through to a rig of the same name on this machine.
     const host = remoteHost(body.host);
+    // The optional write check (off unless queue.write_check is set): on the sender and target this route derived above,
+    // before the remote branch and the local fan-out.
+    const broadcastCheck = await writeCheckGate(c, { op: "transport.broadcast", route: "/api/transport/broadcast",
+      actor: { session: derivedActor, signed: !!derivedActor, provenance: derivedActor ? "transport:v1" : null },
+      target: { ...target, ...(host ? { host } : {}) },
+      fields: { sender: derivedActor, envelopeSender: envelopeSender ?? null, target, ...(host ? { host } : {}), text: body.text } });
+    if (broadcastCheck.kind === "refused") return broadcastCheck.response;
+    if (broadcastCheck.kind === "checked") {
+      const held = runtimeSwitchCustodyRefusal(c.get("db" as never) as Database.Database, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (held) return c.json(held.body, held.status);
+      if (JSON.stringify(broadcastTargetOf(body)) !== JSON.stringify(target)) {
+        return c.json({ ok: false, sent: false, error: "write_check_target_changed",
+          message: "The broadcast's target changed while the write check ran; nothing was sent." }, 409);
+      }
+    }
     if (host) {
       const reply = await broadcastToRemoteHost({ host, target, text: body.text, sender: derivedActor, enveloped: envelopeSender !== undefined,
         verify: body.verify, force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true,
         // As for the local fan-out below: with a wait, a caller that goes away stops it there too; without one, it runs on.
-        ...(body.waitForIdleMs !== undefined ? { signal: c.req.raw.signal } : {}) }, talkDeps(c));
+        ...(body.waitForIdleMs !== undefined ? { signal: c.req.raw.signal } : {}),
+        ...(broadcastCheck.forwardMarker ? { writeCheckRun: broadcastCheck.forwardMarker } : {}) }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 

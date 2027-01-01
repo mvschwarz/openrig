@@ -33,6 +33,7 @@ import {
 import type { MissionControlNotificationDispatcher } from "../domain/mission-control/notification-dispatcher.js";
 import { resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
 import { queueWriterRuntime } from "./queue-writer-runtime.js";
+import { forwardMarkerHeaders, inboundForwardMarker } from "./write-check-gate.js";
 
 /**
  * Mission Control HTTP routes (PL-005 Phase A). Backs the integrated
@@ -401,6 +402,8 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
           // (Literal capitalized key, matching the sibling X-OpenRig-Session/Relay send convention; the
           // receive side reads it case-insensitively via IDENTITY_PROVENANCE_HEADER.)
           "X-OpenRig-Provenance": identity.provenance,
+          // The optional write check's marker, when this request carried one: its host and depth only, the token stripped.
+          ...forwardMarkerHeaders(inboundForwardMarker(c)),
         },
       });
       if (res.ok) {
