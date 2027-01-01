@@ -62,7 +62,10 @@ If it compacted or you cannot tell, send a normal restore request naming prepara
 if it did not compact; a retry would compact it again.
 An explicit retry still waits for the live pane to be idle; no automatic retry follows
 cancellation. --skip-map skips only the map requirement for this one
-manual request. Cancel an active preparation before retrying or using --skip-map.
+manual request: /compact still waits for the seat to read idle. A manual request that
+ends without /compact says what it waited for and what to do, with OpenRig's latest
+reading of the seat; --state shows that reading (latestReading) and skipMap.
+Cancel an active preparation before retrying or using --skip-map.
 Automatic preparation allows 25 minutes from prep delivery for the map. A completed
 map stays armed for idle through the next retry interval (10 minutes by default),
 without another preparation prompt; --state includes idleDeadlineAt. A completed
