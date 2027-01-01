@@ -2505,6 +2505,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const answeredAt = latestIso(lastMeaningfulTransition(deps.db, c.row.qitemId)?.at, c.row.lastHeartbeat, c.row.claimedAt);
       if (evidenceIsNewer(answeredAt, finding.tsCreated)
         || latestClose(deps.db, finding.qitemId, closed)?.actor_session !== c.row.destinationSession) return null;
+      // With no parent route nothing is filed again, even when the owner can't act now.
+      const parent = resolveOrch(c.row.destinationSession, c.row, false);
+      if (!parent || parent === c.row.destinationSession) return null;
       // Once per closed finding, however either one is written to afterwards.
       if (deps.queueRepo.getById(freshRecoveryId(deps.db, c.row.qitemId, undefined, undefined, finding.qitemId), { waiting: false })) return null;
       const to = unansweredRoute(c, finding, closed)?.to;

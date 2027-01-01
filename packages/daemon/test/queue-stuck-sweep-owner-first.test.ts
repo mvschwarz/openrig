@@ -195,6 +195,10 @@ describe("#331 stall findings reach a capable owner first", () => {
       ageFinding(first!.qitemId, 31);
       expect((await sweep({ resolveOrchestrator: () => null })).outcome).not.toBe("failed");
       expect(await findingsFor(row.qitemId)).toHaveLength(1);
+      // Nor does it go to a recovery seat or the row's creator once the owner can't act.
+      activity = { activity: "idle", needsInput: { count: 1, reason: "permission_prompt" } };
+      await sweep({ resolveOrchestrator: () => null });
+      expect(await findingsFor(row.qitemId)).toHaveLength(1);
     });
 
     it("an owner that can't act now doesn't hold it for the bound", async () => {
