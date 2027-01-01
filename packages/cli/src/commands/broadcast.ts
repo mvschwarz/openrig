@@ -11,6 +11,7 @@ import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { anyHeld, heldSuffix, refuseEmptyMessage } from "./send.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
+import { writeCheckAdvisoryLines, writeCheckRefusalLine } from "../write-check-output.js";
 
 /**
  * OPR.0.4.6.MH4 C3 — the cross-host broadcast deadline, named at the call
@@ -189,7 +190,7 @@ broadcast can duplicate the message.`)
 
       if (res.status >= 400) {
         const error = (res.data as Record<string, unknown>)["error"] as string | undefined;
-        console.error(error ?? `Broadcast failed (HTTP ${res.status})`);
+        console.error(writeCheckRefusalLine(res.data) ?? error ?? `Broadcast failed (HTTP ${res.status})`);
         process.exitCode = 1;
         return;
       }
@@ -265,6 +266,7 @@ async function runCrossHostBroadcast(
   }
 
   if (!result.ok) {
+    { const refused = writeCheckRefusalLine(result.data); if (refused) console.error(refused); }
     emitRemoteHttpFailure(host.id, hostDisplayTarget(host), result, false, hint);
     return;
   }
@@ -345,6 +347,8 @@ function renderBroadcastResults(data: Record<string, unknown>): void {
   if (advisory) {
     console.log(`Advisory: ${advisory}`);
   }
+  // A write check that failed open (here, or on the host this broadcast was forwarded to) says so.
+  for (const line of writeCheckAdvisoryLines(data)) console.log(line);
 
   // A held recipient wasn't delivered either: it exits 1 too, counted as held, not as failed.
   if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) {

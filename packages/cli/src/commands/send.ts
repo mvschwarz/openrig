@@ -17,6 +17,7 @@ import { readOpenRigUrl } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
+import { writeCheckAdvisoryLines, writeCheckRefusalLine } from "../write-check-output.js";
 
 // The reply follows the guarded paste/Enter (and optional verification), not acceptance of the request.
 // Successful sends can exceed the ordinary client's 5 s read budget. Keep a finite response wait on both
@@ -777,7 +778,7 @@ different hosts is an error).`)
       printExistingInput(res.data["existingInput"], console.error);
       if (res.status >= 400) {
         const error = res.data["error"] as string | undefined;
-        console.error(error ?? `Send failed (HTTP ${res.status})`);
+        console.error(writeCheckRefusalLine(res.data) ?? error ?? `Send failed (HTTP ${res.status})`);
         printContextNotices(console.error);
         // MH-4 §4 loud-failure hint: the target was 3-part-shaped but its
         // suffix matched no registered host — name the near-miss.
@@ -796,6 +797,8 @@ different hosts is an error).`)
       if (advisory) {
         console.log(`Advisory: ${advisory}`);
       }
+      // A write check that failed open (here, or on a host this send was forwarded to) says so.
+      for (const line of writeCheckAdvisoryLines(res.data)) console.log(line);
       if (opts.verify && effect) {
         // S3 (OPR.0.5.4.6) — "sent" must mean CONSUMED, never merely typed. A
         // positive staged residual overrides the transport's answer; absence of
@@ -1226,6 +1229,7 @@ async function runHttpHostSend(
     return;
   }
   if (!result.ok) {
+    { const refused = writeCheckRefusalLine(result.data); if (refused) console.error(refused); }
     emitRemoteHttpFailure(host.id, hostDisplayTarget(host), shown, false, hint);
     if (unconfirmed) {
       console.error(`  ${unconfirmedGuidance.consequence}`);
@@ -1255,6 +1259,7 @@ async function runHttpHostSend(
   if (advisory) {
     console.log(`Advisory: ${advisory}`);
   }
+  for (const line of writeCheckAdvisoryLines(data)) console.log(line);
   if (opts.verify) {
     // The REMOTE route's verdict, verbatim — mirrors the local render so
     // scripts grepping `Verified:` behave identically across hosts.
@@ -1441,7 +1446,7 @@ async function runFanOutSend(params: {
 
   if (res.status >= 400) {
     const error = res.data["error"] as string | undefined;
-    console.error(error ?? `Send failed (HTTP ${res.status})`);
+    console.error(writeCheckRefusalLine(res.data) ?? error ?? `Send failed (HTTP ${res.status})`);
     process.exitCode = res.status >= 500 ? 2 : 1;
     return;
   }
@@ -1498,6 +1503,7 @@ async function runFanOutSend(params: {
   if (fanoutAdvisory) {
     console.log(`Advisory: ${fanoutAdvisory}`);
   }
+  for (const line of writeCheckAdvisoryLines(data)) console.log(line);
   if (unresolvedCount > 0 || anyHeld(results)) process.exitCode = 1;
   if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) {
     process.exitCode = 1;

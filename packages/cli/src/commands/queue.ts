@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { randomBytes } from "node:crypto";
 import { Command, InvalidArgumentError } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, operatorAuthHeaders, remoteDaemonClient, type DaemonResponse } from "../client.js";
+import { writeCheckRefusalLine } from "../write-check-output.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHostId } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
@@ -489,6 +490,8 @@ async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<
 }
 
 function printResult(json: boolean, body: unknown, status: number): void {
+  // A write check's refusal names the daemon that refused and why, on its own line, before the answer.
+  if (status >= 400) { const refused = writeCheckRefusalLine(body); if (refused) console.error(refused); }
   if (isIndeterminateRemoteWrite(status, body)) {
     console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
   }
