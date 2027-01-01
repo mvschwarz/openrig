@@ -483,9 +483,12 @@ function scalars(text, under = null) {
       if (!inside) continue;
       const indent = /^\s*/.exec(line)[0].length; childIndent ??= indent; if (indent !== childIndent) continue;
     } else if (/^\s/.test(line)) continue;
-    const m = /^\s*([A-Za-z_][\w-]*):\s*(.*?)\s*(?:#.*)?$/.exec(line);
-    if (!m || !m[2]) continue;
-    if (m[1] in out) dup.add(m[1]); out[m[1]] = unquote(m[2]);
+    const m = /^\s*([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    if (!m || !m[2] || m[2].startsWith("#")) continue;
+    // A hash starts a comment only after whitespace outside a quoted scalar.
+    const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:\s+#.*)?\s*$/.exec(m[2]);
+    const value = quoted ? quoted[1] : m[2].replace(/\s+#.*$/, "");
+    if (m[1] in out) dup.add(m[1]); out[m[1]] = unquote(value);
   }
   for (const k of dup) delete out[k];
   return out;
