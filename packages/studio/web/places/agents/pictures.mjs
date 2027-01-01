@@ -88,6 +88,14 @@ export function bindPictureRecords(messages, sends, scope, bindings) {
 /** The message that goes: the person's words, then each picture's path on its own line. @param {string} words @param {string[]} paths */
 export const withPictures = (words, paths) => [String(words ?? "").trim(), paths.join("\n")].filter(Boolean).join("\n\n");
 
+/** A mixed image paste prevents the browser's default paste, so insert its plain words at the same selection and notify the draft.
+ * @param {HTMLTextAreaElement} box @param {string} text */
+export function insertPastedText(box, text) {
+  if (!text) return;
+  box.setRangeText(text, box.selectionStart, box.selectionEnd, "end");
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 /** The pictures waiting above the box, each removable. @param {{ id: string, url: string, name: string }[]} pics @param {(id: string) => void} remove */
 export const pendingTpl = (pics, remove) => (pics.length ? html`<div class="v2a-pics" data-pics>${repeat(pics, (p) => p.id, (p) => html`<span class="v2a-pic"><img src=${p.url} alt=${p.name}><button type="button" class="v2a-pic-x" aria-label=${PIC_WORDS.remove(p.name)} @click=${() => remove(p.id)}>×</button></span>`)}</div>` : nothing);
 

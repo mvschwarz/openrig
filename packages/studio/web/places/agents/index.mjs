@@ -28,7 +28,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
-import { base64Of, sendablePicture, picturesOf, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords } from "./pictures.mjs";   // pictures sent with a message
+import { base64Of, sendablePicture, picturesOf, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -2005,7 +2005,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   if (api.picture) {
     form.querySelector("[data-pic-input]")?.addEventListener("change", (e) => { const t = /** @type {HTMLInputElement} */ (e.target); addPics(t.files ?? []); t.value = ""; }, { signal });
-    form.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean); if (files.length) { e.preventDefault(); addPics(/** @type {File[]} */ (files)); } }, { signal });
+    form.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean); if (files.length) { e.preventDefault(); addPics(/** @type {File[]} */ (files)); insertPastedText(form.text, e.clipboardData?.getData("text/plain") ?? ""); } }, { signal });
     form.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); form.classList.add("dropping"); } }, { signal });
     form.addEventListener("dragleave", () => form.classList.remove("dropping"), { signal });
     form.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; form.classList.remove("dropping"); if (files.length) { e.preventDefault(); addPics(files); } }, { signal });
@@ -3114,7 +3114,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (pics.length > 1) { send.status = NET_ONE_PICTURE; controls(); }
     return true;
   };
-  f.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.files ?? [])]; if (files.length && takeNpic(files)) e.preventDefault(); });
+  f.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.files ?? [])]; if (files.length && takeNpic(files)) { e.preventDefault(); insertPastedText(f.text, e.clipboardData?.getData("text/plain") ?? ""); } });
   f.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.types ?? [])].includes("Files")) e.preventDefault(); });
   f.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; if (files.length) { e.preventDefault(); takeNpic(files); } });
   /** @type {HTMLInputElement} */ (f.querySelector("[data-npic-input]")).onchange = (e) => { const i = /** @type {HTMLInputElement} */ (e.target); takeNpic([...(i.files ?? [])]); i.value = ""; };
