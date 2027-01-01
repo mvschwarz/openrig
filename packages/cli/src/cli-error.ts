@@ -195,6 +195,11 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // A command that only reads has no effect to check, whatever happened to its response.
+  if (parts.outcome === "unknown" && (e as { readOnly?: boolean }).readOnly) {
+    parts.consequence = "This command only reads, so nothing was changed.";
+    parts.action = "It is safe to repeat. If it keeps failing, check 'rig daemon status' and the daemon logs.";
+  }
   // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
   const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {

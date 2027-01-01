@@ -463,6 +463,7 @@ async function withClient<T>(
       const where = hostContext ? ` (routing to host '${hostContext}')` : "";
       const what = err instanceof DaemonTimeoutError ? "queue request got no answer in time" : "queue transport failure";
       console.error(`${what}${where}: ${err.message}`);
+      if (readOnly) (err as { readOnly?: boolean }).readOnly = true; // the shared render says nothing changed
       if (!readOnly) console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
     }
     throw err;

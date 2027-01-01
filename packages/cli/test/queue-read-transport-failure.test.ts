@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
-import { DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
+import { runProgram } from "../src/cli-error.js";
+import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
   const actual = await vi.importActual<Record<string, unknown>>("../src/daemon-lifecycle.js");
@@ -77,6 +78,40 @@ describe("queue transport failures warn about a write only for a write", () => {
     await fail(["list"], new DaemonConnectionError("connection refused"));
     expect(stderr.join("\n")).not.toContain("write outcome");
     expect(stderr.at(-1)).toBe("queue transport failure: connection refused");
+  });
+
+  // What the person sees from the real entry point: the shared render prints after the command's own lines.
+  async function run(argv: string[], error: Error): Promise<string> {
+    const reject = vi.fn(async () => { throw error; });
+    const program = createProgram({ queueDeps: {
+      lifecycleDeps: {} as QueueDeps["lifecycleDeps"],
+      clientFactory: () => ({ get: reject, post: reject, isLocalInstance: async () => true }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
+    } });
+    const printed: string[] = [];
+    await runProgram(program, ["node", "rig", "queue", ...argv], { out: (l) => printed.push(l), err: (l) => printed.push(l), exit: () => {} });
+    return [...stderr, ...printed].join("\n");
+  }
+
+  const FAILURES: Array<[string, () => Error]> = [
+    ["gets no answer", () => new DaemonTimeoutError("no answer within 5000ms")],
+    ["gets an unreadable answer", () => new DaemonResponseError(200, "<html>")],
+    ["loses the connection", () => new DaemonConnectionError("socket hang up", "ECONNRESET")],
+  ];
+
+  for (const [name, error] of FAILURES) {
+    for (const json of [[], ["--json"]]) {
+      it(`a read that ${name} ends by saying it is safe to repeat (${json[0] ?? "plain"})`, async () => {
+        const text = await run(["list", ...json], error());
+        expect(text).not.toMatch(/may or may not have been applied|before any retry|command's effect/);
+        expect(text).toContain("safe to repeat");
+      });
+    }
+  }
+
+  it("a write that gets no answer still says its outcome is unknown, through the same entry point", async () => {
+    const text = await run(["claim", "qitem-1"], new DaemonTimeoutError("no answer within 5000ms"));
+    expect(text).toContain("The command's outcome is UNKNOWN");
+    expect(text).toContain("before any retry");
   });
 
   const WRITES: Array<[string, () => string[]]> = [
