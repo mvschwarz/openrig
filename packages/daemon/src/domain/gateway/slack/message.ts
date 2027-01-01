@@ -306,6 +306,11 @@ function inlineMarkdownToMrkdwn(line: string): string {
       const [url, rest] = trimBareUrl(m);
       return hold(url) + rest;
     })
+    // ***bold italic*** is held as `*_x_*` so the rules below leave it alone; ~~strike~~ becomes
+    // Slack's ~strike~; *asterisk italic* becomes _italic_ (Slack reads a single * as bold).
+    .replace(/\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*/g, (_, inner: string) => hold(`*_${inner}_*`))
+    .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "~$1~")
+    .replace(/(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)/g, "_$1_")
     .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, "*$1*")
     .replace(/__(?=\S)(.+?)(?<=\S)__/g, "*$1*"));
 }
@@ -323,18 +328,23 @@ function convertMarkdown(text: string, openFence: string): { text: string; openF
     }
     if (marker) {
       fence = marker;
-      return escapeSlackText(line);
+      // Slack knows no fence language, and would show it as the code block's first line.
+      return line.trim() === marker ? escapeSlackText(line) : marker;
     }
     const heading = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
     if (heading) {
       if (!heading[1]) return "";
       const inner = inlineMarkdownToMrkdwn(heading[1]);
-      return /^\*[^*\n]+\*$/.test(inner) ? inner : `*${inner}*`;
+      // Bold that already holds its own *pair* stays as it is rather than wrapping again.
+      return /^\*[^*\n]+\*$/.test(inner) || inner.includes("*") ? inner : `*${inner}*`;
     }
     // Section mrkdwn has no list syntax; a plain "- " reads better than a typed bullet character.
+    // A task item's checkbox becomes ☐ or ☑, since mrkdwn has no checkbox.
     const item = /^(\s*)[-*+]\s+(.*)$/.exec(line);
     if (item) {
       const [, indent = "", rest = ""] = item;
+      const task = /^\[([ xX])\]\s+(.*)$/.exec(rest);
+      if (task) return `${indent}- ${task[1]?.trim() ? "☑" : "☐"} ${inlineMarkdownToMrkdwn(task[2] ?? "")}`;
       return `${indent}- ${inlineMarkdownToMrkdwn(rest)}`;
     }
     return inlineMarkdownToMrkdwn(line);
@@ -344,10 +354,12 @@ function convertMarkdown(text: string, openFence: string): { text: string; openF
 
 /** Agent-written Markdown as Slack mrkdwn, through the same inert pipeline as every other
  *  queue-controlled field (secrets redacted, then &, <, > escaped). `**b**`/`__b__` become
- *  `*b*`, `#` headings a bold line, `-`/`*`/`+` list items `- ` (indent kept), and safe https
- *  `[text](url)` and `<url|text>` links live links. A list marker needs a following space, so
- *  `*bold*` is not a list item. Code spans and ``` or ~~~ fenced blocks are only escaped. `openFence` is the
- *  fence a split brief's earlier part left open (see openFenceAfter). */
+ *  `*b*`, `***b***` `*_b_*`, `~~b~~` `~b~`, `*i*` `_i_`, `#` headings a bold line, `-`/`*`/`+`
+ *  list items `- ` (indent kept, a task item's checkbox ☐ or ☑), and safe https `[text](url)`
+ *  and `<url|text>` links live links. A list marker needs a following space, so `*bold*` is
+ *  not a list item. Code spans and ``` or ~~~ fenced blocks are only escaped (a fence language
+ *  is dropped, since Slack would show it as the code's first line). `openFence` is the fence a
+ *  split brief's earlier part left open (see openFenceAfter). */
 export function markdownToSlackMrkdwn(text: string, openFence = ""): string {
   const converted = convertMarkdown(text, openFence);
   // Slack knows only ``` blocks, and only inside one message: a part that starts or ends inside one is wrapped to match.
@@ -365,15 +377,16 @@ export function openFenceAfter(text: string, openFence = ""): string {
 }
 
 type RichInline =
-  | { type: "text"; text: string; style?: { bold?: boolean; code?: boolean } }
+  | { type: "text"; text: string; style?: { bold?: boolean; italic?: boolean; strike?: boolean; code?: boolean } }
   | { type: "link"; url: string; text?: string };
 
-// Code spans, Markdown links, Slack links, bare https URLs, then **bold**, __bold__ and *bold*.
-const RICH_INLINE = /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
+// Code spans, Markdown links, Slack links, bare https URLs, then ***bold italic***, ~~strike~~,
+// **bold**, __bold__, *italic* and _italic_ (an underscore only at a word boundary, as in Markdown).
+const RICH_INLINE = /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*|~~(?=\S)(.+?)(?<=\S)~~|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|(?<!\*)\*(?!\*)(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)|(?<![\w])_(?=\S)([^_\n]+?)(?<=\S)_(?![\w])/g;
 
-/** One already-redacted list item as rich text elements. Rich text is never parsed for
- *  mentions or links, so plain text needs no escaping; a link element is emitted only for a
- *  URL that passes the same checks as a mrkdwn link. */
+/** One already-redacted list item or table cell as rich text elements. Rich text is never
+ *  parsed for mentions or links, so plain text needs no escaping; a link element is emitted
+ *  only for a URL that passes the same checks as a mrkdwn link. */
 function richInline(text: string): RichInline[] {
   const out: RichInline[] = [];
   const plain = (t: string) => {
@@ -381,14 +394,18 @@ function richInline(text: string): RichInline[] {
     if (last?.type === "text" && !last.style) last.text += t;
     else if (t) out.push({ type: "text", text: t });
   };
+  const styled = (inner: string, style: { bold?: boolean; italic?: boolean; strike?: boolean }) => {
+    for (const el of richInline(inner)) out.push(el.type === "text" ? { ...el, style: { ...el.style, ...style } } : el);
+  };
   const re = new RegExp(RICH_INLINE.source, "g");
   let at = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     plain(text.slice(at, m.index));
-    const [all, code, mdLabel, mdUrl, slackUrl, slackLabel, bare, b1, b2, b3] = m;
+    const [all, code, mdLabel, mdUrl, slackUrl, slackLabel, bare, both, strike, b1, b2, italicStar, italicUnderscore] = m;
     const url = mdUrl ?? slackUrl;
     const label = mdLabel ?? slackLabel;
-    const bold = b1 ?? b2 ?? b3;
+    const bold = b1 ?? b2;
+    const italic = italicStar ?? italicUnderscore;
     at = m.index + all.length;
     if (code !== undefined) out.push({ type: "text", text: code, style: { code: true } });
     else if (bare !== undefined) {
@@ -397,10 +414,12 @@ function richInline(text: string): RichInline[] {
       else plain(target);
       // What follows the URL (closing markers included) is parsed again.
       at = re.lastIndex = m.index + target.length;
-    } else if (bold !== undefined) {
-      // Bold content is parsed again, so a link inside stays a link and the text around it is bold.
-      for (const el of richInline(bold)) out.push(el.type === "text" ? { ...el, style: { ...el.style, bold: true } } : el);
-    } else if (url !== undefined && isSafeHttpsUrl(url) && !/[<>|]/.test(url)) out.push(label ? { type: "link", url, text: label } : { type: "link", url });
+    // Styled content is parsed again, so a link inside stays a link and the text around it is styled.
+    } else if (both !== undefined) styled(both, { bold: true, italic: true });
+    else if (strike !== undefined) styled(strike, { strike: true });
+    else if (bold !== undefined) styled(bold, { bold: true });
+    else if (italic !== undefined) styled(italic, { italic: true });
+    else if (url !== undefined && isSafeHttpsUrl(url) && !/[<>|]/.test(url)) out.push(label ? { type: "link", url, text: label } : { type: "link", url });
     else plain(all);
   }
   plain(text.slice(at));
@@ -410,9 +429,112 @@ function richInline(text: string): RichInline[] {
 const LIST_ITEM = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
 // ponytail: Slack documents no indent maximum; 4 covers real briefs and keeps clear of invalid_blocks.
 const MAX_LIST_INDENT = 4;
+// A task-list item: the checkbox right after the list marker.
+const TASK_ITEM = /^\[([ xX])\]\s+(.*)$/;
+// A Markdown ATX heading line, as convertMarkdown reads it.
+const HEADING_LINE = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/;
+// Slack caps a header block's plain text at 150 characters.
+const MAX_HEADER_TEXT = 150;
+// A Markdown horizontal rule: three or more of the same character, spaces allowed between.
+const DIVIDER_LINE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+
+const TABLE_DELIMITER_CELL = /^:?-+:?$/;
+// Slack's table block limits: 100 rows including the header, 20 columns, 10,000 characters in the cells of all tables in one message.
+const MAX_TABLE_ROWS = 100;
+const MAX_TABLE_COLUMNS = 20;
+const MAX_TABLE_CELL_CHARS = 10_000;
+// Slack does not wrap a column unless asked; a column holding a cell longer than this is wrapped.
+const TABLE_WRAP_WIDTH = 40;
+// A `:name:` emoji shortcode; Slack renders it in rich text, not in a raw_text table cell.
+const TABLE_EMOJI_SHORTCODE = /:[a-z0-9_+-]{2,}:/i;
+
+/** Split one Markdown pipe-table row into trimmed cells. A `|` escaped as `\|` or inside a
+ *  backtick code span does not split a cell; one optional outer leading and trailing pipe is
+ *  dropped. Null for a line with no pipe at all, so ordinary prose is never a row. */
+function splitTableRow(line: string): string[] | null {
+  const s = line.trim();
+  if (!s.includes("|")) return null;
+  const cells: string[] = [];
+  let cell = "";
+  let tick = 0;
+  let endedOnPipe = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "\\" && s[i + 1] === "|") {
+      cell += "|";
+      i++;
+      endedOnPipe = false;
+    } else if (ch === "`") {
+      let run = 1;
+      while (s[i + run] === "`") run++;
+      tick = tick === 0 ? run : tick === run ? 0 : tick;
+      cell += "`".repeat(run);
+      i += run - 1;
+      endedOnPipe = false;
+    } else if (ch === "|" && !tick) {
+      cells.push(cell);
+      cell = "";
+      endedOnPipe = true;
+    } else {
+      cell += ch;
+      endedOnPipe = false;
+    }
+  }
+  cells.push(cell);
+  if (s.startsWith("|")) cells.shift();
+  if (endedOnPipe) cells.pop();
+  return cells.map((c) => c.trim());
+}
+
+type TableCell = { type: "raw_text"; text: string } | { type: "rich_text"; elements: unknown[] };
+
+/** A Markdown pipe table starting at lines[start] rendered as a Slack `table` block, with the
+ *  index after its last row and the characters its cells count toward the message's shared
+ *  table budget. The header is the first row and the delimiter row carries per-column alignment
+ *  (`:--`, `:-:`, `--:`). Null when the lines are not a well-formed table Slack will accept
+ *  (no delimiter row, a column-count change, more than 20 columns or 100 rows, or over budget),
+ *  and the caller then renders them as ordinary text rather than refusing the message. */
+function parsePipeTable(lines: string[], start: number, charsLeft: number): { block: unknown; next: number; chars: number } | null {
+  const header = splitTableRow(lines[start] ?? "");
+  if (!header || header.length === 0 || header.length > MAX_TABLE_COLUMNS) return null;
+  const delimiter = splitTableRow(lines[start + 1] ?? "");
+  if (!delimiter || delimiter.length !== header.length || !delimiter.every((c) => TABLE_DELIMITER_CELL.test(c))) return null;
+  const rows: string[][] = [header];
+  let i = start + 2;
+  while (i < lines.length && !FENCE_PATTERN.test(lines[i]!)) {
+    const cells = splitTableRow(lines[i]!);
+    if (!cells || cells.length !== header.length) break;
+    rows.push(cells);
+    i++;
+  }
+  if (rows.length > MAX_TABLE_ROWS) return null;
+  const chars = rows.reduce((n, row) => n + row.reduce((m, c) => m + Math.max(c.length, 1), 0), 0);
+  if (chars > charsLeft) return null;
+  type Align = "left" | "center" | "right";
+  const align: Align[] = delimiter.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left"));
+  const wrapped = header.map((_, c) => rows.some((row) => (row[c] ?? "").length > TABLE_WRAP_WIDTH));
+  const column_settings = header.map((_, c) => ({
+    ...(align[c] !== "left" ? { align: align[c] } : {}),
+    ...(wrapped[c] ? { is_wrapped: true } : {}),
+  }));
+  // A cell of plain text is raw text; one with code, bold, a safe https link or an emoji
+  // shortcode becomes rich text, the same inline parsing a list item gets (never parsed for
+  // mentions). Slack decodes `:name:` shortcodes in rich text but not in a raw_text cell.
+  // Slack requires at least one character in a raw_text cell, so an empty one holds a space.
+  const cell = (text: string): TableCell => {
+    const elements = richInline(text);
+    if (elements.every((e) => e.type === "text" && !e.style)) {
+      const plain = elements.map((e) => (e.type === "text" ? e.text : "")).join("").trim();
+      if (!TABLE_EMOJI_SHORTCODE.test(plain)) return { type: "raw_text", text: plain || " " };
+    }
+    return { type: "rich_text", elements: [{ type: "rich_text_section", elements }] };
+  };
+  return { block: { type: "table", column_settings, rows: rows.map((row) => row.map(cell)) }, next: i, chars };
+}
 
 /** The body as blocks: runs of list items (outside code fences) become one native `rich_text`
- *  list block each; everything else stays mrkdwn sections. Nesting is two spaces per level. */
+ *  list block each, Markdown pipe tables one `table` block each, headings a `header` block and
+ *  rules a `divider` block; everything else stays mrkdwn sections. Nesting is two spaces per level. */
 export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
   type List = { type: "rich_text_list"; style: "bullet" | "ordered"; indent: number; offset?: number; elements: unknown[] };
   const blocks: unknown[] = [];
@@ -420,6 +542,7 @@ export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
   let runFence = openFence;
   let run: string[] = [];
   let lists: List[] = [];
+  let tableChars = MAX_TABLE_CELL_CHARS;
   const flushText = () => {
     const source = run.join("\n");
     run = [];
@@ -431,25 +554,63 @@ export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
     if (lists.length) blocks.push({ type: "rich_text", elements: lists });
     lists = [];
   };
-  for (const line of redactSecrets(text).split("\n")) {
+  const lines = redactSecrets(text).split("\n");
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i]!;
+    const table = fence ? null : parsePipeTable(lines, i, tableChars);
+    if (table) {
+      flushText();
+      flushLists();
+      blocks.push(table.block);
+      tableChars -= table.chars;
+      i = table.next;
+      continue;
+    }
+    const heading = fence ? null : HEADING_LINE.exec(line);
+    if (heading) {
+      // A header block takes plain text only, so inline markup is reduced to its words.
+      const plain = richInline(heading[1] ?? "").map((e) => (e.type === "text" ? e.text : e.text ?? e.url)).join("").trim();
+      // An empty heading renders nothing, as in the mrkdwn path; one over Slack's 150-character
+      // header cap falls through to a bold mrkdwn line.
+      if (!plain || plain.length <= MAX_HEADER_TEXT) {
+        if (plain) {
+          flushText();
+          flushLists();
+          blocks.push({ type: "header", text: { type: "plain_text", text: plain, emoji: true } });
+        }
+        i++;
+        continue;
+      }
+    }
+    if (!fence && DIVIDER_LINE.test(line)) {
+      flushText();
+      flushLists();
+      blocks.push({ type: "divider" });
+      i++;
+      continue;
+    }
     const item = fence ? null : LIST_ITEM.exec(line);
     if (item) {
       flushText();
       const [, lead = "", bullet, number, rest = ""] = item;
       const style = bullet ? "bullet" : "ordered";
       const indent = Math.min(MAX_LIST_INDENT, Math.floor(lead.replaceAll("\t", "  ").length / 2));
-      const section = { type: "rich_text_section", elements: richInline(rest) };
+      // A task item's checkbox becomes ☐ or ☑, since a rich text list has no checkbox element.
+      const task = TASK_ITEM.exec(rest);
+      const section = { type: "rich_text_section", elements: richInline(task ? `${task[1]?.trim() ? "☑" : "☐"} ${task[2] ?? ""}` : rest) };
       const last = lists.at(-1);
       if (last && last.style === style && last.indent === indent) last.elements.push(section);
       // An ordered run keeps its own numbering (a list starting at 5, or resuming after a nested list or a split).
       else if (number && Number(number) > 1) lists.push({ type: "rich_text_list", style, indent, offset: Number(number) - 1, elements: [section] });
       else lists.push({ type: "rich_text_list", style, indent, elements: [section] });
+      i++;
       continue;
     }
     flushLists();
     if (!run.length) runFence = fence;
     run.push(line);
     fence = openFenceAfter(line, fence);
+    i++;
   }
   flushText();
   flushLists();
