@@ -211,7 +211,8 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     const target = readHerdrAppQuery(c.req.query("appHome"));
     if ("error" in target) return c.json({ code: "body_invalid", error: target.error }, 400);
     const result = await svc.status(provider, session, "herdrApp" in target ? target.herdrApp : undefined);
-    return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
+    const status = result.code ? statusForOpen(false, result.code) : 200;
+    return c.json(result, status);
   });
 
   // This machine's agent terminals: Talk (talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads it; a

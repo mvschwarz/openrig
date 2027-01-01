@@ -2052,7 +2052,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // too (the write emptied the shared cache), and the card and its words would go with it.
     // A fresh root, so a button the click changed ("Sending…", disabled) comes back as drawn.
     // What the person is looking at is read before the fresh root empties the list (the view would scroll to the top), so the draw holds it.
-    const keepHere = () => { if (signal.aborted) return; const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; root = mount(el); draw(); };
+    // The fresh root would drop keyboard focus, so it goes back to the same control: the pressed choice, or whatever in this list the
+    // person moved on to while the answer was being sent (with their caret). A draw that focused the next card keeps that.
+    let clicked = /** @type {any} */ (null);
+    const keepHere = (/** @type {any} */ button) => { if (signal.aborted) return;
+      const doc = globalThis.document, now = /** @type {any} */ (doc?.activeElement), at = now && now !== doc.body ? (el.contains(now) ? now : null) : button;
+      const keyed = (/** @type {any} */ x) => JSON.stringify({ ...x?.dataset, ...(x?.type === "radio" ? { value: x.value } : {}) });   // a group's radios share their data
+      const key = keyed(at);
+      const was = placeOf(); if (was) stillAt = { was, at: Date.now() };
+      root = mount(el); draw();
+      if (key === "{}" || doc?.activeElement !== doc?.body) return;
+      const same = /** @type {any} */ ([...(el.querySelectorAll?.(at.localName) ?? [])].find((x) => keyed(x) === key));
+      same?.focus({ preventScroll: true });
+      if (typeof at.selectionStart === "number") same?.setSelectionRange(at.selectionStart, at.selectionEnd);
+    };
     // Signed in or out (session.mjs): Decide and Send follow it in place, and a draft being written stays. Signed in again (another tab,
     // say): a card's "You've been signed out" line goes, its words stay, and Decide is back.
     session.addEventListener("change", () => {
@@ -2064,7 +2077,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread
     // draws in place and never over a newer write).
     let nextOpen = /** @type {string | null} */ (null);
-    const act = async (fn) => { const res = await fn(); if (res === "signedout") { keepHere(); return res; } fresh(); keepHere();
+    const act = async (fn) => { const button = clicked; const res = await fn(); if (res === "signedout") { keepHere(button); return res; } fresh(); keepHere(button);
       // The next card opens (its body is read on entry); with none left, the answered one just closes, in place.
       if (nextOpen !== null && !signal.aborted) { const k = nextOpen; nextOpen = null; if (k) { reenter(ctx.href({ needs: { ...r, open: k } })); return res; } filterTo({ open: "" }); }
       void reread(); return res; };
@@ -2102,7 +2115,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
     // keyed: this request came from L, read when its click started (each request its own), so a click that confirms first never takes it.
     const moved = async (button, id, res, keyed = false) => {
-      if (res?.signedOut === true) { keepHere(); return; }   // nothing moved; the band says Sign in
+      if (res?.signedOut === true) { keepHere(button); return; }   // nothing moved; the band says Sign in
       fresh();
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
@@ -2398,6 +2411,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const sum = /** @type {HTMLElement | null} */ (at.closest?.("summary[data-bg]") ?? null);
       if (sum?.dataset?.bg !== undefined && sum.parentElement && el.contains(sum)) { const k = sum.dataset.bg ?? "", wasOpen = /** @type {HTMLDetailsElement} */ (sum.parentElement).open; wasOpen ? bgOpen.delete(k) : bgOpen.add(k); return; }
       const t = /** @type {HTMLButtonElement} */ (/** @type {Element} */ (e.target).closest("button,[data-open]")); if (!t || !el.contains(t)) return;
+      clicked = t;
       // A link in a card's head (its workstream, a mission) goes where it says; it doesn't also open the card.
       if (t.dataset.open !== undefined && /** @type {Element} */ (e.target).closest?.("a")) return;
       const ds = t.dataset;
@@ -2464,7 +2478,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
         // If the person has left this view, don't redraw (or remount) the page they're on now.
         if (signal.aborted) { fresh(); return; }
-        if (res.signedOut === true) { keepHere(); return; }   // the reply stays in its box, with Sign in
+        if (res.signedOut === true) { keepHere(t); return; }   // the reply stays in its box, with Sign in
         fresh(); ctx.go(location.pathname + location.search, { replace: true }); return;
       }
       if (ds.retryRead !== undefined) { fresh(); ctx.go(location.pathname + location.search, { replace: true }); return; }
