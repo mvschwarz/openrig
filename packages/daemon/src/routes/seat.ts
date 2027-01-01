@@ -30,7 +30,10 @@ import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
-import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
+import { DeliveryGuardError, preferenceHoldsLifecycle, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
+import { readColdStartStatus } from "../domain/seat-cold-start.js";
+import { keepAliveWaitsForLaunch } from "../domain/rig-repository.js";
+import { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
 import { renameSeat } from "./seat-rename.js";
@@ -242,6 +245,37 @@ seatRoutes.get("/rig-cli", async (c) => {
   return c.json(await readSeatRigCliReport({ db: rigRepo.db, sessionRegistry, ...(tmux ? { tmux } : {}) }));
 });
 
+/** #5069: a seat's saved keep_alive and cold_start, and why queued work would or wouldn't start it. Each value that can't
+ *  be read says so in its own place, so the rest of the status still answers. Reads only. */
+function seatAutoStart(c: Context, rigRepo: RigRepository, nodeId: string) {
+  const read = <T>(value: () => T): T | { state: "unknown"; error: string } => {
+    try { return value(); }
+    catch (error) { return { state: "unknown", error: (error as Error).message }; }
+  };
+  const queue = c.get("queueRepo" as never) as import("../domain/queue-repository.js").QueueRepository | undefined;
+  const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
+  return {
+    keepAlive: read(() => {
+      const saved = rigRepo.getNodeKeepAlive(nodeId);
+      if (saved === null) throw new Error("this database has no saved keep_alive");
+      return saved;
+    }),
+    // #5069: true while keep_alive is on and the seat's latest session is still held back.
+    keepAliveFromNextLaunch: read(() => rigRepo.getNodeKeepAlive(nodeId) === true && keepAliveWaitsForLaunch(rigRepo.db, nodeId)),
+    coldStart: read(() => {
+      if (!queue) throw new Error("this daemon has no queue to ask whether work would start the seat");
+      if (rigRepo.hasUnreadableLaunchRecipe(nodeId)) throw new Error("the seat's saved launch settings can't be read");
+      return readColdStartStatus({
+        db: rigRepo.db,
+        getNodeLaunchRecipe: (id) => rigRepo.getNodeLaunchRecipe(id),
+        noWakeReceiverNow: (address) => queue.noWakeReceiverNow(address),
+        lifecycleHeld: (id) => !!guard && preferenceHoldsLifecycle(guard.preference(id)),
+        hasUsableSnapshot: (rigId) => new SnapshotRepository(rigRepo.db).findLatestRestoreUsable(rigId) !== null,
+      }, nodeId);
+    }),
+  };
+}
+
 seatRoutes.get("/status/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
@@ -290,9 +324,10 @@ seatRoutes.get("/status/:seatRef", async (c) => {
         : null;
     // #5208: only that the seat declares tool hooks. Where each stands asks Codex, so it has its own route.
     const codexToolHooks = nodeId && result.status.runtime === "codex" && declaresCodexToolHooks(rigRepo.db, nodeId);
+    const autoStart = nodeId ? seatAutoStart(c, rigRepo, nodeId) : null;
     const channel = c.get("runnerChannel" as never) as RunnerChannel | undefined;
     const nativeTurn = channel && nodeId ? channel.currentTurn(nodeId) : null;
-    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(codexToolHooks ? { declaresCodexToolHooks: true } : {}), ...(guard && target ? { typingGuard: {
+    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(codexToolHooks ? { declaresCodexToolHooks: true } : {}), ...(autoStart ? { autoStart } : {}), ...(guard && target ? { typingGuard: {
       ...guard.preference(target.nodeId), heldCount: new OutboxHandler(guard.db).heldCount(target.nodeId),
     } } : {}) });
   }
@@ -348,6 +383,7 @@ seatRoutes.get("/status/node/:nodeId", (c) => {
   const runtimeSwitch = runtimeSwitchSummary(rigRepo.db, { nodeId });
   return c.json({ ...result.status, node_id: nodeId, contract: "seat-node.v1",
     supported_actions: ["set-permissions", "set-policy", "set-model", "set-effort"],
+    autoStart: seatAutoStart(c, rigRepo, nodeId),
     ...(runtimeSwitch ? { runtimeSwitch } : {}),
     ...(guard ? { typingGuard: { ...guard.preference(nodeId), heldCount: new OutboxHandler(guard.db).heldCount(nodeId) } } : {}) });
 });
@@ -674,7 +710,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_launch_wrapper" || code === "invalid_expectation" || code === "invalid_stop_precondition"
     || code === "missing_permissions_to" || code === "permissions_to_not_a_person"
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
-    || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
+    || code === "plan_required" || code === "missing_env" || code === "invalid_env" || code === "missing_auto_start" || code === "invalid_value") return 400;
   if (code === "seat_not_found") return 404;
   if (code === "tmux_probe_failed" || code === "scope_stop_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
@@ -682,7 +718,7 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
     || code === "effort_unavailable" || code === "statusline_throttle_unavailable" || code === "cwd_check_failed" || code === "cwd_persistence_failed"
     || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
-    || code === "env_unavailable") return 500;
+    || code === "env_unavailable" || code === "auto_start_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
   // nothing_to_clean / env_expectation_conflict — state conflicts, not client syntax errors.
   return 409;
@@ -940,6 +976,24 @@ seatRoutes.post("/set-env/:seatRef", c => setEnvHandler(c, { cas: false }));
 seatRoutes.post("/set-env/node/:nodeId", c => setEnvHandler(c, { cas: false }));
 seatRoutes.post("/set-env-cas/:seatRef", c => setEnvHandler(c, { cas: true }));
 seatRoutes.post("/set-env-cas/node/:nodeId", c => setEnvHandler(c, { cas: true }));
+
+// #5069: save one seat's cold_start, keep_alive or both. It launches nothing.
+const setAutoStartHandler = async (c: Context) => {
+  const parsed: unknown = await c.req.json().catch(() => ({}));
+  const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown> : {};
+  const result = await seatLifecycleService(c).setAutoStart({
+    ...settingTarget(c),
+    coldStart: body["coldStart"],
+    keepAlive: body["keepAlive"],
+    reason: typeof body["reason"] === "string" ? body["reason"] : "",
+    operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
+  });
+  if (result.ok) return c.json(result);
+  return c.json(result, seatLifecycleStatus(result.code));
+};
+seatRoutes.post("/set-auto-start/:seatRef", setAutoStartHandler);
+seatRoutes.post("/set-auto-start/node/:nodeId", setAutoStartHandler);
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.

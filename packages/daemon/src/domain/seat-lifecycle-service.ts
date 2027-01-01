@@ -177,6 +177,9 @@ interface ResolvedSeat {
   nodeId: string;
 }
 
+type AutoStartChanges = { coldStart?: { from: boolean | null; to: boolean }; keepAlive?: { from: boolean; to: boolean } };
+export type SetAutoStartResult = SeatRefusal | ({ ok: true; seat: SeatDescriptor; changed: boolean; notes: string[] } & AutoStartChanges);
+
 /** Setting writes can address either a legacy seat name or one immutable node ID. */
 export type SeatSettingTarget = { seatRef: string; nodeId?: never } | { nodeId: string; seatRef?: never };
 
@@ -197,6 +200,10 @@ export interface SeatRefusal {
     | "missing_cwd"
     | "invalid_cwd"
     | "invalid_expectation"
+    | "missing_auto_start"
+    | "saved_input_missing"
+    | "invalid_value"
+    | "auto_start_unavailable"
     | "cwd_baseline_changed"
     | "cwd_check_failed"
     | "cwd_persistence_failed"
@@ -3773,6 +3780,71 @@ export class SeatLifecycleService {
       };
     }
     return { state: probe.state };
+  }
+
+  /** #5069: save one seat's cold_start, keep_alive or both, in one transaction with one event. Launches and stops nothing. */
+  async setAutoStart(input: SeatSettingTarget & { coldStart?: unknown; keepAlive?: unknown; reason: string; operator?: string | null }): Promise<SetAutoStartResult> {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    const { coldStart, keepAlive } = input;
+    if (coldStart === undefined && keepAlive === undefined) {
+      return { ok: false, code: "missing_auto_start", message: "Name what to change: --cold-start true|false, --keep-alive true|false, or both." };
+    }
+    if ((coldStart !== undefined && typeof coldStart !== "boolean") || (keepAlive !== undefined && typeof keepAlive !== "boolean")) {
+      return { ok: false, code: "invalid_value", message: "cold_start and keep_alive are true or false; nothing was saved." };
+    }
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+
+    const write = this.db.transaction((): SeatRefusal | { changes: AutoStartChanges; exportMayOmit: boolean; persisted: PersistedEvent | null } => {
+      const keptBefore = keepAlive === undefined ? null : this.rigRepo.getNodeKeepAlive(seat.nodeId);
+      if (keepAlive !== undefined && (keptBefore === null || !this.rigRepo.canHoldKeepAlive())) {
+        return { ok: false, code: "auto_start_unavailable", message: "This daemon's database can't save keep_alive "
+          + "(checked: nodes.keep_alive, nodes.keep_alive_held_session_id); nothing was saved." };
+      }
+      const changes: AutoStartChanges = {};
+      // cold_start first: it is the one that can be refused, and nothing is written before it.
+      if (coldStart !== undefined) {
+        const written = this.rigRepo.setNodeAuthoredColdStart(seat.nodeId, seat.logicalId, coldStart);
+        if (!written) {
+          return { ok: false, code: "saved_input_missing", message: "This seat has no saved launch settings, so cold_start can't be set on it; nothing was saved." };
+        }
+        if (written.changed) changes.coldStart = { from: written.from, to: coldStart };
+      }
+      let exportMayOmit = false;
+      if (keepAlive !== undefined && keptBefore !== keepAlive) {
+        this.rigRepo.setNodeKeepAlive(seat.nodeId, keepAlive);
+        if (keepAlive) this.rigRepo.holdKeepAliveUntilNextLaunch(seat.nodeId);
+        exportMayOmit = !this.rigRepo.setNodeAuthoredKeepAlive(seat.nodeId, seat.logicalId, keepAlive);
+        changes.keepAlive = { from: keptBefore!, to: keepAlive };
+      }
+      if (!changes.coldStart && !changes.keepAlive) return { changes, exportMayOmit, persisted: null };
+      const persisted = this.eventBus.persistWithinTransaction({
+        type: "node.auto_start_changed", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId,
+        ...changes, reason: input.reason.trim(), operator: input.operator ?? null,
+      });
+      return { changes, exportMayOmit, persisted };
+    })();
+    if ("code" in write) return write;
+    const { changes, exportMayOmit, persisted } = write;
+    if (persisted) this.eventBus.notifySubscribers(persisted);
+
+    const notes: string[] = [];
+    if (changes.coldStart) {
+      notes.push(changes.coldStart.to
+        ? "Saved on the seat. Queued work reads it from now on, and work already queued for this seat may start it."
+        : "Saved on the seat. Queued work no longer starts it.");
+    }
+    if (changes.keepAlive) {
+      notes.push(changes.keepAlive.to
+        ? "Saved for this seat's next launch; nothing was started. Until then the daemon doesn't bring the seat back if it falls."
+        : "Saved on the seat. The daemon no longer brings it back if it falls.");
+      notes.push("A launch from the rig spec sets it again from the spec.");
+      if (exportMayOmit) notes.push("rig export may not carry it for this seat.");
+    }
+    if (!persisted) notes.push("Already saved; nothing was changed.");
+    return { ok: true, seat, changed: persisted !== null, ...changes, notes };
   }
 
   private requireReason(reason: string): SeatRefusal | null {

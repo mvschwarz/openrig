@@ -22,7 +22,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator, type RestoreOrchestratorDeps } from "../src/domain/restore-orchestrator.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { PiResumeAdapter } from "../src/adapters/pi-resume.js";
-import { SeatColdStarter } from "../src/domain/seat-cold-start.js";
+import { SeatColdStarter, readColdStartStatus } from "../src/domain/seat-cold-start.js";
 import { QueueRepository as QueueRepo } from "../src/domain/queue-repository.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -276,6 +276,34 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
     expect(result.launched?.[0]).toMatchObject({ status: "fresh-primed" });
     expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
     expect(launchHarness).toHaveBeenCalledTimes(1); expect(resume).not.toHaveBeenCalled();
+  });
+
+  it("a sleeping seat on a rig with no snapshot reads eligible, and queued work wakes it (#5069)", async () => {
+    const standby = recordStandby();
+    const tmux = tmuxWithLivePeer();
+    tmux.probeSession = async name => ({ state: name === SEAT_SESSION ? "present" : "absent" });
+    tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity;
+    tmux.respawnPane = vi.fn(async () => ({ ok: true as const }));
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: true }));
+    const restore = orchestratorWith({ canResume: () => true, resume } as unknown as PiResumeAdapter, tmux);
+    const cold = new SeatColdStarter({ db, deliveryGuard, probeSession: tmux.probeSession, getNodeLaunchRecipe: recipeWithColdStart,
+      launchSingleNode: (id, logicalId, oldStandby) => restore.launchSingleNode(id, logicalId, { standby: oldStandby }) });
+    const queue = new QueueRepo(db, eventBus, { transport: {
+      send: async () => ({ ok: false as const, sent: false, error: "no receiver" }),
+      deliveryTarget: (destination: string) => resolveGuardTarget(db, destination) } });
+    queue.attachOutbox(new OutboxHandler(db));
+    queue.attachStandbyWake(cold.wakeStandby.bind(cold));
+    expect(snapshotRepo.findLatestRestoreUsable(rigId)).toBeNull();
+
+    const status = readColdStartStatus({ db, getNodeLaunchRecipe: recipeWithColdStart, lifecycleHeld: () => false,
+      noWakeReceiverNow: address => queue.noWakeReceiverNow(address),
+      hasUsableSnapshot: id => snapshotRepo.findLatestRestoreUsable(id) !== null }, implNodeId);
+    await queue.create({ sourceSession: PEER_SESSION, destinationSession: SEAT_SESSION, body: "work" });
+
+    expect(status).toMatchObject({ eligible: true, reason: "asleep; queued work wakes it whatever cold_start says" });
+    await vi.waitFor(() => expect(ledger()).toBe("resumed"));
+    expect(resume).toHaveBeenCalledTimes(1);
   });
 
   it("records the restore attempt when standby resume needs attention", async () => {

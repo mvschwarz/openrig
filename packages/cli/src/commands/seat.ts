@@ -34,7 +34,16 @@ function resumeTokenStdinExample(session: string, reason: string): string {
     : `printf '%s' "$RESUME_TOKEN" | ${command}`;
 }
 
+type UnreadValue = { state: "unknown"; error: string };
+/** #5069: absent from a daemon that predates it. */
+interface SeatAutoStart {
+  keepAlive: boolean | UnreadValue;
+  keepAliveFromNextLaunch?: boolean | UnreadValue;
+  coldStart: { member: boolean | null; pod: boolean | null; on: boolean; eligible: boolean; reason: string | null } | UnreadValue;
+}
+
 interface SeatStatusResponse {
+  autoStart?: SeatAutoStart;
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
   /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
   declaresCodexToolHooks?: true;
@@ -530,6 +539,7 @@ function printHuman(status: SeatStatusResponse): void {
     if (p.error) console.log(`  Unknown: ${p.error}`);
   }
   console.log(`Startup: ${display(status.startup_status, "unknown")}`);
+  if (status.autoStart) for (const line of autoStartLines(status.autoStart)) console.log(line);
   if (status.conversation_unverified) console.log(conversationUnverifiedLine(status.conversation_unverified));
   console.log(`Occupant lifecycle: ${status.occupant_lifecycle}`);
   console.log(`Continuity outcome: ${display(status.continuity_outcome, "unverified")}`);
@@ -545,6 +555,20 @@ function printHuman(status: SeatStatusResponse): void {
     if (sw.outcome) console.log(`  Outcome: ${sw.outcome}`);
     if (sw.attention) console.log(`  Needs attention: ${sw.attention} Finish it with rig seat set-runtime ${status.seat_ref} --recover.`);
   }
+}
+
+function autoStartLines({ keepAlive, keepAliveFromNextLaunch, coldStart }: SeatAutoStart): string[] {
+  const on = keepAliveFromNextLaunch === true ? "on, from the seat's next launch" : "on";
+  const kept = typeof keepAlive === "boolean" ? (keepAlive ? on : "off") : `unknown (${keepAlive.error})`;
+  return [`Keep alive: ${kept}`, `Cold start: ${coldStartText(coldStart)}`];
+}
+
+function coldStartText(cold: SeatAutoStart["coldStart"]): string {
+  if ("state" in cold) return `unknown (${cold.error})`;
+  // An eligible seat that carries a reason is asleep: queued work wakes it whatever cold_start says.
+  if (cold.eligible && cold.reason) return `${cold.on ? "on" : "off"}; asleep, and queued work wakes it either way`;
+  if (!cold.on) return cold.pod && cold.member === false ? "off for this seat; its pod has it on" : "off";
+  return cold.eligible ? "on; queued work starts this seat" : `on, but queued work won't start it now: ${cold.reason}`;
 }
 
 /** #4443: the runtime is ready, and the conversation it was asked to resume isn't proven yet. */
@@ -1184,7 +1208,7 @@ identity remains unverified; a version number alone cannot clear it.
   // Thin CLI over the daemon's SeatLifecycleService; refusals print message +
   // guidance + match list exactly as the daemon named them.
   const runLifecycleVerb = async (
-    path: "set-terminal-policy" | "set-model" | "set-env" | "set-env-cas" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
+    path: "set-terminal-policy" | "set-model" | "set-env" | "set-env-cas" | "set-auto-start" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
     seat: string,
     body: Record<string, unknown>,
     opts: { json?: boolean },
@@ -1676,6 +1700,48 @@ Examples:
         const running = data["running"] === "yes" ? "running now" : data["running"] === "no" ? "not running now" : `running state unknown (${String(data["runningDetail"] ?? "probe failed")})`;
         console.log(`Seat ${running}.`);
         console.log(String(data["effect"]));
+      });
+    });
+
+  cmd
+    .command("set-auto-start")
+    .argument("<seat>", "Canonical session name or logical seat ref")
+    .option("--cold-start <true|false>", "Whether queued work may start this seat when it is down")
+    .option("--keep-alive <true|false>", "Whether the daemon starts this seat again when it falls")
+    .requiredOption("--reason <text>", "Audit reason recorded on the node.auto_start_changed event")
+    .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--json", "JSON output for agents")
+    .description("Save one seat's cold_start or keep_alive (audited); launches and stops nothing")
+    .addHelpText("after", `
+Pass --cold-start, --keep-alive or both; when both are given, both are saved or
+neither is.
+
+--cold-start is saved as the seat's own value, which wins over its pod's. Queued
+work reads it from then on, so work already queued for the seat may start it.
+--keep-alive true counts from the seat's next launch: nothing is started, and
+until then the daemon doesn't bring the seat back if it falls. Off counts at
+once. A launch from the rig spec sets the value again from the spec.
+
+rig seat status <seat> shows both values, and why queued work would or wouldn't
+start the seat.
+Examples:
+  rig seat set-auto-start dev-impl@my-rig --cold-start true --reason "start it for new work"
+  rig seat set-auto-start dev.impl --keep-alive false --cold-start false --reason "parked" --json`)
+    .action(async (seat: string, opts: { coldStart?: string; keepAlive?: string; reason: string; operator?: string; json?: boolean }) => {
+      const given = [["--cold-start", opts.coldStart], ["--keep-alive", opts.keepAlive]] as const;
+      const bad = given.find(([, value]) => value !== undefined && value !== "true" && value !== "false");
+      if (bad || given.every(([, value]) => value === undefined)) {
+        console.error(bad ? `${bad[0]} takes true or false. Nothing was saved.` : "Pass --cold-start true|false, --keep-alive true|false, or both.");
+        process.exitCode = 1;
+        return;
+      }
+      const flag = (value: string | undefined) => value === undefined ? undefined : value === "true";
+      await runLifecycleVerb("set-auto-start", seat, {
+        coldStart: flag(opts.coldStart), keepAlive: flag(opts.keepAlive), reason: opts.reason, operator: opts.operator,
+      }, opts, (data) => {
+        const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        console.log(`Auto-start settings for ${s?.logicalId}@${s?.rigName}:`);
+        for (const note of data["notes"] as string[]) console.log(`  ${note}`);
       });
     });
 

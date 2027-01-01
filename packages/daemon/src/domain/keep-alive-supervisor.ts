@@ -9,6 +9,7 @@ import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
 import type { RigEvent } from "./types.js";
+import { keepAliveWaitsForLaunch } from "./rig-repository.js";
 
 /**
  * Keep-alive supervisor (#2940). A seat that declares `keep_alive` is relaunched when it falls while the daemon runs,
@@ -267,6 +268,8 @@ export class KeepAliveSupervisor {
       if (budget && latest.stop_attempt === null) this.endIncident(seat.nodeId);
       return;
     }
+    // #5069: keep_alive turned on by command counts from the next launch: until then the seat is left as it is.
+    if (keepAliveWaitsForLaunch(this.db, seat.nodeId)) return;
     if (this.restoreInProgress(seat.rigId)) return;
     if (budget && !inIncident(latest.id, budget)) {
       if (launchOutcomeLost(budget, latest)) {

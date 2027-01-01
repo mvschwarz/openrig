@@ -1381,3 +1381,58 @@ it("seat cancel posts an immutable explicit native target and request ID without
   await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "cancel", "dev@rig", "--run-id", "run-E", "--native-turn-id", "epoch-E", "--request-id", "cancel-one", "--json"]));
   expect(calls).toEqual([{ path: "/api/seat/command/dev%40rig", body: { type: "cancel", requestId: "cancel-one", target: { runId: "run-E", nativeTurnId: "epoch-E" } } }]);
 });
+
+describe("rig seat set-auto-start (#5069)", () => {
+  const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
+  const saved = { ok: true, seat, changed: true, coldStart: { from: null, to: true }, keepAlive: { from: true, to: false },
+    notes: ["Saved on the seat. Queued work reads it from now on, and work already queued for this seat may start it.",
+      "Kept until this seat is next launched from its spec, which sets it again."] };
+  const run = async (args: string[], response: { status: number; data: unknown } = { status: 200, data: saved }) => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const result = await captureLogs(async () => {
+      await makeCommand(makeDeps(response, calls)).parseAsync(["node", "rig", "seat", "set-auto-start", ...args]);
+    });
+    return { ...result, calls };
+  };
+
+  it("posts both values as booleans with the reason and operator, and prints every note", async () => {
+    const { calls, logs, exitCode } = await run(["dev-impl@seat-rig", "--cold-start", "true", "--keep-alive", "false",
+      "--reason", "quiet seat", "--operator", "lead@seat-rig"]);
+
+    expect(calls).toEqual([{ path: "/api/seat/set-auto-start/dev-impl%40seat-rig",
+      body: { coldStart: true, keepAlive: false, reason: "quiet seat", operator: "lead@seat-rig" } }]);
+    expect(exitCode).toBeUndefined();
+    for (const note of saved.notes) expect(logs.join("\n")).toContain(note);
+    expect(logs.join("\n")).toContain("dev.impl@seat-rig");
+  });
+
+  it("sends only the flag that was given", async () => {
+    const { calls } = await run(["dev.impl", "--keep-alive", "true", "--reason", "x"]);
+
+    expect(calls[0]!.body).toEqual({ keepAlive: true, reason: "x" });
+  });
+
+  it.each([
+    ["no flag", ["dev.impl", "--reason", "x"]],
+    ["a value that isn't true or false", ["dev.impl", "--cold-start", "yes", "--reason", "x"]],
+    ["a bad value beside a good one", ["dev.impl", "--cold-start", "true", "--keep-alive", "1", "--reason", "x"]],
+  ])("refuses %s without asking the daemon", async (_name, args) => {
+    const { calls, errors, exitCode } = await run(args);
+
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toMatch(/--cold-start|--keep-alive/);
+    expect(calls).toEqual([]);
+  });
+
+  it("needs a reason", async () => {
+    await expect(run(["dev.impl", "--cold-start", "true"])).rejects.toMatchObject({ code: "commander.missingMandatoryOptionValue" });
+  });
+
+  it("exits non-zero with the daemon's words when it refuses", async () => {
+    const { errors, exitCode } = await run(["dev.impl", "--keep-alive", "true", "--reason", "x"],
+      { status: 409, data: { ok: false, code: "seat_not_running", message: "This seat isn't running and no stop is recorded for it" } });
+
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("no stop is recorded");
+  });
+});

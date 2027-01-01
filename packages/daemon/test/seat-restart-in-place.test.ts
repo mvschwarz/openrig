@@ -520,6 +520,27 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.events()).toEqual([]);
   });
 
+  const heldBack = (w: ReturnType<typeof world>) => {
+    const db = dbs.at(-1)!;
+    const { id } = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(w.node.id) as { id: string };
+    db.prepare("UPDATE nodes SET keep_alive = 1, keep_alive_held_session_id = ? WHERE id = ?").run(id, w.node.id);
+    return { id, now: () => (db.prepare("SELECT keep_alive_held_session_id AS id FROM nodes WHERE id = ?").get(w.node.id) as { id: string | null }).id };
+  };
+
+  it("#5069: a restart in place whose replacement was seen running counts as the seat's next launch", async () => {
+    const w = world({});
+    const held = heldBack(w);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ outcome: "restarted_account_unverified" });
+    expect(held.now()).toBeNull();
+  });
+
+  it("#5069: a restart without a proven replacement leaves the seat held back", async () => {
+    const w = world({ launch: { ok: false, error: "no session found", recovery: "retry_fresh" } as HarnessLaunchResult });
+    const held = heldBack(w);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ outcome: "incomplete" });
+    expect(held.now()).toBe(held.id);
+  });
+
   it("mid-turn and needs-input are reported, never refused", async () => {
     const working = await world({ activity: state("working") }).service.restartInPlace({ seatRef: SEAT, reason: "new account" });
     expect(working).toMatchObject({ ok: true, outcome: "restarted_account_unverified", activity: { state: "working" } });

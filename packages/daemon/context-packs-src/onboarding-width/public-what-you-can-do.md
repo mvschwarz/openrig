@@ -1795,6 +1795,11 @@ version, from checking the environment to a useful report to the OpenRig team.
   inheriting an earlier launch's folder.
 - **`rig seat set-startup-text <seat>`** (since 0.7.26) — show, preview and change one seat's saved
   startup text without relaunching it.
+- **`rig seat set-auto-start <seat> --cold-start true|false --keep-alive true|false --reason <text>`**
+  (either flag or both) — save whether queued work may start this seat when it's down, and whether the
+  daemon brings it back when it falls. It launches and stops nothing. Turning keep_alive on counts
+  from the seat's next launch, and a launch from its spec sets the value again. `rig seat status <seat>`
+  shows both values and why queued work would or wouldn't start the seat.
 - **`rig seat set-env <seat> KEY=VALUE --reason <text>`** (since 0.8.0; `--unset <name>` removes one)
   — save one seat's own launch environment, audited, for its next launch, restore or handover; the
   running process keeps what it started with, and nothing restarts. The values sit on the seat's

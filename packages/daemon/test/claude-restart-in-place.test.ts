@@ -1509,6 +1509,28 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(w.calls.filter((call) => / KILL$/.test(call) && call.startsWith("signal "))).toEqual([]);
   });
 
+  const heldBack = (w: ReturnType<typeof world>) => {
+    w.db.prepare("UPDATE nodes SET keep_alive = 1, keep_alive_held_session_id = ? WHERE id = ?").run(w.session.id, w.node.id);
+    return () => (w.db.prepare("SELECT keep_alive_held_session_id AS id FROM nodes WHERE id = ?").get(w.node.id) as { id: string | null }).id;
+  };
+
+  it("#5069: a restart in place whose replacement was seen running counts as the seat's next launch", async () => {
+    const w = world({ shape });
+    const held = heldBack(w);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(held()).toBeNull();
+  });
+
+  it.each([
+    ["incomplete", { ok: false, error: "No conversation found", recovery: "retry_fresh" }],
+    ["incomplete", { ok: false, error: "Claude is waiting at a prompt", recovery: "attention_required" }],
+  ])("#5069: a restart that ends %s leaves the seat held back (%#)", async (outcome, launch) => {
+    const w = world({ shape, launch: launch as HarnessLaunchResult });
+    const held = heldBack(w);
+    expect(await planThenRun(w)).toMatchObject({ outcome });
+    expect(held()).toBe(w.session.id);
+  });
+
   it("resume-not-found: incomplete, no fresh conversation, the recovery command named", async () => {
     const w = world({ shape, launch: { ok: false, error: "No conversation found", recovery: "retry_fresh" } as HarnessLaunchResult });
     const result = await planThenRun(w);

@@ -38,6 +38,9 @@ import type { RigSpec } from "./types.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { isPoolAgent, readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { readSeatWake } from "./standby-send.js";
+import { isBoundTerminalSeat } from "./terminal-seat.js";
+import { physicalSessionName } from "./session-registry.js";
 
 /** Minimum time between cold-start attempts for one seat. */
 export const COLD_START_MIN_INTERVAL_MS = 60_000;
@@ -216,6 +219,174 @@ export interface SeatColdStartLedgerRow {
   standby_stop_seq: number | null;
 }
 
+type RecipeReader = SeatColdStartDeps["getNodeLaunchRecipe"];
+
+const LEDGER_REFUSALS = { interval: "an attempt was made recently", failures: "too many consecutive failed attempts" } as const;
+const RIG_DOWN_REFUSAL = "no other seat of this rig is live (rig down)";
+const NOT_ONE_SEAT_REFUSAL = "its address doesn't name exactly one seat of a live rig";
+
+/** Resolve a canonical destination address to exactly one seat row of one unarchived rig. */
+function resolveSeat(db: Database.Database, memberRef: string, rigName: string, destinationSession: string): SeatRow | null {
+  const rows = db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, r.name AS rigName, r.archived_at AS archivedAt,
+      n.logical_id AS logicalId, b.tmux_session AS boundSession
+    FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
+    WHERE r.name = ?
+      AND (n.logical_id = ? OR b.tmux_session = ?
+        OR (replace(n.logical_id, '.', '-') || '@' || r.name = ?))`)
+    .all(rigName, memberRef, destinationSession, destinationSession) as Array<SeatRow & { archivedAt: string | null }>;
+  const eligible = rows.filter(row => row.archivedAt === null);
+  // Exactly one seat may own the address; ambiguity is never launched into.
+  return eligible.length === 1 ? eligible[0]! : null;
+}
+
+function savedMember(getNodeLaunchRecipe: RecipeReader, seat: Pick<SeatRow, "nodeId" | "logicalId">) {
+  const recipe = getNodeLaunchRecipe(seat.nodeId);
+  const dot = seat.logicalId.indexOf(".");
+  const podId = dot > 0 ? seat.logicalId.slice(0, dot) : seat.logicalId;
+  const memberId = dot > 0 ? seat.logicalId.slice(dot + 1) : seat.logicalId;
+  const pod = recipe?.rigSpec.pods.find(candidate => candidate.id === podId);
+  return { pod, member: pod?.members.find(candidate => candidate.id === memberId) };
+}
+
+/** Opt-in gate: the seat must still be in its persisted rig spec with the flag set (member wins over pod default). No recipe
+ *  (a pre-recipe seat, a terminal node, or a member removed from the spec) never cold-starts. Checked first and silently
+ *  in eligible(): a default-off seat is not noteworthy (maintainer opt). */
+function optInRefusal(getNodeLaunchRecipe: RecipeReader, seat: Pick<SeatRow, "nodeId" | "logicalId">): string | null {
+  const { pod, member } = savedMember(getNodeLaunchRecipe, seat);
+  if (!member) return "seat is not in the current rig spec";
+  return (member.coldStart ?? pod?.coldStart) === true ? null : "no cold_start opt-in for this seat";
+}
+
+/** WHO stopped the seat decides whether new work may wake it (maintainer term 1). */
+function stopRefusal(db: Database.Database, nodeId: string): string | null {
+  if (readStandbyStop(db, nodeId)) return "recorded standby requires live queued work";
+  const stop = classifyColdStartStop(db, nodeId);
+  if (stop.kind === "intentional" && stop.beforeFirstStart) {
+    return `seat was stopped before its first start${stop.operator ? ` by '${stop.operator}'` : ""}${stop.reason ? ` (${stop.reason})` : ""}; `
+      + "the work waits until the seat is started explicitly";
+  }
+  if (stop.kind === "intentional") {
+    return stop.operator
+      ? `seat was stopped intentionally by '${stop.operator}'${stop.reason ? ` (${stop.reason})` : ""}`
+      : "seat was stopped intentionally (no revivable daemon stop recorded)";
+  }
+  if (stop.kind === "failed_start") {
+    return "seat's latest start failed (superseded launch); a failed start is never auto-revived";
+  }
+  return null;
+}
+
+/** The refusals a sleeping seat's wake makes that no retry would change. */
+function sleepingSeatRefusal(db: Database.Database, getNodeLaunchRecipe: RecipeReader, seat: SeatRow): string | null {
+  if (isPoolAgent(db, seat.nodeId)) return "it's a seat pool's agent, which is never woken this way";
+  const isCurrent = getNodeLaunchRecipe(seat.nodeId)?.rigSpec.pods
+    .some(pod => pod.members.some(member => `${pod.id}.${member.id}` === seat.logicalId));
+  return isCurrent ? null : "it's no longer in its rig's spec";
+}
+
+/** The latest sessions recorded as running of the rig's other seats. */
+function runningPeers(db: Database.Database, rigId: string, excludeNodeId: string): Array<{ session_name: string }> {
+  return db.prepare(`SELECT DISTINCT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id
+    WHERE n.rig_id = ? AND n.id != ? AND s.status = 'running'
+      AND s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
+        ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+    ORDER BY s.id DESC`)
+    .all(rigId, excludeNodeId) as Array<{ session_name: string }>;
+}
+
+/** The ledger's decision, read only. `clearFailures`: a session newer than the last attempt answered the failure count. */
+function readLedger(db: Database.Database, nodeId: string, now: Date, standbyStopSeq?: number):
+  { refusal: "interval" | "failures" | "standby_attempted" | null; clearFailures: boolean } {
+  const row = db.prepare("SELECT * FROM seat_cold_starts WHERE node_id = ?").get(nodeId) as SeatColdStartLedgerRow | undefined;
+  if (!row) return { refusal: null, clearFailures: false };
+  if (standbyStopSeq !== undefined && row.standby_stop_seq === standbyStopSeq) return { refusal: "standby_attempted", clearFailures: false };
+  // R6: a failed or awaiting-decision attempt is never retried on a timer. The cap clears
+  // only when the seat is observed running (eligible()'s observed_running reset, which a
+  // person's manual launch also produces) or a launch succeeds — not by quiet-window expiry.
+  // A (#3173 review round 3): a session created after our last attempt means somebody
+  // relaunched the seat outside this ledger. Their fix must clear the cap, or the seat
+  // stays cold-start-blocked for good (eligibility never observes a running seat that
+  // a person launched). Times, not strings: created_at is SQLite datetime text,
+  // last_attempt_at is ISO — compare through julianday().
+  const clearFailures = row.consecutive_failures > 0 && (db.prepare(
+    "SELECT count(*) AS count FROM sessions WHERE node_id = ? AND created_at IS NOT NULL AND julianday(created_at) > julianday(?)",
+  ).get(nodeId, row.last_attempt_at) as { count: number }).count > 0;
+  if (!clearFailures && row.consecutive_failures >= COLD_START_MAX_CONSECUTIVE_FAILURES) return { refusal: "failures", clearFailures };
+  const tooSoon = Date.parse(row.last_attempt_at) + COLD_START_MIN_INTERVAL_MS > now.getTime();
+  return { refusal: tooSoon ? "interval" : null, clearFailures };
+}
+
+/** #5069: what the seat's status says about cold start. */
+export interface ColdStartStatus {
+  member: boolean | null;
+  pod: boolean | null;
+  on: boolean;
+  eligible: boolean;
+  reason: string | null;
+}
+
+export interface ColdStartStatusReads {
+  db: Database.Database;
+  getNodeLaunchRecipe: RecipeReader;
+  /** The queue's own rule for "nothing would hear work sent to this address". */
+  noWakeReceiverNow: (address: string) => boolean;
+  /** The typing guard holds lifecycle work for the seat. */
+  lifecycleHeld: (nodeId: string) => boolean;
+  /** The launch door's restore-usable snapshot check. */
+  hasUsableSnapshot: (rigId: string) => boolean;
+}
+
+/** Whether queued work would start this seat, as far as the records tell. It reads only: no write, no tmux call, no launch. */
+export function readColdStartStatus(reads: ColdStartStatusReads, nodeId: string): ColdStartStatus {
+  const { db } = reads;
+  const row = db.prepare(`SELECT n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId, b.tmux_session AS boundSession
+    FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id WHERE n.id = ?`)
+    .get(nodeId) as Omit<SeatRow, "nodeId"> | undefined;
+  if (!row) throw new Error(`Seat ${nodeId} is not recorded`);
+  const seat: SeatRow = { nodeId, ...row };
+  const { pod, member } = savedMember(reads.getNodeLaunchRecipe, seat);
+  const values = { member: member?.coldStart ?? null, pod: pod?.coldStart ?? null,
+    on: !!member && (member.coldStart ?? pod?.coldStart) === true };
+  const reason = coldStartReason(reads, seat);
+  return { ...values, eligible: reason.eligible, reason: reason.reason };
+}
+
+function coldStartReason(reads: ColdStartStatusReads, seat: SeatRow): { eligible: boolean; reason: string | null } {
+  const { db, getNodeLaunchRecipe } = reads;
+  const no = (reason: string) => ({ eligible: false, reason });
+  const address = seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`;
+  const parsed = parseSessionName(address);
+  if (parsed.kind !== "canonical" || resolveSeat(db, parsed.member, parsed.rig, address)?.nodeId !== seat.nodeId) return no(NOT_ONE_SEAT_REFUSAL);
+  const typing = "typing protection is on for this seat";
+
+  // A sleeping seat: the standby wake never reads cold_start, and cold start never takes the seat.
+  const standby = readStandbyStop(db, seat.nodeId);
+  if (standby) {
+    const refusal = sleepingSeatRefusal(db, getNodeLaunchRecipe, seat);
+    if (refusal) return no(refusal);
+    const wake = readSeatWake(db, seat.nodeId, standby);
+    if (wake.wakeState === "waking") return no("a wake is under way for it now");
+    if (wake.wakeState === "wake_failed") return no(wake.wakeReason ?? "its last wake failed");
+    const ledger = readLedger(db, seat.nodeId, new Date(), standby.stopSeq).refusal;
+    if (ledger === "interval" || ledger === "failures") return no(LEDGER_REFUSALS[ledger]);
+    if (reads.lifecycleHeld(seat.nodeId)) return no(typing);
+    return { eligible: true, reason: "asleep; queued work wakes it whatever cold_start says" };
+  }
+
+  const optIn = optInRefusal(getNodeLaunchRecipe, seat);
+  if (optIn) return no(optIn);
+  if (isBoundTerminalSeat(db, address) || isBoundTerminalSeat(db, physicalSessionName(db, address))) return no("a terminal seat takes no queued work");
+  if (!reads.noWakeReceiverNow(address)) return no("something may still hear this seat, so there is nothing to start");
+  const stop = stopRefusal(db, seat.nodeId);
+  if (stop) return no(stop);
+  const ledger = readLedger(db, seat.nodeId, new Date()).refusal;
+  if (ledger === "interval" || ledger === "failures") return no(LEDGER_REFUSALS[ledger]);
+  if (reads.lifecycleHeld(seat.nodeId)) return no(typing);
+  if (runningPeers(db, seat.rigId, seat.nodeId).length === 0) return no(RIG_DOWN_REFUSAL);
+  if (!reads.hasUsableSnapshot(seat.rigId)) return no(`this rig has no usable snapshot yet; take one with: rig snapshot ${seat.rigId}`);
+  return { eligible: true, reason: null };
+}
+
 export class SeatColdStarter {
   private readonly inFlight = new Map<string, { standbyStopSeq?: number; pending: Promise<boolean> }>();
   private readonly evaluations = new Map<string, number>();
@@ -243,7 +414,7 @@ export class SeatColdStarter {
   wakeStandby(destinationSession: string, workStillOwed: () => boolean): Promise<boolean> | undefined {
     const parsed = parseSessionName(destinationSession);
     if (parsed.kind !== "canonical" || !workStillOwed()) return undefined;
-    const seat = this.resolveSeat(parsed.member, parsed.rig, destinationSession);
+    const seat = resolveSeat(this.deps.db, parsed.member, parsed.rig, destinationSession);
     if (!seat) return undefined;
     const existing = this.inFlight.get(seat.nodeId);
     const standby = readStandbyStop(this.deps.db, seat.nodeId);
@@ -259,12 +430,9 @@ export class SeatColdStarter {
   standbyWakeRefusal(destinationSession: string): string | null {
     const parsed = parseSessionName(destinationSession);
     if (parsed.kind !== "canonical") return "its address isn't a seat this machine can start";
-    const seat = this.resolveSeat(parsed.member, parsed.rig, destinationSession);
+    const seat = resolveSeat(this.deps.db, parsed.member, parsed.rig, destinationSession);
     if (!seat) return "its address doesn't name exactly one seat of a live rig";
-    if (isPoolAgent(this.deps.db, seat.nodeId)) return "it's a seat pool's agent, which is never woken this way";
-    const recipe = this.deps.getNodeLaunchRecipe(seat.nodeId);
-    const isCurrent = recipe?.rigSpec.pods.some(pod => pod.members.some(member => `${pod.id}.${member.id}` === seat.logicalId));
-    return isCurrent ? null : "it's no longer in its rig's spec";
+    return sleepingSeatRefusal(this.deps.db, this.deps.getNodeLaunchRecipe, seat);
   }
 
   private trackAttempt(nodeId: string, attempt: () => Promise<boolean>, standbyStopSeq?: number): Promise<boolean> {
@@ -277,9 +445,7 @@ export class SeatColdStarter {
     try {
       return await this.deps.deliveryGuard.lifecycle([seat.nodeId], async () => {
         const current = readStandbyStop(this.deps.db, seat.nodeId);
-        const recipe = this.deps.getNodeLaunchRecipe(seat.nodeId);
-        const isCurrent = recipe?.rigSpec.pods.some(pod => pod.members.some(member => `${pod.id}.${member.id}` === seat.logicalId));
-        if (!isCurrent || isPoolAgent(this.deps.db, seat.nodeId) || !workStillOwed() || current?.stopSeq !== standby.stopSeq
+        if (sleepingSeatRefusal(this.deps.db, this.deps.getNodeLaunchRecipe, seat) || !workStillOwed() || current?.stopSeq !== standby.stopSeq
           || current.identity !== standby.identity || current.sessionId !== standby.sessionId
           || this.ledgerRefuses(seat.nodeId, this.currentTime(), current.stopSeq)) return false;
         return this.launchAttempt(seat, current);
@@ -306,25 +472,11 @@ export class SeatColdStarter {
     const address = `${parsed.member.replace(".", "-")}@${parsed.rig}`;
     if (evaluations.has(address)) return undefined;
     evaluations.set(address, now + COLD_START_EVALUATION_TTL_MS);
-    const seat = this.resolveSeat(parsed.member, parsed.rig, destinationSession);
+    const seat = resolveSeat(this.deps.db, parsed.member, parsed.rig, destinationSession);
     if (!seat) return undefined;
     const existing = this.inFlight.get(seat.nodeId);
     if (existing) return existing.pending;
     return this.trackAttempt(seat.nodeId, async () => { await this.attempt(seat); return false; });
-  }
-
-  /** Resolve a canonical destination address to exactly one seat row of one unarchived rig. */
-  private resolveSeat(memberRef: string, rigName: string, destinationSession: string): SeatRow | null {
-    const rows = this.deps.db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, r.name AS rigName, r.archived_at AS archivedAt,
-        n.logical_id AS logicalId, b.tmux_session AS boundSession
-      FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
-      WHERE r.name = ?
-        AND (n.logical_id = ? OR b.tmux_session = ?
-          OR (replace(n.logical_id, '.', '-') || '@' || r.name = ?))`)
-      .all(rigName, memberRef, destinationSession, destinationSession) as Array<SeatRow & { archivedAt: string | null }>;
-    const eligible = rows.filter(row => row.archivedAt === null);
-    // Exactly one seat may own the address; ambiguity is never launched into.
-    return eligible.length === 1 ? eligible[0]! : null;
   }
 
   private currentTime(): Date {
@@ -341,7 +493,7 @@ export class SeatColdStarter {
           launchStarted = true;
         // No await between the final eligibility read and the launch door. The door joins
         // this same lease, so a supported stop cannot commit in its launch preflight.
-        const current = this.resolveSeat(seat.logicalId, seat.rigName, seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`);
+        const current = resolveSeat(this.deps.db, seat.logicalId, seat.rigName, seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`);
         if (!current || current.nodeId !== seat.nodeId || current.rigId !== seat.rigId
           || current.logicalId !== seat.logicalId || current.boundSession !== seat.boundSession) return;
         const refusal = this.selectionRefusal(current) ?? this.ledgerRefuses(seat.nodeId, this.currentTime());
@@ -351,12 +503,12 @@ export class SeatColdStarter {
         // reviving seat in a rig that was taken down — recheck the positive eligibility
         // here, probes included.
         if (!await this.livePeerExists(current.rigId, current.nodeId)) {
-          this.log(`${seat.logicalId}: not cold-starting: no other seat of this rig is live (rig down)`);
+          this.log(`${seat.logicalId}: not cold-starting: ${RIG_DOWN_REFUSAL}`);
           return;
         }
         // The awaited probes took time: the final stop and identity check happens after them.
         const afterProbes = this.selectionRefusal(current)
-          ?? ((this.resolveSeat(seat.logicalId, seat.rigName, seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`)?.nodeId !== seat.nodeId)
+          ?? ((resolveSeat(this.deps.db, seat.logicalId, seat.rigName, seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`)?.nodeId !== seat.nodeId)
             ? "the seat changed during the probes" : null);
         if (afterProbes) { this.log(`${seat.logicalId}: not cold-starting: ${afterProbes}`); return; }
         // Claim the attempt window BEFORE the (slow) launch. The in-memory join above covers
@@ -435,8 +587,8 @@ export class SeatColdStarter {
     };
     // Opt-in first, silently: a default-off seat is the common case and must not log on
     // every evaluation (maintainer opt). Only opted-in seats reach the logged gates below.
-    if (this.optInRefusal(seat)) return false;
-    const stop = this.stopRefusal(seat);
+    if (optInRefusal(this.deps.getNodeLaunchRecipe, seat)) return false;
+    const stop = stopRefusal(this.deps.db, seat.nodeId);
     if (stop) return refuse(stop);
 
     // The queue said no receiver; verify — a live session means someone is there.
@@ -454,68 +606,26 @@ export class SeatColdStarter {
     }
 
     const ledger = this.ledgerRefuses(seat.nodeId, now);
-    if (ledger === "interval") return refuse("an attempt was made recently");
-    if (ledger === "failures") return refuse("too many consecutive failed attempts");
+    if (ledger === "interval" || ledger === "failures") return refuse(LEDGER_REFUSALS[ledger]);
 
     // The rig must be up: another seat of the same rig must be live in tmux. A down
     // rig keeps whole-rig restore semantics (the operator's/autoscaler's job).
     if (await this.livePeerExists(seat.rigId, seat.nodeId)) return true;
-    return refuse("no other seat of this rig is live (rig down)");
+    return refuse(RIG_DOWN_REFUSAL);
   }
 
   /** Positive presence of another running seat of the rig, by awaited tmux probes. */
   private async livePeerExists(rigId: string, excludeNodeId: string): Promise<boolean> {
-    const peers = this.deps.db.prepare(`SELECT DISTINCT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id
-      WHERE n.rig_id = ? AND n.id != ? AND s.status = 'running'
-        AND s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
-          ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
-      ORDER BY s.id DESC`)
-      .all(rigId, excludeNodeId) as Array<{ session_name: string }>;
-    for (const peer of peers) {
+    for (const peer of runningPeers(this.deps.db, rigId, excludeNodeId)) {
       const peerProbe = await this.deps.probeSession(peer.session_name).catch(() => null);
       if (peerProbe?.state === "present") return true; /* otherwise try the next peer */
     }
     return false;
   }
 
-  /** Opt-in gate: the seat must still be in its persisted rig spec with the flag set
-   *  (member wins over pod default). No recipe — pre-recipe seat, terminal node, or a
-   *  member removed from the spec (deleted seat) — never cold-starts. Checked first and
-   *  silently in eligible(): a default-off seat is not noteworthy (maintainer opt). */
-  private optInRefusal(seat: SeatRow): string | null {
-    const recipe = this.deps.getNodeLaunchRecipe(seat.nodeId);
-    const dot = seat.logicalId.indexOf(".");
-    const podId = dot > 0 ? seat.logicalId.slice(0, dot) : seat.logicalId;
-    const memberId = dot > 0 ? seat.logicalId.slice(dot + 1) : seat.logicalId;
-    const specPod = recipe?.rigSpec.pods.find(pod => pod.id === podId);
-    const specMember = specPod?.members.find(member => member.id === memberId);
-    if (!recipe || !specMember) return "seat is not in the current rig spec";
-    if (!((specMember.coldStart ?? specPod?.coldStart) === true)) return "no cold_start opt-in for this seat";
-    return null;
-  }
-
-  /** WHO stopped the seat decides whether new work may wake it (maintainer term 1). */
-  private stopRefusal(seat: SeatRow): string | null {
-    if (readStandbyStop(this.deps.db, seat.nodeId)) return "recorded standby requires live queued work";
-    const stop = classifyColdStartStop(this.deps.db, seat.nodeId);
-    if (stop.kind === "intentional" && stop.beforeFirstStart) {
-      return `seat was stopped before its first start${stop.operator ? ` by '${stop.operator}'` : ""}${stop.reason ? ` (${stop.reason})` : ""}; `
-        + "the work waits until the seat is started explicitly";
-    }
-    if (stop.kind === "intentional") {
-      return stop.operator
-        ? `seat was stopped intentionally by '${stop.operator}'${stop.reason ? ` (${stop.reason})` : ""}`
-        : "seat was stopped intentionally (no revivable daemon stop recorded)";
-    }
-    if (stop.kind === "failed_start") {
-      return "seat's latest start failed (superseded launch); a failed start is never auto-revived";
-    }
-    return null;
-  }
-
   /** Combined gate for the pre-launch recheck (opt-in may have changed under the lease). */
   private selectionRefusal(seat: SeatRow): string | null {
-    return this.optInRefusal(seat) ?? this.stopRefusal(seat);
+    return optInRefusal(this.deps.getNodeLaunchRecipe, seat) ?? stopRefusal(this.deps.db, seat.nodeId);
   }
 
   /** Durable ledger: the attempt window opens at launch, then records the outcome.
@@ -539,30 +649,12 @@ export class SeatColdStarter {
     }
   }
 
-  /** Ledger gates: a too-recent attempt, or too many consecutive failures. */
+  /** Ledger gates: a too-recent attempt, or too many consecutive failures. Clears a count a newer session has answered. */
   ledgerRefuses(nodeId: string, now: Date, standbyStopSeq?: number): "interval" | "failures" | "standby_attempted" | null {
-    const row = this.deps.db.prepare("SELECT * FROM seat_cold_starts WHERE node_id = ?").get(nodeId) as SeatColdStartLedgerRow | undefined;
-    if (!row) return null;
-    if (standbyStopSeq !== undefined && row.standby_stop_seq === standbyStopSeq) return "standby_attempted";
-    // R6: a failed or awaiting-decision attempt is never retried on a timer. The cap clears
-    // only when the seat is observed running (eligible()'s observed_running reset, which a
-    // person's manual launch also produces) or a launch succeeds — not by quiet-window expiry.
-    // A (#3173 review round 3): a session created after our last attempt means somebody
-    // relaunched the seat outside this ledger. Their fix must clear the cap, or the seat
-    // stays cold-start-blocked for good (eligibility never observes a running seat that
-    // a person launched). Times, not strings: created_at is SQLite datetime text,
-    // last_attempt_at is ISO — compare through julianday().
-    if (row.consecutive_failures > 0) {
-      const newer = this.deps.db.prepare(
-        "SELECT count(*) AS count FROM sessions WHERE node_id = ? AND created_at IS NOT NULL AND julianday(created_at) > julianday(?)",
-      ).get(nodeId, row.last_attempt_at) as { count: number };
-      if (newer.count > 0) {
-        this.deps.db.prepare("UPDATE seat_cold_starts SET consecutive_failures = 0, last_outcome = 'cleared:new_session' WHERE node_id = ?").run(nodeId);
-        row.consecutive_failures = 0;
-      }
+    const verdict = readLedger(this.deps.db, nodeId, now, standbyStopSeq);
+    if (verdict.clearFailures) {
+      this.deps.db.prepare("UPDATE seat_cold_starts SET consecutive_failures = 0, last_outcome = 'cleared:new_session' WHERE node_id = ?").run(nodeId);
     }
-    if (row.consecutive_failures >= COLD_START_MAX_CONSECUTIVE_FAILURES) return "failures";
-    if (Date.parse(row.last_attempt_at) + COLD_START_MIN_INTERVAL_MS > now.getTime()) return "interval";
-    return null;
+    return verdict.refusal;
   }
 }

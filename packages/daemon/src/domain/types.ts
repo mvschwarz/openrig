@@ -216,6 +216,9 @@ export type RigEvent =
   | { type: "node.statusline_throttle_changed"; rigId: string; nodeId: string; logicalId: string; from: number | null; to: number | null; reason: string; operator: string | null }
   /** #4273: names only; the values stay in the seat's saved env. */
   | { type: "node.env_changed"; rigId: string; nodeId: string; logicalId: string; set: string[]; unset: string[]; reason: string; operator: string | null }
+  /** #5069: only the values that changed; `from` of coldStart is the member's own, null when it declared none. */
+  | { type: "node.auto_start_changed"; rigId: string; nodeId: string; logicalId: string; coldStart?: { from: boolean | null; to: boolean };
+      keepAlive?: { from: boolean; to: boolean }; reason: string; operator: string | null }
   | { type: "node.permissions_to_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.permission_rules_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_auto_mode_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
