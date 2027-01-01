@@ -1506,7 +1506,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
-  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit", "/api/terminal/mode"]);
+  // And Herdr's own server for "Herdr in Studio", started only on a person's explicit ask (the open below, inStudio).
+  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit", "/api/terminal/mode", "/api/terminal/herdr/server"]);
   // Cancelling a message an agent's typing guard holds (the conversation's "Cancel it"): Core's retire of one held message, by its
   // guard-send id, with a reason and nothing else.
   const retireHeld = (p, b) => /^\/api\/seat\/retire-held-message\/[^/\s]{1,240}\/guard-send-[A-Za-z0-9-]{8,80}$/.test(p) && !!b && typeof b === "object"
@@ -4252,8 +4253,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // it runs, 'forwarded' through /team/, else null).
         const st = await herdrStatus();
         const desktop = ownComputer(req) && st?.running === true;
+        // team: this host carries /team/ (Herdr's session through ttyd), hasn't turned the Terminal app off, and this computer's Studio has
+        // Herdr, so "Herdr in Studio" can open it there for any admitted viewer. startable: Herdr isn't running yet, and that open starts it
+        // (the page then needn't wait for its place to serve /team/).
+        const server = herdrForwarded(cfg) && appListed(cfg, "terminal") !== false ? await daemon("/api/terminal/herdr/server", 3000) : null;
+        const inStudio = server?.status === 200 && server.body?.available === true;
         return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
-          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}), ...(inStudio ? { team: true, ...(server.body.running === true ? {} : { startable: true }) } : {}) });
       }
       // This machine's agent terminals: Talk (the default: a person talks to the agent) or Full terminal (Core's talk-gate.ts). One setting
       // for everyone admitted, inside the room; anyone admitted may change it where this Studio makes changes, and Core records who.
@@ -4279,15 +4285,27 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
-        if (!(await herdrDesktop(req))) return json(res, 409, { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." });   // the page names the machine
+        let one = null, seat = null, inStudio = false;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; inStudio = b?.inStudio === true; } catch { one = null; }
+        // inStudio (the Terminal app, opened by "Herdr in Studio"): Herdr's shared session, the one /team/ shows, for any admitted viewer
+        // wherever this host carries /team/. One rig or one agent, never every rig. While Herdr isn't answering yet (the Terminal app's
+        // attach starts it), herdr_down, and the app asks again.
+        if (inStudio) {
+          if (!herdrForwarded(cfg) || one === null) return json(res, 400, { ok: false, why: "Herdr in Studio opens one rig or one agent." });
+          if ((await herdrStatus())?.running !== true) {
+            // The person asked for Herdr in Studio and Herdr isn't running: Core starts Herdr's own server (only on this ask), and the
+            // Terminal app asks again while it comes up (herdr_down, starting).
+            const s = await daemonPost("/api/terminal/herdr/server", {});
+            if (s.status === 200 && s.body?.ok === true) return json(res, 409, { ok: false, kind: "herdr_down", starting: true, why: "Herdr is starting on this computer." });
+            return json(res, 409, { ok: false, why: typeof s.body?.why === "string" ? s.body.why.slice(0, 200) : "Herdr isn't running on this computer, and Studio couldn't start it." });
+          }
+        } else if (!(await herdrDesktop(req))) return json(res, 409, { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." });   // the page names the machine
         // reuseLive (Core 0.7.21's open-all option): a second click reuses each rig's live Herdr view instead of adding another copy of every
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
         // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
         // else opens just that agent in a space of its own, never its whole rig (alone).
-        let one = null, seat = null;
-        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");

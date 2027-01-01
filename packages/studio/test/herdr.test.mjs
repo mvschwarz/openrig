@@ -74,7 +74,7 @@ test("a viewer the host didn't admit gets 403 on /team/ws and never reaches the 
 // On the owner's OWN computer, "Open all terminals" asks Core to open every rig in Herdr on this
 // desktop (POST /api/terminal/open-all, the terminal token). Only the local Studio, only a browser at a loopback name with nothing proxying it, only
 // while Core says Herdr is there and running.
-async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0, preview = null, ps = null } = {}) {
+async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0, preview = null, ps = null, server = null } = {}) {
   const seen = [];
   const core = http.createServer(async (req, res) => {
     let body = ""; for await (const c of req) body += c;
@@ -87,6 +87,9 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
     res.writeHead(200, { "content-type": "application/json" });
     if (req.url.startsWith("/api/terminal/status")) { if (statusDelay) await new Promise((r) => setTimeout(r, statusDelay)); return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] })); }
     if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
+    // Herdr for "Herdr in Studio" (Core's studio-runtime): whether this computer's Studio has it, and its start on a person's ask.
+    if (req.url === "/api/terminal/herdr/server" && req.method === "GET") return res.end(JSON.stringify({ ok: true, available: server?.available ?? true, running: herdr.alive }));
+    if (req.url === "/api/terminal/herdr/server" && req.method === "POST") return res.end(JSON.stringify(server?.start ?? { ok: true, started: true }));
     if (req.url === "/api/ps") return res.end(JSON.stringify(ps ?? [{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
     if (req.url === "/api/terminal/open") { const fs = JSON.parse(body || "{}").focusSeat; return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }], ...(fs === "a@research" ? { focusedSeat: "a@research" } : {}) })); }
     res.end("{}");
@@ -297,4 +300,66 @@ test("terminalLayout matches leaves to the page's panes by order, so two panes w
     { composed: { absent: [], degraded: [{ seat: "c@team", host: "box-9", reason: "pane_unconfirmed" }] } });
   assert.deepEqual([out.pages[0].root.first.seat, out.pages[0].root.second.seat], ["a@team", "b@team"]);
   assert.deepEqual(out.absent, [{ seat: "c@team", why: "pane_unconfirmed" }]);
+});
+
+// Herdr in Studio: the Terminal app opens a rig or an agent in Herdr's shared session (the one /team/ shows), for any admitted viewer
+// wherever this host carries /team/, not only a browser on this computer. One rig or agent, never every rig; Herdr not answering yet is
+// herdr_down, which the app asks again on.
+test("Herdr in Studio: { rig, seat, inStudio } opens in the shared session for a viewer on another computer; never every rig; herdr_down until Herdr answers", async (t) => {
+  const w = await desk(t, { strict: true, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const away = { "x-forwarded-for": "100.64.0.9" };
+  assert.equal((await (await fetch(`http://127.0.0.1:${w.cfg.port}/api/studio/terminal/herdr`, { headers: away })).json()).team, true, "the host carries /team/");
+  const r = await w.open(away, JSON.stringify({ rig: "research", seat: "a@research", inStudio: true }));
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1, focused: true });
+  assert.deepEqual(JSON.parse(w.seen.find((x) => x.url === "/api/terminal/open").body), { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research", alone: true });
+  assert.equal((await w.open(away, JSON.stringify({ rig: "research" }))).status, 409, "without inStudio, another computer still can't open on this desktop");
+  for (const bad of [{ inStudio: true }, { seat: "a@research", inStudio: true }]) assert.equal((await w.open(away, JSON.stringify(bad))).status, 400, JSON.stringify(bad));
+  assert.ok(!w.seen.some((x) => x.url === "/api/terminal/open-all"), "never every rig");
+  const starting = await desk(t, { herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const down = await starting.open(away, JSON.stringify({ rig: "team", inStudio: true }));
+  assert.equal(down.status, 409); assert.equal(down.body.kind, "herdr_down"); assert.equal(down.body.starting, true);
+  assert.ok(!starting.seen.some((x) => x.url === "/api/terminal/open"), "Core isn't asked to open before Herdr answers");
+  // A host that can't carry /team/ (no direct apps runtime): refused, and it doesn't say team.
+  const none = await desk(t);
+  assert.equal((await none.open(away, JSON.stringify({ rig: "team", inStudio: true }))).status, 400);
+  assert.equal((await (await fetch(`http://127.0.0.1:${none.cfg.port}/api/studio/terminal/herdr`)).json()).team, undefined);
+});
+
+test("Herdr in Studio isn't offered where this Studio turned the Terminal app off", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-term-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files"] }));
+  const off = await desk(t, { extra: { sdkRuntime: "http://127.0.0.1:9", studioDir: dir } });
+  assert.equal((await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json()).team, undefined);
+  fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files", "terminal"] }));
+  assert.equal((await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json()).team, true);
+});
+
+// Herdr in Studio with Herdr installed but not running: the ask starts Herdr's own server (Core, with the terminal token), and the
+// Terminal app asks again while it comes up. Core never starts it otherwise.
+test("Herdr in Studio, Herdr not running: the open starts Herdr's server and says it's starting; offered as startable; not where the Studio has no Herdr", async (t) => {
+  const away = { "x-forwarded-for": "100.64.0.9" };
+  const w = await desk(t, { strict: true, herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const h = await (await fetch(`http://127.0.0.1:${w.cfg.port}/api/studio/terminal/herdr`, { headers: away })).json();
+  assert.equal(h.team, true); assert.equal(h.startable, true);
+  assert.ok(!w.seen.some((x) => x.method === "POST" && x.url === "/api/terminal/herdr/server"), "reading it starts nothing");
+  const r = await w.open(away, JSON.stringify({ rig: "team", seat: "lead@team", inStudio: true }));
+  assert.equal(r.status, 409); assert.deepEqual(r.body, { ok: false, kind: "herdr_down", starting: true, why: "Herdr is starting on this computer." });
+  const start = w.seen.filter((x) => x.method === "POST" && x.url === "/api/terminal/herdr/server");
+  assert.equal(start.length, 1); assert.equal(start[0].auth, "Bearer term-token");
+  assert.ok(!w.seen.some((x) => x.url === "/api/terminal/open"), "nothing is opened before Herdr answers");
+  // Without inStudio (the desktop open from another computer), Herdr is never started.
+  assert.equal((await w.open(away, JSON.stringify({ rig: "team" }))).status, 409);
+  assert.equal(w.seen.filter((x) => x.method === "POST" && x.url === "/api/terminal/herdr/server").length, 1);
+  // Core can't start it (the binary changed): its words come through, and nothing opens.
+  const changed = await desk(t, { herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" }, server: { start: { ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." } } });
+  const c = await changed.open(away, JSON.stringify({ rig: "team", inStudio: true }));
+  assert.equal(c.status, 409); assert.equal(c.body.why, "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio."); assert.equal(c.body.kind, undefined);
+  // This computer's Studio has no Herdr: no team, so no Herdr in Studio.
+  const none = await desk(t, { extra: { sdkRuntime: "http://127.0.0.1:9" }, server: { available: false } });
+  const n = await (await fetch(`http://127.0.0.1:${none.cfg.port}/api/studio/terminal/herdr`)).json();
+  assert.equal(n.team, undefined); assert.equal(n.startable, undefined);
+  // Running: team without startable.
+  const running = await desk(t, { extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const g = await (await fetch(`http://127.0.0.1:${running.cfg.port}/api/studio/terminal/herdr`)).json();
+  assert.equal(g.team, true); assert.equal(g.startable, undefined);
 });

@@ -1,9 +1,9 @@
-import { fork, type ChildProcess } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { StudioTeamListener } from "./studio-team-terminal.js";
+import { sha256, type StudioTeamListener } from "./studio-team-terminal.js";
 import { containWindowsHelper, type WindowsHelperJob } from "./windows-studio-job.js";
 
 /** Internal launch contract. Packaging/configuration supplies pinned entry files and instance data. */
@@ -32,6 +32,23 @@ export interface StudioRuntime {
   sdkUrl: string;
   close(): Promise<void>;
   restartUi(): Promise<void>;
+  /** Herdr for "Herdr in Studio": whether this computer has it (the team plan found it) and it's running (its socket is there), and
+   *  start(): Herdr's own server, only when a person asks for Herdr in Studio and none runs. Core never starts Herdr by itself. */
+  herdr: { state(): StudioHerdrState; start(): Promise<StudioHerdrStart> };
+}
+export interface StudioHerdrState { available: boolean; running: boolean }
+export type StudioHerdrStart = { ok: true; started: boolean } | { ok: false; code: "herdr_unavailable" | "herdr_changed" | "herdr_not_started"; why: string };
+/** After Herdr's server is started, how often and how long the listener's start is looked at (its own timer is every 15 s). */
+const HERDR_START_CHECK_MS = 1000, HERDR_START_CHECKS = 20;
+/** What Herdr's own server runs with when Studio starts it: the person's ordinary environment, as if they had run `herdr` themselves, so
+ *  every pane it opens (an agent's terminal, the person's own shell) has its PATH and HOME; never the rest of Studio's environment
+ *  (provider or session credentials). The same allowlist as the SDK's team client. */
+const HERDR_SERVER_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+  "HERDR_CONFIG_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"];
+function herdrServerEnv(shared: NodeJS.ProcessEnv, herdrSocket: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(HERDR_SERVER_ENV.filter(key => typeof shared[key] === "string").map(key => [key, shared[key]]));
+  env.HERDR_SOCKET_PATH = herdrSocket;
+  return env;
 }
 
 /** Startup failed before a runtime could be returned; retain its owned cleanup for the lifecycle owner. */
@@ -365,7 +382,39 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       teamTimer = setInterval(() => void startTeam(), options.teamCheckMs ?? 15_000);
       teamTimer.unref();
     }
-    return { uiUrl, sdkUrl, close, restartUi: () => {
+    const herdrRunning = (team: StudioTeamListener): boolean => { try { return fs.lstatSync(team.herdrSocket).isSocket(); } catch { return false; } };
+    // One start at a time: while a started server is coming up (until its socket appears or the checks end), another ask (the page's
+    // retry, a second viewer) starts nothing more.
+    let herdrPending = false;
+    const herdr = {
+      state: (): StudioHerdrState => ({ available: !!options.team, running: !!options.team && herdrRunning(options.team) }),
+      start: async (): Promise<StudioHerdrStart> => {
+        const team = options.team;
+        if (!team) return { ok: false, code: "herdr_unavailable", why: "Herdr isn't set up for Studio on this computer." };
+        if (herdrRunning(team)) { void startTeam(); return { ok: true, started: false }; }
+        if (herdrPending) return { ok: true, started: false };
+        herdrPending = true;
+        const bin = team.environment.STUDIO_HERDR_BIN, digest = team.environment.STUDIO_HERDR_SHA256;
+        // The same Herdr the team plan found and checked: one that changed since, or can't be read, isn't run (Root's words for it).
+        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) { herdrPending = false; return { ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." }; }
+        try {
+          // Herdr's own server, on its own: it outlives Studio and Core, as if the person had started it.
+          const child = spawn(bin, ["server"], { env: herdrServerEnv(options.environment, team.herdrSocket), cwd: options.environment.HOME || undefined, detached: true, stdio: "ignore" });
+          child.on("error", () => { /* said by the checks below: no socket comes */ });
+          child.unref();
+        } catch (error) {
+          herdrPending = false;
+          return { ok: false, code: "herdr_not_started", why: `Herdr didn't start: ${(error as Error).message}` };
+        }
+        // The listener starts as soon as Herdr's socket is there, not at the next 15 s check; the pending start ends either way.
+        void (async () => {
+          try { for (let i = 0; i < HERDR_START_CHECKS && !closeRequested; i++) { await delay(HERDR_START_CHECK_MS); if (herdrRunning(team)) { await startTeam(); return; } } }
+          finally { herdrPending = false; }
+        })();
+        return { ok: true, started: true };
+      },
+    };
+    return { uiUrl, sdkUrl, close, herdr, restartUi: () => {
       uiRefresh = uiRefresh.then(async () => {
         if (closeRequested || options.signal?.aborted) return;
         const previous = helpers.filter(helper => helper.name === "UI" && !helper.retiring);

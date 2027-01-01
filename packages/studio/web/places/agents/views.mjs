@@ -16,7 +16,7 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
-import { herdrWhere } from "./agent-page.mjs";
+import { herdrWhere, herdrStudioHref } from "./agent-page.mjs";
 import { EWORDS, SEAT_WORDS } from "./everything.mjs";
 import { stateMark, stateNote } from "./state-chip.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
@@ -28,7 +28,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, MWORDS, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_RIG_LABEL, HERDR_RIG_ARIA, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_RIG_LABEL, HERDR_RIG_ARIA, HERDR_STUDIO_TIP, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -790,13 +790,12 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
 }
 
 // ---- Herdr's "Open in Herdr", for this machine's location and a rig on it --------------------------------------------------
-// The same one answer as the agent page (herdrWhere): only when the real Herdr runs on this machine and opens from this browser.
-// Studio's Herdr app isn't needed, and this never opens it.
-async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
-  const w = await herdrWhere(ctx); if (signal.aborted || !w.show) return null;
-  return w.at;
-}
-function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal) {
+// The same one answer as the agent page (herdrWhere): only when the real Herdr runs on this machine and opens from this browser, or, for a
+// rig, Herdr in Studio (the Terminal app's Herdr) where this Studio carries it. Studio's Herdr app isn't needed, and this never opens it.
+function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal, studio = false) {
+  // Herdr in Studio: a rig's section opens the rig in the Terminal app's Herdr (its shared session) where this Studio carries it, for anyone
+  // admitted, unless Herdr opens on this desktop instead.
+  if (rig && studio && at !== "desktop") return html`<a class="or-btn small v2a-desk-only" href=${herdrStudioHref({ rig })} title=${HERDR_STUDIO_TIP(rig)} aria-label=${HERDR_RIG_ARIA(rig)}>${HERDR_RIG_LABEL}</a>`;
   if (!at) return nothing;
   // A phone has no Herdr to open (as the agent page's header): each form is desktop only.
   // Through /team/ only the machine's Location links to Herdr: a link can't add one rig's workspace, so a rig's section offers nothing there.
@@ -853,7 +852,7 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
   if (SIZES.includes(route.size)) store.set("size", route.size);
   let filter = FILTERS.includes(store.get("filter", "all")) ? store.get("filter", "all") : "all";
   const pick = (/** @type {string} */ f) => { filter = f; store.set("filter", f); draw(); };
-  const herdr = { at: /** @type {string | null} */ (null), st: { busy: false, said: "" } };
+  const herdr = { at: /** @type {string | null} */ (null), studio: false, st: { busy: false, said: "" } };
   const root = mount(el);
   let enteredComputer = false;
   const watching = new Map();   // the locations whose resources this view reads
@@ -870,7 +869,7 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
       if (!l) { render(loading ? trusted(waiting(VWORDS.reading)) : html`<div class="v2-page"><p class="v2-none">${LWORDS.noMatch}</p><p><a class="or-link" href=${agentsLink()}>${LWORDS.allAgents}</a></p></div>`, root); return; }
       // Its live CPU, memory and storage: read while this page is open (a machine Studio reaches now; one only last seen isn't read).
       if ((l.kind === "here" || l.kind === "machine") && !l.readAt && !watching.has(l.key)) watching.set(l.key, watchResources(l, ctx, signal, draw));
-      render(locationTpl(model, l, ctx, { herdr: l.kind === "here" ? herdrButton(ctx, herdr.at, "", herdr.st, draw, signal) : nothing, onRetry: () => openComputer(l, { signal }), resources: watching.get(l.key) }), root);
+      render(locationTpl(model, l, ctx, { herdr: l.kind === "here" ? herdrButton(ctx, herdr.at, "", herdr.st, draw, signal, herdr.studio) : nothing, onRetry: () => openComputer(l, { signal }), resources: watching.get(l.key) }), root);
       if (l.kind === "machine" && typeof el.querySelector === "function") forgetSlot(/** @type {HTMLElement | null} */ (el.querySelector("[data-forget-machine]")), l.key.replace(/^m:/, ""), l.name, ctx, signal, () => { forgetMachines(); setTimeout(() => { if (!signal.aborted) ctx.go(agentsLink()); }, 1500); }, typeof l.link === "string").catch(() => {});
       if (l.reach && !enteredComputer) {
         enteredComputer = true;
@@ -890,7 +889,7 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     const crumbs = scope.kind === "pinned" ? crumbsTpl([UP, { label: LWORDS.pinned }], true) : loc ? crumbsTpl([UP, { label: `${loc.name}${loc.sub ? ` · ${loc.sub}` : ""}`, href: agentsLink({ scope: scopeKey.loc(loc.key) }) },
       ...(scope.kind === "pod" ? [{ label: rigName(scope.rig ?? "", loc) || "—", href: agentsLink({ scope: scopeKey.rig(scope.loc, scope.rig ?? "") }) }] : []), { label: scope.kind === "rig" ? LWORDS.rig : LWORDS.pod }]) : nothing;
     const content = loading && !all.length ? trusted(waiting(VWORDS.reading)) : scope.kind === "all" && !all.length ? html`<p class="v2-none">${VWORDS.noneYet(model.locations.length === 1 ? model.locations[0].name : "")}</p>` : view === "table" ? tableTpl(model, rows, scope, ctx) : view === "graph" ? graphTpl(model, rows, scope, ctx, filter === "all") : cardsTpl(model, rows, scope, ctx, size, filter === "all");
-    const herdrHere = loc?.kind === "here" && scope.kind === "rig" ? herdrButton(ctx, herdr.at, scope.rig ?? "", herdr.st, draw, signal) : nothing;
+    const herdrHere = loc?.kind === "here" && scope.kind === "rig" ? herdrButton(ctx, herdr.at, scope.rig ?? "", herdr.st, draw, signal, herdr.studio) : nothing;
     // A phone has no sidebar: one level of collapsed rows, then this level's cards. All agents: Pinned and the Locations;
     // a rig: its pods. Each row is an address, so Back goes up a level.
     const drill = scope.kind === "all" ? drillTpl(drillTop(model, pins, onMachinePage(ctx)))
@@ -913,7 +912,7 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
   draw();
   await d.rosterP; if (signal.aborted) return;
   draw();
-  herdrAt(ctx, signal).then((at) => { herdr.at = at; draw(); });
+  herdrWhere(ctx).then((w) => { if (signal.aborted) return; herdr.at = w.show ? w.at : null; herdr.studio = w.inStudio === true; draw(); });
   // What they say: this machine's agents in view (needs-first, then the order shown), 24 at a time, now and every SAY_MS while visible.
   const ids = () => { const m = modelOf(ctx, d), r = rowsIn(m, scope, pinsOf(ctx)).filter((x) => x.loc === "here"); const now = Date.now(); return [...r.filter((x) => needsLook(x, now)), ...r.filter((x) => !needsLook(x, now))].slice(0, SAY_MAX).map((x) => x.id); };
   // The roster too, at most every ROSTER_AGAIN_MS: a team launched while the page was open shows within two ticks

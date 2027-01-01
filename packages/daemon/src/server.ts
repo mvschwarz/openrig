@@ -364,6 +364,8 @@ export interface AppDeps {
   reviewGatherer?: import("./domain/review/gather.js").ReviewGatherer;
   // OPR.0.4.6.02 C3 — the terminal-provider-ride composer (herdr/cmux views).
   terminalService?: import("./domain/terminal/terminal-service.js").TerminalService;
+  /** Herdr for "Herdr in Studio": the running Studio's state and its start on a person's ask (index.ts; studio-runtime.ts herdr). */
+  studioHerdr?: { state(): import("./domain/studio-runtime.js").StudioHerdrState; start(): Promise<import("./domain/studio-runtime.js").StudioHerdrStart> };
   rexStatusRelay?: import("./domain/terminal/rex-agent-status.js").RexAgentStatusRelay;
   sliceDetailProjector?: import("./domain/slices/slice-detail-projector.js").SliceDetailProjector;
   /** User Settings v0 — daemon-side settings store (env > file > default). */
@@ -788,6 +790,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("sliceDetailProjector" as never, deps.sliceDetailProjector);
     c.set("reviewGatherer" as never, deps.reviewGatherer);
     c.set("terminalService" as never, deps.terminalService);
+    c.set("studioHerdr" as never, deps.studioHerdr);
     c.set("filesAllowlist" as never, deps.filesAllowlist);
     c.set("settingsStore" as never, deps.settingsStore);
     c.set("previewRateLimiter" as never, deps.previewRateLimiter);
