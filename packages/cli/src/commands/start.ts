@@ -763,6 +763,9 @@ ever run). Left-out rigs don't change the exit code.
             results[index] = { rigId, rigName, status: code ?? "error", error: errorText, nodes: [], ...(requested.length ? preLaunchRefusal
               ? { freshRequestedNotApplied: requested } : { freshOutcomeUnknown: requested } : {}),
               ...(keptDownSeats !== undefined ? { keptDown: keptDownSeats } : {}),
+              // A restore that failed before any seat still names the seats it left in place and left down without a start.
+              ...(res.data["leftInPlace"] !== undefined ? { leftInPlace: res.data["leftInPlace"] } : {}),
+              ...(res.data["notStarted"] !== undefined ? { notStarted: res.data["notStarted"] } : {}),
               ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}) };
             return;
           }

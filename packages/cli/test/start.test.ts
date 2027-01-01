@@ -726,6 +726,23 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(human.logs.join("\n")).toContain(`Warning: ${warning}`);
   });
 
+  // A restore that fails before any seat (pre-validation, or the service boot) still says which seats it left down without a
+  // start, and which it left in place: --json keeps them on the rig's error result, as it keeps keptDown. The rig stays an
+  // error, and those seats aren't turned into failed nodes.
+  it.each(["pre_restore_validation_failed", "service_boot_failed"] as const)("--last --json keeps notStarted and leftInPlace on a %s result", async (code) => {
+    const notStarted = [{ nodeId: "n1", logicalId: "dev.seat1", reason: "ended" }];
+    const leftInPlace = [{ nodeId: "n0", logicalId: "dev.seat0", sessionName: "dev-seat0@partial-live", reason: "its session is live, so restore left it as it is" }];
+    const rig = rigFixture("partial-live", [S("exited", true), S("running", false)], {
+      apply: () => ({ _httpStatus: 409, code, error: "Restore pre-validation failed; no restore mutation was attempted.", rigResult: "not_attempted",
+        nodes: [], blockers: [], warnings: [], notStarted, leftInPlace }),
+    });
+    setupStoppedRigs([rig]);
+    const { logs, exitCode } = await runStart("--last", "--json");
+    expect(exitCode).toBe(1);
+    const [result] = jsonResult(logs).restoredRigs;
+    expect(result).toMatchObject({ rigId: "rig-partial-live", status: code, nodes: [], notStarted, leftInPlace });
+  });
+
   it("--last selects a rig whose rig down failed to kill a seat, and reports rig_not_stopped", async () => {
     setupStoppedRigs([PARTIAL_LIVE]);
     const { logs, exitCode } = await runStart("--last", "--json");
