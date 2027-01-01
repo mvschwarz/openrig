@@ -40,6 +40,7 @@ const rows = fx.rows.filter((r) => Date.parse(r.tsUpdated) > since);
 let out;
 if (a[0] === "whoami") out = { identity: { sessionName: "dev-lead@" + mine, rigName: mine, logicalId: "dev.lead", podNamespace: "dev" } };
 else if (a[0] === "ps") { const rig = a.includes("--rig") ? val("--rig") : null; out = { entries: fx.nodes.filter((n) => !rig || n.canonicalSessionName.endsWith("@" + rig)) }; }
+else if (a[0] === "watchdog" && a[1] === "list" && fx.jobs === "unreadable") { process.stderr.write("watchdog list failed"); process.exit(1); }
 else if (a[0] === "watchdog" && a[1] === "list") out = fx.jobs;
 else if (a[0] === "watchdog") out = { ok: true, jobId: "new" };
 else if (a[0] === "queue" && a[1] === "list" && a.includes("-A")) out = rows;
@@ -80,6 +81,17 @@ console.log(JSON.stringify(out));
   const posts = (date) => { const d = path.join(pressDir, date, "posts"); return fs.existsSync(d) ? fs.readdirSync(d).sort() : []; };
   return { dir, fx, save, draft, write, post, oldPost, posts, pressDir, bin, where, env, out };
 }
+
+test("when the reminders can't be read, two same-named teams still post under their own names, from their own last posts", { skip }, async (t) => {
+  const w = world(t, { jobs: "unreadable" });
+  w.oldPost("starter", "2030-01-13", "2030-01-12T05:00:00.000Z", "2030-01-13T05:00:00.000Z");
+  w.oldPost("build", D0, "2030-01-13T06:00:00.000Z", `${D0}T06:00:00.000Z`);
+  const a = await w.post("starter", `${D1}T07:00:00Z`), b = await w.post("build", `${D1}T07:01:00Z`);
+  assert.deepEqual([a.id, b.id], ["starter--dev", "build--dev"]);
+  assert.deepEqual([a.since, b.since], ["2030-01-13T05:00:00.000Z", `${D0}T06:00:00.000Z`]);
+  assert.deepEqual(w.posts(D1), ["build--dev.md", "starter--dev.md"]);
+  assert.match(a.notes.join(" "), /reminders couldn't be read/i);
+});
 
 test("two rigs' teams with the same pod name post side by side, each under its rig", { skip }, async (t) => {
   const w = world(t);

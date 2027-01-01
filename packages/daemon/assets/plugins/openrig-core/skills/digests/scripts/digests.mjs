@@ -643,14 +643,15 @@ const namedId = (rig, pod) => {
 };
 /** The id a team's post is filed under, and what else counts as its own: { id, own: { slug, rig, also } | null }. Teams in two rigs on
  *  this machine can share a pod name, so each then names its rig as <rig>--<pod>, and one that has keeps it. "--" is in no pod's own id
- *  (slugOf collapses it), so that never lands on another pod. `rig`: the team's rig; `teams`: postingTeams' answer (null when
- *  unreadable). `own`: posts under the bare pod name by that rig; `also`: the <rig>-<pod> id another rig's team filed under before. */
-export function filedAs(t, { rig, teams = null, records = null, pressDir = null }) {
+ *  (slugOf collapses it), so that never lands on another pod. `rig`: the team's rig; `teams`: postingTeams' answer. null (the
+ *  reminders couldn't be read) leaves it unknown whether the name is shared, so a team that would go by its bare pod name names
+ *  its rig. `own`: posts under the bare pod name by that rig; `also`: the <rig>-<pod> id another rig's team filed under before. */
+export function filedAs(t, { rig, teams = [], records = null, pressDir = null }) {
   const id = teamIdOf(t);
   if (t.host || t.pod === WHOLE_RIG || !rig) return { id, own: null };
   const bare = slugOf(t.pod), named = namedId(rig, t.pod);
   const local = (teams ?? []).filter((x) => !x.host).map((x) => ({ pod: x.pod, rig: x.rig ?? x.readRig }));
-  const shared = local.some((x) => x.pod === t.pod && x.rig && x.rig !== rig);
+  const shared = (teams === null && !t.rig) || local.some((x) => x.pod === t.pod && x.rig && x.rig !== rig);
   // A post already filed under the rig-named id says the same as a daily record: it may predate the data folder.
   const kept = (records && fs.existsSync(path.join(records, `${named}.json`))) || hasPost(pressDir, named);
   // A pod of this rig literally named <rig>-<pod> owns that id: its posts are never this team's.
@@ -1210,7 +1211,8 @@ async function main(argv) {
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
       const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamRig = other ? rig : p.myRig ?? rigOfSession(p.me);
-      const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: postingTeams(rigRun), records, pressDir: pf.dir });
+      const posting = postingTeams(rigRun);
+      const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: posting, records, pressDir: pf.dir });
       const own = filed.own, mine = (x) => x.slug === filed.id || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOfAuthor(x.author) === own.rig)));
       // The post's day from the same clock its window ends at, read after the seat read (whose retries can cross midnight).
       // An explicit --date keeps its day.
@@ -1234,7 +1236,8 @@ async function main(argv) {
       const label = own && !other ? `${named ?? p.pod} (${teamRig})` : named;
       const waiting = await openNeeds();
       const wl = waitingLines(waiting.needs, p.seats);
-      const { schema, kind, empty, ...rest } = { ...draft, lines: [...draft.lines, ...wl], ...(waiting.why ? { notes: [...(draft.notes ?? []), waiting.why] } : {}) };
+      const why = [...(posting ? [] : ["The team reminders couldn't be read just now, so this post is filed under a name that's only this team's."]), ...(waiting.why ? [waiting.why] : [])];
+      const { schema, kind, empty, ...rest } = { ...draft, lines: [...draft.lines, ...wl], ...(why.length ? { notes: [...(draft.notes ?? []), ...why] } : {}) };
       // The front page is a default duty: every team gets its front page with no extra setup step, as the daily post reminder makes sure
       // the location has its one front-page reminder. Only the pod's lead, only on a Studio with the Press, and
       // never a stop: anything that can't be read or registered leaves the post as it was.
@@ -1257,7 +1260,7 @@ async function main(argv) {
         ...(empty && !wl.length ? { quiet: waiting.why ? `Nothing your team finished or moved today. Whether anything waits on a person isn't known (see notes): write the quiet-day post and say "Needs you wasn't checked for this post: open Needs you to see what's waiting on you." in place of the waiting line. ${QUIET_WORDS.howTo}`
           : `Nothing your team finished or moved today. Write the quiet-day post: ${QUIET_WORDS.howTo}`,
           waitingOnYou: (waiting.needs ?? []).map((n) => ({ ...(n.ref ? { ref: n.ref } : {}), title: n.title ?? n.ref ?? n.kind ?? "A question", link: n.link })) } : {}),
-        ...(press ? {} : { notes: [...(draft.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
+        ...(press ? {} : { notes: [...(rest.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
     }
     if (verb === "write" && !arg) { console.error(`write ${what} <file>`); process.exit(2); }
     if (what === "post") {
