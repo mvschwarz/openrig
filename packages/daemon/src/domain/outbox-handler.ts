@@ -32,6 +32,12 @@ export const COALESCED_INTO = "coalesced into ";
  *  DRAFT_HELD_PER_SENDER from one sender at a seat. Written only when the message is first held under this behaviour, so
  *  messages held before it, hold-mode messages and other held reasons stay as they were. */
 export const DRAFT_HELD_ELIGIBLE_TAG = "delivery:draft-eligible";
+/** Held because a person was writing a draft in the seat's input at a seat whose typing protection doesn't run the
+ *  draft-aware checks (off, the default, or sends-only): ordinary delivery kept it out of that draft instead of joining
+ *  it. Beside DRAFT_HELD_ELIGIBLE_TAG on a plain message, and alone on a queue wake. It's what lets the draft-held passes
+ *  try it at such a seat (once the draft has ended, through ordinary delivery, which holds it again while a person's
+ *  draft is still there); a message held for a draft while the seat was draft-aware isn't tried there. */
+export const PERSON_DRAFT_HELD_TAG = "delivery:person-draft";
 /** A message kept for a standby seat's wake (standby-send.ts): typed once the seat runs, so it keeps its own outcome and is never
  *  coalesced with the sender's other held messages. */
 export const STANDBY_WAKE_HELD_TAG = "standby-wake-held";
@@ -817,13 +823,15 @@ export class OutboxHandler {
    *  later message from the sender goes behind it, so a stale request never follows its correction; a held message's own
    *  retry never waits behind one sent after it. A claimed one the daemon stopped during isn't owed after a restart:
    *  DraftAwareDelivery.recover() settles marked `sending` entries, with or without a receipt, as uncertain. */
-  hasEarlierDraftHeld(senderSession: string, binding: { nodeId: string }, ids: readonly string[]): boolean {
+  hasEarlierDraftHeld(senderSession: string, binding: { nodeId: string }, ids: readonly string[], alsoTagged?: string): boolean {
     if (!ids.length) return false;
     const recorded = this.db.prepare("SELECT 1 FROM outbox_entries WHERE outbox_id=?").get(ids[0]) !== undefined;
+    // `alsoTagged`: only messages carrying that tag too (PERSON_DRAFT_HELD_TAG, at a seat that isn't draft-aware).
     const rows = this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state IN ('retained','sending') AND sender_session=?
       AND json_extract(guard_binding,'$.nodeId')=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+      ${alsoTagged ? "AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)" : ""}
       ${recorded ? "AND (ts_dispatched, rowid) < (SELECT ts_dispatched, rowid FROM outbox_entries WHERE outbox_id=?)" : ""}`)
-      .all(senderSession, binding.nodeId, DRAFT_HELD_ELIGIBLE_TAG, ...(recorded ? [ids[0]] : [])) as Array<{ outbox_id: string }>;
+      .all(senderSession, binding.nodeId, DRAFT_HELD_ELIGIBLE_TAG, ...(alsoTagged ? [alsoTagged] : []), ...(recorded ? [ids[0]] : [])) as Array<{ outbox_id: string }>;
     const exact = JSON.stringify(binding);
     return rows.some(({ outbox_id }) => !ids.includes(outbox_id) && JSON.stringify(this.getById(outbox_id)?.guardBinding) === exact);
   }
@@ -838,6 +846,17 @@ export class OutboxHandler {
     // Said explicitly, only for the guard's own-paste refusal, so a retry can tell it from a message that's only waiting.
     if (opts.pasteRefused) this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
       AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(PASTE_REFUSED_TAG, outboxId, PASTE_REFUSED_TAG);
+  }
+
+  /** Whether any of these addresses has a message or queue wake held for a person's draft (PERSON_DRAFT_HELD_TAG) still
+   *  held. `wakes`: queue wakes only (wake intents); otherwise any held message. One cheap read for the draft-held passes. */
+  personDraftHeldAt(addresses: readonly string[], wakes = false): boolean {
+    if (!addresses.length) return false;
+    return this.db.prepare(`SELECT 1 FROM outbox_entries WHERE delivery_state='retained'
+      AND destination_session IN (${addresses.map(() => "?").join(",")}) AND tags LIKE ?
+      ${wakes ? "AND substr(outbox_id, 1, ?) = ?" : ""}
+      AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?) LIMIT 1`)
+      .get(...addresses, `%${PERSON_DRAFT_HELD_TAG}%`, ...(wakes ? [WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX] : []), PERSON_DRAFT_HELD_TAG) !== undefined;
   }
 
   /** The seats with draft-held messages, each with its newest one's dispatch time: what the periodic offer reads once per

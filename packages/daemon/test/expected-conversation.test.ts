@@ -166,6 +166,45 @@ it.each(["claude-code", "codex"] as const)("conditional %s send refuses A->B ins
   expect(result.ok).toBe(false); expect(result.reason).toBe("expected_identity_mismatch"); expect(result.sent).toBe(false);
   expect(f.commands.some(command => command.includes("paste-buffer") || command.includes("send-keys"))).toBe(false);
 });
+// Person-draft delivery (review F2): at a seat with typing protection off under transport.draft_delivery deliver, the
+// check for a person's typing after the paste runs in the Enter's own last step, after this send's final conversation
+// check. A person who types (through OpenRig's own terminal) while that check is pending gets no Enter, and both texts stay
+// in the box. Red before: the check ran before the conversation check, and the Enter submitted both.
+it("a person typing during the Enter's final conversation check gets no Enter (typing protection off)", async () => {
+  const f = fixture("claude-code", true, false, () => true);
+  let typed = false;
+  f.beforeKeys(() => {
+    if (typed) return;
+    typed = true;
+    void f.tmux.humanInput(f.expected.sessionName, async () => { f.setComposer("for A and more"); });
+  });
+  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
+  expect(typed).toBe(true);
+  expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "draft_input_changed", personDraft: { via: "openrig_terminal" } });
+  expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
+});
+// The same check's own await, on the path where no person's input is seen, comes after this send's conversation check.
+// A native conversation change in the same pane and occupant (an in-place /clear: a new resume token) during that await
+// takes no Enter; the key's own identity check compares pane and occupant only. Red before: the Enter went to the new
+// conversation.
+it("a Claude conversation change during the Enter's person check, with no person input, gets no Enter (typing protection off)", async () => {
+  const f = fixture("claude-code", true, false, () => true);
+  const original = f.guard!.personInputSince.bind(f.guard!);
+  let paused = false;
+  vi.spyOn(f.guard!, "personInputSince").mockImplementation(async (name, since, o) => {
+    if (!paused && f.commands.some(command => command.includes("paste-buffer"))) {
+      paused = true;
+      f.db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-after-clear", f.node.id);
+    }
+    return original(name, since, o);
+  });
+  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
+  expect(paused).toBe(true);
+  expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+  expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
+});
 it.each(["claude-code", "codex"] as const)("conditional %s send refuses replacement after paste before Enter", async runtime => {
   const f = fixture(runtime); f.beforeKeys(f.replace);
   const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
