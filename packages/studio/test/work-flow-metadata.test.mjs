@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { handle, metadataId } from "../server/places/work.mjs";
-import { projectTitle, flowMap } from "../server/places/lib/planproof.mjs";
+import { projectTitle, missionShape, flowMap } from "../server/places/lib/planproof.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const dirs = [];
@@ -62,6 +62,13 @@ test("every anomaly rule holds: two ids, a second metadata, an unreadable mappin
   assert.equal(projectTitle(y("metadata: { name: A, name: B }\n")), null, "a repeated name reads as absent");
   const cfg = root({ "two/project.yaml": y("metadata: { id: two, id: other }\n") });
   assert.deepEqual((await get(cfg, "/projects")).projects, [], "not listed");
+});
+
+test("block metadata keeps hashes in names and drops trailing comments", () => {
+  assert.equal(projectTitle('metadata:\n  name: "C# API" # project'), "C# API");
+  assert.equal(missionShape("metadata:\n  name: 'Sprint #3: Checkout' # release").name, "Sprint #3: Checkout");
+  assert.equal(projectTitle("metadata:\n  name: C# API # project"), "C# API");
+  assert.equal(projectTitle("metadata:\n  name: # no name"), null);
 });
 
 test("the block form is unchanged", () => {

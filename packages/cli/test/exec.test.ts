@@ -48,7 +48,7 @@ function setup(body = "scenario:reply PONG", env: Record<string, string> = {}, p
     ...process.env, OPENRIG_HOME: home, OPENRIG_SESSION_NAME: SEAT, EXEC_QUEUE_FILE: queueFile,
     PATH: [join(home, "node_modules", ".bin"), dirname(process.execPath), process.env.PATH].join(delimiter), ...env,
   };
-  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_EXISTING_SESSION", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
+  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_EXISTING_SESSION", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "EXEC_TEST_RECORD_RENAME", "EXEC_TEST_RECORD_PLATFORM", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
   return { home, env: runEnv, queueFile };
 }
 type Home = ReturnType<typeof setup>;
@@ -273,6 +273,49 @@ describe("rig exec", () => {
     expect((await ended(h, startedId(waiter.out())!)).outcome).toBe("completed");
     expect(notes(h).join("\n")).not.toContain("cancel requested");
   }, 55_000);
+
+  // Windows refuses to replace a file while another process has it open, as the requesting CLI's poll of the run file
+  // does for a moment while the connector records its start. The test refuses the connector's replaces of its run file
+  // and names the platform that replace assumes, so each case runs the same on any host.
+  const refusedRun = async (refusals: string, platform: string) => {
+    const h = setup(undefined, { EXEC_TEST_RECORD_RENAME: refusals, EXEC_TEST_RECORD_PLATFORM: platform });
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude"]);
+    const runId = startedId(result.out);
+    expect(runId, result.out).toBeDefined();
+    return { h, runId: runId!, log: () => readFileSync(runFile(h, runId!).connectorLog, "utf8") };
+  };
+
+  it("keeps a run going when Windows refuses its run file's replace a few times", async () => {
+    const { h, runId, log } = await refusedRun("0:3", "win32");
+    expect(await ended(h, runId)).toMatchObject({ state: "finished", outcome: "completed" });
+    expect(log()).not.toContain("couldn't be updated");
+  }, 40_000);
+
+  it("reports a run file it can't update when the run starts, and still sends the turn", async () => {
+    const { h, runId, log } = await refusedRun("0:6", "win32");
+    // One try and five retries refuse the start's copy; the end's copy, the seventh replace, goes through.
+    expect(await ended(h, runId)).toMatchObject({ state: "finished", outcome: "completed" });
+    expect(log()).toContain(`${runId} started, but its run file couldn't be updated (EPERM: operation not permitted, rename `);
+    expect(log()).toContain("The turn goes ahead; rig exec status still shows the run's state.");
+    expect(notes(h).join("\n")).toMatch(/executor fake-acp-agent 0\.0\.1/);
+  }, 40_000);
+
+  it("ends a run once when its run file can't be updated at the end, and keeps the outcome", async () => {
+    const { h, runId, log } = await refusedRun("1:6", "win32");
+    await until(() => (/couldn't be updated|before this connector finished/.test(log()) ? true : undefined));
+    expect(log()).not.toContain("before this connector finished");
+    expect(log()).toContain(`${runId} ended with outcome completed, but its run file couldn't be updated (EPERM: operation not permitted, rename `);
+    expect(runFile(h, runId).state).toBe("started"); // the copy lags; the run's own record has the end
+    expect(withHome(h, () => readRun(runId))).toMatchObject({ state: "finished", outcome: "completed" });
+    expect((await rig(h, ["status", runId])).out).toContain("finished, outcome completed");
+    expect(notes(h).join("\n")).not.toContain("after the run had been recorded");
+  }, 40_000);
+
+  it("tries a refused replace of the run file once off Windows", async () => {
+    const { h, runId, log } = await refusedRun("0:1", "linux");
+    expect(await ended(h, runId)).toMatchObject({ state: "finished", outcome: "completed" });
+    expect(log()).toContain(`${runId} started, but its run file couldn't be updated (EPERM: operation not permitted, rename `);
+  }, 40_000);
 
   it("starts a row's task once: a second start or a retry returns the same run, and --again starts another after it ends", async () => {
     const h = setup();

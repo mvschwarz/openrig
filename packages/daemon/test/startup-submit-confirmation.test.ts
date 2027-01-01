@@ -11,7 +11,7 @@ import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
-import { startupSubmissionEvidence } from "../src/domain/startup-submission-evidence.js";
+import { startupSubmissionEvidence, waitForClaudeInputBox } from "../src/domain/startup-submission-evidence.js";
 import { COMMUNITY_FIRST_INPUT_BUDGET_BYTES, StartupOrchestrator, startupProofHeldBackWarning, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -570,6 +570,35 @@ describe("startup prompt submission", () => {
     expect(f.submitted).toHaveLength(1);
     expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
   });
+  // A kernel seat's failing start (Claude Code 2.1.355 and 2.1.356): the look after the startup Enter found Claude's input box
+  // drawn with only its `Try "…"` suggestion, our paste not drawn yet. Claude then drew the paste as a label one line longer
+  // than the text sent, its Enter taken into the paste, and never sent it. The suggestion is a transient that is looked at
+  // again; the label then gets the guarded Enter. A suggestion that stays gets no Enter.
+  const freshBox = (body: string) => [" ▐▛███▛█   Claude Code v2.1.356", "▝▜██████▀  Sonnet 5.6 · Claude subscription",
+    " ▝▝   ▝▝   ~/project", "", `${"─".repeat(56)} worker@startup-submit ─`, `❯ ${body}`, "─".repeat(80),
+    "  ⏵⏵ auto mode on (shift+tab to cycle)", ""].join("\n");
+  it("looks again at an input box with only Claude's suggestion, then presses Enter again on the label that took the Enter", async () => {
+    const f = fixture(1);
+    nobodyTyped(f);
+    let looks = 0;
+    f.tmux.capturePaneContent.mockImplementation(async () => f.submitted.length ? freshBox("")
+      : ++looks === 1 ? freshBox('Try "fix lint errors"') : freshBox(`[Pasted text #1 +${newlines(sentPrompt(f)) + 1} lines]`));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(result.ok && result.submission).toBeUndefined();
+    expect(f.tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
+    expect(f.submitted).toEqual([sentPrompt(f)]);
+  });
+  it("presses nothing more for an input box that keeps only Claude's suggestion, and stays unverified", async () => {
+    const f = fixture(1);
+    nobodyTyped(f);
+    f.tmux.capturePaneContent.mockImplementation(async () => freshBox('Try "fix lint errors"'));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(1 + SETTLE_LOOKS);
+  });
   it("reports a lone label that never clears after its Enter retries as still staged, to press Enter", async () => {
     const f = fixture(99);
     nobodyTyped(f);
@@ -586,6 +615,29 @@ describe("startup prompt submission", () => {
     const result = await f.start();
     expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
     expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+  });
+  // Nobody had typed when startup first looked after its Enter, then a person pasted during the looks that follow: the lone
+  // label in the box may now be theirs. Whether the terminal was used is read again right before the guarded Enter, so
+  // nothing is pressed on it, and the start is reported unverified with why.
+  it("presses no guarded Enter on a lone label when the terminal was used during the looks after the paste", async () => {
+    const f = fixture(99);
+    let reads = 0;
+    Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => (reads++ === 0 ? null : Date.now() + 60_000)) });
+    f.tmux.capturePaneContent.mockImplementation(async () => otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+    expect(result.ok && result.submission?.reasons).toContain("Startup submission is unverified: the terminal was used after OpenRig's paste, so the collapsed paste label in the input box may not be OpenRig's, and nothing more was pressed.");
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(f.submitted).toHaveLength(0);
+  });
+  // The control: with nobody typing at any read, the same label still gets its guarded Enter.
+  it("control: the same lone label gets its guarded Enter when nobody typed at either read", async () => {
+    const f = fixture(1);
+    nobodyTyped(f);
+    f.tmux.capturePaneContent.mockImplementation(async () => f.submitted.length ? composerCrop("") : otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
   });
   // A daemon started from a person's Claude Code inside tmux: startup couldn't find the composer's closing rule
   // after its own first paste. Claude's own records then decide: its UserPromptSubmit hook, or the conversation it saves once it
@@ -766,6 +818,21 @@ describe("startup prompt submission", () => {
     expect(screen).toHaveBeenCalledWith("%1");
     expect(screen.mock.invocationCallOrder[2]!).toBeLessThan(f.tmux.sendText.mock.invocationCallOrder[0]!);
     expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+  });
+  // `rig up` and the kernel's boot bind a Claude seat by its session only (no pane). Its screen is read by that session, so
+  // the paste doesn't go in while Claude is still starting, when Claude can take the Enter into the paste.
+  it("waits for the input box of a seat bound by its session only, reading the session's screen", async () => {
+    const f = fixture(0);
+    const screens = [noInputLine, noInputLine, inputBoxScreen];
+    const captureSessionScreen = vi.fn(async (_session: string) => screens.length > 1 ? screens.shift()! : screens[0]!);
+    Object.assign(f.tmux, { captureSessionScreen });
+    const result = await f.start({ binding: { id: "binding", nodeId: f.session.nodeId, tmuxSession: "worker@startup-submit",
+      tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/fixture" } });
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(result.ok && result.submission).toBeUndefined();
+    expect(captureSessionScreen).toHaveBeenCalledTimes(3);
+    expect(captureSessionScreen).toHaveBeenCalledWith("worker@startup-submit");
+    expect(captureSessionScreen.mock.invocationCallOrder[2]!).toBeLessThan(f.tmux.sendText.mock.invocationCallOrder[0]!);
   });
   it("pastes a fresh seat's startup text as before when the input box doesn't appear within the bound", async () => {
     const f = fixture(0);
@@ -1009,5 +1076,23 @@ describe("startupProofHeldBackWarning (#1623)", () => {
   });
   it("still reads as a held-back line when no specific reason was recorded", () => {
     expect(startupProofHeldBackWarning(undefined)).toMatch(/could not be confirmed: it was not observed submitted\.$/);
+  });
+});
+
+// Claude Code 2.1.356 draws a mail banner above its input box at start. The wait before a fresh seat's startup paste still
+// reads the box through it: it waits while Claude is still drawing, and returns once the box is there. The screen's shape is
+// the one seen on a real seat; its folder and seat names here are invented.
+describe("the input-box wait on Claude Code 2.1.356's start screen", () => {
+  const starting = ["$ ( . '/tmp/openrig-tmux-send-acme.txt' )", " ▐▛███▛█   Claude Code v2.1.356", "▝▜██████▀  Haiku 5.5 · Claude subscription",
+    " ▝▝   ▝▝   ~/work/acme/ws"].join("\n");
+  const drawn = [starting, "", "  ✉ You've got mail · a letter from the Claude Code team · /letter to open", "",
+    "─".repeat(67) + " worker@acme ─", "❯ ", "─".repeat(80), "  ⏵⏵ bypass permissions on (shift+tab to cycle)"].join("\n");
+  it("waits while Claude is still drawing and returns once the box is drawn under the banner", async () => {
+    const screens = [starting, starting, drawn];
+    const read = vi.fn(async () => screens.shift() ?? drawn);
+    const sleep = vi.fn(async () => {});
+    await waitForClaudeInputBox(read, sleep);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
   });
 });

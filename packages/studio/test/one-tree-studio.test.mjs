@@ -77,7 +77,7 @@ test("a paired machine's services sit with their rig in the tree, shown and not 
   assert.equal(t.count.agents, 2); assert.equal(t.count.services, 2);
   assert.equal(model.rows.length, 2, "services are never rows: not in cards, the table, counts, Needs you or Ask");
   const svc = shop.children.filter((s) => s.service).map((s) => s.state.svc);
-  assert.deepEqual(svc.map((s) => [s.name, s.words, s.cls]), [["build", "Offline", "offline"], ["runner", "Running", "idle"]]);
+  assert.deepEqual(svc.map((s) => [s.name, s.words, s.cls]), [["build", "Stopped unexpectedly", "lost"], ["runner", "Running", "idle"]]);
   for (const s of shop.children.filter((x) => x.service)) assert.ok(!("id" in s.state), "a service's state carries no row id, so the rig's count skips it");
 });
 

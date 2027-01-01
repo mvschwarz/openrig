@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import type Database from "better-sqlite3";
 import { ConfigStore } from "./config-store.js";
 import { getOpenRigHome } from "./openrig-compat.js";
+import { selectedRecordUnusable } from "./selected-endpoint.js";
 
 /** An explicit configured DB wins; otherwise retain the last launch's --db selection. Either is returned as written,
  *  never normalized, so a symlink followed by ".." names the file the OS opens. Another home's choice is read the same
@@ -12,6 +13,8 @@ export function resolveLocalDbOverride(home = getOpenRigHome(), configuredIn?: {
   launchDb: () => string | undefined = () => launchRecordDb(home) ?? undefined): string | undefined {
   const configured = configuredIn ?? new ConfigStore().resolveWithSource("db.path");
   if (configured.source !== "default" && typeof configured.value === "string") return configured.value;
+  // #5755: a selected home's daemon.json that is there but can't be used is never read again (it may be a FIFO).
+  if (home === getOpenRigHome() && selectedRecordUnusable()) return undefined;
   // No launch record, or one that can't be read: this home uses its default, never searching other homes.
   return launchDb();
 }

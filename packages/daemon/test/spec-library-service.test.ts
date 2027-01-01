@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SpecLibraryService } from "../src/domain/spec-library-service.js";
@@ -135,6 +135,74 @@ describe("SpecLibraryService", () => {
     lib.scan();
     const id2 = lib.list()[0]!.id;
     expect(id1).toBe(id2);
+  });
+
+  it.each([
+    ["agent.yaml", VALID_AGENT_YAML],
+    ["rig.yml", VALID_RIG_YAML],
+  ])("rename keeps the directory entrypoint %s and its comments", (file, yaml) => {
+    const folder = join(tmpDir, "team");
+    mkdirSync(folder);
+    writeFileSync(join(folder, file), "# local guidance\n" + yaml);
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    expect(lib.rename(entry.id, "builder")).toMatchObject({
+      ok: true, entry: { id: entry.id, sourcePath: entry.sourcePath, name: "builder" },
+    });
+    expect(lib.get(entry.id)?.yaml).toContain("# local guidance");
+  });
+
+  it("rename replaces a folder's spec in one step instead of writing over its only copy", () => {
+    const folder = join(tmpDir, "impl");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML);
+    chmodSync(join(folder, "agent.yaml"), 0o666); // more than the usual umask gives a new file
+    const before = join(tmpDir, "before.txt");
+    linkSync(join(folder, "agent.yaml"), before);
+    const lib = createLibrary();
+    lib.scan();
+
+    expect(lib.rename(lib.list()[0]!.id, "builder")).toMatchObject({ ok: true });
+    // Writing into the old file would show through its second name.
+    expect(readFileSync(before, "utf-8")).toBe(VALID_AGENT_YAML);
+    expect(readdirSync(folder)).toEqual(["agent.yaml"]);
+    expect(statSync(join(folder, "agent.yaml")).mode).toBe(statSync(before).mode);
+  });
+
+  it("rename moves a nested file with a name of its own, unless the new name is taken", () => {
+    const folder = join(tmpDir, "agents", "impl");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "custom.yaml"), VALID_AGENT_YAML);
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    writeFileSync(join(folder, "builder.yaml"), "taken");
+    expect(lib.rename(entry.id, "builder")).toMatchObject({ ok: false, code: "conflict" });
+    expect(existsSync(join(folder, "custom.yaml"))).toBe(true);
+
+    rmSync(join(folder, "builder.yaml"));
+    expect(lib.rename(entry.id, "builder")).toMatchObject({
+      ok: true, entry: { name: "builder", sourcePath: join(folder, "builder.yaml") },
+    });
+    expect(readFileSync(join(folder, "builder.yaml"), "utf-8")).toMatch(/^name: builder$/m);
+    expect(existsSync(join(folder, "custom.yaml"))).toBe(false);
+  });
+
+  it("rename leaves other fields that reuse the name through a YAML alias", () => {
+    const folder = join(tmpDir, "impl");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML.replace("name: test-agent", "name: &label impl\ndescription: *label # same as the name"));
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    expect(lib.rename(entry.id, "builder")).toMatchObject({ ok: true });
+    const renamed = lib.get(entry.id)!.yaml;
+    expect(renamed).toMatch(/^name: builder$/m);
+    expect(renamed).toMatch(/^description: impl # same as the name$/m);
   });
 
   it("scan discovers nested specs and preserves relative paths in IDs", () => {
