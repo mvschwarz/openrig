@@ -759,11 +759,13 @@ seatRoutes.post("/move-work", async (c) => {
   const lifecycle = seatLifecycleService(c);
   const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");
   const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
-  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
+  // Each side is read as seat status reads it (requestedSeat), so a move reaches the seats status names. The move keeps the
+  // names as given, so a retry of a finished move, which names its seats as the move did, is still recognized once a seat
+  // is gone and that reading gives another name.
+  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(requestedSeat(c, ref)),
     ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
-  // Each side is read as seat status reads it (requestedSeat), so a move reaches the seats status names.
   const result = service.run({
-    source: requestedSeat(c, body.source), destination: requestedSeat(c, body.destination), actor,
+    source: body.source, destination: body.destination, actor,
     reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "seat move",
     dryRun: body.dryRun === true,
     ...(typeof body.moveId === "string" ? { moveId: body.moveId } : {}),

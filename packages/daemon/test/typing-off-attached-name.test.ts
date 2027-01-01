@@ -256,6 +256,19 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         expect(seen).toEqual([{ seat: "lead-desk@hq", claude: claudeSeat }, { seat: "lead-desk@hq", claude: claudeSeat }, { seat: "lead-desk@hq", claude: claudeSeat }]);
         expect(seen.every(({ claude }) => !(claude as { pristine?: true }).pristine)).toBe(true);
       });
+
+      // A finished move keeps the names it was given. Its retry with the same move id names them the same way, so once the rig
+      // is archived, and the address names no seat, the retry still gets the move's recorded result. Red before: the move kept
+      // the address the name was read as, the retry was read as the name itself, and it answered seat_not_found.
+      it("a finished move of its work is answered from its record when retried after the seat is gone", async () => {
+        const move = { source: OWN, destination: "worker-a@team", moveId: "move-own-1", operator: "operator@team" };
+        expect(await post("/api/seat/move-work", move)).toMatchObject({ status: 200, body: { ok: true, dryRun: false, retry: false, moveId: "move-own-1",
+          source: { session: OWN }, destination: { session: "worker@nowhere" } } });
+        expect(rigs.archiveRig(hq.id)).toBe(true);
+        expect(await statusOf("lead-desk@hq")).toMatchObject({ code: "seat_not_found" });
+        expect(await post("/api/seat/move-work", move)).toMatchObject({ status: 200, body: { ok: true, dryRun: false, retry: true, moveId: "move-own-1",
+          source: { session: OWN } } });
+      });
     });
 
     // The lone seat: its own attached tmux name ends in that machine's id, and the shorter name names no seat there. That name is
