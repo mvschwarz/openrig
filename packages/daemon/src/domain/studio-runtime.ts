@@ -383,25 +383,34 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       teamTimer.unref();
     }
     const herdrRunning = (team: StudioTeamListener): boolean => { try { return fs.lstatSync(team.herdrSocket).isSocket(); } catch { return false; } };
+    // One start at a time: while a started server is coming up (until its socket appears or the checks end), another ask (the page's
+    // retry, a second viewer) starts nothing more.
+    let herdrPending = false;
     const herdr = {
       state: (): StudioHerdrState => ({ available: !!options.team, running: !!options.team && herdrRunning(options.team) }),
       start: async (): Promise<StudioHerdrStart> => {
         const team = options.team;
         if (!team) return { ok: false, code: "herdr_unavailable", why: "Herdr isn't set up for Studio on this computer." };
         if (herdrRunning(team)) { void startTeam(); return { ok: true, started: false }; }
+        if (herdrPending) return { ok: true, started: false };
+        herdrPending = true;
         const bin = team.environment.STUDIO_HERDR_BIN, digest = team.environment.STUDIO_HERDR_SHA256;
         // The same Herdr the team plan found and checked: a binary that changed since isn't run.
-        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) return { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." };
+        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) { herdrPending = false; return { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." }; }
         try {
           // Herdr's own server, on its own: it outlives Studio and Core, as if the person had started it.
           const child = spawn(bin, ["server"], { env: herdrServerEnv(options.environment, team.herdrSocket), cwd: options.environment.HOME || undefined, detached: true, stdio: "ignore" });
           child.on("error", () => { /* said by the checks below: no socket comes */ });
           child.unref();
         } catch (error) {
+          herdrPending = false;
           return { ok: false, code: "herdr_not_started", why: `Herdr didn't start: ${(error as Error).message}` };
         }
-        // The listener starts as soon as Herdr's socket is there, not at the next 15 s check.
-        void (async () => { for (let i = 0; i < HERDR_START_CHECKS && !closeRequested; i++) { await delay(HERDR_START_CHECK_MS); if (herdrRunning(team)) { await startTeam(); return; } } })();
+        // The listener starts as soon as Herdr's socket is there, not at the next 15 s check; the pending start ends either way.
+        void (async () => {
+          try { for (let i = 0; i < HERDR_START_CHECKS && !closeRequested; i++) { await delay(HERDR_START_CHECK_MS); if (herdrRunning(team)) { await startTeam(); return; } } }
+          finally { herdrPending = false; }
+        })();
         return { ok: true, started: true };
       },
     };

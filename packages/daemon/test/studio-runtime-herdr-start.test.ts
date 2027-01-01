@@ -86,6 +86,16 @@ it("the Herdr it starts has the person's PATH and HOME and Herdr's socket, never
   expect(run.env).toEqual({ PATH: process.env.PATH, HOME: s.dir, HERDR_SOCKET_PATH: s.herdrSocket, OPENRIG_TEST_SECRET: null });
 });
 
+it("asked again while Herdr is still coming up (a retry, a second viewer): one server, never a second spawn", async () => {
+  const s = await studio();
+  const [a, b] = await Promise.all([s.runtime.herdr.start(), s.runtime.herdr.start()]);
+  expect([a, b]).toContainEqual({ ok: true, started: true });
+  expect(await s.runtime.herdr.start()).toEqual({ ok: true, started: false });   // still before the socket
+  expect(await until(() => existsSync(s.herdrSocket) && lstatSync(s.herdrSocket).isSocket())).toBe(true);
+  await delay(300);
+  expect((await s.herdrRuns()).map(r => r.args)).toEqual([["server"]]);
+}, 30_000);
+
 it("a Herdr binary that changed since Studio started isn't run", async () => {
   const s = await studio({ digest: "0".repeat(64) });
   const r = await s.runtime.herdr.start();
