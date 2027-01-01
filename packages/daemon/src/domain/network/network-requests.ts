@@ -1264,6 +1264,13 @@ function noteHeld(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Date
   receipt.last_error = words;
 }
 
+/** This daemon's words for a not-taken wait. The network sees only silence, so the agent "may have closed", never that it's gone. The receipt
+ *  knows the agent only by its address, so it's "the agent this request went to" (the network's own name for it never travels here). */
+const NOT_TAKEN_NOTE = {
+  woken: "The agent this request went to was woken for this request and hasn't taken it. Its session may have closed. Its person can open it and ask it to check its OpenRig work. If it's urgent, give the request to another agent or cancel it.",
+  quiet: "The agent this request went to hasn't been heard from on the network since this request was sent. Its person can open it and ask it to check its OpenRig work. If it's urgent, give the request to another agent or cancel it.",
+} as const;
+
 /** Only the hub's explicit wait travels. Arbitrary notes and question text never enter the receipt. */
 async function retainNetworkWait(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession, receipt: RequestRow,
   shown: HubItem, now: () => Date, live: () => boolean): Promise<void> {
@@ -1284,6 +1291,12 @@ async function retainNetworkWait(deps: NetworkRequestDeps, binding: NetworkBindi
       if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
     }
   }
+  // A pending request whose holder the hub says was woken for it and hasn't taken it, or hasn't been heard from since it was sent:
+  // the same honest wait a chat asker hears, as data (the hub's holderPickup), so this seat and its person see it too.
+  if (!wait && shown.state === "pending" && (shown.holderPickup?.state === "woken-not-taken" || shown.holderPickup?.state === "quiet")
+    && typeof shown.holderPickup.since === "string") {
+    wait = { kind: "not-taken", hubQitemId: null, localQitemId: null, blockerState: shown.holderPickup.state, observedAt: now().toISOString(), since: shown.holderPickup.since };
+  }
   if (!live()) return;
   let prior: NetworkWait | null = null;
   try { prior = JSON.parse(receipt.remote_wait ?? "null") as NetworkWait | null; } catch { /* replace an unreadable cache */ }
@@ -1291,7 +1304,10 @@ async function retainNetworkWait(deps: NetworkRequestDeps, binding: NetworkBindi
   if (JSON.stringify(state(prior)) !== JSON.stringify(state(wait))) {
     if (!writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER,
       transitionNote: wait?.kind === "requester-question" ? "The network work is waiting on a question to its requester."
-        : wait ? "The network work is waiting on another request; its details are not visible here." : "The network work is no longer blocked on another request." }))) return;
+        : wait?.kind === "not-taken" ? NOT_TAKEN_NOTE[wait.blockerState === "quiet" ? "quiet" : "woken"]
+        : wait ? "The network work is waiting on another request; its details are not visible here."
+        : prior?.kind === "not-taken" ? "The network no longer reports the earlier pickup status for this request."
+        : "The network work is no longer blocked on another request." }))) return;
   }
   deps.db.prepare("UPDATE network_requests SET remote_wait = ? WHERE local_qitem_id = ? AND settled_at IS NULL")
     .run(wait ? JSON.stringify(wait) : null, receipt.local_qitem_id);

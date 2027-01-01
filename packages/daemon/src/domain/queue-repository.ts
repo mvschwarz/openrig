@@ -2151,7 +2151,7 @@ export class QueueRepository {
   /** Startup wires this after queue/watchdog composition. Tests may also call
    * it after reconstruction; it only reconciles queue-owned repeating timers. */
   reconcileWaitReminders(changedQitem?: string, proofChanged = false): void {
-    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged);
+    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged, id => this.isPersonAddress(id));
   }
 
   /** Observe committed queue changes; callbacks should schedule work, not perform it inline. */
@@ -7341,7 +7341,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         evidence: input.wakeProgressEvidence,
         initialSeconds: input.wakeAfterSeconds, maxSeconds: input.wakeMaxSeconds,
         message: input.wakeMessage ?? `Resume parked qitem ${input.qitemId} and inspect current evidence.`,
-        owner: qitem.destinationSession, actor: input.actorSession,
+        owner: qitem.destinationSession, actor: input.actorSession, isPersonAddress: id => this.isPersonAddress(id),
       });
       parkWake = { kind: "timer", ref: job.jobId };
     } else if (input.wakeAfterSeconds != null) {
@@ -7888,7 +7888,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       // A queue-wait timer (--wake-after with --wake-max) follows the blocker to its successor. A plain --wake-after reminder is about
       // this row, not its blocker: while it's live it stays as it is, due when the person asked for it.
       const timerJob = oldWake?.kind === "timer" ? jobs.getById(oldWake.ref) : null;
-      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo)
+      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo, id => this.isPersonAddress(id))
         || (timerJob.state === "active" && !isQueueWait(timerJob.specYaml)));
       if (!input.keepBackstop) {
         if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
@@ -11809,7 +11809,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       const value = wait as NetworkWait;
       if (typeof value.observedAt !== "string") return null;
       if (value.kind === "outside-unavailable") return typeof value.message === "string" ? value : null;
-      return ["requester-question", "another-request"].includes(value.kind) ? value : null;
+      return ["requester-question", "another-request", "not-taken"].includes(value.kind) ? value : null;
     } catch { return null; }
   }
 
@@ -11818,9 +11818,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const inHand = listed?.row && listed.row.qitem_id === qitemId ? listed.row : undefined;
     const reads = listed?.reads && inHand ? { ...listed.reads, row: inHand } : listed?.reads;
     const view = readWaitingView(this.db, qitemId, listed?.reads?.activity ?? this.activityReader, target => this.acceptsDestination(target), reads);
-    if (view?.blocker?.owner === OPENRIG_SENDER) {
-      const networkWait = this.networkWaitFor(view.blocker.ref);
-      if (networkWait) view.blocker.networkWait = networkWait;
+    if (view?.blocker) {
+      // The network request itself and work waiting on it share the connector's observed state.
+      const networkId = view.owner === OPENRIG_SENDER ? qitemId : view.blocker.owner === OPENRIG_SENDER ? view.blocker.ref : null;
+      const networkWait = networkId ? this.networkWaitFor(networkId) : null;
+      if (networkWait) {
+        view.blocker.networkWait = networkWait;
+        if (networkWait.kind === "not-taken") view.blocker.state = networkWait.blockerState;
+      }
     }
     // A blocker on another host's item: what this daemon last read of it. Its state and owner only when it was read.
     const remoteRef = view?.blocker ? parseHostBlockerRef(view.blocker.ref) : null;
