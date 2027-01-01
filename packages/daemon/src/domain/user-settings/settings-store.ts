@@ -21,6 +21,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
 import { isIP } from "node:net";
+import { writeCheckArgvProblem } from "../write-check.js";
 
 const DEFAULT_CONFIG_PATH = path.join(
   process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
@@ -318,6 +319,9 @@ export const SETTINGS_VALID_KEYS = [
   // Under explicit-only, an ask that needs a person must be addressed to the person;
   // without a human registry, explicit-only posts everything, as always does.
   "queue.wake_human_rung",
+  // The optional write check: an argv (JSON array string) run before covered queue and transport writes; "" = off.
+  // Same lockstep contract as the other queue keys.
+  "queue.write_check",
 ] as const;
 
 export type SettingsValidKey = typeof SETTINGS_VALID_KEYS[number];
@@ -466,6 +470,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
   "queue.wake_human_rung": { primary: "OPENRIG_QUEUE_WAKE_HUMAN_RUNG" },
   "queue.wake_swap_grace_seconds": { primary: "OPENRIG_QUEUE_WAKE_SWAP_GRACE_SECONDS" },
+  "queue.write_check": { primary: "OPENRIG_QUEUE_WRITE_CHECK" },
 };
 
 const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
@@ -601,6 +606,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
   "queue.wake_human_rung": ["queue", "wakeHumanRung"],
   "queue.wake_swap_grace_seconds": ["queue", "wakeSwapGraceSeconds"],
+  "queue.write_check": ["queue", "writeCheck"],
 };
 
 export type SettingSource = "env" | "file" | "default";
@@ -625,7 +631,7 @@ export function isSettingsValidKey(key: string): key is SettingsValidKey {
  * of the event stream could not see before is that they changed at all, so a change is published as
  * `settings.changed`. Recording it is the point; refusing it would take away a path people use.
  */
-export const BOUNDARY_SETTING_KEYS: readonly SettingsValidKey[] = ["files.allowlist", "progress.scan_roots"];
+export const BOUNDARY_SETTING_KEYS: readonly SettingsValidKey[] = ["files.allowlist", "progress.scan_roots", "queue.write_check"];
 
 export function isBoundarySettingKey(key: string): boolean {
   return (BOUNDARY_SETTING_KEYS as readonly string[]).includes(key);
@@ -1023,6 +1029,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "queue.wake_unconfirmed_window_minutes": return 30;
     case "queue.wake_swap_grace_seconds": return 180;
     case "queue.wake_human_rung": return "always";
+    case "queue.write_check": return "";
     default: return "";
   }
 }
@@ -1419,6 +1426,12 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "queue.wake_swap_grace_seconds": positiveIntegerConstraint("queue.wake_swap_grace_seconds"),
   "queue.wake_human_rung": choiceConstraint(["always", "explicit-only"],
     (raw) => `Invalid value for queue.wake_human_rung: must be "always" or "explicit-only", got "${raw}"`),
+  // An argv, never a shell string: "" (off), or a JSON array whose first item is an absolute path. A value that fails this
+  // from the environment or a hand-edited file falls back to the default, off, with a warning: it never runs something else.
+  "queue.write_check": (raw) => {
+    const problem = writeCheckArgvProblem(raw ?? "");
+    if (problem) throw new Error(`Invalid value for queue.write_check: ${problem}, or "" for off; got "${raw}"`);
+  },
   "decisions.template_dir": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");

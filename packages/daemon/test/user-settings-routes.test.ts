@@ -168,7 +168,9 @@ describe("config routes (User Settings v0)", () => {
     // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
     // + 1 runtime.codex.prereview_window_seconds (opt-in pre-review window for Codex PermissionRequest hooks; default 0, off).
-    expect(Object.keys(body.settings).length).toBe(132); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app + runtime.codex.prereview_window_seconds
+    // + 1 queue.write_check (the optional write check's argv; default "", off).
+    expect(body.settings["queue.write_check"]).toMatchObject({ value: "", source: "default", defaultValue: "" });
+    expect(Object.keys(body.settings).length).toBe(133); // + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app + runtime.codex.prereview_window_seconds + queue.write_check
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

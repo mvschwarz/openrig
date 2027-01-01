@@ -167,6 +167,10 @@ Keys:
                            permission prompts still reach a person,
                            choice prompts follow this setting; unavailable human delivery stays a visible row;
                            an unreadable registry does not suppress eligibility; delivery still needs a ready route)
+                         write_check (off by default; a JSON array argv, ["/abs/path/checker", "arg"...], never a shell string:
+                           runs before queue create, update (including block and close), claim, unclaim, handoff,
+                           handoff-and-complete, accepting a pulled item, send and broadcast; the write as JSON on stdin;
+                           exit 0 allows, 75 refuses, anything else fails open with a printed advisory)
   retention.*            enabled, transitions_days, watchdog_days, usage_samples_days,
                          watchdog_keep_per_job, batch_size
   retention.recaps_keep  keep this many superseded recaps per seat after each successful recap-write.

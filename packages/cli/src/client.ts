@@ -384,6 +384,40 @@ export async function readOpenRigUrlRefusalBody(headers: Record<string, string>,
  *  seat is up, which often takes longer than the default 5 s. */
 export const SEAT_LAUNCH_TIMEOUT_MS = 120_000;
 
+/** The daemon's optional write check (queue.write_check) runs a checker with this env variable: `<hostId>:<token>:<depth>`. */
+export const WRITE_CHECK_RUN_ENV = "OPENRIG_WRITE_CHECK_RUN";
+/** The request header that carries it on a nested write. */
+export const WRITE_CHECK_RUN_HEADER = "X-OpenRig-Write-Check-Run";
+/** The write routes the daemon's write check covers (POST only). The marker goes on these and on nothing else: never on a
+ *  read, never on another route. */
+const WRITE_CHECK_COVERED_ROUTES: readonly RegExp[] = [
+  /^\/api\/queue\/create$/,
+  /^\/api\/queue\/pull\/accept$/,
+  /^\/api\/queue\/[^/]+\/(claim|unclaim|update|handoff|handoff-and-complete)$/,
+  /^\/api\/transport\/(send|send-expected|broadcast)$/,
+];
+
+/** Whether a request is a covered write (a POST to one of the routes above). */
+export function isWriteCheckCoveredRequest(method: string | undefined, path: string): boolean {
+  if ((method ?? "GET").toUpperCase() !== "POST") return false;
+  const bare = path.split("?")[0]!;
+  return WRITE_CHECK_COVERED_ROUTES.some((route) => route.test(bare));
+}
+
+/**
+ * The marker header for one request, from this process's env (set only inside a checker run): the token when the request
+ * goes to the daemon that issued it, and `<hostId>:-:<depth>` (token dropped) for any other daemon, such as a `--host`
+ * client's, since a live token never leaves its issuing daemon. Nothing when the env holds no well-formed marker.
+ */
+export function writeCheckRunHeader(env: NodeJS.ProcessEnv, toIssuingDaemon: boolean): Record<string, string> {
+  const raw = env[WRITE_CHECK_RUN_ENV]?.trim();
+  if (!raw || raw.length > 256) return {};
+  const parts = raw.split(":");
+  if (parts.length !== 3 || !parts[0] || !/^\d{1,6}$/.test(parts[2]!)) return {};
+  const [hostId, token, depth] = parts as [string, string, string];
+  return { [WRITE_CHECK_RUN_HEADER]: toIssuingDaemon && token !== "-" ? `${hostId}:${token}:${depth}` : `${hostId}:-:${depth}` };
+}
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
@@ -484,6 +518,15 @@ export class DaemonClient {
   }
 
   /** The endpoint's own instance id from /healthz, or undefined when it doesn't answer within a second. */
+  /** Whether this client reaches the daemon a write-check marker names: never a registered remote host's client; this home's
+   *  daemon with no direct address configured; a direct address only when it answers with that host id. */
+  private async reachesIssuingDaemon(marker: string): Promise<boolean> {
+    if (this.remoteTarget) return false;
+    if (!readOpenRigUrl()) return true;
+    const hostId = marker.split(":")[0];
+    return !!hostId && (await this.endpointSelfHostId()) === hostId;
+  }
+
   private async endpointSelfHostId(): Promise<unknown> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -671,7 +714,10 @@ export class DaemonClient {
       // as a host's headers_file does: it is never sent without the headers its owner configured. With them, a redirect isn't
       // followed, so they never reach another address. The reader refuses Authorization, Host, Content-* and X-OpenRig-*.
       const extra = this.extraHeaders();
-      const headers = { ...(init.headers as Record<string, string> ?? {}), ...extra, ...options?.headers, ...identity };
+      // The write check's marker, only on a covered write and only from inside a checker run (its env carries it).
+      const marker = process.env[WRITE_CHECK_RUN_ENV] && isWriteCheckCoveredRequest(init.method, path)
+        ? writeCheckRunHeader(process.env, await this.reachesIssuingDaemon(process.env[WRITE_CHECK_RUN_ENV]!)) : {};
+      const headers = { ...(init.headers as Record<string, string> ?? {}), ...extra, ...options?.headers, ...identity, ...marker };
       const redirect = this.headersFile ? redirectWithHeaders(extra, options?.redirect ?? "follow") : options?.redirect;
       const request = { ...init, headers, signal, ...(redirect ? { redirect } : {}) };
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;

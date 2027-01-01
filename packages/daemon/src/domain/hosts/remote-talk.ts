@@ -11,6 +11,20 @@ import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHo
 import { remoteJsonRequest, requestNeverConnected } from "./remote-daemon-http.js";
 import { broadcastTypingOff, sendIsTypingOff, typingOffSendRefusal, withLeftOut, type BroadcastTarget } from "./typing-off.js";
 
+/** The optional write check's marker header (queue.write_check), carried on a forward with its token already stripped. */
+const WRITE_CHECK_RUN_HEADER = "X-OpenRig-Write-Check-Run";
+/** The write check's refusal codes, which pass through from that machine unchanged (409, refusedBy kept). */
+const WRITE_CHECK_REFUSALS = new Set(["write_check_refused", "write_check_recursion_limit", "write_check_input_too_large"]);
+function writeCheckRefusalOf(remote: Record<string, unknown> | null): Record<string, unknown> | null {
+  return remote && typeof remote.error === "string" && WRITE_CHECK_REFUSALS.has(remote.error) ? remote : null;
+}
+/** A forward's marker header: only a stripped marker (`<host>:-:<depth>`) is ever sent; a live token never leaves its daemon. */
+function writeCheckRunHeaders(marker: string | undefined): Record<string, string> {
+  if (!marker) return {};
+  const [hostId, , depth] = marker.split(":");
+  return hostId && depth !== undefined ? { [WRITE_CHECK_RUN_HEADER]: `${hostId}:-:${depth}` } : {};
+}
+
 /** A send's deadline, as `rig send --host` bounds its own (plus any wait for the seat to go idle). */
 export const REMOTE_SEND_TIMEOUT_MS = 60_000;
 /** A capture's deadline: a read, so a slow answer is only unavailable. */
@@ -65,6 +79,8 @@ export interface RemoteSendInput {
    *  answered there and never typed again. The expected conversation is checked there too, where the conversation lives. */
   deliveryId?: string;
   expectedIdentity?: ExpectedConversation;
+  /** The inbound write-check marker of the request this forward serves (token stripped), when it carried one. */
+  writeCheckRun?: string;
 }
 
 /** What a refused repeat under a delivery id means for the person, by that machine's reason. Nothing was typed this time
@@ -127,7 +143,8 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
       fromAnotherHost: true,
     },
     // The remote derives the sender from this header, re-stamped here with the origin triple; a body claim is never it.
-    headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}) },
+    headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}),
+      ...writeCheckRunHeaders(input.writeCheckRun) },
     fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile,
   });
   const base = { host: input.host, session: input.session, stamp, sentLine };
@@ -159,11 +176,15 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
       return unconfirmed("The remote did not confirm delivery.", payload, res.status);
     }
     const outcome = typeof remote.outcome === "string" ? remote.outcome : remote.ok ? "delivered" : "not_delivered";
-    const receipt = Object.fromEntries((["identityContract", "checkedIdentity", "outboxIds"] as const)
+    // "advisories": that machine's own write check failed open; it is given at the top level, next to this daemon's.
+    const receipt = Object.fromEntries((["identityContract", "checkedIdentity", "outboxIds", "advisories"] as const)
       .filter((key) => remote[key] !== undefined).map((key) => [key, remote[key]]));
     return { status: 200, body: { ok: remote.ok, ...base, outcome, ...receipt, remote } };
   }
   if (res.kind === "http") {
+    // That machine's write check refused: nothing was sent there, and its refusal comes back as it gave it.
+    const checkRefusal = res.status === 409 ? writeCheckRefusalOf(remote) : null;
+    if (checkRefusal) return { status: 409, body: { ...checkRefusal, host: input.host } };
     // An older machine has no checked-send path: its API answers an unknown path 404 `not_found` (a missing seat names a reason).
     if (checked && res.status === 404 && remote?.error === "not_found" && typeof remote.reason !== "string") {
       return { status: 409, body: { ok: false, ...base, outcome: "unsupported", sent: false, reason: "remote_checked_send_unsupported",
@@ -216,6 +237,8 @@ export interface RemoteBroadcastInput {
    *  stops, so its fan-out, which waits too, doesn't type into a seat it hadn't started on, as a local one doesn't (#1513).
    *  Without a wait, the fan-out there runs to the end after the caller goes away, as a local one does (#3726). */
   signal?: AbortSignal;
+  /** The inbound write-check marker of the request this forward serves (token stripped), when it carried one. */
+  writeCheckRun?: string;
 }
 
 /** Broadcast on a registered machine: its own /api/transport/broadcast resolves the target on its topology and sends to
@@ -248,7 +271,8 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
       // the envelope, and any non-null value does, as the CLI's `rig broadcast --host` sends it.
       ...(input.enveloped ? { envelopeSender: origin ?? "unknown" } : {}),
     },
-    headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}) },
+    headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}),
+      ...writeCheckRunHeaders(input.writeCheckRun) },
     fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile, signal: input.signal,
   });
   const notSent = leftOut.length > 0 ? { leftOut } : {};
@@ -276,6 +300,9 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
   // A refusal before that machine's fan-out (a 4xx) sent nothing; a server error may have come partway through it.
   if (res.kind === "http") {
     if (res.status! >= 500) return unconfirmed(res.detail, res.status);
+    // That machine's write check refused before its fan-out: its refusal comes back as it gave it.
+    const checkRefusal = res.status === 409 ? writeCheckRefusalOf(remote) : null;
+    if (checkRefusal) return { status: 409, body: { ...checkRefusal, ...base } };
     return { status: 502, body: { ok: false, ...base, ...notSent, outcome: "refused", remoteStatus: res.status,
       remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}` } };
   }
