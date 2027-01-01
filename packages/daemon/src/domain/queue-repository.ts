@@ -222,6 +222,54 @@ function appendClosingResolution(previous: string | null, outcome: string | unde
   return previous ? `${previous}\n${outcome}` : outcome;
 }
 
+/** The update fields the pure helpers below read: what update() itself reads to choose its path and its final values. */
+export type QueueUpdatePreviewInput = Pick<QueueUpdateInput, "state" | "transitionNote" | "summary" | "closureRequiredAt" | "resolution"
+  | "actorSession">;
+
+/** Whether an update of a row in `currentState` takes the state-preserving append path (a note, a summary, a revised closure
+ *  deadline, or a repeat of a guarded terminal state) rather than a state write. update() decides with this. */
+export function isStatePreservingAppendUpdate(currentState: QueueState, input: Pick<QueueUpdateInput, "state" | "closureRequiredAt">): boolean {
+  const isGuardedTerminal = (["done", "canceled", "handed-off"] as const).includes(currentState as "done" | "canceled" | "handed-off");
+  const hasReestimate = input.closureRequiredAt !== undefined;
+  return input.state === undefined || (isGuardedTerminal && input.state === currentState) || (hasReestimate && input.state === currentState);
+}
+
+/** A revised closure deadline as update() stores it (ISO), or null when it isn't a valid timestamp (update() refuses it). */
+export function normalizedClosureDeadline(closureRequiredAt: string | undefined): string | null {
+  const deadline = typeof closureRequiredAt === "string" ? Date.parse(closureRequiredAt) : NaN;
+  return Number.isFinite(deadline) ? new Date(deadline).toISOString() : null;
+}
+
+/** The note a state-preserving append writes: the note as given, marked when the summary changed, with the deadline receipt
+ *  when the closure deadline is re-estimated. update() writes exactly this. */
+export function statePreservingAppendNote(qitem: Pick<QueueItem, "closureRequiredAt">, input: QueueUpdatePreviewInput,
+  closureRequiredAt: string | null): string | undefined {
+  const hasNote = typeof input.transitionNote === "string" && input.transitionNote.trim().length > 0;
+  const hasValidSummary = typeof input.summary === "string" && input.summary.trim().length > 0;
+  let note = hasValidSummary
+    ? (hasNote
+      ? (input.transitionNote!.includes("(summary updated)") ? input.transitionNote : `${input.transitionNote} (summary updated)`)
+      : "summary updated")
+    : input.transitionNote;
+  if (input.closureRequiredAt !== undefined) {
+    const receipt = `closure deadline re-estimated: ${qitem.closureRequiredAt ?? "(none)"} -> ${closureRequiredAt}; accepted by ${input.actorSession}`;
+    note = hasNote || hasValidSummary ? `${note}\n${receipt}` : receipt;
+  }
+  return note;
+}
+
+/** The blocker a state write leaves: the effective one while blocked, and null on any other state (a clear). */
+export function nextBlockedOnFor(nextState: QueueState | undefined, effectiveBlockedOn: string | null): string | null {
+  return nextState === "blocked" ? effectiveBlockedOn : null;
+}
+
+/** The resolution a state write leaves: the outcome appended only when an open row closes, else the row's own, unchanged. */
+export function nextResolutionFor(qitem: Pick<QueueItem, "state" | "resolution">, nextState: QueueState | undefined, outcome: string | undefined): string | null {
+  return isBlockerLive(qitem.state) && !isBlockerLive(nextState as QueueState)
+    ? appendClosingResolution(qitem.resolution, outcome)
+    : qitem.resolution;
+}
+
 /** The notice the seat holding a source gets when a cross-host handoff delivered a successor and the source kept its state: only what the
  *  record holds (the destination, the host and the successor id) and the source's id and state. */
 function keptHandoffNoticeBody(qitemId: string, state: string, record: Pick<KeptHandoffRecord, "toSession" | "hostId" | "successorId">): string {
@@ -6975,6 +7023,34 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
   /** The blocker an update of `qitem` leaves it waiting on: the one the update names, else the row's own. A claimed item
    *  has no current gate, but re-parking without --blocked-on retains the previous park's gate, as it did before claim
    *  cleared the row. Read-only: the route checks a park's blocker on another host with it before the write. */
+  /**
+   * What an update of `qitem` would write, previewed with the same helpers update() writes with, for the optional write
+   * check: which path it takes (a state-preserving append, or a state write), the note, summary, blocker and resolution it
+   * leaves, and the state-write fields as given. Read-only; it validates nothing (update() still refuses what it refuses).
+   */
+  previewUpdate(qitem: QueueItem, input: QueueUpdatePreviewInput & Pick<QueueUpdateInput, "expectState" | "reopen" | "closureReason"
+    | "closureTarget" | "blockedOn" | "wakeWatchdogId" | "wakeAfterSeconds" | "evidenceRef">): Record<string, unknown> {
+    if (isStatePreservingAppendUpdate(qitem.state, input)) {
+      const deadline = input.closureRequiredAt !== undefined ? normalizedClosureDeadline(input.closureRequiredAt) : null;
+      const hasValidSummary = typeof input.summary === "string" && input.summary.trim().length > 0;
+      return {
+        path: "append", state: qitem.state, expectState: input.expectState ?? null,
+        transitionNote: statePreservingAppendNote(qitem, input, deadline) ?? null,
+        summary: hasValidSummary ? input.summary : qitem.summary ?? null,
+        closureRequiredAt: input.closureRequiredAt !== undefined ? deadline : qitem.closureRequiredAt ?? null,
+        blockedOn: qitem.blockedOn ?? null, resolution: qitem.resolution ?? null,
+      };
+    }
+    const effective = this.effectiveBlockedOn(qitem, input);
+    return {
+      path: "state", state: input.state ?? null, expectState: input.expectState ?? null, reopen: input.reopen === true,
+      closureReason: input.closureReason ?? null, closureTarget: input.closureTarget ?? null,
+      transitionNote: input.transitionNote ?? null, summary: input.summary ?? null, evidenceRef: input.evidenceRef ?? null,
+      blockedOn: nextBlockedOnFor(input.state, effective), resolution: nextResolutionFor(qitem, input.state, input.resolution),
+      wakeWatchdogId: input.wakeWatchdogId ?? null, wakeAfterSeconds: input.wakeAfterSeconds ?? null,
+    };
+  }
+
   effectiveBlockedOn(qitem: QueueItem, input: { state?: QueueState; blockedOn?: string | null }): string | null {
     const previousClaimBlocker = input.state === "blocked" && qitem.state === "in-progress"
       && input.blockedOn == null && qitem.blockedOn == null
@@ -7039,11 +7115,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       if (qitem.state !== "in-progress" || (input.state !== undefined && input.state !== "in-progress")) {
         throw new QueueRepositoryError("qitem_not_in_progress", "a revised closure deadline updates an in-progress item without changing its state; nothing was written");
       }
-      const deadline = typeof input.closureRequiredAt === "string" ? Date.parse(input.closureRequiredAt) : NaN;
-      if (!Number.isFinite(deadline)) {
+      const deadline = normalizedClosureDeadline(input.closureRequiredAt);
+      if (deadline === null) {
         throw new QueueRepositoryError("note_append_fields_not_admitted", "--closure-required-at needs a valid timestamp; nothing was written");
       }
-      closureRequiredAt = new Date(deadline).toISOString();
+      closureRequiredAt = deadline;
     }
     const hasNote = typeof input.transitionNote === "string" && input.transitionNote.trim().length > 0;
     const hasValidSummary = typeof input.summary === "string" && input.summary.trim().length > 0;
@@ -7051,8 +7127,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const isGuardedTerminal = (["done", "canceled", "handed-off"] as const).includes(
       qitem.state as "done" | "canceled" | "handed-off",
     );
-    const isStatePreservingAppend = input.state === undefined || (isGuardedTerminal && input.state === qitem.state)
-      || (hasReestimate && input.state === qitem.state);
+    const isStatePreservingAppend = isStatePreservingAppendUpdate(qitem.state, input);
 
     if (isStatePreservingAppend) {
       if (input.state === undefined && !hasNote && !hasValidSummary && !hasReestimate) {
@@ -7107,16 +7182,10 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         this.persistSummary(input.qitemId, input.summary!);
       }
 
-      let note = hasValidSummary
-        ? (hasNote
-          ? (input.transitionNote!.includes("(summary updated)") ? input.transitionNote : `${input.transitionNote} (summary updated)`)
-          : "summary updated")
-        : input.transitionNote;
+      const note = statePreservingAppendNote(qitem, input, closureRequiredAt ?? null);
 
       if (hasReestimate) {
         this.db.prepare("UPDATE queue_items SET closure_required_at = ? WHERE qitem_id = ?").run(closureRequiredAt!, input.qitemId);
-        const receipt = `closure deadline re-estimated: ${qitem.closureRequiredAt ?? "(none)"} -> ${closureRequiredAt}; accepted by ${input.actorSession}`;
-        note = hasNote || hasValidSummary ? `${note}\n${receipt}` : receipt;
       }
 
       this.transitionLog.append({
@@ -7371,13 +7440,11 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     // blocker, else the one it already carried), and any exit from blocked CLEARS it to
     // NULL. The prior `COALESCE(?, blocked_on)` preserved the blocker on every non-blocked
     // transition, leaving dead blockers that nothing audits (the root-cause strand).
-    const nextBlockedOn = input.state === "blocked" ? effectiveBlockedOn : null;
+    const nextBlockedOn = nextBlockedOnFor(input.state, effectiveBlockedOn);
     // The outcome is used only as non-blank text on the update that closes an open row; on any other
     // update the field is ignored and the row answers as it would without it. It goes after what the row
     // already carries (a pod-fallback line, or an earlier close's outcome) on its own line, text as sent.
-    const nextResolution = isBlockerLive(qitem.state) && !isBlockerLive(input.state)
-      ? appendClosingResolution(qitem.resolution, input.resolution)
-      : qitem.resolution;
+    const nextResolution = nextResolutionFor(qitem, input.state, input.resolution);
     const notification = this.classifyOwnerNotification({
       action: "update",
       destinationSession: qitem.destinationSession,

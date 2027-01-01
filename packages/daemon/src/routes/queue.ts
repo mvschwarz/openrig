@@ -85,6 +85,9 @@ import { waitForAnswerConversation, waitForQueueItem } from "../domain/queue-rea
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { newerTransitionsAllowed, recordNestedWrite, WRITE_CHECK_SETTING_KEY, parseWriteCheckArgv, type WriteCheckRun } from "../domain/write-check.js";
+import { addWriteCheckAdvisories, forwardMarkerHeaders, inboundForwardMarker, remoteWriteCheckAdvisories, remoteWriteCheckRefusal, writeCheckAdvisoryMiddleware,
+  writeCheckGate, type WriteCheckGate } from "./write-check-gate.js";
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -382,9 +385,111 @@ export function queueRoutes(opts: {
   operatorToken?: string | null;
 } = {}): Hono {
   const app = new Hono();
+  // The optional write check's fail-open advisories (queue.write_check), added to these routes' answers. Nothing is added
+  // when no check ran or every check allowed.
+  for (const path of ["/create", "/pull/accept", "/:qitemId/claim", "/:qitemId/unclaim", "/:qitemId/update", "/:qitemId/handoff",
+    "/:qitemId/handoff-and-complete"]) app.use(path, writeCheckAdvisoryMiddleware);
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
     return c.get("queueRepo" as never) as QueueRepository;
+  }
+  /** Whether the optional write check is set on this daemon (read per request). Unset, no route reads anything for it. */
+  function writeCheckConfigured(c: { get: (key: string) => unknown }): boolean {
+    const store = c.get("settingsStore" as never) as Pick<SettingsStore, "resolveOne"> | undefined;
+    try { return !!store && parseWriteCheckArgv(store.resolveOne(WRITE_CHECK_SETTING_KEY as never).value) !== null; } catch { return false; }
+  }
+  /** The actor a write check is shown: the resolved session, whether a transport header named it, and how. */
+  function writeCheckActor(identity: { session: string; provenance: string }) {
+    return { session: identity.session, signed: identity.provenance !== "claimed:v1", provenance: identity.provenance };
+  }
+  /** The transition ids on a row newer than `since`, oldest first. */
+  function transitionsSince(repo: QueueRepository, qitemId: string, since: number): number[] {
+    return repo.transitionLog.listForQitem(qitemId).map((t) => t.transitionId).filter((id) => id > since).sort((a, b) => a - b);
+  }
+  function changedWhileChecked(qitemId: string, what: string): QueueRepositoryError {
+    return new QueueRepositoryError("qitem_state_changed", `qitem ${qitemId} changed while the write check ran (${what}); nothing was written`,
+      { changedDuringWriteCheck: what });
+  }
+  /** What a checked write on an existing row showed its checker, taken before the check's wait. */
+  interface RowWriteSnapshot {
+    run: WriteCheckRun;
+    qitemId: string;
+    transitionId: number;
+    state: QueueState;
+    destinationSession: string;
+    claimedAt: string | null;
+    /** The op's own final values, recomputed from the row as it is now and compared (JSON). */
+    values: string;
+    valuesOf: (row: QueueItem) => unknown;
+  }
+  function takeRowSnapshot(repo: QueueRepository, row: QueueItem, run: WriteCheckRun, valuesOf: (row: QueueItem) => unknown): RowWriteSnapshot {
+    return { run, qitemId: row.qitemId, transitionId: repo.newestTransitionId(row.qitemId), state: row.state,
+      destinationSession: row.destinationSession, claimedAt: row.claimedAt ?? null, values: JSON.stringify(valuesOf(row)), valuesOf };
+  }
+  /** The synchronous comparison after a check's wait: the row's state and custody holder as shown, every newer transition this
+   *  run's own verified note-only append, and the op's values unchanged. Throws qitem_state_changed; nothing awaited. */
+  function assertRowSnapshot(repo: QueueRepository, snapshot: RowWriteSnapshot): void {
+    const now = repo.getById(snapshot.qitemId, { waiting: false });
+    if (!now) throw changedWhileChecked(snapshot.qitemId, "the row is gone");
+    if (now.state !== snapshot.state) throw changedWhileChecked(snapshot.qitemId, `state ${snapshot.state} -> ${now.state}`);
+    if (now.destinationSession !== snapshot.destinationSession || (now.claimedAt ?? null) !== snapshot.claimedAt) {
+      throw changedWhileChecked(snapshot.qitemId, "its custody holder changed");
+    }
+    if (!newerTransitionsAllowed(transitionsSince(repo, snapshot.qitemId, snapshot.transitionId), snapshot.run)) {
+      throw changedWhileChecked(snapshot.qitemId, "a newer transition was recorded");
+    }
+    if (JSON.stringify(snapshot.valuesOf(now)) !== snapshot.values) throw changedWhileChecked(snapshot.qitemId, "the values checked changed");
+  }
+  /** A verified nested write's committed transitions on its row (recorded only when that row is its run's outer row). */
+  function recordNested(run: WriteCheckRun | null, repo: QueueRepository, qitemId: string, before: number, noteOnly: boolean): void {
+    if (!run) return;
+    recordNestedWrite(run, qitemId, transitionsSince(repo, qitemId, before).map((transitionId) => ({ transitionId, noteOnly })));
+  }
+  /** The write check for a write on an existing row (claim, unclaim, handoff): the snapshot it compares after the wait, or the
+   *  run of a verified nested write. Off, a missing row (the write refuses it as before), or nested: no snapshot. */
+  async function rowWriteCheck(c: Context, request: { op: "queue.claim" | "queue.unclaim" | "queue.handoff" | "queue.handoff_and_complete"; route: string;
+    qitemId: string; identity: { session: string; provenance: string }; fields: (row: QueueItem) => Record<string, unknown> }):
+    Promise<{ response?: Response; snapshot?: RowWriteSnapshot; nested?: WriteCheckRun; gate?: WriteCheckGate }> {
+    if (!writeCheckConfigured(c)) return {};
+    const repo = getRepo(c);
+    const row = repo.getById(request.qitemId, { waiting: false });
+    if (!row) return {};
+    const transitionId = repo.newestTransitionId(row.qitemId);
+    const fields = request.fields(row);
+    const gate = await writeCheckGate(c, { op: request.op, route: request.route, actor: writeCheckActor(request.identity),
+      target: { qitemId: row.qitemId, state: row.state, destinationSession: row.destinationSession }, fields, outerRow: row.qitemId });
+    if (gate.kind === "refused") return { response: gate.response };
+    if (gate.kind === "nested") return { nested: gate.run, gate };
+    if (gate.kind !== "checked") return { gate };
+    const snapshot = takeRowSnapshot(repo, row, gate.run, request.fields);
+    return { snapshot: { ...snapshot, transitionId, values: JSON.stringify(fields) }, gate };
+  }
+  /** The write check for a handoff or handoff-and-complete: the source row's snapshot plus the successor's final values. The
+   *  guard is the synchronous comparison (custody, then the snapshot) each effect runs first; `crossHost` carries it, and the
+   *  marker for the successor's forward, into the cross-host path. */
+  async function handoffWriteCheck(c: Context, op: "queue.handoff" | "queue.handoff_and_complete", route: string, qitemId: string,
+    identity: { session: string; provenance: string },
+    body: { toSession?: string; body?: string; summary?: string | null; evidenceRef?: string | null; priority?: QueuePriority; tags?: string[]; hostId?: string },
+    resolution: string | undefined) {
+    // Taken now: later steps (the network row) may rewrite the request's host, which isn't a change to the work.
+    const given = { to: body.toSession ?? null, host: body.hostId ?? null, body: body.body, summary: body.summary ?? null,
+      evidenceRef: body.evidenceRef ?? null, priority: body.priority, tags: body.tags ?? null };
+    const check = await rowWriteCheck(c, { op, route, qitemId, identity,
+      fields: (row) => ({ to: given.to, targetHost: given.host, body: given.body ?? row.body, summary: given.summary, evidenceRef: given.evidenceRef,
+        priority: given.priority ?? row.priority, tags: given.tags, ...(op === "queue.handoff_and_complete" ? { resolution: resolution ?? null } : {}) }) });
+    const snapshot = check.snapshot;
+    const guard = snapshot ? (): Response | null => {
+      const held = switchCustody(c, identity.session);
+      if (held) return held;
+      try { assertRowSnapshot(getRepo(c), snapshot); return null; } catch (err) { return errorResponse(c, err); }
+    } : undefined;
+    const forwardMarker = check.gate && check.gate.kind !== "refused" ? check.gate.forwardMarker : forwardedMarkerOf(c);
+    return { response: check.response, nested: check.nested, guard,
+      crossHost: guard || forwardMarker ? { ...(guard ? { guard } : {}), ...(forwardMarker ? { forwardMarker } : {}) } : undefined };
+  }
+  /** The inbound marker (token stripped) for a forward of this request, when no check ran to read it. */
+  function forwardedMarkerOf(c: Context): string | undefined {
+    return inboundForwardMarker(c);
   }
   /** Optional stream-application fence; ordinary queue calls have no new check. */
   function classificationRefusal(c: Context, actor: string, binding: unknown): Response | null {
@@ -1152,7 +1257,11 @@ export function queueRoutes(opts: {
         );
       case "network":
         return fail(res.detail, "unreachable", res.status, res.outcome);
-      case "http":
+      case "http": {
+        // The destination's own write check refused: its answer goes back unchanged (409, refusedBy kept), never rewrapped
+        // as a forward failure.
+        const checkRefusal = remoteWriteCheckRefusal(res.payload);
+        if (checkRefusal) return { ok: false, response: c.json(checkRefusal, 409) };
         // The origin refused (its own validation/auth/conflict) — its
         // structured error rides through; NO fake success.
         return fail(
@@ -1160,6 +1269,7 @@ export function queueRoutes(opts: {
           res.status === 401 || res.status === 403 ? "auth-failed" : "remote-error",
           res.status,
         );
+      }
     }
   }
 
@@ -1225,13 +1335,17 @@ export function queueRoutes(opts: {
     // #3269: the successor create relays this daemon's resolved sender, and names this daemon as the one that minted the
     // successor's id, so the target records this daemon as its sender whether or not the caller was proven: a re-drive is
     // the same sender's retry there, never a second item. Without this host's id neither is sent.
-    createSuccessor: (forwardBody: Record<string, unknown>) => Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> =
-      (forwardBody) => {
-        const selfId = getSelfHostId();
-        return forwardQueueWrite(withOneRegistryRead(c), hostId, "/api/queue/create", forwardBody, true, selfId ? { [MINTED_BY_HEADER]: selfId } : {});
-      },
+    createSuccessorGiven?: (forwardBody: Record<string, unknown>) => Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }>,
     delivery: "forwarded" | "in-process" = "forwarded",
+    /** The optional write check's part: the synchronous comparison run before the forward and again before the close, and
+     *  the marker (token stripped) the successor's forward carries. Absent when no check ran. */
+    writeCheck?: { guard?: () => Response | null; forwardMarker?: string },
   ): Promise<Response> {
+    const createSuccessor = createSuccessorGiven ?? ((forwardBody: Record<string, unknown>) => {
+      const selfId = getSelfHostId();
+      return forwardQueueWrite(withOneRegistryRead(c), hostId, "/api/queue/create", forwardBody, true,
+        { ...(selfId ? { [MINTED_BY_HEADER]: selfId } : {}), ...forwardMarkerHeaders(writeCheck?.forwardMarker) });
+    });
     const repo = getRepo(c);
     const source = repo.getById(qitemId);
     if (!source) return c.json({ error: "qitem_not_found", message: `qitem ${qitemId} not found` }, 404);
@@ -1364,9 +1478,13 @@ export function queueRoutes(opts: {
     // source untouched (never-drop).
     // #4345: the source's newest transition, taken before the send and held by this request only. A re-drive of a closed source
     // has none: it is as on main.
+    // The write check's comparison, before anything is forwarded: a mismatch sends nothing.
+    { const refused = writeCheck?.guard?.(); if (refused) return refused; }
     const boundary = sourceTerminal ? undefined : repo.newestTransitionId(source.qitemId);
     const fwd = await createSuccessor(forwardBody);
     if (!fwd.ok) return withEarlierDeliveries(fwd.response);
+    // The destination's own write check failed open: its advisory goes next to this daemon's.
+    addWriteCheckAdvisories(c as unknown as Context, remoteWriteCheckAdvisories(fwd.payload));
     // #3269: the successor is the item the target answered with, which can be under its own id there. An answer that
     // doesn't name it can't close the source toward anything: the source stays open, and the outcome is unknown.
     if (!(isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" && fwd.payload.qitemId)) {
@@ -1415,6 +1533,18 @@ export function queueRoutes(opts: {
         ...earlierDeliveries(records, keptAtAnswer.state, (r) => isThisDelivery(r) || sameDestination(r))], fwd.payload);
     }
 
+    // The write check's comparison again, before the close: a mismatch here comes after the successor was made, so the
+    // source stays open and the answer says so, as a failed close after a forward does.
+    if (writeCheck?.guard) {
+      const refused = writeCheck.guard();
+      if (refused) {
+        const original = await refused.clone().json().catch(() => null) as Record<string, unknown> | null;
+        return c.json({ ...(original ?? {}), outcome: "partial", successor: answeredId, hostId, created: fwd.payload,
+          message: `${typeof original?.message === "string" ? original.message : `qitem ${qitemId} changed while the write check ran`}. `
+            + `The successor ${answeredId} was already created on ${hostId}; ${qitemId} stays open and was not closed as handed off. Check the successor there.` },
+        refused.status as 409);
+      }
+    }
     // (4) Source-close SECOND, as on main: the repository close absorbs a close toward this answer's target, refuses a close
     // toward another (409), and otherwise closes, so a change made to the source while the forward was out is overwritten,
     // as on main. The read and the close run with nothing awaited between them; the close commits in its own transaction,
@@ -1734,6 +1864,17 @@ export function queueRoutes(opts: {
       return c.json({ error: "answer_conversation_refused", message: "An answer conversation needs an authenticated local caller." }, 400);
     }
 
+    // The optional write check (off unless queue.write_check is set): after the input and target-repo refusals above, before
+    // the network path, a cross-host stage or forward, and the local write. Custody is checked again after it.
+    const createCheck = await writeCheckGate(c, { op: "queue.create", route: "/api/queue/create", actor: writeCheckActor(identity),
+      target: { destinationSession: body.destinationSession ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null },
+      fields: { destination: body.destinationSession ?? null, summary: body.summary ?? null, body: body.body ?? null, priority: body.priority ?? null,
+        tags: body.tags ?? null, blockedOn: body.blockedOn ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null,
+        ...(createId !== undefined ? { qitemId: createId } : {}) }, outerRow: null });
+    if (createCheck.kind === "refused") return createCheck.response;
+    if (createCheck.kind === "checked") { const held = switchCustody(c, sourceSession); if (held) return held; }
+    const createForwardMarker = createCheck.forwardMarker;
+
     const parkRequested = body.blockedOn != null || body.wakeAfterSeconds != null;
 
     // OPR.0.4.6.MH3 FR-2 (C1): cross-host CREATE. A registered remote host id
@@ -1891,7 +2032,7 @@ export function queueRoutes(opts: {
       }
       // #3018: relay this daemon's resolved sender (relayedSenderHeaders), so the host that keeps the
       // record writes a relayed actor instead of falling back to a bare body claim.
-      const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true);
+      const fwd = await forwardQueueWrite(routed, body.hostId, "/api/queue/create", forwardBody, true, forwardMarkerHeaders(createForwardMarker));
       if (!fwd.ok) return fwd.response;
       const skippedScope = skippedCreateScopeAdvisory(body.tags);
       const payload = fwd.payload;
@@ -2527,6 +2668,20 @@ export function queueRoutes(opts: {
     const createBody = { destinationSession: destination, body: text, targetRepo: fields.targetRepo };
     const inputRefusal = createInputRefusal(c, sourceSession, createBody);
     if (inputRefusal) return inputRefusal;
+    // The optional write check (off unless queue.write_check is set): accepting a pulled item is this receiver's own write,
+    // checked on the values it has normalized (the source and return route attributed to the entry, the lineage it resolved,
+    // its own tags), never as the sender wrote them. A refusal leaves the item staged on the sender.
+    const acceptCheck = await writeCheckGate(c, { op: "queue.pull_accept", route: "/api/queue/pull/accept",
+      actor: { session: sourceSession, signed: false, provenance: identityProvenance },
+      target: { destinationSession: destination ?? null, remoteQitemId: item.qitemId },
+      fields: { destination: destination ?? null, sourceSession, returnRoute: route ?? fallback ?? null, chainOfRecord: chainOfRecord ?? null,
+        tags, summary: fields.summary ?? null, body: text ?? null, priority: fields.priority ?? null, replyTo: replyTo ?? null },
+      forwardedFrom: { entry: entry.id, senderHostId, hostIdMatches: !mismatch }, outerRow: null });
+    if (acceptCheck.kind === "refused") {
+      const refused = await acceptCheck.response.clone().json().catch(() => null) as Record<string, unknown> | null;
+      return c.json({ ...(refused ?? {}), message: `${typeof refused?.message === "string" ? refused.message : "refused by the write check"}. `
+        + "The item was not accepted and stays staged on the sender." }, 409);
+    }
     try {
       const result = await acceptPulledItem(getRepo(c), {
         senderEntry: entry.id,
@@ -2722,8 +2877,20 @@ export function queueRoutes(opts: {
     if (!identity.ok) return identity.response;
     const destinationSession = identity.session;
     { const held = switchCustody(c, destinationSession); if (held) return held; }
+    // The optional write check (off unless queue.write_check is set), after custody; custody and the row are checked again
+    // below, with nothing awaited before the claim.
+    const check = await rowWriteCheck(c, { op: "queue.claim", route: "/api/queue/:qitemId/claim", qitemId, identity,
+      fields: (row) => ({ qitemId: row.qitemId, actor: destinationSession }) });
+    if (check.response) return check.response;
     try {
+      if (check.snapshot) {
+        const held = switchCustody(c, destinationSession);
+        if (held) return held;
+        assertRowSnapshot(getRepo(c), check.snapshot);
+      }
+      const before = check.nested ? getRepo(c).newestTransitionId(qitemId) : 0;
       const item = getRepo(c).claim({ qitemId, destinationSession, ...resolveQueueWriterIdentity(c, identity) });
+      recordNested(check.nested ?? null, getRepo(c), qitemId, before, false);
       return c.json(item);
     } catch (err) {
       return errorResponse(c, err);
@@ -2739,9 +2906,19 @@ export function queueRoutes(opts: {
     if (!identity.ok) return identity.response;
     const destinationSession = identity.session;
     { const held = switchCustody(c, destinationSession); if (held) return held; }
+    const check = await rowWriteCheck(c, { op: "queue.unclaim", route: "/api/queue/:qitemId/unclaim", qitemId, identity,
+      fields: (row) => ({ qitemId: row.qitemId, actor: destinationSession, reason: body.reason ?? "manual" }) });
+    if (check.response) return check.response;
     try {
+      if (check.snapshot) {
+        const held = switchCustody(c, destinationSession);
+        if (held) return held;
+        assertRowSnapshot(getRepo(c), check.snapshot);
+      }
       const recorded = resolveQueueWriterIdentity(c, identity);
+      const before = check.nested ? getRepo(c).newestTransitionId(qitemId) : 0;
       const item = getRepo(c).unclaim(qitemId, destinationSession, body.reason ?? "manual", recorded.identityProvenance, recorded.identityPrincipal, recorded.writerRuntime);
+      recordNested(check.nested ?? null, getRepo(c), qitemId, before, false);
       return c.json(item);
     } catch (err) {
       return errorResponse(c, err);
@@ -2825,12 +3002,57 @@ export function queueRoutes(opts: {
       }
       const remoteBlocker = body.state === "blocked" ? await remoteBlockerParkCheck(c, parkBlockedOn) : null;
       if (remoteBlocker && "refusal" in remoteBlocker) return remoteBlocker.refusal;
+      // The optional write check (off unless queue.write_check is set) runs here, after the last await above and before the
+      // synchronous recheck-to-write block below; nothing is awaited inside that block. The checker sees the values the
+      // repository will write, previewed with its own helpers, and the block compares them again with nothing awaited.
+      const updateInput = { actorSession, state: body.state, expectState: body.expectState, reopen: body.reopen,
+        closureRequiredAt: body.closureRequiredAt, transitionNote: body.transitionNote, closureReason: body.closureReason,
+        closureTarget: body.closureTarget, resolution: typeof body.resolution === "string" ? body.resolution : undefined,
+        blockedOn: parkBlockedOn, wakeWatchdogId: body.wakeWatchdogId, wakeAfterSeconds: body.wakeAfterSeconds,
+        summary: body.summary ?? undefined, evidenceRef: body.evidenceRef ?? undefined };
+      const targetClass = (t: { qitemId: string; advisory?: { code: string } }) => `${t.qitemId}|${t.advisory?.code ?? "direct"}`;
+      let updateCheck: { run: WriteCheckRun; targetClass: string; qitemId: string; transitionId: number; fields: string } | null = null;
+      let nestedRun: WriteCheckRun | null = null;
+      if (writeCheckConfigured(c)) {
+        const checkTarget = byIdWriteTarget(getRepo(c).db, qitemId, sender);
+        const row = "error" in checkTarget ? null : getRepo(c).getById(checkTarget.qitemId, { waiting: false });
+        if (row && !("error" in checkTarget)) {
+          const fields = getRepo(c).previewUpdate(row, updateInput);
+          const transitionId = getRepo(c).newestTransitionId(row.qitemId);
+          const gate = await writeCheckGate(c, { op: "queue.update", route: "/api/queue/:qitemId/update", actor: writeCheckActor(identity),
+            target: { qitemId: row.qitemId, state: row.state, destinationSession: row.destinationSession,
+              ...(row.qitemId !== qitemId ? { requestedQitemId: qitemId } : {}) },
+            fields, outerRow: row.qitemId });
+          if (gate.kind === "refused") return gate.response;
+          if (gate.kind === "nested") nestedRun = gate.run;
+          if (gate.kind === "checked") {
+            updateCheck = { run: gate.run, targetClass: targetClass(checkTarget), qitemId: row.qitemId, transitionId, fields: JSON.stringify(fields) };
+          }
+        }
+      }
       // #3269: where a write from another host that names its sender (or says it has none) goes. Resolved right before the
       // write, with nothing awaited between, so no create can add an item under the id in between.
       const target = byIdWriteTarget(getRepo(c).db, qitemId, sender);
       if ("error" in target) {
         const { status, ...refusal } = target;
         return c.json(refusal, status);
+      }
+      if (updateCheck) {
+        // What the checker was shown, compared with nothing awaited: custody, the classification binding, the write target and
+        // its classification, every newer transition this run's own verified note-only append, and the previewed values.
+        const held = switchCustody(c, actorSession);
+        if (held) return held;
+        const refence = classificationRefusal(c, actorSession, body.classificationBinding);
+        if (refence) return refence;
+        if (targetClass(target) !== updateCheck.targetClass) throw changedWhileChecked(updateCheck.qitemId, "its write target changed");
+        const now = getRepo(c).getById(target.qitemId, { waiting: false });
+        if (!now) throw changedWhileChecked(updateCheck.qitemId, "the row is gone");
+        if (!newerTransitionsAllowed(transitionsSince(getRepo(c), target.qitemId, updateCheck.transitionId), updateCheck.run)) {
+          throw changedWhileChecked(target.qitemId, "a newer transition was recorded");
+        }
+        if (JSON.stringify(getRepo(c).previewUpdate(now, updateInput)) !== updateCheck.fields) {
+          throw changedWhileChecked(target.qitemId, "the values checked changed");
+        }
       }
       if (readRow) {
         // The blocker was read on its host above. A kept one is written only if the row still keeps it, in the state it had;
@@ -2847,6 +3069,7 @@ export function queueRoutes(opts: {
         const held = switchCustody(c, actorSession);
         if (held) return held;
       }
+      const nestedBefore = nestedRun ? getRepo(c).newestTransitionId(target.qitemId) : 0;
       const item = getRepo(c).update({
         qitemId: target.qitemId,
         actorSession,
@@ -2871,6 +3094,10 @@ export function queueRoutes(opts: {
         ...resolveQueueWriterIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
+      // A verified nested write (the checker's own) records what it committed on its run's outer row: a note-only append is
+      // allowed past the outer write's comparison, anything else refuses it.
+      if (nestedRun) recordNested(nestedRun, getRepo(c), target.qitemId, nestedBefore,
+        noteOnly && body.summary == null && body.closureRequiredAt === undefined);
       const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item, remoteBlocker) : null,
         body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
         remoteBlockerUnknownAdvisory(getRepo(c), item, remoteBlocker),
@@ -3060,6 +3287,10 @@ export function queueRoutes(opts: {
       const validation = validateTargetRepo(c, fromSession, body.targetRepo);
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
     }
+    // The optional write check (off unless queue.write_check is set), before the network row, the cross-host path and the
+    // local write. Its comparison runs again, with nothing awaited, before each effect.
+    const handoffCheck = await handoffWriteCheck(c, "queue.handoff", "/api/queue/:qitemId/handoff", qitemId, identity, body, undefined);
+    if (handoffCheck.response) return handoffCheck.response;
 
     const identityProvenance = resolveRecordedProvenance(c, identity);
     const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
@@ -3090,14 +3321,16 @@ export function queueRoutes(opts: {
       if (row.hostId) body.hostId = row.hostId;
     }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody), notice);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, undefined, "forwarded", handoffCheck.crossHost), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()
       && priorSelfForwardSuccessor(c, qitemId, crossHostBody.toSession, body.hostId)) {
-      return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, createSuccessorInProcess(c), "in-process");
+      return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, createSuccessorInProcess(c), "in-process", handoffCheck.crossHost);
     }
 
+    { const refused = handoffCheck.guard?.(); if (refused) return refused; }
+    const handoffBefore = handoffCheck.nested ? getRepo(c).newestTransitionId(qitemId) : 0;
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoff({
@@ -3119,6 +3352,7 @@ export function queueRoutes(opts: {
         writerRuntime,
         wakeWindow: true, // #4490: an agent's own handoff may share its destination's wake window
       });
+      recordNested(handoffCheck.nested ?? null, getRepo(c), qitemId, handoffBefore, false);
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
       const scope = scopeCheckRequested
@@ -3175,6 +3409,9 @@ export function queueRoutes(opts: {
     }
 
     const resolution = typeof body.resolution === "string" ? body.resolution : undefined;
+    // The optional write check, as for a handoff, with the resolution as the close will record it.
+    const handoffCheck = await handoffWriteCheck(c, "queue.handoff_and_complete", "/api/queue/:qitemId/handoff-and-complete", qitemId, identity, body, resolution);
+    if (handoffCheck.response) return handoffCheck.response;
     const identityProvenance = resolveRecordedProvenance(c, identity);
     const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
     const crossHostBody = {
@@ -3205,14 +3442,16 @@ export function queueRoutes(opts: {
       if (row.hostId) body.hostId = row.hostId;
     }
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
-      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody), notice);
+      return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody, undefined, "forwarded", handoffCheck.crossHost), notice);
     }
     // Exact self id: finish a handoff that an earlier self-forward already started.
     if (typeof body.hostId === "string" && body.hostId === getSelfHostId()
       && priorSelfForwardSuccessor(c, qitemId, crossHostBody.toSession, body.hostId)) {
-      return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody, createSuccessorInProcess(c), "in-process");
+      return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody, createSuccessorInProcess(c), "in-process", handoffCheck.crossHost);
     }
 
+    { const refused = handoffCheck.guard?.(); if (refused) return refused; }
+    const handoffBefore = handoffCheck.nested ? getRepo(c).newestTransitionId(qitemId) : 0;
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     try {
       const result = await getRepo(c).handoffAndComplete({
@@ -3235,6 +3474,7 @@ export function queueRoutes(opts: {
         writerRuntime,
         wakeWindow: true, // #4490: an agent's own handoff may share its destination's wake window
       });
+      recordNested(handoffCheck.nested ?? null, getRepo(c), qitemId, handoffBefore, false);
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
       const scope = scopeCheckRequested
