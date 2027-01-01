@@ -18,7 +18,6 @@ import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
 import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
 import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
-import { liveClient } from "../live.mjs";   // the page's one Live stream, shared with the places
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
