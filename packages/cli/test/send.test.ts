@@ -10,6 +10,8 @@ import { sendCommand, type SendDeps } from "../src/commands/send.js";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { hasExpectedStagedText } from "../../daemon/src/domain/session-transport.js";
+import { SEND_FROM_ANOTHER_HOST_ENV } from "../src/cross-host-executor.js";
 
 function mockLifecycleDeps(): LifecycleDeps {
   return {
@@ -85,9 +87,16 @@ describe("Send CLI", () => {
   let refusedUrl: string;
   let lastSendBody: Record<string, unknown> | null = null;
   let lastBroadcastBody: Record<string, unknown> | null = null;
+  // Every /broadcast body in order, so a fan-out can be shown to make one request.
+  let broadcastBodies: Array<Record<string, unknown>> = [];
   // S3 (OPR.0.5.4.6): every /send body in order, so the no-double-delivery
   // proof can count plain-text sends vs submit-path requests.
   let sendBodies: Array<Record<string, unknown>> = [];
+  // The receiving daemon's participants projection (GET /api/gateway/participants), which a plain-shell send reads for its
+  // default return route. Default: nobody registered. participantsGets counts the reads.
+  const NOBODY = { status: 200, body: { ok: true, participants: [], default: { id: null, reason: "no person is registered" } } };
+  let participantsReply: { status: number; body: unknown } = NOBODY;
+  let participantsGets = 0;
 
   beforeAll(async () => {
     server = http.createServer((req, res) => {
@@ -95,11 +104,28 @@ describe("Send CLI", () => {
       let body = "";
       req.on("data", (chunk: Buffer) => { body += chunk; });
       req.on("end", () => {
+        if (req.method === "GET" && url.startsWith("/api/gateway/participants")) {
+          participantsGets++;
+          res.writeHead(participantsReply.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(participantsReply.body));
+          return;
+        }
         if (req.method === "POST" && url === "/api/transport/broadcast") {
           const parsed = JSON.parse(body);
           lastBroadcastBody = parsed;
+          broadcastBodies.push(parsed);
           const sessions: string[] = (parsed.sessions as string[] | undefined)
             ?? ["seat-a@my-rig", "seat-b@my-rig"]; // pod/rig/global resolve to a fixed pair
+          if (parsed.text === "held-only") {
+            // The daemon's shape for a held recipient: ok, outcome "retained", nothing typed; sent excludes it, retained counts it.
+            const results = [
+              { ok: true, sessionName: sessions[0], outcome: "delivered" },
+              { ok: true, sessionName: sessions[1], outcome: "retained", sent: false, reason: "typing_guard_enabled", outboxIds: ["outbox-held-fanout"] },
+            ];
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ total: 2, sent: 1, failed: 0, retained: 1, results }));
+            return;
+          }
           if (parsed.text === "compaction-notice") {
             const notice = (who: string) => ({ stage: "restoring", observed: "before_send", notice: `${who} was mid-restore (as recorded). This doesn't mean the restore has finished.` });
             const results = [
@@ -248,6 +274,7 @@ describe("Send CLI", () => {
   beforeEach(() => {
     lastSendBody = null;
     lastBroadcastBody = null;
+    broadcastBodies = [];
     sendBodies = [];
     // P18: establish a RESOLVED seat for every test so dispatch renders the real sender; the
     // deliver-and-label test overrides it to empty to exercise the `<unknown sender>` fall-open.
@@ -304,7 +331,8 @@ describe("Send CLI", () => {
     expect(logs.join("\n")).toContain("Sent to dev-impl@my-rig");
   });
 
-  it.each([{ json: false, remote: false }, { json: true, remote: false }, { json: false, remote: true }, { json: true, remote: true }])("a recorded send never prints sent or probes delivery (%j)", async ({ json, remote }) => {
+  // A recorded send reached no seat's terminal, so it exits 1 with or without --verify. Red before for verify false: it exited 0.
+  it.each([false, true].flatMap((verify) => [{ json: false, remote: false, verify }, { json: true, remote: false, verify }, { json: false, remote: true, verify }, { json: true, remote: true, verify }]))("a recorded send never prints sent or probes delivery, and exits 1 (%j)", async ({ json, remote, verify }) => {
     const data = { ok: true, outcome: "recorded", persisted: true, sent: false, verified: false,
       outboxIds: ["outbox-fixture"], warning: "Message recorded in the sender outbox, not delivered.",
       destinationStatus: { status: "missing", message: "No live seat by this name." } };
@@ -313,13 +341,60 @@ describe("Send CLI", () => {
     const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => client,
       hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
     const result = await captureChannels(() => makeCmd(testDeps).parseAsync([
-      "node", "rig", "send", "reader@missing-rig", "keep work", "--verify", ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
+      "node", "rig", "send", "reader@missing-rig", "keep work", ...(verify ? ["--verify"] : []), ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
     ]));
     expect(result.exitCode).toBe(1);
     expect(post).toHaveBeenCalledTimes(1);
     expect(result.stdout.join("\n")).not.toContain("Sent to");
     if (json) { expect(result.stdout).toHaveLength(1); const encoded = JSON.parse(result.stdout[0]!); expect(remote ? encoded.result.data : encoded).toEqual(data); }
     else { expect(result.stdout.join("\n")).toContain("Recorded, not delivered"); expect(result.stderr.join("\n")).toContain("No live seat"); }
+  });
+
+  // The seat's own typing setting held the send ("Retained, not delivered"): saved for the seat, not delivered, so it exits 1,
+  // as a recorded one does and as rig walk stops on it. Its saved record comes through as the daemon answered it, one request
+  // is made and nothing is sent again; a message held only for a draft keeps its own words about being typed once the input
+  // is clear. Red before: every path exited 0.
+  const heldWords = {
+    guard: "Held, not delivered. Retry the current request when the input is free; no saved callback or message is replayed automatically.",
+    draft: "Held, not delivered yet: the input shows a draft. It's typed once the input is clear while draft-aware delivery stays on, after any earlier held message; nothing else is replayed.",
+  };
+  const remoteFixtureRegistry = () => ({ ok: true as const, registry: { hosts: [{ id: "remote-fixture", transport: "http" as const, url: "http://fixture.test:7433" }] } });
+  it.each([false, true].flatMap((draft) => [false, true].flatMap((remote) => [false, true].map((json) => ({ draft, remote, json })))))(
+    "a held send prints retained, not sent, keeps its saved record, makes one request and exits 1 (%j)", async ({ draft, remote, json }) => {
+      const data = { ok: true, sessionName: "worker@rig", outcome: "retained", sent: false, verified: false,
+        reason: draft ? "draft_input_busy" : "typing_guard_enabled", outboxIds: ["outbox-held-fixture"], warning: draft ? heldWords.draft : heldWords.guard };
+      const post = vi.fn(async () => ({ status: 200, data }));
+      const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient, hostRegistryLoader: remoteFixtureRegistry };
+      const result = await captureChannels(() => makeCmd(testDeps).parseAsync([
+        "node", "rig", "send", "worker@rig", "please review", ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
+      ]));
+      expect(result.exitCode).toBe(1);
+      expect(post).toHaveBeenCalledTimes(1);
+      const out = result.stdout.join("\n");
+      expect(out).not.toContain("Sent to");
+      if (json) {
+        expect(result.stdout).toHaveLength(1);
+        const encoded = JSON.parse(result.stdout[0]!);
+        // outcome retained, sent false, its reason and outbox ids, unchanged; over --host the HTTP request itself succeeded.
+        expect(remote ? encoded.result.data : encoded).toEqual(data);
+        if (remote) expect(encoded.result.ok).toBe(true);
+      } else {
+        expect(out).toContain(remote ? `Retained for worker@rig; not delivered. ${data.warning}` : `Retained, not delivered to worker@rig. ${data.warning}`);
+      }
+    });
+
+  // Control: a send typed into the seat still exits 0 on the same paths.
+  it.each([false, true].flatMap((remote) => [false, true].map((json) => ({ remote, json }))))("a delivered send still exits 0 (%j)", async ({ remote, json }) => {
+    const data = { ok: true, sessionName: "worker@rig", outcome: "delivered" };
+    const post = vi.fn(async () => ({ status: 200, data }));
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient, hostRegistryLoader: remoteFixtureRegistry };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync([
+      "node", "rig", "send", "worker@rig", "please review", ...(json ? ["--json"] : []), ...(remote ? ["--host", "remote-fixture"] : []),
+    ]));
+    expect(result.exitCode ?? 0).toBe(0);
+    expect(post).toHaveBeenCalledTimes(1);
+    if (json) { const encoded = JSON.parse(result.stdout[0]!); expect(remote ? encoded.result.data : encoded).toEqual(data); }
+    else expect(result.stdout.join("\n")).toContain("Sent to worker@rig");
   });
 
   it("a --host text send prints the remote seat's usage-limit notice, as a local send does", async () => {
@@ -601,8 +676,298 @@ describe("Send CLI", () => {
       ]);
     });
     expect(exitCode).toBe(1);
-    expect(logs.join("\n")).toContain("guarded Enter was refused");
+    // Was "the guarded Enter was refused": that refusal is of the extra Enter only, so the line now leads with what it
+    // means for the message (unconfirmed, may have arrived) and never with "refused".
+    expect(logs.join("\n")).toContain("Delivery: unconfirmed — the message may have arrived; don't send it again.");
+    expect(logs.join("\n")).not.toContain("refused");
     expect(logs.join("\n")).not.toContain("typed, never submitted");
+  });
+
+  // The daemon's own answer to a guarded Enter whose text it can't find on the screen (session-transport.ts, submitOnly:
+  // `staged_mismatch`, HTTP 409 from the send route), as it reaches the CLI.
+  const stagedMismatch = (sessionName: string) => ({ status: 409, data: { ok: false, sessionName, reason: "staged_mismatch",
+    error: `submitOnly refused: the pane of '${sessionName}' does not show the expected staged text — pressing Enter here could drive something else entirely. Nothing was submitted.` } });
+  const claudeBox = (input: string) => [
+    "✶ Marinating… ", "", "─".repeat(80), `❯\u00a0${input}`, "─".repeat(80), "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+  ].join("\n");
+
+  it.each([false, true])("a send the agent reported taking gets no screen check and no extra Enter under --verify, and exits 0 (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        requests.push({ path, body });
+        // Before: the CLI read this box as staged, pressed its extra Enter, and got the daemon's refusal (exit 1).
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) return stagedMismatch(session);
+        return { status: 200, data: { ok: true, sessionName: session, submission: "reported", verified: true, outcome: "delivered" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(requests.map((request) => request.path)).toEqual(["/api/transport/send"]);
+    expect(requests.some((request) => request.body["submitOnly"])).toBe(false);
+    expect(exitCode).toBeUndefined();
+    expect(logs.join("\n")).not.toContain("refused");
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}")).toMatchObject({
+        submission: "reported", verified: true, outcome: "delivered", effectCheck: { checked: true, state: "agent-reported" },
+      });
+    } else {
+      expect(logs).toContain(`Sent to ${session}`);
+      expect(logs).toContain("Verified: yes");
+      // The agent's report settled it, not a screen check: the Delivery line says so, never "render confirmed".
+      expect(logs).toContain("Delivery: delivered (the agent reported taking it)");
+      expect(logs.join("\n")).not.toContain("render confirmed");
+      expect(logs).toContain(`Note: ${session} reported that it took the message, so --verify skipped its own screen check and extra Enter.`);
+    }
+  });
+
+  it.each([false, true])("fan-out --verify gives a recipient that reported taking the message no screen check and no extra Enter (json: %s)", async json => {
+    const captured: string[] = [];
+    let submits = 0;
+    const client = {
+      post: async (route: string, body: Record<string, unknown>) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: { total: 2, sent: 2, failed: 0, results: [
+          { sessionName: "worker@test", ok: true, submission: "reported", verified: true, outcome: "delivered" },
+          { sessionName: "sibling@test", ok: true },
+        ] } };
+        if (route === "/api/transport/capture") {
+          captured.push(String(body["session"]));
+          return { status: 200, data: { ok: true, content: body["session"] === "worker@test" ? claudeBox("make test") : claudeBox("") } };
+        }
+        if (body["submitOnly"]) { submits++; return stagedMismatch(String(body["session"])); }
+        throw new Error("unexpected request");
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", "--to", "worker@test,sibling@test", "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(captured).toEqual(["sibling@test"]);
+    expect(submits).toBe(0);
+    expect(exitCode).toBeUndefined();
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}")).toMatchObject({
+        sent: 2, failed: 0, effectChecks: [{ sessionName: "worker@test", effect: { checked: true, state: "agent-reported" } }, { sessionName: "sibling@test", effect: { state: "no-staged-residual" } }],
+      });
+    } else {
+      expect(logs).toContain("worker@test: sent");
+      // The reporting recipient gets the same note a single send prints; the screen-checked one gets none.
+      expect(logs).toContain("Note: worker@test reported that it took the message, so --verify skipped its own screen check and extra Enter.");
+      expect(logs.join("\n")).not.toContain("Note: sibling@test reported");
+      expect(logs).toContain("2/2 delivered");
+    }
+  });
+
+  // Under transport.verify_input_box the daemon can report Claude's submission and still say verified: false
+  // (session-transport.ts: that setting's own rule decides). The report doesn't overrule the negative: the staged check
+  // and its one guarded Enter still run, and the send stays unconfirmed (exit 1).
+  it.each([false, true])("a reported send the daemon's own check still calls unverified keeps the staged check and stays unconfirmed (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    let submits = 0;
+    const requests: string[] = [];
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        requests.push(path);
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) { submits++; return stagedMismatch(session); }
+        return { status: 200, data: { ok: true, sessionName: session, submission: "reported", verified: false, outcome: "rendered-unconfirmed" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(requests).toContain("/api/transport/capture");
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const out = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(out).toMatchObject({ submission: "reported", verified: false, effectCheck: { checked: true, state: "staged", remedy: "submit-refused", reason: "staged_mismatch" } });
+      expect(out.outcome).not.toBe("delivered");
+      expect(out.effectCheck.state).not.toBe("agent-reported");
+    } else {
+      expect(logs.join("\n")).toContain("Delivery: unconfirmed");
+      expect(logs).not.toContain("Verified: yes");
+    }
+  });
+
+  it.each([false, true])("fan-out --verify: a recipient reported but unverified by the daemon's own check keeps the staged check and isn't counted delivered (json: %s)", async json => {
+    const captured: string[] = [];
+    let submits = 0;
+    const client = {
+      post: async (route: string, body: Record<string, unknown>) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: { total: 2, sent: 2, failed: 0, results: [
+          { sessionName: "worker@test", ok: true, submission: "reported", verified: false, outcome: "rendered-unconfirmed" },
+          { sessionName: "sibling@test", ok: true },
+        ] } };
+        if (route === "/api/transport/capture") {
+          captured.push(String(body["session"]));
+          return { status: 200, data: { ok: true, content: body["session"] === "worker@test" ? claudeBox("make test") : claudeBox("") } };
+        }
+        if (body["submitOnly"]) { submits++; return stagedMismatch(String(body["session"])); }
+        throw new Error("unexpected request");
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", "--to", "worker@test,sibling@test", "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(captured).toEqual(["worker@test", "sibling@test"]);
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      const out = JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}");
+      expect(out).toMatchObject({ sent: 1, failed: 1 });
+      expect(out.effectChecks[0]).toMatchObject({ sessionName: "worker@test", effect: { checked: true, state: "staged" } });
+    } else {
+      expect(logs.join("\n")).not.toContain("2/2 delivered");
+    }
+  });
+
+  it.each([false, true])("a guarded Enter the daemon refuses, on a send it couldn't confirm, reads unconfirmed and may have arrived, never refused (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    let submits = 0;
+    const warning = `OpenRig couldn't confirm '${session}' took this message: the message is still in its input box, unsent, after OpenRig pressed Enter on it 3 times. The next message OpenRig types to this seat submits it first; or press Enter in that pane. See it with: rig capture ${session}.`;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) { submits++; return stagedMismatch(session); }
+        return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed", warning } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(submits).toBe(1);
+    // Unconfirmed keeps its documented exit 1 (--verify's help: "Exit 1 can mean unconfirmed, not failed").
+    expect(exitCode).toBe(1);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}")).toMatchObject({
+        submission: "unconfirmed", verified: false, outcome: "submission-unconfirmed",
+        effectCheck: { checked: true, state: "staged", remedy: "submit-refused", reason: "staged_mismatch" },
+      });
+    } else {
+      expect(logs).toContain(`Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter, because when it looked again it couldn't find the message in the input box. Check with: rig capture ${session}`);
+      expect(logs.join("\n")).not.toMatch(/refused|Nothing was submitted/);
+    }
+  });
+
+  // Any other refusal of the extra Enter (here the daemon's runtime check, session-transport.ts: "Refused: …. No text was sent.") names
+  // only its reason: the daemon's "No text was sent" is about that extra Enter, and beside "may have arrived" it reads as a failed send.
+  it.each([false, true])("a guarded Enter refused for another reason names only the reason, never the daemon's 'No text was sent' (json: %s)", async json => {
+    const session = "dev-impl@my-rig";
+    let submits = 0;
+    const client = {
+      post: async (path: string, body: Record<string, unknown>) => {
+        if (path === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: claudeBox("make test") } };
+        if (body["submitOnly"]) {
+          submits++;
+          return { status: 409, data: { ok: false, sessionName: session, sent: false, inputPhase: "not_reached", reason: "target_runtime_not_running",
+            error: "Refused: the bound pane shows a shell, not the seat's agent. No text was sent." } };
+        }
+        return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" } };
+      },
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+      "node", "rig", "send", session, "make test", "--verify", ...(json ? ["--json"] : []),
+    ]));
+    expect(submits).toBe(1);
+    expect(exitCode).toBe(1);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.trim().startsWith("{")) ?? "{}")).toMatchObject({
+        outcome: "submission-unconfirmed",
+        effectCheck: { checked: true, state: "staged", remedy: "submit-refused", reason: "target_runtime_not_running" },
+      });
+    } else {
+      expect(logs).toContain(`Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter: the daemon refused that extra Enter (target_runtime_not_running). Check with: rig capture ${session}`);
+      expect(logs.join("\n")).not.toMatch(/No text was sent|Nothing was submitted/);
+    }
+  });
+
+  // The CLI's staged check (detectStagedAtPrompt: the last prompt row to the bottom of the screen) and the daemon's check
+  // before its guarded Enter (hasExpectedStagedText: inside the input box, up to its closing rule) read the same real
+  // screens. The first row is the shape suspected of splitting them; they agree there, because the empty box's own `❯`
+  // row is the last prompt row for both. The other two split them with no race: the CLI asks for an Enter the daemon
+  // won't press, and the line that follows must say unconfirmed, not refused.
+  describe("the CLI's staged check and the daemon's guarded-Enter check on real Claude Code 2.1.296 screens", () => {
+    const frames = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../daemon/test/fixtures/input-box/claude-code-2.1.296");
+    const frame = (name: string) => fs.readFileSync(path.join(frames, `${name}.txt`), "utf8");
+    it.each([
+      // History `❯ Reply with the single word OK.`, then an empty framed box: the message was taken.
+      { shape: "an empty framed box with the sent text in history just above it", name: "after-enter-15s.J",
+        payload: "Reply with the single word OK.", cliAsks: false },
+      // The same running frame's footer reads "(shift+tab to cycle)", which holds "hi": the CLI reads past the box's
+      // closing rule, the daemon stops at it. (The frame's history holds another message; only the footer matters here.)
+      { shape: "an empty framed box whose footer holds the sent text", name: "after-enter-0.4s.J", payload: "hi", cliAsks: true },
+      // Claude draws a seven-line From/To message as `[Pasted text #1 +6 lines]`. The CLI ties the label to the message
+      // by its line count; the daemon needs 48 or more characters of the message's own text beside the label.
+      { shape: "the From/To message collapsed to Claude's paste label", name: "staged-envelope-collapsed.J",
+        payload: "Queue handoff: qitem-coordination-0123456789abcdef01234567 - check your queue.", cliAsks: true },
+    ])("$shape", async ({ name, payload, cliAsks }) => {
+      const session = "dev-impl@sample-rig";
+      const pane = frame(name);
+      let typed = "";
+      const asked: Array<Record<string, unknown>> = [];
+      const client = {
+        post: async (route: string, body: Record<string, unknown>) => {
+          if (route === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: pane } };
+          if (body["submitOnly"]) {
+            asked.push(body);
+            // The daemon's own check before its guarded Enter, on the same screen.
+            return hasExpectedStagedText(pane, String(body["expectedStagedText"]), "claude-code")
+              ? { status: 200, data: { ok: true, sessionName: session, outcome: "rendered-unconfirmed", submitOnly: true } } : stagedMismatch(session);
+          }
+          typed = String(body["text"]);
+          return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" } };
+        },
+      } as unknown as DaemonClient;
+      const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", session, payload, "--verify",
+      ]));
+      // The daemon never reads this message as staged on these screens; the CLI does on the last two.
+      expect(hasExpectedStagedText(pane, typed, "claude-code")).toBe(false);
+      expect(asked).toHaveLength(cliAsks ? 1 : 0);
+      const output = logs.join("\n");
+      if (cliAsks) {
+        expect(asked[0]!["expectedStagedText"]).toBe(typed);
+        expect(logs).toContain(`Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter, because when it looked again it couldn't find the message in the input box. Check with: rig capture ${session}`);
+        expect(output).not.toMatch(/refused|Nothing was submitted/);
+        expect(exitCode).toBe(1);
+      } else {
+        expect(output).not.toContain("Delivery: unconfirmed");
+        expect(exitCode).toBeUndefined();
+      }
+    });
+
+    // Both checks agree the message is still in the box: the daemon presses the one Enter the CLI asks for. Tightening
+    // either check later can't silently turn every stuck message into "unconfirmed" with no rescue.
+    it("a message both checks read as still in the box gets the one guarded Enter, and the box clears", async () => {
+      const session = "dev-impl@sample-rig", payload = "Reply with the single word OK.";
+      const staged = frame("submit-staged.J"), cleared = frame("after-enter-15s.J");
+      let pressed = false;
+      const asked: Array<Record<string, unknown>> = [];
+      const client = {
+        post: async (route: string, body: Record<string, unknown>) => {
+          if (route === "/api/transport/capture") return { status: 200, data: { ok: true, sessionName: session, content: pressed ? cleared : staged } };
+          if (body["submitOnly"]) {
+            asked.push(body);
+            if (!hasExpectedStagedText(staged, String(body["expectedStagedText"]), "claude-code")) return stagedMismatch(session);
+            pressed = true;
+            return { status: 200, data: { ok: true, sessionName: session, outcome: "rendered-unconfirmed", submitOnly: true } };
+          }
+          return { status: 200, data: { ok: true, sessionName: session, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed", envelopeOmitted: true } };
+        },
+      } as unknown as DaemonClient;
+      const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client }).parseAsync([
+        "node", "rig", "send", session, payload, "--raw", "--verify",
+      ]));
+      expect(hasExpectedStagedText(staged, payload, "claude-code")).toBe(true);
+      expect(asked).toHaveLength(1);
+      expect(pressed).toBe(true);
+      expect(logs).toContain("Remedy: one guarded Enter submitted — the staged text left the prompt.");
+      expect(logs.join("\n")).not.toContain("Delivery: unconfirmed");
+      expect(exitCode).toBeUndefined();
+    });
   });
 
   it.each([false, true])("fan-out distinguishes an unconfirmed submission from a reported one (verify: %s)", async verify => {
@@ -680,8 +1045,10 @@ describe("Send CLI", () => {
       ]);
     });
     const output = logs.join("\n");
-    expect(output).toContain("seat-a@rig: Delivery: unconfirmed");
-    expect(output).toContain("guarded Enter was refused (pane changed)");
+    // Was "guarded Enter was refused (pane changed)": the fan-out line is the single send's, which now says what the
+    // refused extra Enter means for the message.
+    expect(output).toContain("seat-a@rig: Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter, because when it looked again it couldn't find the message in the input box. Check with: rig capture seat-a@rig");
+    expect(output).not.toContain("refused");
     expect(output).not.toContain("staged, not consumed");
     expect(output).toContain("seat-b@rig: sent");
     expect(output).toContain("1/2 delivered, 1 submission-unconfirmed");
@@ -770,6 +1137,103 @@ describe("Send CLI", () => {
     // Honest label on the rendered envelope; NO forged actor identity on the record.
     expect((lastSendBody as Record<string, unknown>).text).toContain("From: <unknown sender>");
     expect((lastSendBody as Record<string, unknown>).actorSession).toBeNull();
+  });
+
+  // A plain-shell send names the receiving daemon's default person as its default return route: in the envelope's reply line
+  // and in the request, never as the sender (From stays the unknown marker, actorSession stays null). The person comes from
+  // that daemon's participants list, never from this shell's own OpenRig home (OPENRIG_URL can name another home's daemon).
+  // A seat's send, --raw and a relayed send don't look one up. With none, the send still delivers, and both the reply line
+  // and the request say why.
+  describe("a plain-shell send's default return route", () => {
+    const person = (id: string) => `entityId: ${id}\nclass: human\ndisplayName: ${id}\naddress: ${id}@external\nprefs:\n  deliveryClass: B\n`;
+    const dirs: string[] = [];
+    // This shell's own OpenRig home: a person the receiving daemon doesn't have, so reading it would be visible.
+    function home(people: string[]): void {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "send-default-route-"));
+      fs.mkdirSync(path.join(dir, "gateway", "humans"), { recursive: true });
+      for (const id of people) fs.writeFileSync(path.join(dir, "gateway", "humans", `${id}.yaml`), person(id));
+      vi.stubEnv("OPENRIG_HOME", dir);
+      dirs.push(dir);
+    }
+    const daemonHas = (people: string[], def: { id: string | null; reason?: string; source?: string }) => {
+      participantsReply = { status: 200, body: { ok: true, default: def,
+        participants: people.map((id) => ({ id, address: `${id}@external`, kind: "person", default: id === def.id })) } };
+    };
+    const send = async (...args: string[]) => {
+      const out = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "Build the login page", ...args]); });
+      return { ...out, body: lastSendBody as Record<string, unknown>, text: String((lastSendBody as Record<string, unknown>).text) };
+    };
+    const tail = "rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+    beforeEach(() => { participantsReply = NOBODY; participantsGets = 0; home(["ada"]); });
+    afterEach(() => { participantsReply = NOBODY; for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+
+    it("names the receiving daemon's default person, not one from this shell's own home, and keeps the sender unknown", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      daemonHas(["bob", "cy"], { id: "bob", source: "chosen" });
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(participantsGets).toBe(1);
+      expect(body.actorSession).toBeNull();
+      expect(body.defaultReturnRoute).toBe("bob@external");
+      expect(body.noDefaultReturnRoute).toBeUndefined();
+      expect(text.split("\n")[0]).toBe("From: <unknown sender>");
+      expect(text.split("\n").at(-1)).toContain("Its default return route is bob@external, this machine's default person.");
+      expect(text).toContain("rig queue create --destination bob@external --human-intent decision");
+      expect(text).not.toContain("ada@external");
+      expect(text).not.toContain("rig send <unknown sender>");
+    });
+
+    it("looks none up from a seat, with --raw, or for a send relayed from another host", async () => {
+      daemonHas(["bob"], { id: "bob", source: "only-person" });
+      const seat = await send();
+      expect(seat.body.defaultReturnRoute).toBeUndefined();
+      expect(seat.body.noDefaultReturnRoute).toBeUndefined();
+      expect(seat.text).not.toContain("bob@external");
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const raw = await send("--raw");
+      expect(raw.body.defaultReturnRoute).toBeUndefined();
+      expect(raw.body.text).toBe("Build the login page");
+      // Relayed from another host over SSH: the receiving machine's person isn't who sent it.
+      vi.stubEnv(SEND_FROM_ANOTHER_HOST_ENV, "1");
+      const relayed = await send();
+      expect(relayed.body.defaultReturnRoute).toBeUndefined();
+      expect(relayed.body.noDefaultReturnRoute).toBeUndefined();
+      expect(relayed.text).not.toContain("bob@external");
+      expect(participantsGets).toBe(0);
+    });
+
+    it("still delivers when the receiving daemon has nobody registered, and the reply line says why and how to choose one", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.defaultReturnRoute).toBeUndefined();
+      expect(body.noDefaultReturnRoute).toBe("no person is registered");
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: no person is registered. ${tail}`);
+      expect(text).not.toContain("ada@external");
+    });
+
+    it("with several people and no default, says that, never that nobody is registered", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      const reason = "several people are registered and none is the default; choose one with `rig gateway default <id>`";
+      daemonHas(["bob", "cy"], { id: null, reason });
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.noDefaultReturnRoute).toBe(reason);
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: ${reason}. ${tail}`);
+      expect(text).not.toContain("no person is registered");
+    });
+
+    it("attaches no route when the receiving daemon's lookup fails, says why, and still delivers", async () => {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "");
+      participantsReply = { status: 503, body: { error: "human_registry_unavailable", message: "the people folder can't be read" } };
+      const { exitCode, body, text } = await send();
+      expect(exitCode).toBeFalsy();
+      expect(body.defaultReturnRoute).toBeUndefined();
+      expect(body.noDefaultReturnRoute).toBe("the receiving daemon's person lookup failed (the people folder can't be read)");
+      expect(text.split("\n").at(-1)).toBe(`↩ Sent from a plain shell, so there's no sender to reply to. No return route is attached: the receiving daemon's person lookup failed (the people folder can't be read). ${tail}`);
+      expect(text).not.toContain("ada@external");
+      expect(text).not.toContain("no person is registered");
+    });
   });
 
   it("P18: a resolvable seat SENDS with its attributed identity — actorSession derived from the seat env, never forged", async () => {
@@ -1635,6 +2099,24 @@ describe("Send CLI", () => {
     expect(exitCode).toBe(1); // a failed recipient, as before
   });
 
+  // One held recipient makes a send to several seats exit 1, as a held single send does. It's counted as held, not as delivered
+  // or failed, the delivered recipient's send stands, and nothing is sent again (one request). Red before: exit 0.
+  it.each([false, true])("a fan-out with a held recipient counts it as held and exits 1; a fully delivered one exits 0 (json=%s)", async (json) => {
+    const held = await captureChannels(() => makeCmd().parseAsync(["node", "rig", "send", "--to", "a@r,b@r", "held-only", ...(json ? ["--json"] : [])]));
+    expect(held.exitCode).toBe(1);
+    expect(broadcastBodies).toHaveLength(1);
+    expect(sendBodies).toHaveLength(0);
+    if (json) {
+      expect(JSON.parse(held.stdout[0]!)).toMatchObject({ total: 2, sent: 1, failed: 0, retained: 1,
+        results: [{ sessionName: "a@r", ok: true, outcome: "delivered" }, { sessionName: "b@r", ok: true, outcome: "retained", sent: false, reason: "typing_guard_enabled", outboxIds: ["outbox-held-fanout"] }] });
+    } else {
+      expect(held.stdout).toEqual(["a@r: sent", "b@r: retained, not delivered; inspect with rig seat held-messages", "1/2 delivered, 1 held"]);
+    }
+    // Control: every recipient delivered still exits 0.
+    const delivered = await captureChannels(() => makeCmd().parseAsync(["node", "rig", "send", "--to", "a@r,b@r", "hello both", ...(json ? ["--json"] : [])]));
+    expect(delivered.exitCode ?? 0).toBe(0);
+  });
+
   // S2 (OPR.0.5.4.3): the fan-out renderer must SURFACE an additive warning —
   // an env-less operator sees the notice, never "sent" lines alone.
   it("fan-out renderer surfaces the unknown-sender notice from the response warning", async () => {
@@ -1732,6 +2214,33 @@ describe("Send CLI", () => {
     expect(helpText).toMatch(/PROCEEDS with an\s+advisory/); // \s+ tolerates the help line-wrap
     // The positive-picker refusal contract is still documented.
     expect(helpText.toLowerCase()).toContain("refused");
+  });
+
+  // Red before: the help didn't say what the exit status means, and a script reading exit 0 took "Recorded, not delivered"
+  // for a delivery; nor did it say a direct --host send is outside this machine's typing_off list for that host.
+  // Red before held sends exited 1: the help put a held send ("Retained, not delivered") under exit 0, and didn't say a
+  // nonzero exit is not blanket permission to resend.
+  it("send --help says what each exit status means, and that a direct --host send isn't covered by typing_off", () => {
+    const cmd = sendCommand(runningDeps(port));
+    let helpText = "";
+    cmd.configureOutput({ writeOut: (s) => { helpText += s; }, writeErr: (s) => { helpText += s; } });
+    cmd.exitOverride();
+    try { cmd.parse(["node", "send", "--help"]); } catch { /* exitOverride throws on --help */ }
+    const text = helpText.replace(/\s+/g, " ");
+    expect(text).toContain("Exit status: 0 The message was typed into the seat, including \"Typed into <seat>, unconfirmed\". Or it was kept as a queue row, not typed: exit 0, including with --verify, which has nothing typed to check. 1 It was refused.");
+    expect(text).toContain("An exit status never means the agent read the message.");
+    expect(text).toContain("1 It was refused. Or it reached no seat's terminal and was kept only in the outbox (\"Recorded, not delivered\"; the Destination status line says why: no seat or rig by that name, an archived rig, a hosted member, a conversation that reads the queue, or a status that couldn't be read).");
+    expect(text).toContain("Or the seat's own typing setting held it (\"Retained, not delivered\"): it's saved with its reason and outbox ids, and rig seat held-messages lists it.");
+    expect(text).toContain("With --to, --pod or --rig, one held or failed recipient makes the command exit 1; the summary counts held ones apart (\"1/2 delivered, 1 held\"), and the other recipients' sends stand.");
+    // A daemon that can't be reached exits 1, not 2, and a lost answer may have delivered.
+    expect(text).toContain("Or a daemon couldn't be reached, or its answer was lost: a lost answer may still have delivered the message, so check with rig capture before resending.");
+    expect(text).toContain("2 This machine's daemon answered with a server error (HTTP 5xx). A native receipt's server error, a --json fan-out's and a --host send's exit 1.");
+    expect(text).toContain("Exit 0 alone doesn't prove the agent took the message: it doesn't tell \"Sent to <seat>\" from \"Typed into <seat>, unconfirmed\". Read the printed result, or the JSON outcome.");
+    expect(text).toContain("A nonzero exit is not blanket permission to resend: a lost response may have delivered, and a retained draft-only attempt may still have recovery pending. Inspect the recorded outcome before deciding what to do.");
+    expect(text).toContain("a typing_off list this machine keeps for that host (rig host edit --typing-off) doesn't apply to it");
+    // A send kept while its seat wakes, or after its wake fails, exits 1 like any retained send, and says it isn't delivered.
+    expect(text).toContain("A message kept while the seat wakes, or after its wake fails, also exits 1. It is saved for later delivery, but this attempt has not delivered it. A failed wake may need recovery.");
+    expect(text).toContain("Do not resend just because of the exit status: read the returned reason and inspect the original held message (rig seat held-messages <seat>). In --json, ok: true means the request was accepted; outcome: retained and sent: false mean it has not been delivered.");
   });
 
   // -------------------------------------------------------------------------

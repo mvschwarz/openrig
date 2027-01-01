@@ -112,7 +112,8 @@ files:
   });
 
   it("rejects file with unsupported suffix", () => {
-    expect(() => parseAgentImageManifest(`
+    for (const badPath of ["code.ts", "CODE.TS", "IMAGE.PNG", "README.MD.EXE"]) {
+      expect(() => parseAgentImageManifest(`
 name: x
 version: 1
 runtime: claude-code
@@ -120,9 +121,36 @@ source_seat: x
 source_session_id: s
 source_resume_token: t
 files:
-  - path: code.ts
+  - path: ${badPath}
     role: r
 `, "/x.yaml")).toThrow(/unsupported suffix/);
+    }
+  });
+
+  it("accepts uppercase and mixed-case allowed suffixes while preserving path casing", () => {
+    const m = parseAgentImageManifest(`
+name: x
+version: 1
+runtime: claude-code
+source_seat: x
+source_session_id: s
+source_resume_token: t
+files:
+  - { path: README.MD, role: notes }
+  - { path: Guide.Markdown, role: notes }
+  - { path: SPEC.YAML, role: spec }
+  - { path: Config.Yml, role: config }
+  - { path: NOTES.TXT, role: notes }
+  - { path: DATA.JSON, role: data }
+`, "/x.yaml");
+    expect(m.files.map((file) => file.path)).toEqual([
+      "README.MD",
+      "Guide.Markdown",
+      "SPEC.YAML",
+      "Config.Yml",
+      "NOTES.TXT",
+      "DATA.JSON",
+    ]);
   });
 
   it("accepts both camelCase and snake_case manifest keys", () => {

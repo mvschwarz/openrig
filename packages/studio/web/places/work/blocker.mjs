@@ -30,15 +30,16 @@ export function waitWords(b) {
  * on a person's page): `head` is the kind of wait in a person's words, `note` keeps the recorded label to show small or on hover. Another item
  * is "another item" (`item` its id, for a link); a seat is its name; a one-word label or a wait written as words reads as written; any other
  * label is "something outside the team", "a gate" or "a dependency", with the label as the note.
- * @param {unknown} value @returns {{ head: string, note: string, item?: string } | null}
+ * @param {unknown} value @param {((a: string) => string) | null} [named] @returns {{ head: string, note: string, item?: string } | null}
  */
-export function waitParts(value) {
+export function waitParts(value, named = null) {
   const b = blockerOf(value);
   if (!b) return null;
   if (b.kind === "item") return { head: "another item", note: "", item: b.id };
   if (isOwnerHold(value)) return { head: "paused by its owner", note: "" };
   const raw = String(b.words ?? "").trim(), seat = /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/.test(raw);
-  const w = seat ? raw.split("@")[0] : keyWords(raw);   // a seat's name is a name, as Work shows it everywhere
+  // A seat's name is a name, as Work shows it everywhere; read apart from a namesake on the page (named: Live's namesOf), as Live names it.
+  const apart = seat && named ? named(raw) : "", w = seat ? (apart.includes(" · ") ? apart : raw.split("@")[0]) : keyWords(raw);
   if (seat || (w && (w === raw || (b.kind === "dependency" && /\s/.test(raw))))) return { head: w, note: "" };
   return { head: b.kind === "gate" ? "a gate" : b.kind === "external" ? "something outside the team" : "a dependency", note: w };
 }

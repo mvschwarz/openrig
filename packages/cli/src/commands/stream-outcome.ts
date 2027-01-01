@@ -128,7 +128,11 @@ export async function streamOutcome(client: Get, streamItemId: string) {
     client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/actions`).catch(() => null)]);
   if (actionsRes?.status !== 200 || !object(actionsRes.data) || !Array.isArray(actionsRes.data.current)) return { ...base, readers: "unavailable" };
   const current = actionsRes.data.current as ReaderAction[];
-  if (!current.length) return base;
+  // Every work row a reader acted on it for, from the whole history: `readers` keeps each reader's newest action only, so a reader that
+  // acted on two rows shows one there (a decision cited on two rows by one seat). Absent when the daemon sends no history.
+  const history = Array.isArray(actionsRes.data.history) ? actionsRes.data.history as ReaderAction[] : null;
+  const cit = history ? { citations: history.filter(a => a.action === "act" && a.workQitemId).map(a => ({ reader: a.readerSession, work: a.workQitemId!, at: a.actedAt })) } : {};
+  if (!current.length) return { ...base, ...cit };
   const readers = current.map(a => ({ reader: a.readerSession, action: a.action, at: a.actedAt, ...(a.workQitemId ? { work: a.workQitemId } : {}),
     ...(a.duplicateOf ? { duplicateOf: a.duplicateOf } : {}), ...(a.reason ? { reason: a.reason } : {}) }));
   // Newest first; within the same millisecond, record order (the monotonic action id) decides.
@@ -142,13 +146,13 @@ export async function streamOutcome(client: Get, streamItemId: string) {
   const key = (w: Work, linkedId: string) => w.unknown ? linkedId : w.qitemId;
   const lineages = new Set([...[...followed].map(([id, w]) => key(w, id)), ...(auto ? [key(auto, auto.handedOnFrom?.[0] ?? auto.qitemId)] : [])]);
   const parallel = lineages.size > 1 ? { parallelWork: [...lineages] } : {};
-  if (!acted.length || !READER_DECIDES.includes(base.stage)) return { ...base, readers, ...parallel };
+  if (!acted.length || !READER_DECIDES.includes(base.stage)) return { ...base, readers, ...cit, ...parallel };
   // Nothing automatic linked work: the newest reader-linked work is what the poster follows.
   const by = acted[0]!;
   const row = followed.get(by.workQitemId!)!;
   const moved = row.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   const why = `${(row.unknown ?? "").replace(/_/g, " ")}${row.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
-  return { ...base, readers, ...parallel, work: [row],
+  return { ...base, readers, ...cit, ...parallel, work: [row],
     stage: row.unknown ? "work_unknown" : OPEN.includes(row.state) ? "work_open" : "work_closed",
     summary: row.unknown ? `${by.readerSession} linked ${by.workQitemId}${moved}; its current state is unknown (${why}).`
       : `${by.readerSession} linked ${by.workQitemId}${moved}; it's ${row.state}${row.owner && row.owner !== by.readerSession ? ` and now with ${row.owner}` : ""}.`,

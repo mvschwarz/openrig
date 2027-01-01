@@ -1,6 +1,8 @@
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { settleClaudeCompactionAfter } from "./compaction-observations.js";
 import { physicalSessionName } from "./session-registry.js";
+import { ActivityGrantStore } from "./activity-grants.js";
+import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
@@ -512,12 +514,22 @@ export class ContextUsageStore {
     // Preserve all existing built-in collectors.
     if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "terminal", "stub"].includes(seat.runtime)) return null;
     if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
+    const grants = new ActivityGrantStore(this.db);
+    // An active grant of either scope already proves this node is authorized to report; a preset edited to
+    // context_reports since that grant was issued doesn't retroactively revoke it (that applies on the next
+    // launch, via revokeUnoptedContextGrants). Only a genuinely missing grant falls back to the current preset.
+    if (!grants.activeForNode(nodeId)) {
+      const preset = loadCommunityHarnessPreset(seat.runtime);
+      if (preset.ok && preset.preset.contextReports) return this.unknownUsage("credential_unavailable");
+    }
     const read = this.runnerObservations.getRunnerObservation(nodeId, "context", { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: seat.runtime });
     if (!read.report) return this.unknownUsage(read.reason === "stale" || read.reason === "session_mismatch" ? read.reason : "no_data");
     const report = read.report, context = report.observations.context!;
+    const reporter = grants.get(report.grantId)?.scope === "context_report" ? "harness" as const : undefined;
     const percent = context.usedPercentage ?? (context.usedTokens !== undefined && context.windowTokens !== undefined
       ? context.usedTokens / context.windowTokens * 100 : null);
     return { ...this.unknownUsage("window_capacity_unknown"),
+      ...(reporter ? { reporter } : {}),
       availability: percent === null ? "unknown" : "known",
       reason: percent === null ? (context.windowTokens === undefined ? "window_capacity_unknown" : "no_data") : null,
       source: "runner_reported", usedPercentage: percent, remainingPercentage: percent === null ? null : 100 - percent,
@@ -768,10 +780,8 @@ export class ContextUsageStore {
           const buffer = Buffer.alloc(size - start);
           readSync(fd, buffer, 0, buffer.length, start);
           const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
-          const lines = buffer.toString("utf-8").trimEnd().split("\n");
           // The whole tail keeps its first line, as this read always did.
-          if (!whole) lines.shift();
-          const found = latestCodexTokenCount(lines);
+          const found = latestCodexTokenCountIn(buffer, !whole);
           if (found || whole) return found;
         }
       } finally {
@@ -786,6 +796,47 @@ export class ContextUsageStore {
 /** The tail a Codex token read covers, and the first, short window it tries. */
 const CODEX_TOKEN_TAIL_BYTES = 4_000_000;
 const CODEX_TOKEN_FIRST_WINDOW_BYTES = 64 * 1024;
+
+const TOKEN_COUNT_MARKER = Buffer.from("\"token_count\"");
+
+/** latestCodexTokenCount over a rollout window's bytes, decoding only the lines that name token_count: a window is mostly
+ *  other events (tool output, messages), and decoding all of it on every poll is the cost. Lines end at a newline byte,
+ *  which UTF-8 never uses inside a character, so each line decodes as it would from the whole window. `skipFirst` drops
+ *  the window's first line, which a read that starts inside the file may have cut. */
+function latestCodexTokenCountIn(buffer: Buffer, skipFirst: boolean): CodexTokenCountEvent | null {
+  const firstEnd = skipFirst ? buffer.indexOf(0x0a) : -1;
+  if (skipFirst && firstEnd < 0) return null;
+  let newest = true;
+  for (let at = buffer.lastIndexOf(TOKEN_COUNT_MARKER); at >= 0;) {
+    const lineStart = buffer.lastIndexOf(0x0a, at) + 1;
+    if (skipFirst && lineStart <= firstEnd) break;
+    const newline = buffer.indexOf(0x0a, at);
+    let line = buffer.toString("utf-8", lineStart, newline < 0 ? buffer.length : newline);
+    // The whole-window read trimmed the window's end (trimEnd: every Unicode space and line end) before splitting it, so
+    // the last line with any content lost its trailing spaces. Only the newest marked line can be that line.
+    if (newest && onlySpacesAfter(buffer, newline)) line = line.trimEnd();
+    newest = false;
+    const found = latestCodexTokenCount([line]);
+    if (found) return found;
+    if (lineStart === 0) break;
+    at = buffer.lastIndexOf(TOKEN_COUNT_MARKER, lineStart - 1);
+  }
+  return null;
+}
+
+/** Whether everything after `newline` (a line end's index, or -1 for none) is what String.prototype.trim removes. Bytes
+ *  are checked first: any ASCII byte other than a space or control space ends the check without decoding. */
+function onlySpacesAfter(buffer: Buffer, newline: number): boolean {
+  if (newline < 0) return true;
+  let ascii = true;
+  for (let i = newline + 1; i < buffer.length; i++) {
+    const byte = buffer[i]!;
+    if (byte === 0x20 || (byte >= 0x09 && byte <= 0x0d)) continue;
+    if (byte < 0x80) return false;
+    ascii = false;
+  }
+  return ascii || buffer.toString("utf-8", newline + 1).trim() === "";
+}
 
 /** The newest token_count line, of these rollout lines in file order, that carries a context measurement. */
 function latestCodexTokenCount(lines: string[]): CodexTokenCountEvent | null {

@@ -5,8 +5,11 @@
 // asked (a rig on this machine, another location, or a chat app on the network), the asker's priority (routine, urgent, critical), and when
 // it was asked. Core has no "approve" or "review" kind, no deadline and no rank (rig queue create), so there's no Approve or Review
 // chip, no To approve or Overdue tile, and Most important first orders by the asker's priority alone, then newest. Never a score made up here.
+import { kernelRole } from "../agents/names.mjs";
 
 /** The words. */
+/** A name that starts a sentence ("your Operator decided" -> "Your Operator decided"); a name of its own is left as it is. @param {string} w */
+export const capFirst = (w) => (typeof w === "string" && /^your /.test(w) ? `Y${w.slice(1)}` : w);
 export const NWORDS = {
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",
@@ -40,10 +43,19 @@ export const NWORDS = {
   acknowledged: (/** @type {string} */ title) => `Acknowledged: ${title}.`, hidden: (/** @type {string} */ title) => `Hidden: ${title}.`,
   // A To-do's one click: it's done (sent to the asker as the answer "Done.").
   done: "Done", doneWords: "Done.",
+  // "Already done", beside Later on any card that can be answered here: its work got done another way. Core records the words as the
+  // answer and sends them to the asker, which checks (the server's ALREADY_DONE_WORDS).
+  alreadyDone: "Already done", alreadyWords: "Already done.", alreadyMarked: "Marked already done.", alreadyTold: (/** @type {string} */ asker) => `${asker} has been told.`,
+  // A card of steps (each question offers "done"): how far it is, and once every step is ticked.
+  stepsDone: (/** @type {number} */ done, /** @type {number} */ of) => `${done} of ${of} done`, stepsAll: (/** @type {number} */ of) => `All ${of} done`,
+  // Core kept the answer on the ask (this OpenRig doesn't know the asker's team), so nothing was passed on: never "told" (CodeRabbit A2 on #5538).
+  keptOnAsk: (/** @type {string} */ asker) => `It's kept on the ask: this OpenRig doesn't know ${asker}'s team, so it wasn't passed on.`, theAsker: "the asker",
+  // A mixed card's Decide saved its Decision while steps are still open.
+  partialSaved: (/** @type {string} */ title) => `Recorded and saved to Decisions as "${title}". The steps still wait on you.`,
   // A search with nothing in this view, when another view has matching cards: where they are, one click away.
   elsewhere: (/** @type {number} */ n, /** @type {string} */ view) => `${n === 1 ? "1 card matches" : `${n} cards match`} in ${view}.`,
-  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${who} chose: ${what}`,
-  answeredBy: (/** @type {string} */ who) => `${who} answered`,
+  chose: (/** @type {string} */ who, /** @type {string} */ what) => `${capFirst(who)} chose: ${what}`,
+  answeredBy: (/** @type {string} */ who) => `${capFirst(who)} answered`,
   noRef: (/** @type {string} */ r) => `No card has the ref ${r}.`,
   // An old page's ask that was closed without an answer: said where the link lands, never a dead page.
   // What find answered, said honestly: several items, a read that failed, or a still-open item not in the list yet.
@@ -78,21 +90,21 @@ export const NWORDS = {
   answeredIn: (/** @type {string} */ asker, /** @type {string} */ at) => `You answered in your conversation with ${asker}${at ? ` · ${at}` : ""}`,
   // A seat's permission prompt answered by an agent (Core's answeredAs): passed on as the person's answer, or decided on the person's words.
   yourAgent: "The agent you were talking to",
-  passedOn: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${who} passed on your answer${words ? `: “${words}”` : ""}${at ? ` · ${at}` : ""}`,
+  passedOn: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${capFirst(who)} passed on your answer${words ? `: “${words}”` : ""}${at ? ` · ${at}` : ""}`,
   // Core records the person's words as the agent reported them (reported); its reason is only in its own prose, so the line names the words.
   decidedFor: (/** @type {string} */ who, /** @type {string} */ option, /** @type {string} */ words, /** @type {string} */ at) =>
-    `${who} decided for you${option ? `: ${option}` : ""}${words ? `, from your words “${words}”` : ""}${at ? ` · ${at}` : ""}`,
+    `${capFirst(who)} decided for you${option ? `: ${option}` : ""}${words ? `, from your words “${words}”` : ""}${at ? ` · ${at}` : ""}`,
   // The conversation that answered isn't necessarily the viewer's.
   answeredInThe: (/** @type {string} */ asker, /** @type {string} */ at) => `Answered in the conversation with ${asker}${at ? ` · ${at}` : ""}`,
-  answeredWith: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${who} answered: ${words}${at ? ` · ${at}` : ""}`,
+  answeredWith: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) => `${capFirst(who)} answered: ${words}${at ? ` · ${at}` : ""}`,
   // A seat's permission prompt answered in the person's own words (Core's answeredAs "words"): their words as sent, never a yes, and who
   // decides on them now. Nothing was allowed or denied by the words themselves. That agent is the person's conversation's, whose address
   // never reaches the page, so it's named by its role, not the asker's name (the asker isn't who gets the words).
   wordsSent: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. The agent you were talking to has your words. It acts on them, or asks you if it isn't sure.`,
   // The same words, whose prompt then ended before any agent acted on them (Core's ended): answered in its terminal, or ended another way.
   wordsEnded: (/** @type {string} */ who, /** @type {string} */ words, /** @type {string} */ at, /** @type {boolean} */ inTerminal) =>
-    `${who} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
+    `${capFirst(who)} answered: “${words}”${at ? ` · ${at}` : ""}. ${inTerminal ? "The prompt was then answered in its terminal, before anyone acted on your words." : "The prompt ended before anyone acted on your words."}`,
   answeredAtTerminal: (/** @type {string} */ words, /** @type {string} */ at) => `Answered at the terminal: ${words}${at ? ` · ${at}` : ""}`,
   answeredElsewhere: (/** @type {string} */ at) => `Answered elsewhere${at ? ` · ${at}` : ""}`,
   conversationUnread: "Questions from your conversations couldn't all be read just now, so some may be missing.",
@@ -103,6 +115,36 @@ export const NWORDS = {
   checkingTeam: "Still checking whether any of your agents is stuck. Anything that needs you will show here in a moment.",
   nothingSoFar: "Nothing is waiting on you so far.",
   teamsElsewhere: "Prompts from your agents show here. Questions your teams ask you don't reach this Studio yet.",
+  /** Paired machines that aren't connected (never yet, or not for a day), each said once: nothing from them is missing that we know of, so
+   *  the count stands without them. @param {{ name: string | null, since: string | null }[]} off */
+  notConnected: (off, now = Date.now()) => {
+    // One sentence: machines in the same state share a clause (never connected yet; not since the same day), the
+    // clauses joined, and one ending for all. Past three machines, two names and how many more. The day never breaks across a line.
+    // A day is grouped by its whole local date, year included (27 Dec last year isn't 27 Dec this year), and says its year when
+    // it isn't this one.
+    const keyOf = (/** @type {string} */ t) => { const d = new Date(t); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+    const day = (/** @type {string} */ t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(new Date(t).getFullYear() !== new Date(now).getFullYear() ? { year: "numeric" } : {}) }).replace(/ /g, "\u00a0");
+    const who = (/** @type {(string | null)[]} */ names) => {
+      const named = names.filter(Boolean), rest = names.length - named.length;
+      const list = [...named, ...(rest ? [`${rest} ${named.length ? "other " : ""}${rest === 1 ? "machine" : "machines"}`] : [])];
+      return list.length <= 1 ? String(list[0]) : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+    };
+    const never = off.filter((m) => !m.since), days = new Map();
+    for (const m of off) if (m.since) { const k = keyOf(m.since), had = days.get(k); days.set(k, { said: had?.said ?? day(m.since), ms: [...(had?.ms ?? []), m] }); }
+    const one = off.length === 1, back = !never.length;
+    const end = `so questions from ${one ? "its" : "their"} teams show here once ${back ? (one ? "it's back" : "they're back") : one ? "it is" : "they are"}.`;
+    if (off.length > 3) {
+      const named = off.map((m) => m.name).filter(Boolean).slice(0, 2), more = off.length - named.length;
+      const lead = named.length ? `${named.join(", ")} and ${more} more` : `${more} of your machines`;
+      const state = !days.size ? "aren't connected yet" : !never.length && days.size === 1 ? `haven't been connected since ${[...days.values()][0].said}` : "aren't connected now";
+      return `${lead} ${state}, ${end}`;
+    }
+    const clauses = [];
+    if (never.length) clauses.push(`${who(never.map((m) => m.name))} ${never.length === 1 ? "isn't" : "aren't"} connected yet`);
+    for (const { said, ms } of days.values()) clauses.push(`${who(ms.map((m) => m.name))} ${ms.length === 1 ? "hasn't" : "haven't"} been connected since ${said}`);
+    const said = clauses.length <= 1 ? clauses[0] : `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
+    return `${said}, ${end}`;
+  },
   /** The machines Core's cross-machine read didn't ask, named (an unnamed one is counted): their teams' questions don't show here yet. */
   teamsOn: (/** @type {(string | null)[]} */ names) => {
     const named = names.filter(Boolean), rest = names.length - named.length;
@@ -114,28 +156,33 @@ export const NWORDS = {
   feedOn: "Show their questions here",
   feedFailed: "That didn't turn on just now. Try again in a moment.",
 };
-/** An agent as the page names it (work/view.mjs whoWords' rule for one): its name, else its seat. @param {any} w */
-export const agentName = (w) => w?.name || (typeof w?.address === "string" && w.address ? w.address.split("@")[0] : "an agent");
+/** An agent as people know it: read apart from a namesake on the page first (named: Live's one rule over the page's parties); then its
+ *  listed name, unless that's only its seat (advisor-lead), when a kernel seat is "your Advisor"; else its address's short form.
+ *  @param {any} w @param {any} [named] */
+export const agentName = (w, named = null) => { const a = typeof w?.address === "string" ? w.address : "", short = a.split("@")[0], n = a && typeof named === "function" ? named(a) : "";
+  if (n.includes(" · ")) return n;
+  if (w?.name && w.name !== short) return w.name;
+  return (a && kernelRole(a)) || w?.name || short || "an agent"; };
 /** The option chosen on an ask, by its label ("Allow once"), from Core's answers; "" when none can be named. @param {any} i */
 const chosenLabel = (i) => { for (const [q, o] of Object.entries(i?.ask?.answers ?? {})) { const l = (i.ask?.questions ?? []).find((x) => x.id === q)?.options?.find((x) => x.id === o)?.label; if (l) return l; } return ""; };
 /** Who answered a conversation question in Studio, as the line's subject: "You", a person's name, else "Someone". @param {any} by */
-const answererOf = (by) => (!by || by.kind === "you" ? "You" : by.kind === "person" ? by.name || "Someone" : agentName(by));
+const answererOf = (by, named = null) => (!by || by.kind === "you" ? "You" : by.kind === "person" ? by.name || "Someone" : agentName(by, named));
 /** A question from the person's conversation, answered: "You answered in your conversation with <asker>" when it was answered there
  *  ("Answered in the conversation with <asker>" behind a sign-in door), "You answered: <words>" in Studio, with " · <when>" when given. @param {any} i @param {string} [at] */
-export function conversationAnsweredLine(i, at = "") {
+export function conversationAnsweredLine(i, at = "", named = null) {
   const a = i?.answeredIn; if (!a) return "";
   // Their words whole: Core's words (its untruncated record of the same words); the trimmed said only where Core gave no words.
   const own = String(a.words ?? a.said ?? "").trim();
-  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at, a.ended === "answered_in_terminal");
-  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by), own, at);
+  if (a.answeredAs === "words" && a.ended) return NWORDS.wordsEnded(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by, named), own, at, a.ended === "answered_in_terminal");
+  if (a.answeredAs === "words") return NWORDS.wordsSent(a.by?.kind === "terminal" ? "Someone" : answererOf(a.by, named), own, at);
   if (a.answeredAs === "relayed" || a.answeredAs === "agent") {
-    const who = a.decider ? agentName(a.decider) : NWORDS.yourAgent;
+    const who = a.decider ? agentName(a.decider, named) : NWORDS.yourAgent;
     return a.answeredAs === "relayed" ? NWORDS.passedOn(who, a.reported ?? a.said ?? "", at) : NWORDS.decidedFor(who, chosenLabel(i), a.reported ?? a.said ?? "", at);
   }
   // A pick on a seat's permission prompt reads as its option ("Allow once"); Core's words for it repeat the prompt with the seat's address.
-  if (a.place === "studio" && i.permission && chosenLabel(i)) return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(chosenLabel(i), at) : NWORDS.answeredWith(answererOf(a.by), chosenLabel(i), at);
-  if (a.place === "conversation") return (a.door ? NWORDS.answeredInThe : NWORDS.answeredIn)(agentName(i.asker ?? i.from), at);
-  if (a.place === "studio") return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(a.words ?? "", at) : NWORDS.answeredWith(answererOf(a.by), a.words ?? "", at);
+  if (a.place === "studio" && i.permission && chosenLabel(i)) return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(chosenLabel(i), at) : NWORDS.answeredWith(answererOf(a.by, named), chosenLabel(i), at);
+  if (a.place === "conversation") return (a.door ? NWORDS.answeredInThe : NWORDS.answeredIn)(agentName(i.asker ?? i.from, named), at);
+  if (a.place === "studio") return a.by?.kind === "terminal" ? NWORDS.answeredAtTerminal(a.words ?? "", at) : NWORDS.answeredWith(answererOf(a.by, named), a.words ?? "", at);
   return NWORDS.answeredElsewhere(at);
 }
 
@@ -383,10 +430,13 @@ export const liveChips = (xs, cur) => xs.filter((x) => x.count > 0 || x.key === 
 export const rowWorthShowing = (/** @type {{ key: string, count: number }[]} */ xs, /** @type {string} */ cur) => !!cur || xs.filter((x) => x.count > 0).length > 1;
 /** "You chose: Ship Thursday" / "Kai chose: yes": who answered and with what, from Core's record. "" when it isn't recorded.
  *  @param {any} i */
-export function choseWords(i) {
-  if (i.answeredIn) { const line = conversationAnsweredLine(i); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
+export function choseWords(i, named = null) {
+  if (i.answeredIn) { const line = conversationAnsweredLine(i, "", named); return line.length > 80 ? `${line.slice(0, 79)}…` : line; }
   const r = i.ask?.recorded, by = r?.by ?? i.delegatedDecision?.by ?? null;
-  const who = !by ? "" : by.kind === "you" ? "You" : by.name || (by.kind === "agent" ? String(by.address ?? "").split("@")[0] : "Someone");
+  // Answered in the network's Needs you: the person Core credited, else whom the network named (networkName), never the seat Core recorded
+  // it as (work/view.mjs networkAnswerer says the same).
+  const net = r?.via !== "network" ? null : by?.kind === "you" ? "You" : by?.kind === "person" && by.name ? by.name : r.networkName || "Someone on the network";
+  const who = net ?? (!by ? "" : by.kind === "you" ? "You" : by.kind === "agent" ? agentName(by, named) : by.name || "Someone");
   const labels = Object.entries(i.ask?.answers ?? {}).map(([q, o]) => (i.ask?.questions ?? []).find((x) => x.id === q)?.options.find((x) => x.id === o)?.label).filter(Boolean);
   const what = labels.length ? labels.join(", ") : typeof r?.text === "string" ? r.text.trim().split("\n")[0] : "";
   if (!who) return "";

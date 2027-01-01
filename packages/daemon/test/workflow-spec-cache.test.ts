@@ -7,7 +7,14 @@ import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { workflowSpecsSchema } from "../src/db/migrations/033_workflow_specs.js";
-import { WorkflowSpecCache, WorkflowSpecError, parseWorkflowSpec } from "../src/domain/workflow-spec-cache.js";
+import { WorkflowSpecCache, WorkflowSpecError, assertAcceptanceFields, parseWorkflowSpec } from "../src/domain/workflow-spec-cache.js";
+
+describe("shared acceptance fields", () => {
+  it.each([null, false, "", {}, { ref: "" }, { ref: "page.html", scope: 7 }, { ref: "page.html", extra: true }, "page.html"])("rejects an invalid proof_subject %j", subject => {
+    expect(() => assertAcceptanceFields({ candidate: "page-v1", verdicts: ["CLEAR"], evidence_ref: "review.md", proof_subject: subject },
+      "execution.acceptance", "slice.yaml")).toThrow();
+  });
+});
 
 const SAMPLE_SPEC = `workflow:
   id: test-three-step

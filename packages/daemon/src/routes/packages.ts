@@ -3,7 +3,7 @@ import nodePath from "node:path";
 import { Hono } from "hono";
 import type { PackageRepository } from "../domain/package-repository.js";
 import type { InstallRepository } from "../domain/install-repository.js";
-import type { InstallEngine } from "../domain/install-engine.js";
+import { type InstallEngine, RollbackConflictError } from "../domain/install-engine.js";
 import type { InstallVerifier } from "../domain/install-verifier.js";
 import { InstallPlanner } from "../domain/install-planner.js";
 import { detectConflicts } from "../domain/conflict-detector.js";
@@ -309,10 +309,12 @@ packagesRoutes.post("/install", async (c) => {
   }, 201);
 });
 
-// POST /api/packages/:installId/rollback
+// POST /api/packages/:installId/rollback — `{ "discardEdits": true }` throws away edits made since the install.
 packagesRoutes.post("/:installId/rollback", async (c) => {
   const { installEngine, installRepo } = getDeps(c);
   const installId = c.req.param("installId")!;
+  // Read before the status check: nothing else can roll this install back between the check and the rollback.
+  const body = await c.req.json<{ discardEdits?: unknown } | null>().catch(() => null);
 
   const install = installRepo.getInstall(installId);
   if (!install) {
@@ -324,11 +326,14 @@ packagesRoutes.post("/:installId/rollback", async (c) => {
   }
 
   try {
-    const result = installEngine.rollback(installId);
+    const result = installEngine.rollback(installId, { discardEdits: body?.discardEdits === true });
     const { eventBus } = getDeps(c);
     eventBus.emit({ type: "package.rolledback", installId, restored: result.restored.length });
     return c.json(result);
   } catch (err) {
+    if (err instanceof RollbackConflictError) {
+      return c.json({ error: err.message, code: "rollback_conflict", ...(err.editedFiles.length ? { editedFiles: err.editedFiles } : {}) }, 409);
+    }
     return c.json({ error: (err as Error).message }, 500);
   }
 });

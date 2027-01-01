@@ -23,10 +23,10 @@ test("the collapsed preview never shows Markdown's marks", () => {
 });
 
 test("bare absolute paths become Files links; code and existing links are left alone", () => {
-  assert.equal(withPaths("See /home/acme/media/page-2.png for the header."), "See [/home/acme/media/page-2.png](</home/acme/media/page-2.png>) for the header.");
+  assert.equal(withPaths("See /home/acme/media/page-2.png for the header."), "See [/home/acme/media/page-2.png](</home/acme/media/page-2.png> \"\uE000\") for the header.");
   assert.equal(withPaths("Run `cat /etc/hosts` then [x](/a/b.md)"), "Run `cat /etc/hosts` then [x](/a/b.md)");
   assert.equal(withPaths("```\n/home/acme/a.txt\n```"), "```\n/home/acme/a.txt\n```");
-  assert.equal(withPaths("See /home/acme/media/pages/ for all pages."), "See [/home/acme/media/pages/](</home/acme/media/pages/>) for all pages.");
+  assert.equal(withPaths("See /home/acme/media/pages/ for all pages."), "See [/home/acme/media/pages/](</home/acme/media/pages/> \"\uE000\") for all pages.");
   assert.equal(withPaths("ratio 3/4 and https://example.test/a/b stay"), "ratio 3/4 and https://example.test/a/b stay", "only absolute paths");
 });
 

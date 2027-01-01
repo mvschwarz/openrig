@@ -42,3 +42,50 @@ test("(b) the chips add up to All: 7 Idle + 3 Other = 10, and Other shows only w
   // Each row is in exactly one of Working, Idle, Offline and Other unless it needs you or is stuck.
   for (const r of m.rows) assert.equal(["working", "idle", "offline", "other"].filter((f) => inFilter(r, f)).length, 1, r.name);
 });
+
+import { otherPlaceOf } from "../web/places/agents/locations.mjs";
+import { treeTpl } from "../web/places/agents/views.mjs";
+import { toHtml } from "./browser/tpl-string.mjs";
+
+test("another computer's agents say where they run: its person's name for it, else a readable location, else 'another computer', never 'OpenRig'", () => {
+  assert.equal(otherPlaceOf({ place: "Mac mini", address: "advisor-lead@kernel@host-5d3c2b1a" }), "Mac mini");
+  assert.equal(otherPlaceOf({ address: "dev-build@starter@cloud1" }), "cloud1", "a readable location is its name");
+  for (const a of ["dev-build@starter@host-9f8e7d6c", "x@y@vps-1c2d3e4f", "x@y@box-1234567", "dev-build@starter", undefined]) assert.equal(otherPlaceOf({ address: a }), "another computer", String(a));
+  // The network's own name is held to the same rule: a box's hostname stored as its name never shows (a joined Linux computer named vps-…).
+  for (const place of ["vps-0b1c2d3e", "host-1a2b3c4d", "Mac-mini.local", "box-02.lan"]) assert.equal(otherPlaceOf({ place, address: "x@y@host-5d3c2b1a" }), "another computer", place);
+  assert.equal(otherPlaceOf({ place: "vps-0b1c2d3e", address: "x@y@cloud1" }), "cloud1", "an unreadable name falls through to a readable location");
+  assert.equal(otherPlaceOf({ place: "Rowans-MacBook-Pro" }), "Rowans-MacBook-Pro", "a readable OS hostname is how its person knows it");
+  // Same-named agents on this computer and on two others: the others read by their place in the tree, never the app's name.
+  const net = { network: { id: "netg4", name: "OpenRig network" }, agents: [
+    { id: "o1", name: "Advisor", app: "openrig", address: "advisor-lead@kernel@host-5d3c2b1a", place: "Mac mini", owner: { label: "You", role: "yours" }, lastCallAt: ago(1) },
+    { id: "o2", name: "dev-build", app: "openrig", address: "dev-build@starter@host-9f8e7d6c", owner: { label: "You", role: "yours" }, lastCallAt: ago(1) }] };
+  const m = buildModel({ hereName: "north-box", agents: MAC, net, owner: true });
+  const el = m.locations.find((l) => l.key === "elsewhere");
+  assert.deepEqual(el.rows.map((r) => [r.name, r.place]), [["Advisor", "Mac mini"], ["dev-build", "another computer"]]);
+  assert.equal(cardMeta(el.rows[0], el.name), "OpenRig · on Mac mini"); assert.equal(cardMeta(el.rows[1], el.name), "OpenRig · on another computer");
+  const tree = toHtml(treeTpl(m, { scope: "", agent: "" }, { href: () => "#", go: () => {} }, {})).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(tree, /Other computers .*Advisor Mac mini .*dev-build another computer/);
+  assert.doesNotMatch(tree.slice(tree.indexOf("Other computers")), /\bOpenRig\b/, "never the app's name as a place");
+});
+
+test("an agent's group can come from its network: a coding project's session sits with the coding agents in the list and the tree", async () => {
+  const { groupOf, GROUPS } = await import("../web/kit/topology.mjs");
+  assert.equal(groupOf({ app: "claude", group: "coding" }), "coding");
+  assert.equal(groupOf({ app: "claude" }), "chat", "no group: its app's");
+  assert.equal(groupOf({ app: "claude", group: "somewhere" }), "chat", "a group that isn't one of the five: its app's");
+  assert.deepEqual([...GROUPS], ["chat", "coding", "personal", "elsewhere", "internet"]);
+  const net = { network: { id: "netg4", name: "OpenRig network" }, agents: [
+    { id: "p1", name: "Claude Code Project 1", app: "claude", group: "coding", lastCallAt: ago(0.2) }, { id: "c1", name: "Trip planner", app: "claude", lastCallAt: ago(0.3) }] };
+  const m = buildModel({ hereName: "Mac mini", agents: MAC, net, owner: false });
+  assert.deepEqual(m.locations.find((l) => l.key === "coding")?.rows.map((r) => r.name), ["Claude Code Project 1"]);
+  assert.deepEqual(m.locations.find((l) => l.key === "chat")?.rows.map((r) => r.name), ["Trip planner"]);
+  const tree = topologyOf(m);
+  assert.deepEqual(tree.nodes.find((n) => n.id === "apps:coding")?.children.map((c) => c.name), ["Claude Code Project 1"]);
+  assert.deepEqual(tree.nodes.find((n) => n.id === "apps:chat")?.children.map((c) => c.name), ["Trip planner"]);
+});
+
+test("a network agent's own page places it by the same rule (its breadcrumb names the group it's listed in)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src.slice(src.indexOf("function networkAgent(")), /where = groupOf\(\{ app: app\?\.id \?\? a\.app \?\? null, group: a\.group \}\)/);
+});

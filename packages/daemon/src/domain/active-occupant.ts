@@ -127,6 +127,12 @@ export function seatStopCommand(logicalId: string, rigName: string): string {
   return `rig seat stop ${seatArgument(logicalId, rigName)} --reason "<why>"`;
 }
 
+/** The one-seat restart that stops the seat's agent and starts it again in its own pane on its own conversation, quoted
+ *  for a shell. Supported for Claude Code and Codex seats. */
+export function seatRestartInPlaceCommand(logicalId: string, rigName: string): string {
+  return `rig seat restart ${seatArgument(logicalId, rigName)} --keep-conversation --reason "<why>"`;
+}
+
 /** The stop-for-decision explanation for such a seat, worded once for apply and preview. */
 export function absentSeatResumeHistoryError(logicalId: string, resumeType: string | null, rigName: string): string {
   return `Original session not resumed: the seat had no running occupant when this snapshot was taken, but an earlier occupant left a '${resumeType}' resume token. No session was started. The recorded token has not been verified and may be stale or belong to another runtime. To deliberately start only this seat fresh, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;

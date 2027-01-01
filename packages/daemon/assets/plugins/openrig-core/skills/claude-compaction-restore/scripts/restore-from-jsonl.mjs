@@ -5,6 +5,12 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
+
+// A skill-folder copy carries this helper. A single-script export still supports --out, explicit roots and home fallback.
+let projectStorage = null;
+try { projectStorage = createRequire(import.meta.url)("./project-compaction.cjs"); }
+catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; /* portable single-script copy */ }
 
 const TEXT_LIMIT = 4000;
 const BASE64_RUN = 800; // strip contiguous base64 runs at least this long (screenshots, data URIs)
@@ -25,41 +31,33 @@ function stripBinary(text) {
 }
 // Where packets go without --out (the PreCompact hook gives none, so this is the one place it's decided). The folder is
 // created owner-only by writeOutputs:
-// 1. OPENRIG_COMPACTION_OUT_ROOT, an explicit root (the test suites' own folder);
-// 2. OPENRIG_COMPACTION_PACKET_ROOT: the OpenRig home's packet folder, which a seat's launch names when it grants the seat
-//    reads of its own packets there;
-// 3. without it (a seat launched before packets moved into the OpenRig home, whose grant names only the old /tmp folder),
-//    the `packets` folder in the seat's launch project's OpenRig compaction folder, beside its restore maps: a seat reads its own working
-//    directory without a grant. The compaction folder ignores itself in Git, as the daemon makes it for the maps;
-//    without OpenRig's ignore file there, or a folder it can write, it's
-// 4. the OpenRig home's packet folder.
+// 1. OPENRIG_COMPACTION_OUT_ROOT, the seat's explicit root;
+// 2. OPENRIG_COMPACTION_PACKET_ROOT, the daemon's root, except a home-default value, even if explicitly configured;
+// 3. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
+// 4. the OpenRig home's packet folder when the project is unavailable. Older pending packets keep their recorded paths.
 function defaultOutRoot(env = process.env) {
   if (env.OPENRIG_COMPACTION_OUT_ROOT) return env.OPENRIG_COMPACTION_OUT_ROOT;
-  const granted = env.OPENRIG_COMPACTION_PACKET_ROOT;
-  if (granted && path.isAbsolute(granted)) return granted;
-  return launchProjectPackets(env)
-    ?? path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
+  const daemon = daemonOutRoot(env);
+  if (daemon) return daemon;
+  if (!projectStorage && (env.OPENRIG_SEAT_PROJECT_DIR || env.CLAUDE_PROJECT_DIR)) {
+    process.stderr.write("Launch-project packet selection is unavailable in this single-script copy; using the OpenRig home fallback. Copy the full skill folder or use --out to select project storage.\n");
+  }
+  return launchProjectPackets(env) ?? homeOutRoot(env);
+}
+
+function homeOutRoot(env = process.env) {
+  return path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
+}
+
+function daemonOutRoot(env = process.env) {
+  const root = env.OPENRIG_COMPACTION_PACKET_ROOT;
+  // Before project-local storage, every granted launch carried the home default here, including still-running seats.
+  // An explicit daemon value equal to that default is indistinguishable and is ignored too.
+  return root && path.isAbsolute(root) && path.resolve(root) !== path.resolve(homeOutRoot(env)) ? root : null;
 }
 
 function launchProjectPackets(env) {
-  const project = env.OPENRIG_SEAT_PROJECT_DIR || env.CLAUDE_PROJECT_DIR;
-  if (!project || !path.isAbsolute(project) || !fs.existsSync(project)) return null;
-  try {
-    const compaction = path.join(project, ".openrig", "compaction");
-    fs.mkdirSync(compaction, { recursive: true });
-    const ignore = path.join(compaction, ".gitignore");
-    try {
-      fs.writeFileSync(ignore, "*\n", { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if (error.code !== "EEXIST" || !fs.lstatSync(ignore).isFile() || fs.readFileSync(ignore, "utf8") !== "*\n") return null;
-    }
-    const packets = path.join(compaction, "packets");
-    fs.mkdirSync(packets, { recursive: true, mode: 0o700 });
-    fs.accessSync(packets, fs.constants.W_OK | fs.constants.X_OK);
-    return packets;
-  } catch {
-    return null;
-  }
+  return projectStorage?.projectCompactionDir(projectStorage.launchProject(env), { packets: true }) ?? null;
 }
 
 function parseArgs(argv) {
@@ -120,24 +118,42 @@ async function* readJsonLines(file, start = 0, untilByte = null) {
   }
 }
 
+class PacketOutputError extends Error {
+  constructor(cause) { super(cause.message, { cause }); }
+}
+
+// Only output failures may choose another destination; transcript/input failures retain their ordinary failure path.
+function packetOutput(write) {
+  try { return write(); }
+  catch (error) { throw new PacketOutputError(error); }
+}
+
+function removePartial(directory) {
+  try { fs.rmSync(directory, { recursive: true, force: true }); }
+  catch (error) { throw new Error(`Could not clean partial packet at ${directory}: ${error.message}`, { cause: error }); }
+}
+
 // The reconstructed transcript and narrative go to their files as they're built, joined with newlines as before, so
 // neither becomes one string either. close() returns the text's length, which sizes the read budget. writeFileSync on
 // the descriptor appends at its position and retries until every byte is written; one writeSync can write fewer.
 function createTextSink(file) {
-  const fd = fs.openSync(file, "w");
+  const fd = packetOutput(() => fs.openSync(file, "w"));
+  let closed = false;
+  const dispose = () => { if (!closed) { fs.closeSync(fd); closed = true; } };
   let count = 0;
   let length = 0;
   return {
     push(text) {
-      fs.writeFileSync(fd, count ? `\n${text}` : text);
+      packetOutput(() => fs.writeFileSync(fd, count ? `\n${text}` : text));
       length += text.length + (count ? 1 : 0);
       count += 1;
     },
     close(placeholder) {
-      if (!count) fs.writeFileSync(fd, placeholder);
-      fs.closeSync(fd);
+      try { if (!count) packetOutput(() => fs.writeFileSync(fd, placeholder)); }
+      finally { dispose(); }
       return length;
     },
+    dispose,
   };
 }
 
@@ -335,102 +351,108 @@ function discoverDocs(cwd) {
 async function analyze(jsonlPath, cwd, staging, start = 0, untilByte = null) {
   const registry = createRegistry();
   const transcript = createTextSink(path.join(staging, "transcript.txt"));
-  const narrative = createTextSink(path.join(staging, "transcript-narrative.txt")); // R4: message-turns only (assistant/user text), no tool bodies
-  const readTargets = new Map(); // R1: tool_use_id -> file_path for Read calls
-  const cwdCounts = new Map();
-  let sessionId = null;
-  let records = 0;
-  let firstTimestamp = null;
+  let narrative;
+  try {
+    narrative = createTextSink(path.join(staging, "transcript-narrative.txt")); // R4: message-turns only (assistant/user text), no tool bodies
+    const readTargets = new Map(); // R1: tool_use_id -> file_path for Read calls
+    const cwdCounts = new Map();
+    let sessionId = null;
+    let records = 0;
+    let firstTimestamp = null;
 
-  for await (const record of readJsonLines(jsonlPath, start, untilByte)) {
-    records += 1;
-    if (!firstTimestamp && typeof record.timestamp === "string") firstTimestamp = record.timestamp;
-    registry.tick();
-    if (record.sessionId || record.session_id) sessionId = record.sessionId ?? record.session_id;
-    if (record.cwd) {
-      cwdCounts.set(record.cwd, (cwdCounts.get(record.cwd) ?? 0) + 1);
-      cwd = record.cwd;
-    }
-
-    if (record.type === "file-history-snapshot") {
-      const backups = record.snapshot?.trackedFileBackups ?? {};
-      for (const file of Object.keys(backups)) registry.add(path.normalize(file), "file-history", "file-history-snapshot");
-    }
-
-    const message = record.message;
-    if (!message) continue;
-    const role = message.role ?? record.type ?? "unknown";
-    const content = message.content;
-
-    if (typeof content === "string") {
-      transcript.push(`\n## ${role}\n\n${content}`);
-      narrative.push(`\n## ${role}\n\n${content}`);
-      for (const file of extractPaths(content, cwd)) registry.add(file, "mentioned", `${role}:text`);
-      continue;
-    }
-
-    if (!Array.isArray(content)) continue;
-    const parts = [];
-    const narrativeParts = [];
-    for (const block of content) {
-      if (block?.type === "text") {
-        parts.push(block.text ?? "");
-        narrativeParts.push(block.text ?? "");
-        for (const file of extractPaths(block.text ?? "", cwd)) registry.add(file, "mentioned", `${role}:text`);
-      } else if (block?.type === "tool_use") {
-        const name = block.name ?? "unknown";
-        const input = block.input ?? {};
-        parts.push(`\n[tool_use:${name}]\n${JSON.stringify(input, null, 2)}`);
-        if (name === "Read" && block.id && (input.file_path || input.path)) {
-          readTargets.set(block.id, input.file_path || input.path);
-        }
-        const kind = toolKind(name, input);
-        if (input.file_path) registry.add(normalizeFile(input.file_path, cwd), kind, `tool:${name}:file_path`);
-        if (input.path) registry.add(normalizeFile(input.path, cwd), kind, `tool:${name}:path`);
-        if (input.notebook_path) registry.add(normalizeFile(input.notebook_path, cwd), kind, `tool:${name}:notebook_path`);
-        for (const text of walkStrings(input)) {
-          for (const file of extractPaths(text, cwd)) registry.add(file, kind, `tool:${name}:input`);
-        }
-      } else if (block?.type === "tool_result") {
-        const resultText = stripBinary(stringifyContent(block.content));
-        const target = block.tool_use_id && readTargets.get(block.tool_use_id);
-        if (target) {
-          // R1: a Read result reproduces a whole file — emit a pointer, not the body.
-          // The live file is current; this transcript copy is a snapshot that may be stale.
-          const lineCount = resultText.split("\n").length;
-          parts.push(`\n[tool_result: Read ${target} — ${lineCount} lines, sha256 ${sha256(resultText)} — READ THE LIVE FILE; this snapshot may be stale]`);
-        } else {
-          parts.push(`\n[tool_result]\n${truncate(resultText, TEXT_LIMIT)}`);
-        }
-        for (const file of extractPaths(resultText, cwd)) registry.add(file, "mentioned", "tool_result");
+    for await (const record of readJsonLines(jsonlPath, start, untilByte)) {
+      records += 1;
+      if (!firstTimestamp && typeof record.timestamp === "string") firstTimestamp = record.timestamp;
+      registry.tick();
+      if (record.sessionId || record.session_id) sessionId = record.sessionId ?? record.session_id;
+      if (record.cwd) {
+        cwdCounts.set(record.cwd, (cwdCounts.get(record.cwd) ?? 0) + 1);
+        cwd = record.cwd;
       }
+
+      if (record.type === "file-history-snapshot") {
+        const backups = record.snapshot?.trackedFileBackups ?? {};
+        for (const file of Object.keys(backups)) registry.add(path.normalize(file), "file-history", "file-history-snapshot");
+      }
+
+      const message = record.message;
+      if (!message) continue;
+      const role = message.role ?? record.type ?? "unknown";
+      const content = message.content;
+
+      if (typeof content === "string") {
+        transcript.push(`\n## ${role}\n\n${content}`);
+        narrative.push(`\n## ${role}\n\n${content}`);
+        for (const file of extractPaths(content, cwd)) registry.add(file, "mentioned", `${role}:text`);
+        continue;
+      }
+
+      if (!Array.isArray(content)) continue;
+      const parts = [];
+      const narrativeParts = [];
+      for (const block of content) {
+        if (block?.type === "text") {
+          parts.push(block.text ?? "");
+          narrativeParts.push(block.text ?? "");
+          for (const file of extractPaths(block.text ?? "", cwd)) registry.add(file, "mentioned", `${role}:text`);
+        } else if (block?.type === "tool_use") {
+          const name = block.name ?? "unknown";
+          const input = block.input ?? {};
+          parts.push(`\n[tool_use:${name}]\n${JSON.stringify(input, null, 2)}`);
+          if (name === "Read" && block.id && (input.file_path || input.path)) {
+            readTargets.set(block.id, input.file_path || input.path);
+          }
+          const kind = toolKind(name, input);
+          if (input.file_path) registry.add(normalizeFile(input.file_path, cwd), kind, `tool:${name}:file_path`);
+          if (input.path) registry.add(normalizeFile(input.path, cwd), kind, `tool:${name}:path`);
+          if (input.notebook_path) registry.add(normalizeFile(input.notebook_path, cwd), kind, `tool:${name}:notebook_path`);
+          for (const text of walkStrings(input)) {
+            for (const file of extractPaths(text, cwd)) registry.add(file, kind, `tool:${name}:input`);
+          }
+        } else if (block?.type === "tool_result") {
+          const resultText = stripBinary(stringifyContent(block.content));
+          const target = block.tool_use_id && readTargets.get(block.tool_use_id);
+          if (target) {
+            // R1: a Read result reproduces a whole file — emit a pointer, not the body.
+            // The live file is current; this transcript copy is a snapshot that may be stale.
+            const lineCount = resultText.split("\n").length;
+            parts.push(`\n[tool_result: Read ${target} — ${lineCount} lines, sha256 ${sha256(resultText)} — READ THE LIVE FILE; this snapshot may be stale]`);
+          } else {
+            parts.push(`\n[tool_result]\n${truncate(resultText, TEXT_LIMIT)}`);
+          }
+          for (const file of extractPaths(resultText, cwd)) registry.add(file, "mentioned", "tool_result");
+        }
+      }
+      if (parts.length) transcript.push(`\n## ${role}\n\n${parts.join("\n")}`);
+      if (narrativeParts.some((p) => String(p).trim())) narrative.push(`\n## ${role}\n\n${narrativeParts.join("\n")}`);
     }
-    if (parts.length) transcript.push(`\n## ${role}\n\n${parts.join("\n")}`);
-    if (narrativeParts.some((p) => String(p).trim())) narrative.push(`\n## ${role}\n\n${narrativeParts.join("\n")}`);
+
+    const rankedFiles = registry
+      .values()
+      .map((entry) => ({ ...entry, score: scoreFile(entry), markdown: [".md", ".mdx"].includes(path.extname(entry.path).toLowerCase()) }))
+      .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+
+    const cwdRanked = [...cwdCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const effectiveCwd = cwdRanked[0]?.[0] ?? cwd;
+
+    const transcriptLength = transcript.close("(no message transcript reconstructed)\n");
+    const narrativeLength = narrative.close("(no narrative reconstructed)\n");
+    return {
+      sessionId,
+      jsonlPath,
+      cwd: effectiveCwd,
+      records,
+      transcriptTokens: Math.round(transcriptLength / 4),
+      narrativeTokens: Math.round(narrativeLength / 4),
+      files: rankedFiles,
+      docs: discoverDocs(effectiveCwd),
+      // Only a tail packet says what it covers, so a whole-session packet's summary is unchanged.
+      ...(start ? { coverage: { fromByte: start, bytes: untilByte - start, firstTimestamp } } : {}),
+    };
+  } finally {
+    try { transcript.dispose(); }
+    finally { narrative?.dispose(); }
   }
-
-  const rankedFiles = registry
-    .values()
-    .map((entry) => ({ ...entry, score: scoreFile(entry), markdown: [".md", ".mdx"].includes(path.extname(entry.path).toLowerCase()) }))
-    .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-
-  const cwdRanked = [...cwdCounts.entries()].sort((a, b) => b[1] - a[1]);
-  const effectiveCwd = cwdRanked[0]?.[0] ?? cwd;
-
-  const transcriptLength = transcript.close("(no message transcript reconstructed)\n");
-  const narrativeLength = narrative.close("(no narrative reconstructed)\n");
-  return {
-    sessionId,
-    jsonlPath,
-    cwd: effectiveCwd,
-    records,
-    transcriptTokens: Math.round(transcriptLength / 4),
-    narrativeTokens: Math.round(narrativeLength / 4),
-    files: rankedFiles,
-    docs: discoverDocs(effectiveCwd),
-    // Only a tail packet says what it covers, so a whole-session packet's summary is unchanged.
-    ...(start ? { coverage: { fromByte: start, bytes: untilByte - start, firstTimestamp } } : {}),
-  };
 }
 
 function markdownFileList(files) {
@@ -523,8 +545,8 @@ function nowIso() {
 function writeOutputs(summary, outRoot, staging) {
   const stamp = nowIso().replace(/[:.]/g, "-");
   // Owner-only: a packet holds an extract of the conversation.
-  fs.mkdirSync(outRoot, { recursive: true, mode: 0o700 });
-  const base = fs.mkdtempSync(path.join(outRoot, `${summary.sessionId ?? "unknown-session"}-${stamp}-`));
+  packetOutput(() => fs.mkdirSync(outRoot, { recursive: true, mode: 0o700 }));
+  const base = packetOutput(() => fs.mkdtempSync(path.join(outRoot, `${summary.sessionId ?? "unknown-session"}-${stamp}-`)));
 
   const outputPaths = {
     dir: base,
@@ -535,13 +557,16 @@ function writeOutputs(summary, outRoot, staging) {
     summary: path.join(base, "restore-summary.json"),
   };
 
-  fs.renameSync(path.join(staging, "transcript.txt"), outputPaths.transcript);
-  fs.renameSync(path.join(staging, "transcript-narrative.txt"), outputPaths.narrative);
-  fs.writeFileSync(outputPaths.touchedFiles, markdownFileList(summary.files));
-  fs.writeFileSync(outputPaths.instructions, restoreInstructions(summary, outputPaths));
-  fs.writeFileSync(outputPaths.summary, JSON.stringify({ ...summary, outputPaths }, null, 2));
-
-  return outputPaths;
+  try {
+    packetOutput(() => fs.renameSync(path.join(staging, "transcript.txt"), outputPaths.transcript));
+    packetOutput(() => fs.renameSync(path.join(staging, "transcript-narrative.txt"), outputPaths.narrative));
+    const files = markdownFileList(summary.files), instructions = restoreInstructions(summary, outputPaths);
+    const metadata = JSON.stringify({ ...summary, outputPaths }, null, 2);
+    packetOutput(() => fs.writeFileSync(outputPaths.touchedFiles, files));
+    packetOutput(() => fs.writeFileSync(outputPaths.instructions, instructions));
+    packetOutput(() => fs.writeFileSync(outputPaths.summary, metadata));
+    return outputPaths;
+  } catch (error) { removePartial(base); throw error; }
 }
 
 async function main() {
@@ -554,32 +579,43 @@ async function main() {
   // The two text files are written while the transcript is read, before the packet's folder is named (its session id
   // comes from the transcript), so they start in a staging folder beside it. Packet readers match `<session id>-*`.
   const outRoot = path.resolve(args.out ?? defaultOutRoot());
-  // Owner-only from its first creation: the staging folder below is made inside it.
-  fs.mkdirSync(outRoot, { recursive: true, mode: 0o700 });
+  const fallback = path.resolve(homeOutRoot());
+  const automaticProject = args.out === null && !process.env.OPENRIG_COMPACTION_OUT_ROOT && !daemonOutRoot() && outRoot !== fallback;
   // A handled stop part way still removes the staging folder: SIGTERM (the PreCompact hook's time limit) exits 143, and
   // SIGINT (a person's Ctrl-C on the manual route) exits 130. A stop that can't be handled (SIGKILL) or a failed removal
   // can still leave it.
   let staging = null;
   const removeStagingOn = (signal, code) => process.once(signal, () => {
-    if (staging) fs.rmSync(staging, { recursive: true, force: true });
+    if (staging) removePartial(staging);
     process.exit(code);
   });
   removeStagingOn("SIGTERM", 143);
   removeStagingOn("SIGINT", 130);
-  staging = fs.mkdtempSync(path.join(outRoot, ".partial-"));
-  let summary;
-  let outputPaths;
   // --tail-bytes N reads only the transcript's last N bytes (the PreCompact hook asks for it on a large transcript),
   // counted back from --until-byte when one is given.
   const size = Number.isInteger(args.untilByte) && args.untilByte >= 0 ? args.untilByte : fs.statSync(jsonlPath).size;
   const start = args.tailBytes && args.tailBytes < size ? size - args.tailBytes : 0;
-  try {
-    // Bound whole-file builds too: a transcript may grow while the writer runs. This is the prefix this build consumes.
-    summary = { ...await analyze(jsonlPath, cwd, staging, start, size), untilByte: size };
-    outputPaths = writeOutputs(summary, outRoot, staging);
-  } finally {
-    fs.rmSync(staging, { recursive: true, force: true });
+  async function createPacket(root) {
+    // Owner-only from first creation. Each attempt closes its sinks and removes its own staging/published fragments.
+    packetOutput(() => fs.mkdirSync(root, { recursive: true, mode: 0o700 }));
+    staging = packetOutput(() => fs.mkdtempSync(path.join(root, ".partial-")));
+    try {
+      // Reuse the same transcript byte window if an automatic project output must retry at home.
+      const summary = { ...await analyze(jsonlPath, cwd, staging, start, size), untilByte: size };
+      return { summary, outputPaths: writeOutputs(summary, root, staging) };
+    } finally {
+      removePartial(staging);
+      staging = null;
+    }
   }
+  let packet;
+  try { packet = await createPacket(outRoot); }
+  catch (error) {
+    if (!automaticProject || !(error instanceof PacketOutputError)) throw error;
+    process.stderr.write(`Project packet output failed (${error.message}); retrying in the OpenRig home at ${fallback}. Claude's read policy may block that fallback.\n`);
+    packet = await createPacket(fallback);
+  }
+  const { summary, outputPaths } = packet;
   const result = {
     ok: true,
     jsonlPath,

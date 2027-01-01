@@ -12,19 +12,26 @@ export function yamlObject(file: string): Record<string, any> {
     return value;
   } catch (err) { throw new ProjectReadError("workspace_catalog_invalid", `${file}: ${(err as Error).message}`); }
 }
-function readCatalogRows(catalogPath: string): Array<{ id: string; root: string; rigs?: unknown }> | null {
+function readCatalogRows(catalogPath: string, warnings?: string[]): Array<{ id: string; root: string; rigs?: unknown }> | null {
   if (!fs.existsSync(catalogPath)) return null;
   const entries = yamlObject(catalogPath).projects;
   if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || typeof e.root !== "string"))
     throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath} projects must each declare string id and root values`);
-  const ids = entries.map(e => e.id);
+  const usable = entries.filter((entry, index) => {
+    if (entry.id && entry.root) return true;
+    const warning = `${catalogPath}: skipping projects[${index}] '${entry.id}' with empty ${entry.id ? "root" : "id"}`;
+    if (warnings) warnings.push(warning);
+    else console.warn(warning);
+    return false;
+  });
+  const ids = usable.map(e => e.id);
   const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
   if (duplicate) throw new ProjectReadError("project_identity_ambiguous", `project id '${duplicate}' names multiple roots in ${catalogPath}`);
-  return entries;
+  return usable;
 }
 /** The existing workspace.yaml catalog, shared by work-install and project reads. */
-export function readProjectCatalog(catalogPath: string): Array<{ id: string; root: string }> | null {
-  const entries = readCatalogRows(catalogPath);
+export function readProjectCatalog(catalogPath: string, warnings?: string[]): Array<{ id: string; root: string }> | null {
+  const entries = readCatalogRows(catalogPath, warnings);
   return entries ? entries.map(e => ({ id: e.id, root: e.root })) : null;
 }
 
@@ -51,6 +58,33 @@ export function selectCatalogProject(catalogPath: string, selectedId?: string): 
   try { return { id, root: fs.realpathSync(nominal) }; }
   catch { throw new ProjectReadError("project_root_missing", `project '${id}' root does not exist: ${nominal}`); }
 }
+/**
+ * The project's missions root: project.yaml's optional `missions.root` when it is a relative path inside the
+ * project, else the conventional `missions`. Null when it resolves outside the project. Work positions and
+ * mission creation both use it, so they agree on where a project's missions live.
+ */
+export function projectMissionsRoot(
+  projectRoot: string,
+  projectManifest: Record<string, unknown> | null,
+  warnings: string[],
+): string | null {
+  let missionsRel = "missions";
+  const missions = projectManifest?.["missions"];
+  const root = missions !== null && typeof missions === "object" && !Array.isArray(missions)
+    ? (missions as Record<string, unknown>)["root"]
+    : undefined;
+  if (root !== undefined) {
+    if (typeof root === "string" && !path.isAbsolute(root) && !root.split(/[\\/]/).includes("..")) {
+      missionsRel = root;
+    } else {
+      warnings.push("project.yaml: optional missions.root must be a relative path inside the project; kept the conventional missions root");
+    }
+  }
+  const missionsRoot = path.resolve(projectRoot, missionsRel);
+  const rel = path.relative(projectRoot, missionsRoot);
+  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? missionsRoot : null;
+}
+
 /** The rig of a canonical seat session (`member@rig`). Pod and member ids can't
  *  contain `@`, so the rig is everything after the first one. */
 export function rigFromSession(sessionName: string | null | undefined): string | null {
@@ -59,11 +93,10 @@ export function rigFromSession(sessionName: string | null | undefined): string |
 }
 
 /** Only an explicit, unique rigs association is a rig default; cwd and unclaimed projects are not bindings. */
-export function selectRigProject(catalogPath: string, rigName: string | null): { id: string; root: string } | null {
+export function selectRigProject(catalogPath: string, rigName: string | null, warnings?: string[]): { id: string; root: string } | null {
   if (!rigName) return null;
-  const projects = readProjectCatalog(catalogPath);
-  if (!projects) return null;
-  const entries = yamlObject(catalogPath).projects as Array<{ id: string; rigs?: unknown }>;
+  const entries = readCatalogRows(catalogPath, warnings);
+  if (!entries) return null;
   const malformed = entries.filter((entry) => entry.rigs !== undefined
     && (!Array.isArray(entry.rigs) || !entry.rigs.every((rig: unknown) => typeof rig === "string")));
   if (malformed.length) throw new ProjectReadError("workspace_catalog_invalid", `${catalogPath}: project rigs must be lists of rig names`);
@@ -101,7 +134,8 @@ export function catalogRigClaims(catalogPath: string, warnings: string[] = []): 
   const malformed = new Set<string>();
   for (const entry of catalogEntries(catalogPath)) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const { id, rigs } = entry as { id?: unknown; rigs?: unknown };
+    const { id, root, rigs } = entry as { id?: unknown; root?: unknown; rigs?: unknown };
+    if (id === "" || root === "") continue;
     if (typeof id !== "string" || rigs === undefined) continue;
     if (!Array.isArray(rigs) || !rigs.every((name) => typeof name === "string")) {
       warnings.push(`${catalogPath}: project '${id}' rigs must be a list of rig names; ignored it`);

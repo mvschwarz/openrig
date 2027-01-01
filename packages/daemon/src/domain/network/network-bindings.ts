@@ -245,6 +245,20 @@ const projectRemoval = (r: RemovalRow): NetworkProviderRemoval => ({ bindingId: 
   removalRevision: r.removal_revision, provider: JSON.parse(r.provider_json) as NetworkBindingProvider, hubUrl: r.hub_url, hubSeat: r.hub_seat,
   hasCapability: r.has_capability === 1, status: r.status, reason: r.reason, attempts: r.attempts, nextAttemptAt: r.next_attempt_at });
 
+/** Whether a seat is positively gone here: its node removed ("removed"), or its rig archived ("archived", as rig down and rig up
+ *  a renamed spec leaves the old one). Anything this can't read for sure, a rig row missing or a read that fails, is null: an
+ *  unknown seat is never refused for it: only a confirmed removal or archive refuses. */
+export function seatGone(db: Database.Database, nodeId: string): "removed" | "archived" | null {
+  try {
+    const node = db.prepare("SELECT rig_id AS rigId FROM nodes WHERE id = ?").get(nodeId) as { rigId: string } | undefined;
+    if (!node) return "removed";
+    const rig = db.prepare("SELECT archived_at AS archivedAt FROM rigs WHERE id = ?").get(node.rigId) as { archivedAt: string | null } | undefined;
+    return rig && rig.archivedAt !== null ? "archived" : null;
+  } catch {
+    return null;
+  }
+}
+
 export class NetworkBindingStore {
   constructor(
     private readonly db: Database.Database,
@@ -301,11 +315,28 @@ export class NetworkBindingStore {
   freeSeat(rawSession: unknown): { session: string; nodeId: string } {
     const session = typeof rawSession === "string" ? rawSession.trim() : "";
     if (!session) throw new NetworkBindingError("invalid_seat", "Name the local seat to connect.");
-    const nodeId = resolveSessionNodeId(this.db, session);
+    // The seat holding the name now: a current one (its rig not archived) before any other, newest first, so a name launched again
+    // after rig down and up connects the seat running it, never the archived one it replaced, whatever order their rows were made in.
+    const current = this.db.prepare(`SELECT s.node_id AS nodeId FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+      WHERE s.session_name = ? AND r.archived_at IS NULL ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1`).get(session) as { nodeId: string } | undefined;
+    const nodeId = current?.nodeId ?? resolveSessionNodeId(this.db, session);
     if (!nodeId) throw new NetworkBindingError("seat_not_found", `No local seat is named '${session}'.`, 404);
     const bound = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as { id: string } | undefined;
     if (bound) throw new NetworkBindingError("seat_already_connected", `${session} is already connected (${bound.id}). Disconnect it first.`, 409);
     return { session, nodeId };
+  }
+
+  /** A binding made with a hub URL and token, checked as create checks it, before anything is sent anywhere: the first contact
+   *  (routes/network.ts) runs only after this, so a URL the binding would refuse (plain http without allowHttp, say) never receives
+   *  the token. Returns the URL and token as create would store them. */
+  checkDirect(input: { session: unknown; hubUrl: unknown; hubSeat: unknown; token: unknown; allowHttp?: unknown; provider?: unknown; removal?: unknown }): { hubUrl: string; token: string } {
+    this.freeSeat(input.session);
+    const hubUrl = validHubUrl(input.hubUrl, input.allowHttp === true);
+    validHubSeat(input.hubSeat);
+    const token = validToken(input.token);
+    const provider = validProvider(input.provider);
+    if (validRemoval(input.removal) && !provider) throw new NetworkBindingError("invalid_removal", "A removal capability needs its provider metadata.");
+    return { hubUrl, token };
   }
 
   /** `connection` and `network` are the hub's ids for the participant: the account answers them with the bearer. A binding
@@ -387,9 +418,10 @@ export class NetworkBindingStore {
    *  retry from it reads the request it recorded. The error it showed was about the seat it left, so it's cleared.
    *  `heldKey`, for a binding whose seat the network held (which revoked its key
    *  there), says why it waits: in the same write it ends here as waiting for a new key for its connection, as
-   *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. Refused,
+   *  awaitReconnect leaves one, still listed with its account, and its key is removed, so it's never sent again. `waiting`
+   *  replaces the words of one already waiting for a new key, which named the seat it left. Refused,
    *  changing nothing, when the seat has an active binding, or the binding left `from` or ended meanwhile. */
-  carry(id: string, from: string, toSession: unknown, heldKey?: string): NetworkBinding {
+  carry(id: string, from: string, toSession: unknown, heldKey?: string, waiting?: string): NetworkBinding {
     const { session, nodeId } = this.freeSeat(toSession);
     this.db.transaction(() => {
       const at = this.now().toISOString();
@@ -399,12 +431,28 @@ export class NetworkBindingStore {
       if (heldKey) {
         this.db.prepare(`UPDATE network_bindings SET state = 'disconnected', state_reason = ?, awaiting_reconnect_at = COALESCE(awaiting_reconnect_at, ?),
           credential_cleanup_pending = 1 WHERE id = ?`).run(heldKey, at, id);
+      } else if (waiting) {
+        // Already waiting for a new key: its words named the seat it left, so they're replaced with ones that name this one.
+        this.db.prepare("UPDATE network_bindings SET state_reason = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL").run(waiting, id);
       }
       this.db.prepare("UPDATE network_requests SET node_id = ? WHERE binding_id = ?").run(nodeId, id);
     })();
     // The write stands; a key file that can't be removed now goes at the credential sweep.
     if (heldKey) try { this.sweepSecretFiles(id); } catch { /* the credential sweep retries */ }
     return this.get(id)!;
+  }
+
+  /** A binding waiting for a new key that the account lists by a name: that's the name its account page shows now (after a
+   *  carry, the new seat's), kept so its words name the entry the owner can find. Nothing else about it changes. */
+  listedAs(id: string, participantName: string): void {
+    this.db.prepare("UPDATE network_bindings SET participant_name = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL")
+      .run(participantName, id);
+  }
+
+  /** A carried binding still waiting for a new key: its words are replaced, once the account has answered, so they name the
+   *  entry the account page lists now. Only a binding that's still waiting is changed. */
+  rewordWaiting(id: string, words: string): void {
+    this.db.prepare("UPDATE network_bindings SET state_reason = ? WHERE id = ? AND state <> 'active' AND awaiting_reconnect_at IS NOT NULL").run(words, id);
   }
 
   /** The person ends this binding here. No new work comes in through it; local rows, results and other bindings stay. The
@@ -610,8 +658,14 @@ export class NetworkBindingStore {
     try {
       this.removeCredential(binding.id);
     } catch (error) {
+      // recordError cuts long text: the error code and what happens next go before the path, which the system error can repeat.
+      const { code, message } = error as NodeJS.ErrnoException;
+      // A disconnect would end the wait for its owner's Reconnect; the connector's sweep retries the removal either way.
+      const ended = this.get(binding.id)!;
+      const next = ended.awaitingReconnectAt ? "It still waits for its owner's Reconnect, and OpenRig retries the removal by itself."
+        : `Run \`rig network disconnect ${binding.id}\` again to retry.`;
       throw new NetworkBindingError("credential_cleanup_failed",
-        `${binding.id} is ${this.get(binding.id)!.state}, but its credential at ${networkCredentialFile(this.home, binding.id)} couldn't be removed (${(error as Error).message}). Run \`rig network disconnect ${binding.id}\` again to retry.`, 500);
+        `${binding.id} is ${ended.state}, but its credential couldn't be removed${code ? ` (${code})` : ""}. ${next} The credential is at ${networkCredentialFile(this.home, binding.id)} (${message}).`, 500);
     }
     return this.get(binding.id)!;
   }

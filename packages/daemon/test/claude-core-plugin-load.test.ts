@@ -808,14 +808,18 @@ describe("handover successor, on a real tmux server", () => {
       sessionRegistry.updateStartupStatus(sessionRegistry.getSessionsForRig(rig.id)[0]!.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
       // `rig seat set-cwd`: the seat's next launch, here its successor, starts in the new folder.
       if (movedTo) { mkdirSync(movedTo, { recursive: true }); expect(rigRepo.setNodeCwd(node.id, movedTo, scratch)).toBe(true); }
-      // The successor's environment is read where a real harness is launched, before the restore packet is typed. That
-      // packet carries the predecessor's screen, here the shell's login banner, and the successor's shell would run its
-      // lines as commands: on a system whose banner names commands such as `brew`, they consumed the keys typed after it.
+      // The successor's environment is read where a real harness is launched, before the restore packet is typed. Then a
+      // stand-in for its agent (`cat`) takes the pane: OpenRig types no packet into a successor's bare shell, which would
+      // run its lines as commands (on a system whose banner names commands such as `brew`, they consumed later keys).
       let successor: Record<string, string> | undefined;
       const runtime = {
         runtime: "claude-code",
         async launchHarness(binding: { tmuxSession: string | null; tmuxPane: string | null }) {
-          successor = await paneEnviron(binding.tmuxPane ?? binding.tmuxSession!, rigName);
+          const target = binding.tmuxPane ?? binding.tmuxSession!;
+          successor = await paneEnviron(target, rigName);
+          await tmux(`send-keys -t ${q(target)} -l -- ${q("stty -echo 2>/dev/null; cat")}`);
+          await tmux(`send-keys -t ${q(target)} Enter`);
+          for (let i = 0; i < 200 && (await tmux(`display-message -p -t ${q(target)} '#{pane_current_command}'`)).trim() !== "cat"; i++) await sleep(100);
           return { ok: true, resumeToken: "tok", resumeType: "claude_id" };
         },
         async checkReady() { return { ready: true }; },

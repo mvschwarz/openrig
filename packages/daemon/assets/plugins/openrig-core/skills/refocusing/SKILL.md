@@ -61,6 +61,8 @@ that variable as `workspace.root` too.
 The trace walks the topology and work trees. For the project's own declared context (intent, context files,
 skills), `rig context work-install` lists it; read what the next action needs.
 
+Before resuming older work, check its current state and completed effects, leave deliberate pauses and other owners' work alone, close only work you hold when linked evidence settles it, and otherwise continue or name what it waits on; the `queue-handoff` skill's "Before resuming older or parked work" section holds the full procedure.
+
 Read [references/refocus.md](references/refocus.md) when changing the automatic hook or its content
 ladder. A missing chain file is evidence: report the gap and continue; never follow pointers to invent
 a second parent.

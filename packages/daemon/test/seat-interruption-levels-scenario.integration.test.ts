@@ -24,11 +24,15 @@ describe("seat interruption levels with stub seats", () => {
   let scaffold: HermeticScaffold | undefined;
   let daemon: ScenarioDaemon | undefined;
 
-  async function cli(args: string[], as?: string) {
+  // A send the seat holds, by its level or by draft protection, isn't delivered, so it exits 1 ("Retained, not delivered").
+  // Only a call that expects that may exit 1, and its receipt must then say retained; every other call exits 0.
+  async function cli(args: string[], as?: string, { retained = false } = {}) {
     const env = as ? { ...daemon!.readEnv, OPENRIG_SESSION_NAME: as } : daemon!.readEnv;
     const result = await runRig([...args, "--json"], env, rigBin, 120_000);
-    expect(result.code, JSON.stringify({ args, ...result })).toBe(0);
-    return JSON.parse(result.stdout);
+    expect(result.code, JSON.stringify({ args, ...result })).toBe(retained ? 1 : 0);
+    const out = JSON.parse(result.stdout);
+    if (retained) expect(out).toMatchObject({ outcome: "retained", sent: false });
+    return out;
   }
   const pane = async () => JSON.stringify(await cli(["capture", worker, "--lines", "400"]));
   const held = async () => (await cli(["seat", "held-messages", worker])).items as Array<{ body: string; delivery?: { reason?: string } }>;
@@ -81,9 +85,10 @@ describe("seat interruption levels with stub seats", () => {
     const seenCreate = await landed(create);
     const urgentRow = (await cli(["queue", "create", "--destination", worker, "--body", `outage-${level}`, "--priority", "urgent"], peer)).qitemId as string;
     const seenUrgentRow = await landed(urgentRow);
-    await cli(["send", worker, `send-${level}-marker`], peer);
+    // A send that doesn't type is held, by the level or by draft protection: it exits 1 with a retained receipt.
+    await cli(["send", worker, `send-${level}-marker`], peer, { retained: expected.agent !== "typed" });
     const seenAgent = await landed(`send-${level}-marker`);
-    const urgent = await cli(["send", worker, `urgent-${level}-marker`, "--urgent"], peer);
+    const urgent = await cli(["send", worker, `urgent-${level}-marker`, "--urgent"], peer, { retained: expected.urgentSend !== "typed" });
     expect(urgent.urgent).toEqual({ by: peer });
     const seenUrgentSend = await landed(`urgent-${level}-marker`);
     const seenPark = await landed(`Wake timer fired for parked qitem ${parkRow}`);

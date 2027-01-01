@@ -124,6 +124,26 @@ describe.each(["core", "hub"] as const)("the reference store's faults, %s rules"
   });
 });
 
+describe.each(["core", "hub"] as const)("a reference to another host's item, %s rules", (host) => {
+  it("a host: value that isn't host:<host>/<id> stays a legacy gate name, with advice naming the reference form", () => {
+    const { queue } = setup(host);
+    queue.create({ id: "q-w", source: "s@r", destination: "w@r", body: "waits" });
+    // Only host:<host>/<full id> is a reference to another host's item. Anything short of that keeps the legacy
+    // reading: looked up as an item, and when none has that name, kept as a gate name with the advice, never refused.
+    for (const legacyName of ["host:", "host:far/", "host:/q-b", "host:far/q-b/x", "host:far/q b"]) {
+      const parked = queue.block("q-w", "w@r", legacyName);
+      expect([parked.item.blockedOn, parked.advisory?.code], legacyName).toEqual([legacyName, "blocker_no_local_item"]);
+      expect(parked.advisory?.message, legacyName).toContain("host:<host>/<qitem-id>");
+    }
+    queue.create({ id: "host:far", source: "s@r", destination: "b@r", body: "an item whose id spells a host prefix" });
+    const found = queue.block("q-w", "w@r", "host:far");
+    expect([found.item.blockedOn, found.advisory]).toEqual(["host:far", undefined]);
+    expect(queue.block("q-w", "w@r", "q-nowhere").advisory?.message).not.toContain("host:<host>/<qitem-id>");
+    const parked = queue.block("q-w", "w@r", "host:far/qitem-remote");
+    expect([parked.item.blockedOn, parked.advisory]).toEqual(["host:far/qitem-remote", undefined]);
+  });
+});
+
 describe("Core's closing and reopening rules", () => {
   it("admits closure fields only on done, the park record, the handoff close and the superseded cancel", () => {
     expect(closureFieldsRefusal({ state: "done", closureReason: "no-follow-on" })).toBeNull();

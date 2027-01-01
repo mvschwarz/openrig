@@ -60,7 +60,7 @@ test("the list: home's http machines only, with an id, a name and whether Core r
   const s = state(), { get, seen } = await serve(t, s);
   const r = await get("/api/places/machines/");
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body, { machines: [{ id: "laptop", name: "Unnamed machine", unnamed: true, reach: "reachable" }, { id: "hosted-2", name: "Unnamed machine", unnamed: true, reach: "unreachable" }] });
+  assert.deepEqual(r.body, { machines: [{ id: "laptop", name: "Computer 1", unnamed: true, reach: "reachable" }, { id: "hosted-2", name: "Computer 2", unnamed: true, reach: "unreachable" }] });
   assert.doesNotMatch(JSON.stringify(r.body), /tailnet|openrig\.ai|token|private note|old-box/);
   assert.equal(seen.find((x) => x.path === "/api/hosts").auth, "Bearer operator-test-token", "home's Core is read with the host's own bearer");
   await get("/api/places/machines/"); assert.equal(seen.filter((x) => x.path === "/api/hosts").length, 1, "reused within 15 s");
@@ -85,7 +85,7 @@ test("a machine's agents through the read-through: each rig's nodes, agents only
   const s = state(), { get, seen } = await serve(t, s);
   const r = await get("/api/places/machines/laptop/agents");
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.machine, { id: "laptop", name: "laptop" }, "no name from Core and two rigs: the id it was paired under, as the Agents tree names it");
+  assert.deepEqual(r.body.machine, { id: "laptop", name: "Computer 1" }, "no name from Core and two rigs: the list's default, as Locations and Needs you name it, never the bare id");
   assert.deepEqual(r.body.agents.map((a) => [a.id, a.name, a.rig, a.app, a.state]), [
     ["m:laptop:builder@team", "builder", "team", "claude-code", "running"],
     ["m:laptop:checker@team", "checker", "team", "codex", "detached"],
@@ -105,10 +105,10 @@ test("an unreachable machine: its last good agents for 10 minutes, marked; then 
   await get("/api/places/machines/laptop/agents");
   s.down.add("laptop"); s.t += AGENTS_MS + 1;
   const a = await get("/api/places/machines/laptop/agents");
-  assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, WORDS.lastSeen("laptop"), "the tree's name for it, never 'That machine'"); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(a.body.agents.length, 3); assert.equal(a.body.why, WORDS.lastSeen("Computer 1"), "the list's name for it, never 'That machine' or its id"); assert.match(a.body.readAt, /^\d{4}-\d\d-\d\dT/);
   s.t += KEEP_MS;
   const b = await get("/api/places/machines/laptop/agents");
-  assert.deepEqual(b.body.agents, []); assert.equal(b.body.why, WORDS.unreachable("laptop"));
+  assert.deepEqual(b.body.agents, []); assert.equal(b.body.why, WORDS.unreachable("Computer 1"));
   s.down.clear(); s.badRig = "r1"; s.t += AGENTS_MS + 1;
   const c = await get("/api/places/machines/laptop/agents");
   assert.deepEqual(c.body.agents.map((x) => x.name), ["scout"]); assert.deepEqual(c.body.unreadRigs, ["team"]);
@@ -150,11 +150,11 @@ test("a machine's own page: an https origin from the entry's notes, and nothing 
   t.after(() => HOSTS.pop());
   const { get } = await serve(t, s);
   const r = await get("/api/places/machines/");
-  assert.deepEqual(r.body.machines.find((m) => m.id === "added-1"), { id: "added-1", name: "Unnamed machine", unnamed: true, reach: "reachable", page: "https://added.example.test" });
+  assert.deepEqual(r.body.machines.find((m) => m.id === "added-1"), { id: "added-1", name: "Computer 3", unnamed: true, reach: "reachable", page: "https://added.example.test" });
   assert.equal(r.body.machines.find((m) => m.id === "hosted-2").page, undefined, "a note without a page is never shown");
   assert.doesNotMatch(JSON.stringify(r.body), /private note|order job|d-added/);
   const a = await get("/api/places/machines/added-1/agents");
-  assert.deepEqual(a.body.machine, { id: "added-1", name: "added-1", page: "https://added.example.test" });
+  assert.deepEqual(a.body.machine, { id: "added-1", name: "Computer 3", page: "https://added.example.test" }, "its page names it as the list does");
 });
 
 test("Core's own name for a machine (hosts[].name) comes first; then the note; a blank or control-only name counts as none", async (t) => {
@@ -168,10 +168,10 @@ test("Core's own name for a machine (hosts[].name) comes first; then the note; a
   const byId = (id) => r.body.machines.find((m) => m.id === id);
   assert.equal(byId("m-core-named").name, "rosa-mini", "Core's name wins over the note, trimmed");
   assert.equal(byId("m-core-blank").name, "From the note", "a blank name falls back to the note");
-  assert.deepEqual([byId("m-core-null").name, byId("m-core-null").unnamed], ["Unnamed machine", true], "null: as before (the pages use the tree's fallback)");
+  assert.deepEqual([byId("m-core-null").name, byId("m-core-null").unnamed], ["Computer 3", true], "null: the list's default, in Core's order (the pages use the tree's fallback)");
 });
 
-test("a machine reads by the name the order job noted, else 'Unnamed machine' (never its id); plain text only", async (t) => {
+test("a machine reads by the name the order job noted, else the list's default 'Computer N' (never its id, never 'Unnamed machine'); plain text only", async (t) => {
   assert.equal(nameOf("added machine (order job); page https://added.example.test; name Northwind machine"), "Northwind machine");
   assert.equal(nameOf("added machine (order job); name Workshop's machine; page https://added.example.test"), "Workshop's machine");
   for (const bad of ["no name here", "a name Northwind", "name ", "name    ", `name ${"x".repeat(61)}`, "name bad\u0007bell", "", null]) assert.equal(nameOf(bad), null, String(bad));
@@ -181,7 +181,7 @@ test("a machine reads by the name the order job noted, else 'Unnamed machine' (n
   const { get } = await serve(t, s);
   const r = await get("/api/places/machines/");
   assert.deepEqual(r.body.machines.find((m) => m.id === "m-6gkyk43njzhy2vuw"), { id: "m-6gkyk43njzhy2vuw", name: "Workshop machine", reach: "reachable", page: "https://added.example.test" });
-  assert.equal(r.body.machines.find((m) => m.id === "hosted-2").name, "Unnamed machine", "no name note: Unnamed machine, never the id");
+  assert.equal(r.body.machines.find((m) => m.id === "hosted-2").name, "Computer 2", "no name note: the default, never the id");
   const a = await get("/api/places/machines/m-6gkyk43njzhy2vuw/agents");
   assert.equal(a.body.machine.name, "Workshop machine");
 });
@@ -287,7 +287,7 @@ test("one name: where nobody typed one, the latest name Core gives is kept throu
   const keepFile = join(mkdtempSync(join(tmpdir(), "names-")), "machine-names.json");
   let t = 1_000_000; const m = createMachines({ now: () => t, keepFile });
   const read = (name) => m.machines(async () => ({ status: 200, body: { hosts: [{ id: "laptop", transport: "http", url: "http://laptop:7433", name, status: name ? "reachable" : "unreachable" }] } }));
-  assert.equal((await read(null)).machines[0].name, "Unnamed machine", "nothing known yet: nothing kept");
+  assert.equal((await read(null)).machines[0].name, "Computer 1", "nothing known yet: the default, nothing kept");
   t += 16_000; assert.equal((await read("rosa-mini")).machines[0].name, "rosa-mini");
   t += 16_000; assert.deepEqual([(await read(null)).machines[0].name, (await read(null)).machines[0].unnamed], ["rosa-mini", undefined], "down: the same name");
   // Renamed on its own Core: the new name shows, and is kept in its place.
@@ -332,6 +332,15 @@ test("two Cores on one box named alike are told apart by their entries; the same
   assert.deepEqual(r.machines.map((x) => [x.id, x.name]), [["shop-b", "box-04 (shop-b)"], ["shop-c", "BOX-04 (shop-c)"], ["lab", "lab-box"]]);
 });
 
+// A registry entry that names this machine's own daemon (Core marks it self: true) is this machine: listed once, as this machine.
+test("an entry Core marks as this machine itself (self: true) isn't listed a second time", async () => {
+  const m = createMachines({ now: () => 1_000_000 });
+  const r = await m.machines(async () => ({ status: 200, body: { hosts: [
+    { id: "home-box", transport: "http", url: "http://100.64.0.1:7433", name: "home-box", status: "reachable", self: true },
+    { id: "lab", transport: "http", url: "http://lab:7433", name: "lab-box", status: "reachable" }] } }));
+  assert.deepEqual(r.machines.map((x) => x.id), ["lab"]);
+});
+
 test("a machine's shell connection reaches its agent page: the per-machine read carries the noted ssh, fresh, kept and unreachable", async (t) => {
   const s = state(); HOSTS.push({ id: "shop-b", transport: "http", url: "http://127.0.0.1:44780", notes: "ssh -o ServerAliveInterval=30 ops@shop-b; a private note", status: "reachable" });
   t.after(() => HOSTS.pop());
@@ -359,13 +368,32 @@ test("a step a page prints has no control or invisible format characters, so wha
   assert.equal(stepText("\u200b"), null);
 });
 
-test("a Core name that's only the entry's id is no name: the entry's note names it", async () => {
+test("a Core name equal to the entry's id is a real name: it shows; the entry's note still names it when one is written", async () => {
+  // machine-name.js (host.name, hostname, rig, null) never falls back to the id, so an equal name is a
+  // real one the card must show (#5104); the note only wins as an explicit display name.
   const m = createMachines({ now: () => 1_000_000 });
   const r = await m.machines(async () => ({ status: 200, body: { hosts: [
     { id: "station-b-host", transport: "http", url: "http://station-b:7433", name: "station-b-host", notes: "Operator-owned; native; name Station B", status: "reachable" },
     { id: "lab", transport: "http", url: "http://lab:7433", name: "lab", status: "reachable" }] } }));
-  assert.deepEqual(r.machines.map((x) => [x.id, x.name, x.unnamed ?? false]), [["station-b-host", "Station B", false], ["lab", "Unnamed machine", true]],
-    "no note and a name equal to its id: unnamed, as before");
+  assert.deepEqual(r.machines.map((x) => [x.id, x.name, x.unnamed ?? false]), [["station-b-host", "Station B", false], ["lab", "lab", false]],
+    "the note names the colliding one; no note: the Core name itself shows, never 'Unnamed machine'");
+  assert.deepEqual(r.machines.find((x) => x.id === "lab"), { id: "lab", name: "lab", reach: "reachable" },
+    "the whole serialized card: named, not unnamed");
+});
+
+// Needs you reads these names without waiting (handle.names above, needs.mjs remoteAsks): before the card's rule reached it, an
+// id-equal Core name showed on the card while Needs you said "Unnamed machine" - the two disagreed (#5105).
+test("Needs you says the name the card says: an id-equal Core name is named there too; a dial-in machine as before, a nameless one by the default", async () => {
+  const m = createMachines({ now: () => 1_000_000 });
+  const daemon = async () => ({ status: 200, body: { hosts: [
+    { id: "lab", transport: "http", url: "http://lab:7433", name: "lab", status: "reachable" },
+    { id: "office-box", transport: "reverse", status: "reachable", link: { state: "connected" } },
+    { id: "bare", transport: "http", url: "http://bare:7433", status: "reachable" }] } });
+  const r = await m.machines(daemon);
+  assert.deepEqual(r.machines.map((x) => [x.id, x.name, x.unnamed ?? false]), [["lab", "lab", false], ["office-box", "office-box", false], ["bare", "Computer 1", true]],
+    "the card: the id-equal Core name shows, a dial-in machine is named, a nameless one gets the default");
+  assert.deepEqual([...m.names(daemon)], [["lab", "lab"], ["office-box", "office-box"], ["bare", "Computer 1"]],
+    "Needs you: the card's name for the id-equal one; the dial-in machine kept; neither a name nor one rig: the list's default, as the card says");
 });
 
 test("a seat that isn't running keeps Core's last sign-in state, but it isn't reported as waiting", () => {

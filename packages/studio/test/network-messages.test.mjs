@@ -256,7 +256,7 @@ test("the Conversation reads them; Work doesn't, and nothing on the page writes 
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const view = src.slice(src.indexOf("async function networkAgent("));
   assert.match(view, /if \(id && tab === "conv"\) void dms\.now\(\);/, "only the Conversation tab reads them when the page opens");
-  assert.match(view, /threadEntries\(requests, r\.dms\?\.available === true \? r\.dms\.messages : \[\]\)/);
+  assert.match(view, /threadEntries\(requests, r\.dms\?\.available === true \? r\.dms\.messages : \[\][,)]/);
   assert.doesNotMatch(view, /dmUrl, \{ method/, "never posted");
   const work = view.slice(view.indexOf('if (tab === "work")'), view.indexOf("render(html`<p class=\"sub\" id=\"nread-note\""));
   assert.doesNotMatch(work, /dms|readDms|threadEntries/, "Work shows requests only");

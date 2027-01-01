@@ -2,6 +2,7 @@ import { physicalSessionName } from "./session-registry.js";
 import { createHash } from "node:crypto";
 import { workflowRunSummary } from "./workflow-run-title.js";
 import { readWorkflowGuidance, type GuidanceInput } from "./workflow-guidance.js";
+import type { ProofSubjectRead } from "./proof/judgments.js";
 import { exceptionConfigurationSource, inspectExceptionReadiness, type ExceptionReadiness } from "./workflow-exception-readiness.js";
 import { inspectGraph, recoverGraphOperation, reviseGraph } from "./workflow-reconciliation.js";
 import { lifecycleObligations, requiredLifecycleSteps, type LifecycleObligation } from "./lifecycle-obligations.js";
@@ -24,6 +25,7 @@ import type { QueueRepository } from "./queue-repository.js";
 import {
   type CreateWorkflowInstanceInput,
   WorkflowInstanceStore,
+  type WorkflowInstanceCounts,
   WorkflowInstanceError,
 } from "./workflow-instance-store.js";
 import { resolveExceptionRoute, type ExceptionRoute } from "./workflow-exception-router.js";
@@ -46,6 +48,7 @@ import {
   type ProjectStepInput,
   type ProjectStepResult,
   workflowHumanGateGuidance,
+  readWorkflowProofSubject,
 } from "./workflow-projector.js";
 import { loadHostRegistry } from "./hosts/hosts-registry-reader.js";
 import type { HostRegistryLookupFn } from "./workflow-validator.js";
@@ -1075,6 +1078,7 @@ export class WorkflowRuntime {
       dependsOn: string[];
       gate: WorkflowStepSpec["gate"] | null;
       acceptance: WorkflowStepSpec["acceptance"] | null;
+      proofSubject?: ProofSubjectRead;
       receiptRequired: boolean;
       deadline: WorkflowDeadlineVerdict;
       waiting: import("./queue-waiting.js").WaitingView | null;
@@ -1085,7 +1089,8 @@ export class WorkflowRuntime {
   } {
     const instance = this.instanceStore.getByIdOrThrow(instanceId);
     const unknowns: string[] = [];
-    const spec = this.specCache.getForInstance(instance)?.spec;
+    const specRow = this.specCache.getForInstance(instance);
+    const spec = specRow?.spec;
     const frontier = instance.currentFrontier.map((packetId) => {
       const binding = this.instanceStore.getFrontierBinding(instanceId, packetId);
       const packet = this.queueRepo.getById(packetId);
@@ -1104,6 +1109,8 @@ export class WorkflowRuntime {
         dependsOn: step?.depends_on ?? [],
         gate: step?.gate ?? null,
         acceptance: step?.acceptance ?? null,
+        ...(step && specRow && step.acceptance?.proof_subject
+          ? { proofSubject: readWorkflowProofSubject(step, instance, specRow.sourcePath) } : {}),
         receiptRequired: stepId !== null && requiredLifecycleSteps(instance.lifecycleBinding).includes(stepId),
         deadline: evaluateStepDeadline(
           { ...instance, currentFrontier: [packetId], currentStepId: stepId },
@@ -2246,6 +2253,21 @@ export class WorkflowRuntime {
     filters?: Omit<Parameters<WorkflowInstanceStore["listFiltered"]>[0], "status">,
   ): WorkflowInstanceWithInspection[] {
     const rows = filters ? this.instanceStore.listFiltered({ ...filters, status }) : status ? this.instanceStore.listByStatus(status) : this.instanceStore.listAll();
+    return this.withInspection(rows);
+  }
+
+  /** #5295: how many instances match, by status, and full rows for only those not completed or aborted. A finished instance
+   *  has no deadline to miss and no failure to resume, so a caller asking what needs attention needs only its count. */
+  listUnfinishedWithCounts(
+    filters: Parameters<WorkflowInstanceStore["listFiltered"]>[0],
+  ): { counts: WorkflowInstanceCounts; instances: WorkflowInstanceWithInspection[] } {
+    return {
+      counts: this.instanceStore.countByStatus(filters),
+      instances: this.withInspection(this.instanceStore.listFiltered({ ...filters, unfinishedOnly: true })),
+    };
+  }
+
+  private withInspection(rows: WorkflowInstance[]): WorkflowInstanceWithInspection[] {
     return rows.map((row) => {
       const inspected = this.inspect(row.instanceId);
       return {

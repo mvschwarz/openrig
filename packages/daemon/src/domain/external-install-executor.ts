@@ -9,6 +9,23 @@ export interface TaggedAction {
   approved: boolean;
 }
 
+/**
+ * Byte ceiling for installer text retained in the bootstrap journal. Applies to
+ * successful stdout and to failure diagnostics alike: the shared executor may
+ * attach up to its capture bound to a thrown error, and the journal must not
+ * persist that whole volume on the failure path either.
+ */
+export const INSTALL_STDOUT_JOURNAL_MAX_BYTES = 1024 * 1024;
+
+/** Keep only the last `maxBytes` of installer output, on a UTF-8 boundary. */
+function capStdoutBytes(stdout: string, maxBytes: number): string {
+  const bytes = Buffer.from(stdout, "utf8");
+  if (bytes.length <= maxBytes) return stdout;
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString("utf8");
+}
+
 /** Result of executing a single action */
 export interface ExecutionResult {
   actionId: string;
@@ -75,7 +92,8 @@ export class ExternalInstallExecutor {
       // Execute
       const start = Date.now();
       try {
-        const stdout = await this.exec(action.commandPreview);
+        const rawStdout = await this.exec(action.commandPreview);
+        const stdout = rawStdout === null || rawStdout === undefined ? rawStdout : capStdoutBytes(rawStdout, INSTALL_STDOUT_JOURNAL_MAX_BYTES);
         const durationMs = Date.now() - start;
         const result: ExecutionResult = {
           actionId,
@@ -90,7 +108,8 @@ export class ExternalInstallExecutor {
         results.push(result);
       } catch (err) {
         const durationMs = Date.now() - start;
-        const errorMessage = (err as Error).message ?? "unknown error";
+        const rawMessage = (err as Error).message ?? "unknown error";
+        const errorMessage = capStdoutBytes(rawMessage, INSTALL_STDOUT_JOURNAL_MAX_BYTES);
         const result: ExecutionResult = {
           actionId,
           requirementName: action.requirementName,

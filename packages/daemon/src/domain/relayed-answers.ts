@@ -60,8 +60,25 @@ export interface RelayedAnswerReceipt {
   readonly unplaced?: boolean;
 }
 
+/** What a relaying caller saw when it read the ask: its summary and its questions (each question's words and its options' labels). Core
+ *  compares them with the ask inside the write, so an answer never lands on a question reworded after the caller read it. */
+export type RelayExpectation = {
+  readonly summary: string;
+  readonly humanQuestions: readonly { readonly question?: unknown; readonly options?: readonly { readonly label?: unknown }[] }[];
+};
+/** The questions as words only, for comparing what a caller saw with the ask: ids and order of fields don't matter, words and labels do. */
+const subjectWords = (questions: readonly { readonly question?: unknown; readonly options?: readonly { readonly label?: unknown }[] }[]) =>
+  JSON.stringify(questions.map(q => [String(q?.question ?? ""), (Array.isArray(q?.options) ? q.options : []).map(o => String(o?.label ?? ""))]));
+/** Whether the ask still asks what the caller saw. @returns true when its summary and its questions' words are the same */
+export function askStillAsks(ask: { readonly summary: string | null; readonly humanQuestions?: readonly { readonly question: string; readonly options: readonly { readonly label: string }[] }[] | null },
+  expect: RelayExpectation): boolean {
+  return (ask.summary ?? "") === expect.summary && subjectWords(ask.humanQuestions ?? []) === subjectWords(expect.humanQuestions);
+}
+
 export type RelayAnswerWrite = {
   readonly qitemId: string;
+  /** Optional: what the caller saw (see RelayExpectation). Only a relay that sends it is refused when the ask changed. */
+  readonly expect?: RelayExpectation;
   readonly actorSession: string;
   readonly identityProvenance?: string;
   readonly identityPrincipal?: string;

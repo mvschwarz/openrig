@@ -1,10 +1,10 @@
 # Queue transfer activation (proposed)
 
-A [staged queue import](queue-transfer-staging.md) can be made runnable on a destination once the source has given the work up. This is the active transfer in [#3094](https://github.com/mvschwarz/openrig/issues/3094): contract §2.1 steps 5-9. Until `activate` runs, a staged archive changes nothing at the destination and restricts nothing at the source.
+A [staged queue import](queue-transfer-staging.md) can be made runnable on a destination once the source has given the work up. This is the active transfer in [#3094](https://github.com/mvschwarz/openrig/issues/3094): contract §2.1 steps 5-9. A staged archive alone changes nothing at the destination and restricts nothing at the source: `relinquish` restricts the source and `activate` makes the work runnable.
 
 ## Sequence
 
-Outside a managed seat, supply `--actor <name>` to each write command, including `activate` and `reconcile`; it does not carry over from earlier commands.
+Outside a managed seat, supply `--actor <name>` to each write command in this sequence, including `activate` and `reconcile`; it does not carry over from earlier commands.
 
 ```sh
 # destination
@@ -28,11 +28,11 @@ The order matters. An authorization binds the digest of the staged archive to on
 | `relinquish` | source daemon | ledger, fence, a receipt file |
 | `attest` | no daemon | a receipt file |
 | `activate <importId>` | destination daemon | live queue rows, a result file |
-| `reconcile` | source daemon | ledger, a report file |
-| `replay <file>` | either daemon | fence rows only, on the origin |
+| `reconcile` | source daemon | ledger, superseded source rows, a report file |
+| `replay <file>` | either daemon | ledger and fence rows on the origin; nothing on the destination |
 | `status` | either daemon | nothing |
 
-`authorize`, `attest` and `activate` take no `--host`: they run against the destination's daemon. `relinquish`, `reconcile`, `replay` and `status` accept `--host <registered host>`, which calls that host's daemon directly with its registered bearer, as the other queue verbs do. No verb chooses a host on its own.
+`authorize`, `attest` and `activate` take no `--host`: `authorize` and `activate` run against the destination's daemon, and `attest` against none. `relinquish`, `reconcile`, `replay` and `status` accept `--host <registered host>`, which calls that host's daemon directly with its registered bearer, as the other queue verbs do. No verb chooses a host on its own.
 
 An unreachable source replaces `relinquish` with `attest`, and `--intervention-kind operator-attestation` on `authorize`. The attestation says the source was isolated by the operator; its receipt reports the source's workflow state as unknown, because nothing could read it. Such a transfer cannot be reconciled afterwards: `reconcile` accepts only the result of an online handshake.
 
@@ -47,7 +47,7 @@ Each record is canonical JSON in a new file with mode `0600`. An existing path i
 | activation result | `openrig.queue-transfer.activation/v1` | operation id, import id, what was created, projected, left blocked or remapped, imported history counts, warnings |
 | reconciliation | `openrig.queue-transfer.reconciliation/v1` | one outcome per archived item and the evacuation flag |
 
-The database holds the same JSON in a transfer ledger, so a repeated call returns the recorded result with `replayed: true` instead of repeating the write. The files are what survives a restore: no daemon looks for them at startup, and after a restore the operator runs `replay` with the file.
+The database holds the receipt, activation result and reconciliation JSON in a transfer ledger (the authorization only by its digest), so a repeated call returns the recorded result with `replayed: true` instead of repeating the write. The files are what survives a restore: no daemon looks for them at startup, and after a restore the operator runs `replay` with the file.
 
 ## The source fence
 
@@ -65,10 +65,10 @@ The fence restricts daemon dispatch only. Work already running at the source has
 |---|---|
 | `pending` | `pending`, with a wake intent if the destination resolves |
 | `in-progress` | `pending`, unclaimed, the body prefixed with an instruction to reconcile partial work at the origin |
-| `blocked` | `blocked`, its source continuation kept current |
+| `blocked` | `blocked`; its source continuation is restored when a disposition names it or it waits on a local item or seat, otherwise it is reported as `transferred_blocked` with `wait_without_continuation` |
 | terminal | the same state |
 
-Source transitions and mission-control actions are imported as history, not destination activity. Wake evidence stays attached to the imported transitions; active wake readers ignore it and no timer is scheduled from it. Each item gets the tag `transferred:<operationId>`.
+Source transitions and mission-control actions are imported as history, not destination activity. Wake evidence stays attached to the imported transitions; active wake readers ignore it and no timer is scheduled from it. Each item gets the tag `transferred:<operationId>`, except a row whose content was erased.
 
 Activation is two commits. A crash between them leaves an `activating` ledger row and the staged manifest; the same call again resumes it. A crash after both is an exact retry.
 
@@ -78,7 +78,7 @@ The destination refuses a create for the same ID when it finds a scrubbed row an
 
 A sender can submit distinct work when the sender, the row's recorded sender and the marker's origin are all known, and the sender names a different host from each of the other two. The row's recorded sender and the marker's origin can name the same host. That work can get a new ID. A later retry of proven distinct work follows its receipt, as described below. A receipt alone does not prove that the work is distinct.
 
-A relay whose earlier delivery of the ID was accepted here under another ID can retry it. The receipt for the relay and the ID points to that item, and the retry gets that item without a write, as on a destination with no scrubbed row. If the item's work was erased, the retry is refused with `qitem_erased`. If the item is no longer a row, or a pulled item has a different payload, the retry is refused with `pull_receipt_conflict`. A create that must keep its ID and a create from an unknown sender never follow a receipt, and are refused with `qitem_erased`. A create from a seat on this host gets its own scrubbed row when this host has a record that the seat created that row. A receipt under this host's ID that records which create made it is checked: a seat's create follows its own seat receipt with no advisory, and neither create follows the other's receipt, so the create is then judged as distinct work or refused, as described above. Otherwise, a receipt under this host's ID that records no kind could be a seat's or a relay's, and the create follows it as it would on a destination with no scrubbed row. A push receipt sends the create to that item, and the repository's ordinary retry rule answers it: matching endpoints return that item with its text unchanged (with `qitem_body_not_saved` when the body differs), and different endpoints return `qitem_id_reuse`. A pull receipt returns that item for the same payload and `pull_receipt_conflict` for another. When such a receipt decides the answer, whether it returns an item or refuses the create, the response carries the advisory `receipt_match_unchecked`: the match could not be checked. A refusal also says so in its message. Because a receipt with no kind could belong to a same-host relay, a seat's create can receive a relay's row. An identical payload under such a receipt is an ambiguous match, not proof that the item is the seat's own work.
+A relay whose earlier delivery of the ID was accepted here under another ID can retry it. The receipt for the relay and the ID points to that item, and the retry gets that item without a write, as on a destination with no scrubbed row. If the item's work was erased, the retry is refused with `qitem_erased`. If the item is no longer a row, or a pulled item has a different payload, the retry is refused with `pull_receipt_conflict`. A create that must keep its ID and a create from an unknown sender never follow a receipt, and are refused with `qitem_erased`. A create from a seat on this host gets its own scrubbed row when this host has a record that the seat created that row. A receipt under this host's ID that records which create made it is checked: a seat's create follows its own seat receipt with no advisory, and neither create follows the other's receipt, so the create is then judged as distinct work or refused, as described above. Otherwise, a receipt under this host's ID that records no kind could be a seat's or a relay's, and the create follows it as it would on a destination with no scrubbed row. A push receipt sends the create to that item, and the repository's ordinary retry rule answers it: matching endpoints return that item with its text unchanged (with `qitem_body_not_saved` when the body differs), and different endpoints return `qitem_id_reuse`. A pull receipt returns that item for the same payload and `pull_receipt_conflict` for another. When such a receipt decides a seat's create, whether it returns an item or refuses the create, the response carries the advisory `receipt_match_unchecked`: the match could not be checked. A refusal also says so in its message. Because a receipt with no kind could belong to a same-host relay, a seat's create can receive a relay's row. An identical payload under such a receipt is an ambiguous match, not proof that the item is the seat's own work.
 
 On an older destination, a local create retry could save the supplied text as new work under a new ID. That text could include erased content. If the destination does not support this readback or you cannot verify that it applies, use the read-only `rig queue show <qitemId> --full --json` on the destination to check the exact scrubbed ID. If the row is present, do not retry the create. If the lookup is inconclusive, resolve the destination state before retrying. Keep the original archive and its digest with any existing receipt.
 

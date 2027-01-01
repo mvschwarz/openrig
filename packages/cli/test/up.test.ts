@@ -9,6 +9,9 @@ import { formatRemoteUpFailure, upCommand } from "../src/commands/up.js";
 import { DaemonClient } from "../src/client.js";
 import { LOG_FILE, STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { bootstrapFailureResponse } from "../../daemon/src/routes/bootstrap-failure-response.js";
+
+const bootstrapServiceError = "Service boot failed: compose exited 1; inherited Compose project demo retained.";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -76,6 +79,24 @@ describe("Up CLI", () => {
 
       if (req.url === "/api/up" && req.method === "POST") {
         const parsed = JSON.parse(body);
+        if (String(parsed.sourceRef).includes("older-service-failure")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "service_boot_failed", rigResult: "failed", error: "Service boot failed",
+            keptDown: [{ logicalId: "dev.worker", reason: "deliberately stopped, not started", restoreCommand: "rig launch demo dev.worker" }],
+            warnings: ["Earlier restore warning"],
+          }));
+          return;
+        }
+        if (String(parsed.sourceRef).includes("fresh-service-boot")) {
+          const failure = bootstrapFailureResponse({
+            runId: "fresh-service-failure", status: "failed",
+            stages: [{ stage: "import_rig", status: "failed", detail: { code: "service_boot_failed" } }],
+            errors: [bootstrapServiceError], warnings: [],
+          }, "apply");
+          res.writeHead(failure.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(failure.body));
+          return;
+        }
         if (String(parsed.sourceRef).includes("reinstall-cause")) {
           const code = String(parsed.sourceRef).match(/reinstall-cause-([\w]+)\.rigbundle$/)?.[1];
           res.writeHead(code ? 400 : 500, { "Content-Type": "application/json" });
@@ -152,6 +173,20 @@ describe("Up CLI", () => {
     expect(malformed.join("\n")).not.toContain("[object Object]");
   });
 
+  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s displays only service-eligible held-seat actions on its own host", code => {
+    const text = formatRemoteUpFailure("build-host", { error: "HTTP 400", data: {
+      error: "Restore failed", code,
+      keptDown: [null, { logicalId: 12 }, { logicalId: "dev.worker", reason: "deliberately stopped, not started",
+        restoreCommand: "rig launch demo dev.worker" }, { logicalId: "dev.never", reason: "unclaimed, not started" }],
+    } }).join("\n");
+    expect(text).toContain("dev.worker: deliberately stopped, not started");
+    if (code === "service_boot_failed") expect(text).not.toContain("rig launch");
+    else expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
+    expect(text).toContain("dev.never: unclaimed, not started");
+    expect(text).not.toContain("[object Object]");
+    expect(text).not.toContain("undefined");
+  });
+
   it("help positions managed apps as first-class launch targets", () => {
     const logs: string[] = [];
     const cmd = makeCmd().commands.find((c) => c.name() === "up")!;
@@ -226,6 +261,31 @@ describe("Up CLI", () => {
   });
 
   // T12: Failure -> exit 2
+  it("does not recommend an older daemon's held-seat command after service failure", async () => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/older-service-failure.yaml",
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("dev.worker: deliberately stopped, not started");
+    expect(logs.join("\n")).not.toContain("rig launch");
+    expect(logs.join("\n")).toContain("Earlier restore warning");
+  });
+
+  it.each([false, true])("fresh bootstrap service failure preserves its error and launch context (json=%s)", async json => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/fresh-service-boot.yaml", ...(json ? ["--json"] : []),
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.startsWith("{")) ?? "{}")).toMatchObject({
+        runId: "fresh-service-failure", status: "failed", code: "service_boot_failed", errors: [bootstrapServiceError],
+      });
+    } else {
+      expect(logs.join("\n")).toContain(`Up failed: ${bootstrapServiceError}`);
+      expect(logs.join("\n")).not.toContain("Restore failed");
+    }
+  });
+
   it("failure response returns exit 2", async () => {
     const failServer = http.createServer((_, res) => {
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -289,8 +349,8 @@ describe("Up CLI", () => {
     expect(exitCode).toBe(2);
   });
 
-  // T13: Relative path resolved to absolute before sending
-  it("resolves relative path to absolute in POST body", async () => {
+  // T13: Relative path resolved to absolute before sending. A Windows-style path with no extension is a path, not a rig name.
+  it.each(["relative/spec.yaml", "rigs\\demo"])("resolves relative path %s to absolute in POST body", async (source) => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
     server.removeAllListeners("request");
@@ -307,16 +367,18 @@ describe("Up CLI", () => {
       res.writeHead(404).end();
     });
 
-    await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "relative/spec.yaml"]);
-    });
+    try {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "up", source]);
+      });
 
-    // sourceRef must be an absolute path, not the raw relative input
-    expect(lastBody.sourceRef).toMatch(/^\//);
-    expect((lastBody.sourceRef as string).endsWith("relative/spec.yaml")).toBe(true);
-
-    server.removeAllListeners("request");
-    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+      // sourceRef must be the absolute path, not the raw relative input
+      expect(nodePath.isAbsolute(lastBody.sourceRef as string)).toBe(true);
+      expect(lastBody.sourceRef).toBe(nodePath.resolve(source));
+    } finally {
+      server.removeAllListeners("request");
+      for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+    }
   });
 
   it("up from .rigbundle defaults targetRoot to current working directory", async () => {
@@ -1464,8 +1526,10 @@ describe("Up CLI", () => {
     ["fresh alias", [], [], false, 0, "first-project"],
     ["existing starter", [{ id: "new-rig", name: "starter" }], [], false, 1, "first-project"],
     ["existing old name", [{ id: "old-rig", name: "first-project" }], [], false, 1, "first-project"],
-    ["archived starter", [], [{ id: "archived-new", name: "starter" }], false, 1, "first-project"],
-    ["archived old name", [], [{ id: "archived-old", name: "first-project" }], false, 1, "first-project"],
+    // A library name launches the library fresh even when an archived rig has the name (or the alias's canonical
+    // name), and names the archived rig with the way to bring it back.
+    ["archived starter", [], [{ id: "archived-new", name: "starter" }], false, 0, "first-project"],
+    ["archived old name", [], [{ id: "archived-old", name: "first-project" }], false, 0, "first-project"],
     ["explicit old restore", [{ id: "old-rig", name: "first-project" }], [], true, 0, "first-project"],
     ["explicit library ID", [{ id: "new-rig", name: "starter" }], [], false, 0, "starter-spec"],
   ] as const)("first-project routing: %s", async (_label, active, archived, existing, exit, input) => {
@@ -1502,6 +1566,7 @@ describe("Up CLI", () => {
         expect(posts[0]!.sourceRef).toBe(existing ? "first-project" : "/builtin/starter/rig.yaml");
         if (existing) expect(requests.some((url) => url.startsWith("/api/specs/library"))).toBe(false);
         else expect(posts[0]!.cwdOverride).toBe(process.cwd());
+        if (archived.length) expect(result.logs.join("\n")).toContain(`rig unarchive ${archived[0]!.id}, then rig up ${archived[0]!.name}`);
         expect(result.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))).toHaveLength(1);
       }
     } finally {
@@ -1716,128 +1781,63 @@ describe("Up CLI", () => {
     expect(() => JSON.parse(joined)).not.toThrow();
   });
 
-  // OPR.0.3.3.19 AC-7: a name matching ONLY an archived rig is refused with an
-  // honest error pointing at `rig unarchive` - never a silent restore.
-  it("up <archived-name> refuses with an honest unarchive error and never posts /api/up", async () => {
-    const origListeners = server.listeners("request");
-    let upHit = false;
-    server.removeAllListeners("request");
-    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+  // A behaviour change from the CLI's earlier archived-name refusal: a name matching ONLY an archived rig is restored by
+  // name, as /api/up does since #513; the daemon unarchives it and its answer says so, which rig up prints.
+  const archivedServer = (archived: Array<{ id: string; name: string }>, posts: Array<Record<string, unknown>>) =>
+    async (req: http.IncomingMessage, res: http.ServerResponse) => {
       let body = "";
       for await (const chunk of req) body += chunk;
-      if (req.url === "/api/rigs/summary" && req.method === "GET") {
-        // No ACTIVE rig of this name (default summary excludes archived).
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([]));
-      } else if (req.url === "/api/rigs/summary?archived=only" && req.method === "GET") {
-        // The name matches an archived rig.
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([{ id: "r-arc", name: "tidy-me", nodeCount: 2 }]));
-      } else if (req.url === "/api/up" && req.method === "POST") {
-        upHit = true;
-        res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "completed", rigId: "r-arc", stages: [], errors: [], warnings: [] }));
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
-    });
+      res.writeHead(req.url === "/api/up" && archived.length > 1 ? 409 : 200, { "Content-Type": "application/json" });
+      if (req.url === "/api/rigs/summary" && req.method === "GET") res.end(JSON.stringify([]));
+      else if (req.url === "/api/rigs/summary?archived=only" && req.method === "GET") res.end(JSON.stringify(archived));
+      else if (req.url === "/api/up" && req.method === "POST") {
+        posts.push(JSON.parse(body));
+        res.end(JSON.stringify(archived.length === 1
+          ? { status: "restored", rigId: archived[0]!.id, rigName: archived[0]!.name, rigResult: "fully_restored", nodes: [],
+              unarchived: { rigId: archived[0]!.id, applied: true },
+              warnings: [`Rig "${archived[0]!.name}" was archived; restoring it by name unarchived it, so it shows in rig ps again. To hide it again: rig archive ${archived[0]!.id}.`] }
+          : { error: "Multiple rigs named \"dupe\" found (IDs: r-arc-1, r-arc-2). Use rig restore --rig <rigId> with a specific rig ID.", code: "ambiguous_name" }));
+      } else if (req.url?.startsWith("/api/specs/library")) res.end(JSON.stringify([]));
+      else res.end("{}");
+    };
 
-    const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "tidy-me"]);
-    });
-
+  it("up <archived-name> restores it by name and prints that it was unarchived, with how to hide it again", async () => {
+    const origListeners = server.listeners("request");
+    const posts: Array<Record<string, unknown>> = [];
+    server.removeAllListeners("request");
+    server.on("request", archivedServer([{ id: "r-arc", name: "tidy-me" }], posts));
+    const { logs, exitCode } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "up", "tidy-me"]); });
     server.removeAllListeners("request");
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
-
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.sourceRef).toBe("tidy-me");
     const output = logs.join("\n");
-    expect(output).toContain('Rig "tidy-me" is archived');
-    // Remediation must name the rig ID (rig unarchive resolves by id, not name).
-    expect(output).toContain("rig unarchive r-arc");
-    expect(output).not.toContain("rig unarchive tidy-me");
-    expect(upHit).toBe(false); // no silent restore
-    expect(exitCode).toBe(1);
+    expect(output).toContain('Rig "tidy-me" restored');
+    expect(output).toContain("restoring it by name unarchived it");
+    expect(output).toContain("rig archive r-arc");
+    expect(exitCode ?? 0).toBe(0);
   });
 
-  // OPR.0.3.3.19 AC-7 (json): same refusal, machine-readable.
-  it("up <archived-name> --json emits a rig_archived error object and exits 1", async () => {
+  it("up <archived-name> --json passes the daemon's answer through, unarchived included", async () => {
     const origListeners = server.listeners("request");
-    let upHit = false;
+    const posts: Array<Record<string, unknown>> = [];
     server.removeAllListeners("request");
-    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      if (req.url === "/api/rigs/summary" && req.method === "GET") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([]));
-      } else if (req.url === "/api/rigs/summary?archived=only" && req.method === "GET") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([{ id: "r-arc", name: "tidy-me", nodeCount: 2 }]));
-      } else if (req.url === "/api/up" && req.method === "POST") {
-        upHit = true;
-        res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "completed" }));
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
-    });
-
-    const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "tidy-me", "--json"]);
-    });
-
+    server.on("request", archivedServer([{ id: "r-arc", name: "tidy-me" }], posts));
+    const { logs } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "up", "tidy-me", "--json"]); });
     server.removeAllListeners("request");
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
-
-    const parsed = JSON.parse(logs.join(""));
-    expect(parsed.error).toBe("rig_archived");
-    // Action targets the rig ID (rig unarchive resolves by id, not name).
-    expect(parsed.action).toBe("rig unarchive r-arc");
-    expect(parsed.archivedRigIds).toEqual(["r-arc"]);
-    expect(upHit).toBe(false);
-    expect(exitCode).toBe(1);
+    expect(JSON.parse(logs.join(""))).toMatchObject({ status: "restored", unarchived: { rigId: "r-arc", applied: true } });
   });
 
-  // OPR.0.3.3.19 AC-7 (ambiguous): a name shared by multiple archived rigs must
-  // surface the id list, not guess a single (wrong) target.
-  it("up <archived-name> with multiple archived id matches lists each id, never posts /api/up", async () => {
+  it("up <archived-name> shared by several archived rigs gets the daemon's ambiguity answer, naming each id", async () => {
     const origListeners = server.listeners("request");
-    let upHit = false;
+    const posts: Array<Record<string, unknown>> = [];
     server.removeAllListeners("request");
-    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      if (req.url === "/api/rigs/summary" && req.method === "GET") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([]));
-      } else if (req.url === "/api/rigs/summary?archived=only" && req.method === "GET") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify([
-          { id: "r-arc-1", name: "dupe", nodeCount: 1 },
-          { id: "r-arc-2", name: "dupe", nodeCount: 1 },
-        ]));
-      } else if (req.url === "/api/up" && req.method === "POST") {
-        upHit = true;
-        res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "completed" }));
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
-    });
-
-    const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "up", "dupe"]);
-    });
-
+    server.on("request", archivedServer([{ id: "r-arc-1", name: "dupe" }, { id: "r-arc-2", name: "dupe" }], posts));
+    const { logs, exitCode } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "up", "dupe"]); });
     server.removeAllListeners("request");
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
-
-    const output = logs.join("\n");
-    expect(output).toContain("rig unarchive r-arc-1");
-    expect(output).toContain("rig unarchive r-arc-2");
-    expect(upHit).toBe(false);
+    expect(logs.join("\n")).toContain("r-arc-1, r-arc-2");
     expect(exitCode).toBe(1);
   });
 
@@ -1873,6 +1873,112 @@ describe("Up CLI", () => {
     const output = logs.join("\n");
     expect(output).toContain("Restoring from manual snapshot (kind=manual); no auto-pre-down snapshot available.");
     expect(output).toContain('Rig "manual-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic snapshot as automatic, not manual, when the restore falls back to it", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "fresh-launch" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic fresh-launch snapshot (kind=fresh-launch); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names an automatic auto-periodic snapshot once as automatic, not twice", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "auto-periodic" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the automatic periodic snapshot (kind=auto-periodic); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("names a snapshot of a kind it doesn't know by that kind, not as automatic", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "backup" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the snapshot of kind backup (kind=backup); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).not.toContain("automatic");
+    expect(output).toContain('Rig "auto-only-rig" restored');
     expect(exitCode).toBeUndefined();
   });
 

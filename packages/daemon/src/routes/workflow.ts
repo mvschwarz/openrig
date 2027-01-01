@@ -28,6 +28,7 @@ import { requireSenderIdentity } from "./require-sender-identity.js";
  *   POST /api/workflow/instantiate      create instance + entry qitem
  *   POST /api/workflow/project          close packet + project next (transactional-scribe)
  *   GET  /api/workflow/list             list instances by status
+ *                                       (?finished=counts: { counts, instances }, finished ones only counted)
  *   GET  /api/workflow/sse              SSE stream of workflow.* events
  *   GET  /api/workflow/watch            alias of /sse
  *   GET  /api/workflow/:instance_id     show one instance
@@ -66,7 +67,9 @@ export function workflowRoutes(): Hono {
         err.code === "spec_file_missing" || err.code === "lifecycle_manifest_missing" || err.code === "lifecycle_member_missing" ? 404
         : err.code === "spec_yaml_invalid" || err.code === "spec_shape_invalid" || err.code === "spec_field_missing" ? 400
         : err.code === "spec_unknown_key" || err.code === "spec_field_invalid" ? 400
+        : err.code === "spec_gates_removed" || err.code === "spec_prefer_mode_removed" || err.code === "spec_branch_key_invalid" || err.code === "spec_harness_invalid" ? 400
         : err.code.startsWith("lifecycle_") ? 400
+        : err.code === "generated_spec_identity_collision" ? 409
         : err.code === "spec_not_found" ? 404
         : 500;
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, status as 200);
@@ -77,7 +80,7 @@ export function workflowRoutes(): Hono {
       // expectedVersion/actualVersion in the body — never a 500.
       const status =
         err.code === "instance_not_found" ? 404
-        : err.code === "instance_version_conflict" || err.code === "lifecycle_revision_conflict" ? 409
+        : err.code === "instance_version_conflict" || err.code === "lifecycle_revision_conflict" || err.code === "failure_occurrence_not_unresolved" ? 409
         : 500;
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, status as 200);
     }
@@ -351,6 +354,8 @@ export function workflowRoutes(): Hono {
     if (tags?.some((tag) => !tag.trim())) return c.json({ error: "filter_invalid", message: "tag must not be empty" }, 400);
     if (tags?.length) filters.tags = tags;
     if (rawLimit !== undefined) filters.limit = Number(rawLimit);
+    // #5295: opt-in, for a reader that needs only how many instances finished. Without it the full array is unchanged.
+    if (c.req.query("finished") === "counts") return c.json(getRuntime(c).listUnfinishedWithCounts({ ...filters, status: parsedStatus }));
     return c.json(getRuntime(c).listInstancesWithDeadline(parsedStatus, Object.keys(filters).length ? filters : undefined));
   });
 
