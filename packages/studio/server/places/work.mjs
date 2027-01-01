@@ -1261,7 +1261,14 @@ async function folderIds(roots) {
   return ids;
 }
 // Every queue view needs those ids, so they share one look: answered at once while one refresh runs, and only a first look (or one
-// unused for MISSIONS_KEEP_MS) is waited for.
+// unused for MISSIONS_KEEP_MS) is waited for. The views that show only queue rows wait FOLDER_IDS_WAIT_MS for it at most.
+export let FOLDER_IDS_WAIT_MS = 2_000;
+/** Tests: a shorter wait. @param {number} ms */
+export const setFolderIdsWait = (ms) => { FOLDER_IDS_WAIT_MS = ms; };
+const within = (/** @type {Set<any> | Promise<Set<any>>} */ look, /** @type {number} */ ms) => {
+  let timer;
+  return Promise.race([look, new Promise((r) => { timer = setTimeout(r, ms, null); })]).finally(() => clearTimeout(timer));
+};
 const folderIdsKept = new Map();   // roots -> { at, ids, flight }
 function sharedFolderIds(roots) {
   const key = JSON.stringify(roots ?? {});
@@ -1631,7 +1638,9 @@ export async function handle(req, res, args) {
     await readCatalog(core);
     const map = aliasMap(catalogEntries());
     if (!map.size) return map;
-    const ids = await recordedIds();
+    const ids = /^\/(tree|latest|item\/)/.test(path) ? await within(recordedIds(), FOLDER_IDS_WAIT_MS) : await recordedIds();
+    // Not in yet: no row is moved on a guess. The look goes on, and a later read has it.
+    if (!ids) return new Map();
     return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
   });
   let roots = await workRoots(cfg, daemon);

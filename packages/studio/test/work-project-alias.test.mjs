@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { handle, forgetCatalog, forgetMachineRoots } from "../server/places/work.mjs";
+import { handle, forgetCatalog, forgetMachineRoots, setFolderIdsWait } from "../server/places/work.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { foldingAliases } from "../server/places/lib/project-alias.mjs";
 
@@ -163,4 +163,19 @@ test("a link naming the folder's new id isn't moved to an alias's project on the
     assert.equal(read(out), q.includes("missions=1") ? "launch" : "web", `${path}?${q}: ${out.why}`);
     forgetCatalog(); forgetMachineRoots();
   }
+});
+
+test("a queue view doesn't wait on a slow first look at the folders' ids: rows show as written until it is in", async (t) => {
+  const { get } = setup({ rows: ROWS() });
+  const read = fs.promises.readFile;
+  let release; const held = new Promise((r) => { release = r; });
+  t.mock.method(fs.promises, "readFile", async (file, ...rest) => { if (String(file).endsWith("project.yaml")) await held; return read(file, ...rest); });
+  setFolderIdsWait(20);
+  t.after(() => { release(); setFolderIdsWait(2_000); });
+  const first = await Promise.race([get("/tree"), new Promise((r) => setTimeout(r, 3_000, null).unref())]);
+  assert.ok(first, "the tree waited for the folder look");
+  assert.deepEqual(first.tree.projects.map((p) => p.id).sort(), ["example.com", "other", "site"]);
+  release();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual((await get("/tree")).tree.projects.map((p) => p.id), ["other", "site"]);
 });
