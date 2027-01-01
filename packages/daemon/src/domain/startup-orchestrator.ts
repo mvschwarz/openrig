@@ -2339,7 +2339,7 @@ export class StartupOrchestrator {
       let after: string | null = null;
       let observed: ReturnType<typeof inspectStartupStagedText>;
       let retries = 0;
-      let current = before;
+      let current: ReturnType<typeof inspectStartupStagedText> = before;
       do {
         // A lone label is ours only while nobody has typed since our paste. That was read after the first Enter; a person can
         // type or paste during the looks since, so it's read again right before each Enter. When the terminal was used, a label
