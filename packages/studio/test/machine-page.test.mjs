@@ -40,8 +40,11 @@ test("info: a machine page says so, with the home Studio, and names no lead; an 
 
 test("shell: on a machine page only Agents and Accounts; '/' and any other place open Accounts; the top bar names the machine and leads home", () => {
   const src = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
-  assert.match(src, /const MACHINE_PLACES = \["accounts", "agents"\];/);
-  assert.match(src, /const landing = \(\) => \(S\.info\.machinePage \? "\/accounts" : /);
+  // Which places show and where '/' lands are the registry's pure shownPlacesFor / landingFor (behaviour: network-profile-places.test.mjs).
+  const reg = fs.readFileSync(new URL("../web/shell/registry.mjs", import.meta.url), "utf8");
+  assert.match(reg, /const MACHINE_PLACES = \["accounts", "agents"\];/);
+  assert.match(reg, /if \(info\?\.machinePage\) return "\/accounts";/);
+  assert.match(src, /const landing = \(\) => landingFor\(S\.info\);/);
   assert.match(src, /history\.replaceState\(null, "", ok && !S\.info\.machinePage \? `\/apps\/\$\{s\}` : landing\(\)\);/, "'/' opens Accounts there (no app launch)");
   // The one Studio shell: the chooser names the machine and leads home ("Back to your Studio", first in its list); the header has
   // no mode and no Account there, and no Ask your lead anywhere.
