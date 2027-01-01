@@ -36,6 +36,8 @@ const ctx = {
     // Restart/Remove answers as the real ctx.api hands them over (web/shell/api.mjs keeps only status, kind, why from an
     // HTTP error), queued per test; their bodies are kept in H.writes.
     // A Restart can be held open (H.restartGate, a promise the test resolves) to stand for Core's seconds-long stop and launch.
+    // Restart's forecast (its rig launch plan) can be held open too (H.planHold); it answers no plan, as before.
+    if (/\/restart-plan$/.test(path)) { await H.planHold; return { ok: true, items: [] }; }
     if (/\/restart$/.test(path)) { (H.writes ??= []).push({ path, body: clone(init?.body ?? null) }); await H.restartGate; return clone(H.restartAnswers?.shift() ?? { ok: true }); }
     if (/\/(restart|remove)$/.test(path)) { (H.writes ??= []).push({ path, body: clone(init?.body ?? null) }); return clone(H.removeAnswers?.shift() ?? { ok: true }); }
     if (path.includes("/conversation")) return { ok: true, canSend: true, messages: clone(H.conv ?? []) };
@@ -253,6 +255,19 @@ window.harness.run = async () => {
   ctrl.abort(); ctrl = new AbortController();
   await place.main(main(), { agent: LEAD, tab: "about" }, ctx, ctrl.signal);
   check("the lead's About offers Restart and no Remove", !!$("#main [data-restart]") && !$("#main [data-remove]"));
+  // Restart's forecast still out when Remove is pressed: when it answers, Remove's confirm stays, with focus on Keep it.
+  {
+    let back; H.planHold = new Promise((r) => { back = r; });
+    ctrl.abort(); ctrl = new AbortController();
+    await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal);
+    $("#main [data-restart]")?.click(); await wait(20);
+    const rm = $("#main [data-remove]"); rm?.focus(); rm?.click(); await wait(20);
+    back(); H.planHold = null; await wait(40);
+    const keep = $("#main [data-confirm=\"remove\"] button:not([data-confirm-go])");
+    check("a Restart forecast that answers after Remove was pressed leaves Remove's confirm, with focus on Keep it", !!keep && !$("#main [data-confirm=\"restart\"]") && document.activeElement === keep,
+      `${$("#main [data-confirm]")?.dataset.confirm} / ${document.activeElement?.outerHTML.slice(0, 80)}`);
+    keep?.click(); await wait(20);
+  }
   // On a hosted box a Restart takes seconds. The button says it's working from the moment it's confirmed, through About's
   // redraws and a remount; the answer (restarted at <time>, the same conversation only when Core said resumed) stays under the buttons
   // through both until the person leaves the page; and the page re-reads the agent, so About's state, Started and the chip are current.

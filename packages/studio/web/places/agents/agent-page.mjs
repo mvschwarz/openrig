@@ -658,8 +658,9 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
     if (p) { p.textContent = text; p.hidden = !text; }
   };
   const btn = (/** @type {string} */ cls, /** @type {unknown} */ words, /** @type {() => void} */ go, attr = "") => html`<button class=${`or-btn small${cls ? ` ${cls}` : ""}`} type="button" ?data-confirm-go=${attr === "go"} ?disabled=${busy} @click=${go}>${words}</button>`;
+  // Restart's forecast can answer after the person has opened another confirm (Remove): that confirm stays, and the forecast is dropped.
   const drawRow = () => { const running = !!kept()?.running; render(ask === null
-    ? html`<button class="or-btn small" type="button" data-restart ?disabled=${running} aria-busy=${running ? "true" : "false"} @click=${async () => { said = ""; forget(); ask = (await forecast()) ? "fresh" : "restart"; draw(); }}>${running ? RWORDS.restarting : RWORDS.restart}</button>${
+    ? html`<button class="or-btn small" type="button" data-restart ?disabled=${running} aria-busy=${running ? "true" : "false"} @click=${async () => { said = ""; forget(); const f = await forecast(); if (ask !== null) return; ask = f ? "fresh" : "restart"; draw(); }}>${running ? RWORDS.restarting : RWORDS.restart}</button>${
       !running && kept()?.offerFresh ? html`<button class="or-btn small" type="button" data-start-new @click=${() => act("fresh")}>${RWORDS.startNew}</button>` : nothing}${restartOnly ? nothing : folder}${
       isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${() => { ask = "remove"; said = ""; forget(); draw(); }}>${RWORDS.remove}</button>`}`
     : html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="awq" data-confirm=${ask}><b id="awq">${ask === "restart" || ask === "fresh" ? RWORDS.restartTitle(a.name) : ask === "remove" ? RWORDS.removeTitle(a.name, rig) : RWORDS.hasWork(a.name, lead)}</b>${
