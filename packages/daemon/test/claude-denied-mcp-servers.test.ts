@@ -367,6 +367,94 @@ describe("what a launch sends and records for denied MCP servers", () => {
     } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
   });
 
+  const HARD_LIMIT = 2_097_152;
+  // Starts a seat through one adapter's real path, with the real composition of launch settings.
+  const through = async (adapterName: "launch" | "resume", stateDir: string, input: { list: string[]; captured?: string[];
+    resume: boolean; relay?: string; events?: boolean }) => {
+    const terminal = tmux(), composed: string[] = [];
+    const launchTelemetry: ClaudeLaunchTelemetry = async material => {
+      composed.push(material.args[material.args.lastIndexOf("--settings") + 1]!);
+      return withClaudeLaunchTelemetry(material.args, {
+        openrigHome: stateDir, session: material.session, cwd: material.cwd, configDir: stateDir, collector: undefined,
+        relay: input.relay ?? "relay", events: input.events ? [{ event: "Stop" }] : undefined, throttleSeconds: null, denied: material.denied,
+      }, material.warnings);
+    };
+    const claudeLaunch = input.captured ? { args: input.captured, configDir: null, warnings: [] } : undefined;
+    let result: Launched;
+    if (adapterName === "launch") {
+      const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {}, stateDir, launchTelemetry });
+      result = await adapter.launchHarness({ ...binding, claudeDeniedMcpServers: input.list,
+        ...(claudeLaunch ? { claudeExecutable: "/native/claude", claudeLaunch } : {}) } as never,
+      { name: "seat", ...(input.resume ? { resumeToken: "same" } : {}) }) as unknown as Launched;
+    } else {
+      const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
+      args[7] = "n1"; args[26] = input.list as never;
+      if (claudeLaunch) { args[16] = "/native/claude"; args[19] = claudeLaunch as never; }
+      result = await adapter.resume(...args) as unknown as Launched;
+    }
+    const argv = [...vi.mocked(terminal.sendText).mock.calls, ...vi.mocked(terminal.sendShellCommand).mock.calls].flat().join(" ");
+    const staged = (argv.match(/[^\s'"=]+\.json\b/g) ?? []).filter(file => file.startsWith(stateDir));
+    return { result, argv, staged, composed };
+  };
+  const inDirectory = async (run: (stateDir: string) => Promise<void>) => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-denied-"));
+    try { await run(stateDir); } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+  };
+
+  describe.each([
+    ["a new launch through the launch adapter", "launch", false, false],
+    ["a relaunch with captured arguments through the launch adapter", "launch", true, true],
+    ["a resume through the launch adapter", "launch", true, false],
+    ["a resume with captured arguments through the resume adapter", "resume", true, true],
+    ["a resume through the resume adapter", "resume", true, false],
+  ] as const)("%s", (_name, adapterName, resumes, captured) => {
+    const args = captured ? ["--settings", JSON.stringify({ keep: true })] : undefined;
+
+    it.each(["over 1 MiB", "exactly 2 MiB"])("A19.6 sends a list that takes the settings %s", size => inDirectory(async stateDir => {
+      let name = "x".repeat(1_100_000);
+      if (size === "exactly 2 MiB") {
+        const probe = await through(adapterName, stateDir, { list: ["x"], captured: args, resume: resumes });
+        name = "x".repeat(HARD_LIMIT - Buffer.byteLength(probe.composed[0]!) + 1);
+      }
+      const { result, staged } = await through(adapterName, stateDir, { list: [name], captured: args, resume: resumes });
+      expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+      expect(staged).toHaveLength(1);
+      const sent = fs.readFileSync(staged[0]!, "utf8");
+      if (size === "exactly 2 MiB") expect(Buffer.byteLength(sent)).toBe(HARD_LIMIT);
+      expect((JSON.parse(sent) as { deniedMcpServers: unknown }).deniedMcpServers).toEqual([{ serverName: name }]);
+      expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual([name]);
+      expect(result.appliedLaunch).not.toHaveProperty("claudeDeniedMcpNotApplied");
+    }));
+  });
+
+  describe.each([["a relaunch through the launch adapter", "launch"], ["a resume through the resume adapter", "resume"]] as const)(
+    "%s of a seat that runs with a person's own settings file", (_name, adapterName) => {
+      it.each(["the file itself", "a private stage of it"])("A19.4 sends the person's list once the settings have grown too large, from %s",
+        kind => inDirectory(async stateDir => {
+          const name = "x".repeat(HARD_LIMIT - 1500), mine = path.join(stateDir, "mine.json");
+          fs.writeFileSync(mine, JSON.stringify({ deniedMcpServers: [{ serverName: name }] }));
+          const before = { text: fs.readFileSync(mine, "utf8"), modified: fs.statSync(mine).mtimeMs };
+          let captured = ["--settings", mine];
+          if (kind === "a private stage of it") {
+            const fitting = await through(adapterName, stateDir, { list: [name], captured, resume: true, events: true });
+            expect(fitting.staged).toHaveLength(1);
+            expect(JSON.parse(fs.readFileSync(fitting.staged[0]!, "utf8"))).toMatchObject({ deniedMcpServers: [{ serverName: name }], hooks: {} });
+            captured = ["--settings", fitting.staged[0]!];
+          }
+          const { result, argv, staged } = await through(adapterName, stateDir,
+            { list: [name], captured, resume: true, events: true, relay: "r".repeat(3000) });
+          expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+          expect(argv).toContain(mine);
+          expect(staged).toEqual([mine]);
+          expect(result.warnings!.filter(warning => warning.includes("kept the original --settings file"))).toHaveLength(1);
+          expect(result.warnings!.join(" ")).not.toContain("was not applied");
+          expect(result.appliedLaunch).not.toHaveProperty("claudeDeniedMcpNotApplied");
+          expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual({ unknown: "settings_file" });
+          expect({ text: fs.readFileSync(mine, "utf8"), modified: fs.statSync(mine).mtimeMs }).toEqual(before);
+        }));
+    });
+
   describe.each([["a launch", launch], ["a resume", resume]] as const)("%s", (_name, start) => {
     it.each([true, false])("sends and records the saved list in place of the running one (managed: %s)", async managed => {
       const { result, sent } = await start({ list: names, captured: ["--settings", running], managed });

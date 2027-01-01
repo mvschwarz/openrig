@@ -153,7 +153,10 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
   let privateOverlay = false;
   let composedSettings = compose(settings, () => { privateOverlay = true; });
   let composed = JSON.stringify(composedSettings);
-  if (denied && Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) {
+  // A list read from a person's own settings file is theirs, even when it equals the saved one. Settings too large with
+  // it can't be staged, and their file is then sent as it is.
+  const personsFile = source !== undefined && path.isAbsolute(source);
+  if (denied && !personsFile && Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) {
     const saved = denied.saved.map(serverName => ({ serverName }));
     if (JSON.stringify(composedSettings.deniedMcpServers) === JSON.stringify(saved)) {
       const bytes = Buffer.byteLength(composed, "utf8");
@@ -172,13 +175,10 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
       original = JSON.stringify(settings);
       composed = JSON.stringify(composedSettings);
       // An inline original that a private stage keeps must hold the list sent, for a later relaunch to read back.
-      // The person's own settings file stays the source, and stays where the fallback points.
-      if (!source || !path.isAbsolute(source)) {
-        if (source) source = original;
-        if (!fileBacked || source) {
-          raw = original;
-          fallback = replaceSelected(raw);
-        }
+      if (source) source = original;
+      if (!fileBacked || source) {
+        raw = original;
+        fallback = replaceSelected(raw);
       }
       const instead = useEarlier ? denied.previous?.handwritten ? "the handwritten captured list" : "the earlier OpenRig list" : "no denied MCP server list";
       warnings.push(`The saved denied MCP server list was not applied: Claude Code's settings would have been ${bytes} UTF-8 bytes, over its 2 MiB limit. The launch sent ${instead} instead. Save a shorter list or clear it to apply it at the next launch.`);

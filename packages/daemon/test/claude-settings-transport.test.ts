@@ -54,14 +54,77 @@ describe("Claude settings file transport", () => {
     expect(warnings).toEqual([expect.stringContaining(`sent ${handwritten ? "the handwritten captured list" : "the earlier OpenRig list"} instead`)]);
   });
 
-  it("A16.4 keeps the person's settings file as the source when the list in it doesn't fit", () => {
-    const context = seat(), name = "x".repeat(2_097_152 - 100), source = path.join(context.openrigHome, "mine.json");
+  const LIMIT = 2_097_152;
+  // A person's own file whose list, once OpenRig's addition is composed into it, comes to `bytes`.
+  const ownFile = (context: ReturnType<typeof seat>, bytes: number, listed?: string) => {
+    const composed = (name: string) => ({ deniedMcpServers: [{ serverName: name }], extra: "y".repeat(200) });
+    const name = listed ?? "x".repeat(bytes - Buffer.byteLength(JSON.stringify(composed(""))));
+    const source = path.join(context.openrigHome, "mine.json");
     fs.writeFileSync(source, JSON.stringify({ deniedMcpServers: [{ serverName: name }] }));
-    const args = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome, [],
-      settings => ({ ...settings, extra: "y".repeat(200) }), undefined, undefined, { saved: [name] });
+    return { name, source, before: fs.readFileSync(source, "utf8") };
+  };
+  const add = (length: number) => (settings: Record<string, unknown>) => ({ ...settings, extra: "y".repeat(length) });
+
+  it.each([
+    ["A19.1 the same list as the saved one", false],
+    ["A19.3 another list than the saved one", true],
+  ])("sends the person's own settings file as it is when the settings are too large: %s", (_name, other) => {
+    const context = seat(), warnings: string[] = [], onNotApplied = vi.fn();
+    const { name, source, before } = ownFile(context, LIMIT + 1);
+    const args = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome, warnings, add(200), undefined, undefined,
+      { saved: other ? ["github"] : [name], onNotApplied });
+    expect(args).toEqual(["--settings", source]);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+    expect(onNotApplied).not.toHaveBeenCalled();
+    expect(fs.readFileSync(source, "utf8")).toBe(before);
+  });
+
+  it("A19.2 stages the person's list with OpenRig's additions when the settings are exactly at the limit", () => {
+    const context = seat(), warnings: string[] = [], { name, source, before } = ownFile(context, LIMIT);
+    const args = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome, warnings, add(200), undefined, undefined,
+      { saved: [name] });
+    expect(fs.statSync(args[1]!).size).toBe(LIMIT);
+    expect(JSON.parse(fs.readFileSync(args[1]!, "utf8"))).toEqual({ deniedMcpServers: [{ serverName: name }], extra: "y".repeat(200) });
+    expect(warnings).toEqual([]);
+    expect(fs.readFileSync(source, "utf8")).toBe(before);
+  });
+
+  it("A19.4 goes back to the person's own file when a private stage of it has grown over the limit", () => {
+    const context = seat(), warnings: string[] = [], onNotApplied = vi.fn(), { name, source } = ownFile(context, LIMIT);
+    const first = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome, [], add(200), undefined, undefined,
+      { saved: [name] });
+    expect(first[1]).not.toBe(source);
+    const next = composeClaudeLaunchSettings(first, context, context.openrigHome, warnings, add(201), undefined, undefined,
+      { saved: [name], onNotApplied });
+    expect(next).toEqual(["--settings", source]);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+    expect(onNotApplied).not.toHaveBeenCalled();
+  });
+
+  // A private stage from an OpenRig that didn't record the source: named by its contents alone.
+  const olderStage = (context: ReturnType<typeof seat>, value: string) => {
+    const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+    const directory = path.join(context.openrigHome, "state", "claude-settings", hash(context.session));
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, `private-${hash(value)}.json`);
+    fs.writeFileSync(file, value);
+    return file;
+  };
+
+  it("A19.5 records no source for an older private stage whose list is left out", () => {
+    const context = seat(), name = "x".repeat(LIMIT - 100);
+    const file = olderStage(context, JSON.stringify({ deniedMcpServers: [{ serverName: name }] }));
+    const args = composeClaudeLaunchSettings(["--settings", file], context, context.openrigHome, [], add(200), undefined, undefined,
+      { saved: [name] });
     expect(JSON.parse(fs.readFileSync(args[1]!, "utf8"))).toEqual({ extra: "y".repeat(200) });
-    expect(ownClaudeSettings(args[1]!, context)).toBeUndefined();
-    expect(fs.readFileSync(`${args[1]}.source`, "utf8")).toBe(source);
+    expect(fs.existsSync(`${args[1]}.source`)).toBe(false);
+  });
+
+  it("A19.5 keeps an older private stage as the arguments when nothing else can be staged", () => {
+    const context = seat(), name = "x".repeat(LIMIT - 100);
+    const file = olderStage(context, JSON.stringify({ deniedMcpServers: [{ serverName: name }] }));
+    expect(composeClaudeLaunchSettings(["--settings", file], context, context.openrigHome, [], add(LIMIT), undefined, undefined,
+      { saved: [name] })).toEqual(["--settings", file]);
   });
 
   it("A16.3 keeps OpenRig's earlier list when the settings with it are exactly 2 MiB", () => {
