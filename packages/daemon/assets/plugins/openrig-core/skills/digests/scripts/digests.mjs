@@ -98,8 +98,9 @@ function cwdOf(pid) {
  */
 /** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, its folder (before server/host.mjs) and its --config, or none (npm
  *  start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with spaces, so a space inside a path
- *  looks like a separator: the config is the rest of the line, as host.mjs reads no other argument and Core passes --config last. */
-const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*\S))?(?:\s.*)?$/;
+ *  looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one argument after --config and
+ *  ignores the rest, and Core passes --config last). */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
 /** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
  *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
@@ -1243,10 +1244,14 @@ async function main(argv) {
       const why = [...postGaps(draft), ...unmarked(draft)]; if (why.length) { console.error(`digests: not written:\n- ${why.join("\n- ")}`); process.exit(1); }
       if (!press) {   // an older Studio version without the Press: the same day, as its team digest
         need(); console.error(missed ? `digests: ${missed} The post is saved as today's team digest instead, unchecked; it isn't on the Press.` : "digests: this Studio is from before the Press, so the post is filed as today's team digest.");
-        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: draft.team, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
-        const got = writeNext(path.join(folders.editions, "teams", draft.team), team, { studio });
+        // A manual post needn't name a team: it's filed under the id it would have on the Press (from its title; Studio's team ids are at
+        // most 40), else "team", and the line says so.
+        const named = typeof draft.team === "string" && draft.team.trim() !== "";
+        const home = named ? draft.team : slugOf(draft.id)?.slice(0, 40).replace(/-+$/, "") ?? "team";
+        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: home, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
+        const got = writeNext(path.join(folders.editions, "teams", home), team, { studio });
         if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
-        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}${missed ? ". It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached." : ""}`);
+        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}${missed ? ". It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached." : ""}${named ? "" : `${missed ? " " : ". "}The post names no team, so it's filed as team "${home}".`}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
       const id = slugOf(draft.id) ?? slugOf(draft.team) ?? "team";

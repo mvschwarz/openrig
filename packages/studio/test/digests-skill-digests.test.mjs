@@ -437,6 +437,16 @@ test("finding Studio: a host started with no --config (npm start) is a running S
   assert.match(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }).why ?? "", /no Studio running here uses \/second\/studio-ui\.json;/);
 });
 
+test("finding Studio: a --config path ends at the next --flag, as host.mjs reads it, and keeps its spaces", () => {
+  const FLAGGED = " 10 node /opt/ui/server/host.mjs --config /tmp/studio.json --port 9440\n";
+  const want = { dir: "/opt/ui", config: "/tmp/studio.json", pid: "10" };
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => FLAGGED }), want, "a chosen config with a flag after it");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => FLAGGED }), want, "nothing chosen");
+  const SPACED = " 11 node /opt/ui/server/host.mjs --config /tmp/Team Space/studio.json --port 9440\n";
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => SPACED }),
+    { dir: "/opt/ui", config: "/tmp/Team Space/studio.json", pid: "11" }, "a spaced config, then a flag");
+});
+
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
 function registryDir(streams, raw) {
   const d = tmp();
@@ -554,6 +564,25 @@ test("a post with Studio's discovery unavailable is still saved as today's team 
     assert.match(got.stderr, /doesn't hold Studio's code/); assert.match(got.stderr, /--studio/);
     assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/);
     assert.equal(fs.readdirSync(path.join(dir, "editions", "teams", "app-team")).length > 0, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a manual post that names no team, on a lookup miss, is saved under the id its title gives, and the line says so", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    // A manual post (no daily): a title and lines, no team.
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", author: "lead@demo", lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    assert.match(got.stdout, /^Written: .+teams[\\/]the-launch-notes[\\/].+ \(unchecked\)\..*The post names no team, so it's filed as team "the-launch-notes"\./m, got.stdout);
+    const home = path.join(dir, "editions", "teams", "the-launch-notes"), files = fs.readdirSync(home);
+    assert.equal(files.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, files[0]), "utf8")).team, "the-launch-notes");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
