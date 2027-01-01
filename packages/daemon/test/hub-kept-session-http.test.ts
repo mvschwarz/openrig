@@ -46,6 +46,26 @@ it("a kept view's aborted call ends its HTTP request, and the session stays for 
   await connect.closeAll();
 });
 
+it("a shared tool-list read ends its HTTP request when its last waiting caller leaves", async () => {
+  const { url, held } = await hub();
+  const connect = keptHubConnect();
+  const first = new AbortController(), second = new AbortController();
+  const a = await connect(url, "tok", first.signal), b = await connect(url, "tok", second.signal);
+  const readA = a.offers("rig_queue_list"), readB = b.offers("rig_queue_list");
+  await expect.poll(() => held.length).toBe(1);
+  first.abort();
+  await expect(readA).rejects.toBeTruthy();
+  // One caller still waits: the read goes on.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(held[0]!.closed).toBe(false);
+  second.abort();
+  await expect(readB).rejects.toBeTruthy();
+  await expect.poll(() => held[0]!.closed).toBe(true);
+  await a.end(); await b.end();
+  expect(connect.size()).toBe(1);
+  await connect.closeAll();
+});
+
 it("a plain connection's signal still closes it, as before", async () => {
   const { url, held } = await hub();
   const ac = new AbortController();

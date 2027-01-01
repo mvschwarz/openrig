@@ -180,3 +180,58 @@ it("a call on a reused session the hub let go is made once more on a fresh sessi
   await expect(pass(connect, "https://hub.example/n/a/mcp", "t")).rejects.toMatchObject({ kind: "unavailable" });
   expect(opens).toBe(3);
 });
+
+/** A pool over fake sessions whose `note` fails as `failNote` says on the given session numbers: -> how many notes each session got. */
+function writes(failNote: (session: number) => Error | null) {
+  const notes: number[] = [];
+  let opens = 0;
+  const open = async () => {
+    const n = ++opens;
+    return { lease: () => ({ listOwned: async () => [], note: async () => { notes.push(n); const e = failNote(n); if (e) throw e; },
+      end: async () => {} } as unknown as HubSession), close: async () => {} };
+  };
+  return { notes, opens: () => opens, connect: keptHubConnect({ open }) };
+}
+const url = "https://hub.example/n/a/mcp";
+async function notePass(connect: ReturnType<typeof keptHubConnect>) {
+  const hub = await connect(url, "t");
+  try { await hub.note("q1", "Picked up."); } finally { await hub.end(); }
+}
+
+it("a write whose answer was lost on a reused session isn't sent again: its outcome stays unknown, and the session is dropped", async () => {
+  // No answer at all: the hub may have written the note and lost only its reply.
+  const w = writes((n) => n === 1 && w.notes.length > 1 ? new HubError("unavailable", "The hub couldn't be reached: other side closed") : null);
+  await notePass(w.connect);
+  await expect(notePass(w.connect)).rejects.toMatchObject({ kind: "unavailable" });
+  expect(w.notes).toEqual([1, 1]);
+  expect(w.opens()).toBe(1);
+  await notePass(w.connect);
+  expect(w.opens()).toBe(2);
+});
+
+it("a write on a reused session the hub let go (404), or that never reached the hub, is sent once more on a fresh session", async () => {
+  const gone = writes((n) => n === 1 && gone.notes.length > 1 ? new HubError("unavailable", "Session not found", undefined, undefined, { status: 404 }) : null);
+  await notePass(gone.connect);
+  await notePass(gone.connect);
+  expect(gone.notes).toEqual([1, 1, 2]);
+  const unsent = writes((n) => n === 1 && unsent.notes.length > 1 ? new HubError("unavailable", "connect ECONNREFUSED", undefined, undefined, undefined, true) : null);
+  await notePass(unsent.connect);
+  await notePass(unsent.connect);
+  expect(unsent.notes).toEqual([1, 1, 2]);
+});
+
+it("a retry that fails again follows the drop rule: the fresh session is dropped too, and the call isn't made a third time", async () => {
+  const w = writes((n) => (n === 1 && w.notes.length > 1) || n === 2 ? new HubError("unavailable", "Session not found", undefined, undefined, { status: 404 }) : null);
+  await notePass(w.connect);
+  await expect(notePass(w.connect)).rejects.toMatchObject({ kind: "unavailable" });
+  expect(w.notes).toEqual([1, 1, 2]);
+  expect(w.connect.size()).toBe(0);
+});
+
+it("a refused connection is a request that never reached the hub", async () => {
+  const { hubFailure } = await import("../src/domain/network/hub-client.js");
+  const refused = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9"), { code: "ECONNREFUSED" }) });
+  const reset = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+  expect(hubFailure(refused)).toMatchObject({ kind: "unavailable", notSent: true });
+  expect(hubFailure(reset)).toMatchObject({ kind: "unavailable", notSent: false });
+});
