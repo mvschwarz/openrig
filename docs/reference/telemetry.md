@@ -182,4 +182,4 @@ An independent, standalone OTLP/HTTP exporter is maintained outside OpenRig core
 
 Its repository documents installation, configuration, and supported OpenRig versions; OpenRig does not test or guarantee the exporter.
 
-OpenRig's finite telemetry reads are versioned (`schemaVersion: 1`), while cached rig and node inventory endpoints are operational projections rather than a versioned telemetry contract.
+OpenRig's finite telemetry reads are versioned (`schemaVersion: 1`), while cached rig and node inventory endpoints are operational projections rather than a versioned telemetry contract. [Writing a daemon client](daemon-http-clients.md#rig-summary-node-inventory-and-node-detail) says which of their fields to read and how to read their freshness.
