@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
+import { carriedMessagesOf, HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
 
 // The connector used to open a new MCP session for every pass and every look (initialize, initialized, a stream GET, then its
 // calls). keptHubConnect keeps one per hub address and credential. These fix its rules; the mocked SDK below shows one connect for many calls.
 const fixture = vi.hoisted(() => ({ connects: 0, closes: 0, calls: [] as Array<{ name: string; signal: AbortSignal | undefined }>, fail: null as Error | null,
-  listTools: null as null | ((options?: { signal?: AbortSignal }) => Promise<unknown>) }));
+  listTools: null as null | ((options?: { signal?: AbortSignal }) => Promise<unknown>), result: null as unknown }));
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
   Client: class {
     connect = async () => { fixture.connects++; };
@@ -13,11 +13,12 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
     callTool = async (params: { name: string }, _schema: unknown, options?: { signal?: AbortSignal }) => {
       fixture.calls.push({ name: params.name, signal: options?.signal });
       if (fixture.fail) { const e = fixture.fail; fixture.fail = null; throw e; }
+      if (fixture.result) { const r = fixture.result; fixture.result = null; return r; }
       return { content: [{ type: "text", text: "[]" }] };
     };
   },
 }));
-beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; fixture.listTools = null; });
+beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; fixture.listTools = null; fixture.result = null; });
 afterEach(() => vi.restoreAllMocks());
 
 /** A fake kept-session opener: counts opens and closes, and lets a test make one call fail. */
@@ -234,4 +235,29 @@ it("a refused connection is a request that never reached the hub", async () => {
   const reset = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
   expect(hubFailure(refused)).toMatchObject({ kind: "unavailable", notSent: true });
   expect(hubFailure(reset)).toMatchObject({ kind: "unavailable", notSent: false });
+});
+
+it("a result's carried messages are kept for the connector, once, and the result still reads as the tool's own answer", async () => {
+  const connect = keptHubConnect();
+  const message = { id: "m-1", from: "Dana", text: 'A note on your request "Review": Looks good.', thread: "hub-1", at: "2026-06-01T10:00:00.000Z" };
+  fixture.result = { content: [{ type: "text", text: "[]" }, { type: "text", text: '\nFrom Dana (thread "hub-1"): "A note on your request..."' }],
+    structuredContent: { messages: { items: [message], more: 0 } } };
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  expect(await hub.listOwned("pending", 5)).toEqual([]);
+  expect(hub.carried?.()).toEqual([message]);
+  expect(hub.carried?.()).toEqual([]);
+  await hub.end();
+  const next = await connect("https://hub.example/n/a/mcp", "tok");
+  await next.listOwned("pending", 5);
+  expect(next.carried?.()).toEqual([]);
+  await connect.closeAll();
+});
+
+it("carried messages: both of the hub's shapes, none from an error, and a malformed entry left out", () => {
+  const item = { id: "m-2", from: "Lee", text: "Ping.", at: "2026-06-01T10:00:00.000Z" };
+  expect(carriedMessagesOf({ structuredContent: { ok: true, messages: [item], more: 0 } })).toEqual([{ ...item, thread: null }]);
+  expect(carriedMessagesOf({ structuredContent: { messages: { items: [item, { id: "", text: "x" }, { id: "m-3" }, null], more: 0 } } })).toEqual([{ ...item, thread: null }]);
+  expect(carriedMessagesOf({ isError: true, structuredContent: { messages: { items: [item] } } })).toEqual([]);
+  expect(carriedMessagesOf({ structuredContent: { messages: "none" } })).toEqual([]);
+  expect(carriedMessagesOf({})).toEqual([]);
 });
