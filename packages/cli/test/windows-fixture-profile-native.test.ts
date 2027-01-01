@@ -12,7 +12,7 @@ it.runIf(process.platform === "win32")("Windows PowerShell started by a test kee
   const cwd = mkdtempSync(join(tmpdir(), "fixture-profile-"));
   try {
     // Get-Process loads a module on demand, which is what writes PowerShell's module cache.
-    const script = "Get-Process -Id $PID | Out-Null; [Console]::Write([Environment]::GetFolderPath('LocalApplicationData'))";
+    const script = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-Process -Id $PID | Out-Null; [Console]::Write([Environment]::GetFolderPath('LocalApplicationData'))";
     const local = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
       { cwd, encoding: "utf8", windowsHide: true, timeout: 30_000 });
     expect(local).not.toBe("");
