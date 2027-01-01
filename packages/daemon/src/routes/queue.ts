@@ -1668,6 +1668,7 @@ export function queueRoutes(opts: {
       // that host refused, or one that never left here, left no note. A note that can't be read decides nothing, as one
       // that can't be written: the log says so.
       const earlierPush: { advisory: { code: string; message: string } | null } = { advisory: null };
+      const registeredHere = (host: string) => hostRegisteredHere(c, host);
       const sentAnotherWay = (networkRecorded = false): QueueRepositoryError | null => {
         // Only a string id is trimmed: any other value meets the request's own id check, as before.
         const ids = typeof createId === "string" ? [createId, createId.trim()] : createId ? [createId] : [];
@@ -1680,12 +1681,11 @@ export function queueRoutes(opts: {
         try { pushed = hostForwardOf(getRepo(c).db, createId); } catch (err) {
           console.warn(`[queue] The push note for ${String(createId)} couldn't be read here, so it decides nothing and this create goes through the network: ${err instanceof Error ? err.message : String(err)}`);
         }
-        const registered = pushed ? hostRegisteredHere(c, pushed.host) : null;
         if (pushed?.deliveredAt && !networkRecorded) {
-          return new QueueRepositoryError("qitem_id_reuse", hostForwardRefusal(pushed, registered),
+          return new QueueRepositoryError("qitem_id_reuse", hostForwardRefusal(pushed, registeredHere),
             { qitemId: pushed.qitemId, hostId: pushed.host, forwardOutcome: "delivered", ...(pushed.remoteQitemId ? { remoteQitemId: pushed.remoteQitemId } : {}) });
         }
-        earlierPush.advisory = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registered) } : null;
+        earlierPush.advisory = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registeredHere) } : null;
         return null;
       };
       let networkRecorded = false;
@@ -1730,7 +1730,7 @@ export function queueRoutes(opts: {
         let latestPush = earlierPush.advisory;
         try {
           const pushed = hostForwardOf(getRepo(c).db, createId);
-          latestPush = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, hostRegisteredHere(c, pushed.host)) } : null;
+          latestPush = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, registeredHere) } : null;
         } catch (err) {
           console.warn(`[queue] The push note for ${String(createId)} couldn't be read again before answering, so the answer keeps what it read earlier: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1824,9 +1824,10 @@ export function queueRoutes(opts: {
       // routing later sends through the network (the host's entry removed, say) meets the note there: refused when the host
       // answered with its row, whose id the note keeps, and delivered with a possible-duplicate advisory when the outcome
       // isn't known. A retry to the same host still comes this way, and the receiver answers it as before. Every push of the
-      // id is counted on the one note until its outcome is kept, so a push the host refused, or one that never left here,
-      // removes the note only when no other push of the id is out or may have arrived. A note that can't be written decides
-      // nothing, as the network record above: the push goes as it did before notes, and the log says so.
+      // id is counted on that host's note until its outcome is kept, so a push the host refused, or one that never left here,
+      // removes that note only when no other push of the id to that host is out or may have arrived; another host's note for
+      // the id stays. A note that can't be written decides nothing, as the network record above: the push goes as it did
+      // before notes, and the log says so.
       let noted: HostForwardNote | null = null;
       try { noted = stagingRepo ? noteHostForward(stagingRepo.db, mintedId, body.hostId) : null; } catch (err) {
         console.warn(`[queue] The push of ${String(mintedId)} to host '${body.hostId}' couldn't be noted here, so a later retry through the network won't find it: ${err instanceof Error ? err.message : String(err)}`);

@@ -388,8 +388,8 @@ agent that takes the address later never receives it:
   - **If whether the push arrived isn't known** (its answer was lost or timed out, it answered with a server error, or it
     was still out or cut off by a restart), the create is sent through the network. Unless the hub refuses that request,
     its answer carries a `possible_duplicate` advisory that names the host: the same work may now be held in both places.
-    If that host has it too, it's the same work. A note names one host: the first a push of the id went to, or the first
-    that confirmed it.
+    If that host has it too, it's the same work. When the id was pushed to more than one host, the advisory names each
+    host whose push is still out or had an unknown outcome, and never one that refused it.
   - **A push the host refused, or one that never reached it** (the connection was never made), adds no note of its own.
     The id's note stays while another push of it is still out, unknown or confirmed, because a refusal never erases
     another push's note. An id with no note left goes through the network as any other.

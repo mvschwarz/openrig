@@ -676,6 +676,37 @@ describe("the queue write route and the network address", () => {
     expect(hub.creates).toHaveLength(1);
   });
 
+  // Two pushes of one id to different hosts out at once: the box refuses while the laptop's push is still out. Each host
+  // keeps its own note, so a retry through the network names the laptop, which may hold the work, and not the box.
+  it("two pushes of one id to different hosts, the first refused while the other is out: the advisory names the host that may hold it", async () => {
+    connect(SENDER);
+    registry = withBox();
+    const answerPush = new Map<string, (res: Response) => void>();
+    let atHost!: () => void;
+    let reached = new Promise<void>((resolve) => { atHost = resolve; });
+    forwardAnswer = (url) => new Promise<Response>((resolve) => { answerPush.set(new URL(url).origin, resolve); atHost(); });
+    const pushBox = create({ hostId: ELSEWHERE, qitemId: "req-two-hosts" });
+    await reached;
+    reached = new Promise<void>((resolve) => { atHost = resolve; });
+    const pushLaptop = create({ hostId: "laptop", hostExplicit: true, qitemId: "req-two-hosts" });
+    await reached;
+    answerPush.get(new URL(BOX_URL).origin)!(new Response(JSON.stringify({ error: "unknown_destination_rig", message: "no rig named team here" }),
+      { status: 400, headers: { "Content-Type": "application/json" } }));
+    expect((await pushBox).status).toBe(502);
+
+    registry = withoutBox();
+    const inGap = await create({ hostId: ELSEWHERE, qitemId: "req-two-hosts" });
+    expect(inGap.status).toBe(201);
+    // Red before: it named the box, which had refused, said the box isn't registered here now, and left out the laptop.
+    expect(duplicateAdvisory(await inGap.json())?.message).toBe("qitem req-two-hosts was pushed from here to host 'laptop' earlier, and whether that "
+      + "push arrived there isn't known, so this request may be a second delivery of the same work.");
+
+    answerPush.get(new URL(LAPTOP_URL).origin)!(new Response(JSON.stringify({ qitemId: "qitem-laptop-3", state: "pending" }), { status: 201, headers: { "Content-Type": "application/json" } }));
+    expect((await pushLaptop).status).toBe(201);
+    expect(forwarded).toEqual([`${BOX_URL}/api/queue/create`, `${LAPTOP_URL}/api/queue/create`]);
+    expect(hub.creates).toHaveLength(1);
+  });
+
   // The same push made while a network create waits on the hub's peer lookup: the note is checked again where the request is
   // recorded, so the id keeps the one delivery that was pushed.
   it("a same-id push made while a network create waits on the peer lookup: the push stands, and nothing goes to the network", async () => {
