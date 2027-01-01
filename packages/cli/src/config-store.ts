@@ -272,6 +272,8 @@ export interface RiggedConfig {
     wakeUnconfirmedWindowMinutes: number;
     wakeSwapGraceSeconds: number;
     wakeHumanRung: string;
+    /** The optional write check's argv, as a JSON array string; "" = off (twin of the daemon settings-store). */
+    writeCheck: string;
   };
   // Issue #1856 — stream intake setting
   stream: {
@@ -492,6 +494,7 @@ const DEFAULTS = {
     wakeUnconfirmedWindowMinutes: 30,
     wakeSwapGraceSeconds: 180,
     wakeHumanRung: "always",
+    writeCheck: "",
   },
 } as const;
 
@@ -699,6 +702,8 @@ export const VALID_KEYS = [
   // Under explicit-only, an ask that needs a person must be addressed to the person;
   // without a human registry, explicit-only posts everything, as always does.
   "queue.wake_human_rung",
+  // The optional write check: an argv (JSON array string) the daemon runs before covered queue and transport writes.
+  "queue.write_check",
 ] as const;
 
 export type ValidKey = typeof VALID_KEYS[number];
@@ -849,6 +854,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
   "queue.wake_swap_grace_seconds": { primary: "OPENRIG_QUEUE_WAKE_SWAP_GRACE_SECONDS" },
   "queue.wake_human_rung": { primary: "OPENRIG_QUEUE_WAKE_HUMAN_RUNG" },
+  "queue.write_check": { primary: "OPENRIG_QUEUE_WRITE_CHECK" },
 };
 
 // Maps dotted-string config keys to the camelCase RiggedConfig path.
@@ -988,6 +994,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
   "queue.wake_swap_grace_seconds": ["queue", "wakeSwapGraceSeconds"],
   "queue.wake_human_rung": ["queue", "wakeHumanRung"],
+  "queue.write_check": ["queue", "writeCheck"],
 };
 
 function isValidKey(key: string): key is ValidKey {
@@ -1231,6 +1238,23 @@ function nonNegativeIntegerConstraint(key: string) {
       throw new Error(`Invalid value for ${key}: must be a non-negative integer, got "${raw}"`);
     }
   };
+}
+
+/** queue.write_check (twin of the daemon's rule): "" (off), or a JSON array of non-empty strings whose first item is an
+ *  absolute path. An argv, never a shell string. */
+function writeCheckConstraint(raw: string): void {
+  const text = raw ?? "";
+  if (text.trim() === "") return;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch {
+    throw new Error(`Invalid value for queue.write_check: must be a JSON array of strings, such as ["/usr/local/bin/check-write"], or "" for off; got "${raw}"`);
+  }
+  if (!Array.isArray(value) || value.length === 0 || !value.every((arg: unknown) => typeof arg === "string" && arg.length > 0)) {
+    throw new Error(`Invalid value for queue.write_check: must be a JSON array of non-empty strings: the command, then its arguments, or "" for off; got "${raw}"`);
+  }
+  if (!(value[0] as string).startsWith("/")) {
+    throw new Error(`Invalid value for queue.write_check: the command must be an absolute path, or "" for off; got "${raw}"`);
+  }
 }
 
 function wakeHumanRungConstraint(raw: string): void {
@@ -1563,6 +1587,7 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "queue.wake_unconfirmed_window_minutes": positiveIntegerConstraint("queue.wake_unconfirmed_window_minutes"),
   "queue.wake_swap_grace_seconds": positiveIntegerConstraint("queue.wake_swap_grace_seconds"),
   "queue.wake_human_rung": wakeHumanRungConstraint,
+  "queue.write_check": writeCheckConstraint,
   // Slice 22 — every rig process resolves the same folder, whatever its cwd.
   "decisions.template_dir": (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
@@ -1896,6 +1921,7 @@ export class ConfigStore {
         wakeUnconfirmedWindowMinutes: v("queue.wake_unconfirmed_window_minutes") as number,
         wakeSwapGraceSeconds: v("queue.wake_swap_grace_seconds") as number,
         wakeHumanRung: v("queue.wake_human_rung") as string,
+        writeCheck: v("queue.write_check") as string,
       },
       stream: {
         intake: v("stream.intake") as string,
