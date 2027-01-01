@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import type { TmuxAdapter } from "../adapters/tmux.js";
+import { tmuxNotAnswering } from "../adapters/tmux-diagnostics.js";
 import type { OutboxEntry } from "./outbox-handler.js";
 import type { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
 import { resolveGuardTarget } from "./seat-delivery-guard.js";
@@ -50,7 +51,7 @@ export function runningTmuxSessions(db: Database.Database): string[] {
  */
 export function wireTerminalReachability(opts: {
   db: Database.Database;
-  adapter: Pick<TmuxAdapter, "probeSession" | "serverObserver" | "serverEpoch">;
+  adapter: Pick<TmuxAdapter, "probeSession" | "serverObserver" | "serverEpoch" | "serverNotAnswering">;
   drains: RigDeliveryDrainStore;
   socket: string;
   emit: (change: TerminalServerChange) => void;
@@ -83,8 +84,17 @@ export function wireTerminalReachability(opts: {
     // The adapter's own probe reports to the record (serverObserver) with tmux's one-line diagnostic. A classified
     // no-server answer keeps the loss (with the diagnostic the observer just recorded); any other tmux error throws out
     // of probeSession, which the record reads as an unreadable probe.
+    // A server that answers neither the probe nor a quick check (the adapter ended the probe's client, or refused the
+    // probe while the server read not answering) is still not answering: the loss stays, and so does the hold.
     probe: async (): Promise<TerminalServerObservation> => {
-      const probe = await adapter.probeSession(`openrig-reachability-${randomUUID()}`);
+      let probe: Awaited<ReturnType<typeof adapter.probeSession>>;
+      try {
+        probe = await adapter.probeSession(`openrig-reachability-${randomUUID()}`);
+      } catch (error) {
+        const silent = tmuxNotAnswering(error);
+        if (silent) return { reachable: false, cause: reach.unreachable(socket)?.cause ?? silent.cause };
+        throw error;
+      }
       return probe.state === "transport_unavailable"
         ? { reachable: false, cause: reach.unreachable(socket)?.cause ?? probe.cause }
         : { reachable: true };
@@ -94,6 +104,9 @@ export function wireTerminalReachability(opts: {
   // overwrite it.
   adapter.serverEpoch = () => reach.epoch(socket);
   adapter.serverObserver = (observation, startedIn) => reach.observe(socket, observation, startedIn);
+  // The adapter reads this before each tmux call: while it reads unreachable, a call is refused only within a second of
+  // a quick check that got no answer.
+  adapter.serverNotAnswering = () => reach.unreachable(socket);
   drains.attachTerminalHold(session => reach.unreachable(socket) !== null && isTmuxBoundSession(db, session),
     () => reach.anyUnreachable());
   return reach;

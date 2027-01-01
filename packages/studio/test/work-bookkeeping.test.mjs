@@ -73,10 +73,10 @@ test("a message sent out through the network hub: its outbound relay record is b
   for (const r of [{ ...out, tags: hub.filter((t) => t !== "network-direction:outbound") }, { ...out, tags: hub.filter((t) => !t.startsWith("network-hub-item:")) },
     { ...out, destinationSession: LEAD }, { ...out, tags: [...hub.filter((t) => !t.startsWith("network-hub-item:")), "network-hub-item:something-else"] }]) assert.equal(workBookkeeping(r, who), null, JSON.stringify(r.tags));
   // A request to a network AGENT is real work ("Sent to <agent> through the network"): only a message to a PERSON is relay bookkeeping.
-  const toAgent = { ...out, summary: "To qa-answerer@n-net via network hub: check the deck", tags: hub.map((t) => (t === "network-peer:person:owner" ? "network-peer:qa-answerer@n-net" : t)) };
+  const toAgent = { ...out, summary: "To qa-answerer@desk@host-1a2b3c4d via network hub: check the deck", tags: hub.map((t) => (t === "network-peer:person:owner" ? "network-peer:qa-answerer@desk@host-1a2b3c4d" : t)) };
   assert.equal(workBookkeeping(toAgent, who), null);
   // A network request INTO a seat (from daemon@kernel, inbound) is real work.
-  const inbound = row("qitem-net-00000000000000000011", { sourceSession: "daemon@kernel", destinationSession: BUILD, state: "done", summary: "From ws-lead@n-net via network hub: test msg",
+  const inbound = row("qitem-net-00000000000000000011", { sourceSession: "daemon@kernel", destinationSession: BUILD, state: "done", summary: "From workshop-lead@hosted@host-abcd1234 via network hub: test msg",
     tags: ["network-binding:netb-00000000000000000010", "network-hub-item:qitem-netout-d37dcd9561627becea51"] });
   assert.equal(workBookkeeping(inbound, who), null);
   assert.equal(isOpenRigHousekeeping(out), false, "folded, never hidden");

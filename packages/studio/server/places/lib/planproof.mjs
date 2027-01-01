@@ -49,8 +49,24 @@ export function frontmatter(md) {
 /** `## Heading` sections, in order: [{ heading, lines }]. The H1 is returned separately. */
 function sections(body) {
   const out = []; let h1 = null, cur = null;
+  // Strip real comments before parsing sections, but leave fenced examples literal.
+  // Keep whole comment spans so a multiline inline comment still joins its surrounding text.
+  const source = String(body), parts = [], tokens = /^ {0,3}(`{3,}|~{3,})(.*)$|<!--/gm;
+  let code = null, from = 0, token;
+  while ((token = tokens.exec(source))) {
+    if (token[1]) {
+      if (!code) code = token[1];
+      else if (token[1][0] === code[0] && token[1].length >= code.length && !token[2].trim()) code = null;
+    } else if (!code) {
+      parts.push(source.slice(from, token.index));
+      const end = source.indexOf("-->", token.index + 4);
+      from = end < 0 ? source.length : end + 3;
+      tokens.lastIndex = from;
+    }
+  }
+  parts.push(source.slice(from));
   let fence = null;
-  for (const line of String(body).replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
+  for (const line of parts.join("").split(/\r?\n/)) {
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = null; continue; }
     if (f) { fence = f[1]; continue; }
@@ -220,14 +236,20 @@ function citedOf(secs) {
   return Object.fromEntries(CITED.map((k) => [k, secs.filter((x) => x.heading.trim().toLowerCase() === k).flatMap((x) => bullets(x.lines)).map(citedLine)]));
 }
 /** SOURCES.md's `## Status`, as the Operator's intake writes it: "12 of 48 sessions read; 3 skipped (…)" → { read, total, reading, line };
- *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null. */
+ *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null.
+ *  Its per-app line ("Claude Code: 40 of 40 read. Codex: 8 of 8 read." or "... No Codex sessions found on this computer.") adds
+ *  `apps: { claude, codex }`, the sessions read from each, only when it names both (never a guess for one it doesn't). */
 export function sourcesStatus(md) {
   const { sections: secs } = sections(frontmatter(md).body);
   const st = secs.find((x) => /^status$/i.test(x.heading.trim()));
   if (!st) return null;
   const line = st.lines.map((l) => l.trim()).find(Boolean) ?? "";
   const m = /(\d[\d,]*)\s+of\s+(\d[\d,]*)\b/.exec(line);
-  if (m) { const read = Number(m[1].replace(/,/g, "")), total = Number(m[2].replace(/,/g, "")); return { read, total, reading: read < total, line }; }
+  const num = (/** @type {string} */ t) => Number(t.replace(/,/g, ""));
+  const all = st.lines.join("\n"), cl = /Claude Code:\s*(\d[\d,]*)\s+of\s+\d[\d,]*\s+read/.exec(all);
+  const cx = /Codex:\s*(\d[\d,]*)\s+of\s+\d[\d,]*\s+read/.exec(all), noCx = /No Codex sessions found/i.test(all);
+  const apps = cl && (cx || noCx) ? { apps: { claude: num(cl[1]), codex: cx ? num(cx[1]) : 0 } } : {};
+  if (m) { const read = num(m[1]), total = num(m[2]); return { read, total, reading: read < total, line, ...apps }; }
   if (/^not started\b/i.test(line)) return { notStarted: true, line };
   return { line };
 }
@@ -694,7 +716,8 @@ export function derive(spec, proof, items, ctx = {}, joined = null) {
   else if (ctx.orderConflict) stage = { key: "unknown", why: ctx.orderConflict };
   else if (unknownRows.length) stage = { key: "unknown", why: unknownRows.map((r) => r.why).join(" ") };
   else if (ctx.identityWhy) stage = { key: "unknown", why: ctx.identityWhy };   // any identity doubt, never Done
-  else if (unapplied.length) stage = { key: "unknown", why: `Can't count yet: ${unapplied.join(", ")} changed, and ${unapplied.length === 1 ? "its proof isn't" : "their proof isn't"} tied to the new wording.` };
+  // reason: a code for what Studio's pages tell apart (Work's Proven column reads "Changed" from it), so rewording the why changes nothing.
+  else if (unapplied.length) stage = { key: "unknown", reason: "changed", why: `Can't count yet: ${unapplied.join(", ")} changed, and ${unapplied.length === 1 ? "its proof isn't" : "their proof isn't"} tied to the new wording.` };
   // A labelling gap in the work join doesn't override a known proof count: when every requirement's proof is known and applicable, the
   // headline is the count, even if a bound work row lacks its project tag; the gap is stated separately and smaller. Done stays
   // unestablished, but the STAGE doesn't read Not known for this alone. So a slice whose recorded proof would make it Done, with unlabelled rows tagged to it, rests at its last step

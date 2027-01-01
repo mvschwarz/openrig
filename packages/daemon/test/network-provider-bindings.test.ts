@@ -27,7 +27,7 @@ describe("provider-managed network bindings", () => {
     store = new NetworkBindingStore(db, home);
   });
   afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
-  const create = () => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "work-one", provider,
+  const create = () => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "work-one", provider,
     removal: { revision: "epoch-one", token: "removal-one" } });
 
   it("local disconnect durably records provider removal", () => {
@@ -73,7 +73,7 @@ describe("provider-managed network bindings", () => {
   });
 
   it("direct bindings remain provider-free and legacy enrollment metadata is projected without reconnecting", () => {
-    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "old-work", installation: { id: "local-account", name: "alex", account: "original-account-install" } });
+    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "old-work", installation: { id: "local-account", name: "alex", account: "original-account-install" } });
     expect(store.get(b.id)!.provider).toEqual({ id: "account", installation: "local-account", participant: "alex", remoteInstallation: "original-account-install" });
     expect(readNetworkCredential(home, b.id)).toBe("old-work");
     store.disconnect(b.id); store.markAccountRemoved(b.id);
@@ -100,7 +100,7 @@ describe("provider-managed network bindings", () => {
   });
 
   it("direct bindings remain provider-free", () => {
-    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "direct" });
+    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "direct" });
     expect(store.get(b.id)).toMatchObject({ provider: null, credentialRevision: 0, providerRemoval: null });
     expect(store.disconnect(b.id).providerRemoval).toBeNull(); expect(store.pendingProviderRemovals()).toEqual([]);
   });
@@ -121,7 +121,7 @@ describe("provider-managed network bindings", () => {
       if (variant === "missing-marker") delete refusal.refused;
       if (variant === "invalid-code") refusal.code = "not a contract code";
       if (variant === "binding") refusal.bindingId = "another-binding";
-      if (variant === "seat") refusal.hubSeat = "another@team";
+      if (variant === "seat") refusal.hubSeat = "dev-another@lab@host-1a2b3c4d";
       if (variant === "provider") refusal.provider = { ...provider, installation: "another-install" };
       if (variant === "revision") refusal.removalRevision = "another-epoch";
       return new Response(JSON.stringify(refusal), { status: variant === "non-403" ? 401 : 403 });
@@ -137,7 +137,7 @@ describe("provider-managed network bindings", () => {
   });
 
   it("R2 legacy no-capability removal stays manual across sweeps and reconstruction", async () => {
-    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "old-work", installation: { id: "local-account", name: "alex", account: "original-account-install" } });
+    const b = store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "old-work", installation: { id: "local-account", name: "alex", account: "original-account-install" } });
     store.disconnect(b.id); store.sweepCredentials();
     store = new NetworkBindingStore(db, home); store.sweepCredentials();
     const removal = store.pendingProviderRemovals()[0]!;

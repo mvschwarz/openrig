@@ -158,7 +158,7 @@ test("an info part that ran out of its wait keeps the tab's kept values; network
 
 import createCoreNetwork, { WHY } from "../modules/network/core.mjs";
 test("a Studio started while the hub is down says can't be reached (no time), never green", async () => {
-  const binding = { id: "netb-1", nodeId: "n", localSession: "lead@hosted", hubUrl: "https://hub.example.test/n/x/mcp", hubSeat: "ws-abcd1234-lead@n-netx", state: "active" };
+  const binding = { id: "netb-1", nodeId: "n", localSession: "lead@hosted", hubUrl: "https://hub.example.test/n/x/mcp", hubSeat: "lead@hosted@host-abcd1234", connectionId: "con_lead", networkId: "netx", state: "active" };
   const deps = { get: async (p) => p === "/api/network/bindings" ? { status: 200, body: { bindings: [binding] } } : p.endsWith("/peers") ? { status: 503, body: { error: "hub_unavailable" } } : { status: 404, body: null },
     post: async () => null, lead: "lead@hosted", ownSeats: () => [], secret: Buffer.alloc(32, 1), log: () => {} };
   const n = createCoreNetwork({}, deps);

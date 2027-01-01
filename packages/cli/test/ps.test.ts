@@ -656,6 +656,22 @@ describe("Ps CLI", () => {
     expect(output).toContain("att");
   });
 
+  // A rig whose seats' tmux server doesn't answer says so in words, never "running", and its cells aren't cut.
+  it("ps reads a rig whose tmux server doesn't answer as not answering, uncut, beside a running rig", async () => {
+    psData = [
+      { rigId: "rig-1", name: "running-rig", nodeCount: 2, runningCount: 2, status: "running", lifecycleState: "running", uptime: "2h", latestSnapshot: null },
+      { rigId: "rig-2", name: "frozen-rig", nodeCount: 3, runningCount: 0, status: "not_answering", lifecycleState: "not_answering", uptime: null, latestSnapshot: null },
+    ];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--include-archived"]);
+    });
+    const row = logs.join("\n").split("\n").find((line) => line.includes("frozen-rig"))!;
+    expect(row).toMatch(/\bnot answering\s+not answering\b/);
+    expect(row).not.toContain("…");
+    expect(row).not.toMatch(/\brunning\b/);
+    expect(logs.join("\n").split("\n").find((line) => line.includes("running-rig"))).toMatch(/\brunning\s+run\b/);
+  });
+
   it("ps --json includes lifecycleState in rig entries", async () => {
     psData = [
       { rigId: "rig-1", name: "test", nodeCount: 1, runningCount: 0, status: "stopped", lifecycleState: "recoverable", uptime: null, latestSnapshot: "5m ago" },
@@ -861,7 +877,48 @@ describe("Ps CLI", () => {
       expect(exitCode).toBe(1);
     });
 
+    it("ps --limit rejects a blank value instead of silently showing zero rigs", async () => {
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--json", "--limit", " "]);
+      });
+      expect(logs.some((l) => l.includes("--limit must be a non-negative integer"))).toBe(true);
+      expect(exitCode).toBe(1);
+    });
+
     // C9a: --fields UX rejection alignment with --filter pattern.
+
+    it("ps exposes served keep-alive state in selective and compact node JSON", async () => {
+      const incident = { attempts: 3, exhausted: true, lastError: "private daemon detail", lastAttemptAt: "2026-12-20T00:00:00Z" };
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      nodesData = { "rig-1": [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident, sessionStatus: "exited" },
+        { logicalId: "older-daemon", sessionStatus: "running" },
+        { logicalId: "stopped", intentionallyStopped: true, keepAlive: true, sessionStatus: "exited" },
+      ] };
+      const selected = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "logicalId,keepAlive,keepAliveIncident"]);
+      });
+      expect(selected.exitCode).toBeUndefined();
+      expect(JSON.parse(selected.logs.join(""))).toEqual({ entries: [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident },
+        { logicalId: "older-daemon" },
+        { logicalId: "stopped", keepAlive: true },
+      ], totalNodes: 3, truncated: false });
+
+      const compact = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]);
+      });
+      expect(compact.exitCode).toBeUndefined();
+      const entries = JSON.parse(compact.logs.join(""));
+      expect(entries[0].keepAlive).toBe(true);
+      expect(entries[0].keepAliveIncident).toEqual({ attempts: 3, exhausted: true, lastAttemptAt: incident.lastAttemptAt });
+      expect(compact.logs.join("")).not.toContain(incident.lastError);
+      expect(entries[1]).not.toHaveProperty("keepAlive");
+      expect(entries[1]).not.toHaveProperty("keepAliveIncident");
+      expect(entries[2].keepAlive).toBe(true);
+      expect(entries[2]).not.toHaveProperty("keepAliveIncident");
+    });
 
     it("ps --nodes --json --fields canonicalSessionName,activityState preserves the whole native object, null and omission", async () => {
       const working = { activity: "working", display: "working", needsInput: { count: 1, reason: "approval" }, decidedBy: "hook", seq: 7 };
@@ -890,7 +947,7 @@ describe("Ps CLI", () => {
           { canonicalSessionName: "dev-worker3@test-rig" },
         ], totalNodes: 4, truncated: false,
       });
-      expect(requests.filter((path) => path.includes("/nodes"))).toEqual(["/api/rigs/rig-1/nodes"]);
+      expect(requests.filter((path) => path.includes("/nodes"))).toEqual(["/api/rigs/rig-1/nodes?model=false"]);
       expect(logs.join("")).not.toContain("DO-NOT-PROJECT");
     });
 

@@ -46,8 +46,10 @@ map named by preparation, published atomically with its completion marker. This
 checks completion identity, not map quality. Manual preparation and idle wait share
 180 seconds; expiry disarms that attempt. --state shows the map/deadline/reason,
 the preparation prompt's delivery, and the /compact result: "submitted, unconfirmed"
-means /compact and Enter reached the seat; OpenRig does not check that compaction
-then ran. Ordinary approvals during preparation can be answered within that same deadline;
+means /compact and Enter reached the seat. The restore steps then wait for the seat's
+own report of the compaction, or its compaction boundary in the seat's transcript; with
+neither, the attempt ends unconfirmed with no restore sent, and --state shows
+unconfirmedCompaction (with mapPath and what to do). Ordinary approvals during preparation can be answered within that same deadline;
 OpenRig does not answer them. Automatic /compact, like manual, is sent only to an idle seat.
 --cancel disarms preparation and pending restore/audit prompts without sending input.
 --state reports automaticThresholdLatched when threshold deduplication holds a seat.
@@ -56,7 +58,8 @@ the automatic policy, cooldown, deduplication window and idle checks still apply
 An already submitted /compact stays unconfirmed: cancellation cannot undo it or prove
 it never ran. No restore request follows cancellation: check the pane before retrying.
 If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath
-from --state, asking it to skip reading if it did not compact; a retry would compact it again.
+(or unconfirmedCompaction.mapPath, read from --state before --cancel, which clears it), asking it to skip reading
+if it did not compact; a retry would compact it again.
 An explicit retry still waits for the live pane to be idle; no automatic retry follows
 cancellation. --skip-map skips only the map requirement for this one
 manual request. Cancel an active preparation before retrying or using --skip-map.
@@ -70,7 +73,12 @@ moment with an empty box, with the same map and no new preparation prompt. A hel
 attempt stops on a fresh sample below the threshold or from another conversation
 (below_threshold_while_prepared), once usage has risen 15 points since its request
 or two hours after its map was ready (prepared_map_stale), or when its map no longer
-reads ready (preparation_incomplete).
+reads ready (preparation_incomplete). Any attempt, held or not, sends no /compact once
+the seat reports it compacted on its own since the attempt began
+(seat_compacted_on_its_own). Its restore steps still follow, as after a managed /compact:
+the restore request names the attempt's completed map (with --skip-map, only one the
+seat completed anyway) and says no /compact was sent. A map still being written is
+waited for, as before.
 After an attempt stops with its request delivered, the next automatic request for the
 same conversation waits for an idle seat, across a daemon restart too, for up to the
 restart-recovery window (6 hours by default) after that attempt stopped. An unfinished

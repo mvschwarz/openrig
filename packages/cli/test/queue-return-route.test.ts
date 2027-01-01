@@ -49,7 +49,7 @@ describe("queue create --return-route", () => {
   // The receipt's answer advice is conditional: only a person's conversation gets the answer's return when it closes a question.
   const answerLine = "If this address is the person's conversation, record their answer to a question that arrives there by closing it, with the "
     + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
-    + "--state done --closure-reason no-follow-on --resolution '<their words>'";
+    + "--state done --closure-reason no-follow-on --resolution-file <a file holding their words>";
   const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
   // The background wait: rig queue wait naming this request, which ends on new work and when someone else closes a task taken
   // or sent here (an answer given in Studio to a question this conversation claimed; a seat's answer closing this request),
@@ -88,6 +88,16 @@ describe("queue create --return-route", () => {
     expect(routeLines().at(-1)).toBe(answerLine);
   });
 
+  // PowerShell reads a bare < as an operator, so the Windows receipt quotes the answer file's placeholder as it quotes the id. This
+  // checks the text on every host; the PowerShell run below executes it on Windows.
+  it("on Windows the receipt's close quotes the answer file's placeholder, as it quotes the id", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
+    const close = routeLines().at(-1)!.split("instead): ")[1]!;
+    expect(close).toContain("rig queue update '<id>' --state done --closure-reason no-follow-on --resolution-file '<a file holding their words>'");
+    expect(close).not.toContain("--resolution-file <");
+  });
+
   it.runIf(platform.value === "win32")("runs the receipt's commands in Windows PowerShell and restores the session", async () => {
     Object.defineProperty(process, "platform", platform);
     const route = "conversation-3f2a9c1b7e44@kernel";
@@ -95,13 +105,19 @@ describe("queue create --return-route", () => {
     const [routeLine, closeLine] = routeLines();
     const check = routeLine!.split("check that address first: ")[1]!.split(". Use the same PowerShell wrapper")[0]!;
     const wait = routeLine!.split("after each Claude Code turn): ")[1]!;
-    const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<their words>", "Yes, proceed");
+    const fixture = mkdtempSync(join(tmpdir(), "openrig-return-route-"));
+    // The answer goes in a real file, and the receipt's file placeholder becomes that file's path inside its quotes.
+    const answerFile = join(fixture, "answer.txt");
+    const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<a file holding their words>", answerFile);
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "if ($PSVersionTable.PSVersion.ToString() -notlike '5.1.*') { throw 'Expected Windows PowerShell 5.1' }",
       "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
       "function rig {",
       "  [Console]::WriteLine((ConvertTo-Json -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) -Compress))",
+      // The file the close names reaches rig as one argument and can be read: print what it holds.
+      "  $file = [Array]::IndexOf($args, '--resolution-file')",
+      "  if ($file -ge 0) { [Console]::WriteLine((Get-Content -Raw -LiteralPath $args[$file + 1])) }",
       "  if ($env:OPENRIG_TEST_FAIL -eq '1') { rig-native.cmd; return }",
       "  cmd.exe /d /c exit 0",
       "}",
@@ -122,9 +138,9 @@ describe("queue create --return-route", () => {
       `try { ${check} } catch { if ($_.Exception.Message -ne 'Rig failed') { throw } }`,
       "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Failed check leaked its route' }",
     ].join("\n");
-    const fixture = mkdtempSync(join(tmpdir(), "openrig-return-route-"));
     let lines: string[];
     try {
+      writeFileSync(answerFile, "Yes, proceed");
       writeFileSync(join(fixture, "rig-native.cmd"), "@echo off\r\nif \"%~1\"==\"stderr\" echo daemon unavailable 1>&2\r\nexit /b 7\r\n");
       const result = spawnSync("powershell.exe", [
         "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
@@ -138,12 +154,13 @@ describe("queue create --return-route", () => {
       rmSync(fixture, { recursive: true, force: true });
     }
     // The wait is one rig queue wait at the route: it waits and reads in rig itself, so the receipt's command has no loop.
+    const closed = JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution-file", answerFile]);
     expect(lines).toEqual([
       JSON.stringify([route, "queue", "list", "--owned", "--state", "pending,in-progress"]),
       "original@kernel",
       JSON.stringify([route, "queue", "wait", "--claimed", String(posted[0]!.qitemId)]),
-      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
-      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+      closed, "Yes, proceed",
+      closed, "Yes, proceed",
     ]);
   });
 

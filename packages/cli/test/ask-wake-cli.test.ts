@@ -343,6 +343,25 @@ it("uses a live declared native wake and polls its exact request instead of a sa
   expect(calls).not.toContain("/api/wake-resolve");
   expect(JSON.parse(result.logs[0]!)).toMatchObject({ requestId, receipt: { result: { answer: "dedicated answer" } } });
 });
+it.each([
+  { json: false, immediate: true },
+  { json: true, immediate: false },
+])("omits a different request's native wake answer (immediate=$immediate)", async ({ json, immediate }) => {
+  const receipt = { requestId: "other", stage: "completed", result: { kind: "wake", completion: "completed", answer: "unrelated answer" } };
+  const deps = seatDeps(vi.fn(), {});
+  deps.clientFactory = () => ({
+    get: async (path: string) => path.includes("/status/")
+      ? { status: 200, data: { inputRoute: "native", nativeInput: { wake: true } } }
+      : { status: 200, data: { receipt } },
+    post: async () => ({ status: 202, data: immediate ? { runnerReceipt: receipt } : {} }),
+  }) as never;
+  const result = await captureLogs(() => makeCmd(deps).parseAsync(["node", "rig", "ask", "r", "q", "--wake", "dev@r", ...(json ? ["--json"] : [])]));
+  expect(result.exitCode).toBe(2);
+  expect(result.logs.join(" ")).toContain("names another request");
+  expect(result.logs.join(" ")).not.toContain("unrelated answer");
+  if (json) expect(JSON.parse(result.logs[0]!)).not.toHaveProperty("receipt");
+});
+
 it("receiver state loss returns the uncertain native request without further polling or legacy fallback", async () => {
   const vendor: WakeRunner = vi.fn(); const deps = seatDeps(vendor, {}); let requestId = "";
   const get = vi.fn(async (path: string) => path.includes("/status/")

@@ -28,7 +28,7 @@ test("a person's address never reaches a title: You for them, their name for oth
 test("a network task's text, a nameless person, and an e-mail address", async () => {
   const { networkTitle } = await import("../server/places/lib/items.mjs");
   // A person's address inside a network request's task text.
-  assert.equal(networkTitle(`From s@n-cus-x via network hub: please ping ${SAMID}`, asOther).title, "please ping Sam");
+  assert.equal(networkTitle(`From s-lead@team@host-1a2b3c4d via network hub: please ping ${SAMID}`, asOther).title, "please ping Sam");
   // A person whose recorded "name" is just their id reads Someone, never the bare id.
   const bare = { person: { entityId: "maya" }, people: [{ id: "cus-q1x9", name: "cus-q1x9" }] };
   assert.equal(displaySummary(row("cus-q1x9@external via Slack: answered 3 questions"), bare), "Someone via Slack: answered 3 questions");
@@ -37,11 +37,12 @@ test("a network task's text, a nameless person, and an e-mail address", async ()
   assert.equal(namePeople("Write to bob@external.example about it", nobody), "Write to bob@external.example about it");
 });
 
-test("an email whose domain starts like a person's or hub address stays as written; a sentence's full stop still counts", () => {
+test("an email whose domain starts like a person's or old hub address stays as written; a network address reads as its pod-seat, full stop kept", () => {
   assert.equal(namePeople("Mail bob@external.example about it", asOther), "Mail bob@external.example about it");
   assert.equal(namePeople(`Ask ${SAMID}.`, asOther), "Ask Sam.");
   assert.equal(displaySummary(row("Reply to bob@n-tech.example today"), nobody), "Reply to bob@n-tech.example today");
-  assert.equal(displaySummary(row("Ask lead@n-cus-abc123."), nobody), "Ask a network agent.");
+  assert.equal(displaySummary(row("Ask lead-agent@acme@host-1a2b3c4d."), nobody), "Ask lead-agent.");
+  assert.equal(displaySummary(row("Ask dev-impl@lab."), nobody), "Ask dev-impl@lab.", "a two-part local seat reads as it does");
   assert.equal(displaySummary(row("Reply to bob@n-te-ch.example and bob@external-mail.example"), nobody), "Reply to bob@n-te-ch.example and bob@external-mail.example");
   assert.equal(namePeople(`${SAMID}'s pick`, asOther), "Sam's pick");
 });

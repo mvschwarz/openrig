@@ -17,7 +17,12 @@ test("an action menu by keyboard: opens to its first item, arrows move, Escape c
   await expect(button).toHaveAttribute("aria-expanded", "true");
   const items = menu.locator('.or-menu-panel [role="menuitem"], .or-menu-panel a, .or-menu-panel button');
   await expect(items.first()).toBeFocused();
-  if (await items.count() > 1) { await page.keyboard.press("ArrowDown"); await expect(items.nth(1)).toBeFocused(); }
+  await expect(items.first(), "the focused item shows the kit's ring").toHaveCSS("outline-style", "solid");
+  if (await items.count() > 1) {
+    await page.keyboard.press("ArrowDown"); await expect(items.nth(1)).toBeFocused();
+    await expect(items.nth(1), "the ring moves with focus").toHaveCSS("outline-style", "solid");
+    await expect(items.first(), "and leaves the item before").toHaveCSS("outline-style", "none");
+  }
   await page.keyboard.press("Escape");
   await expect(button).toHaveAttribute("aria-expanded", "false");
   await expect(button).toBeFocused();
@@ -40,6 +45,18 @@ test("an action menu: a disabled item is reachable and heard but can't be chosen
   await page.keyboard.press("r");   // "rr" cycles on, and so does a fresh "r": Remove either way, whatever the timing
   expect(await name(), "r again goes on to Remove").toBe("Remove");
   await page.keyboard.press("Escape");
+});
+
+test("a place switcher (kind=nav): its focused link and button show the ring @smoke", async ({ page }) => {
+  await page.evaluate(() => document.body.insertAdjacentHTML("afterbegin",
+    '<or-menu kind="nav" label="Places"><details class="or-menu left"><summary>Places</summary><nav class="or-menu-panel"><a href="#a">A</a><button type="button">B</button><form><button type="button">C</button></form></nav></details></or-menu>'));
+  const menu = page.locator('or-menu[label="Places"]');
+  await menu.locator("summary").focus(); await page.keyboard.press("Enter");
+  for (const item of [menu.locator("a"), menu.locator("nav > button"), menu.locator("form > button")]) {
+    await page.keyboard.press("Tab");
+    await expect(item).toBeFocused();
+    await expect(item).toHaveCSS("outline-style", "solid");
+  }
 });
 
 test("one menu open at a time @smoke", async ({ page }) => {

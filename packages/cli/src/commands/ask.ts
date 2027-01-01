@@ -41,6 +41,10 @@ async function askLiveRunner(client: DaemonClient, seat: string, question: strin
   }
   const requestId = `wake-${randomUUID()}`, path = `/api/seat/command/${encodeURIComponent(seat)}`;
   let receipt: NativeWakeReceipt | undefined;
+  const matchingReceipt = (value: NativeWakeReceipt) => {
+    if (value.requestId !== requestId) throw new Error("Native wake receipt names another request");
+    return value;
+  };
   const show = (extra: Record<string, unknown> = {}) => {
     if (json) console.log(JSON.stringify({ requestId, ...(receipt ? { receipt } : {}), ...extra }));
     else if (receipt?.result?.completion === "completed" && typeof receipt.result.answer === "string") console.log(receipt.result.answer);
@@ -48,11 +52,10 @@ async function askLiveRunner(client: DaemonClient, seat: string, question: strin
   };
   try {
     const submitted = await client.post<{ runnerReceipt?: NativeWakeReceipt; error?: string; reason?: string }>(path, { requestId, type: "wake", question });
-    receipt = submitted.data.runnerReceipt;
+    if (submitted.data.runnerReceipt) receipt = matchingReceipt(submitted.data.runnerReceipt);
     if (submitted.status >= 400) { show({ error: submitted.data.error ?? submitted.data.reason ?? "native wake refused" }); process.exitCode = 2; return true; }
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      if (receipt && receipt.requestId !== requestId) throw new Error("Native wake receipt names another request");
       if (receipt?.reconciliation === "receiver_state_lost") { show({ unavailable: true, error: "native receiver state was lost; outcome remains uncertain" }); process.exitCode = 2; return true; }
       if (receipt?.erasedAt) { show({ unavailable: true, error: "native request content was erased" }); process.exitCode = 2; return true; }
       if (receipt && ["completed", "rejected"].includes(receipt.stage)) {
@@ -62,7 +65,7 @@ async function askLiveRunner(client: DaemonClient, seat: string, question: strin
       if (Date.now() >= deadline) { show({ timedOut: true }); process.exitCode = 2; return true; }
       const lookup = await client.get<{ receipt?: NativeWakeReceipt }>(`${path}?requestId=${encodeURIComponent(requestId)}`);
       if (lookup.status >= 400 || !lookup.data.receipt) throw new Error("Retained native result is unavailable; refresh this request ID");
-      receipt = lookup.data.receipt;
+      receipt = matchingReceipt(lookup.data.receipt);
       if (!["completed", "rejected"].includes(receipt.stage)) await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(0, deadline - Date.now()))));
     }
   } catch (error) { show({ unavailable: true, error: (error as Error).message }); process.exitCode = 2; return true; }

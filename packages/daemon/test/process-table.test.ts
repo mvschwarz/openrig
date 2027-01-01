@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readProcChildren, readProcessChildrenNow, readProcessTable, readProcessTableCensusNow, readProcTable, readProcessTableCensus, readProcCensus } from "../src/domain/process-table.js";
-import { claudeCommandSessionToken, listNativeProcesses, processArgv, verifyClaudePaneProcess, observeClaudeDelivery, verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
+import * as processTable from "../src/domain/process-table.js";
+import { ProcessCensus } from "../src/domain/process-census.js";
+import { claudeCommandSessionToken, listNativeProcessesOrThrow, observeCodexPaneProcess, listNativeProcesses, processArgv, verifyClaudePaneProcess, observeClaudeDelivery, verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
 import { defaultListProcessesStrict } from "../src/domain/resume-metadata-refresher.js";
 import { restoreProc, serveProcRoot, writeFakeProc, readPermissionHiddenProc } from "./helpers/fake-proc.js";
 
@@ -348,4 +350,36 @@ describe("readProcessTable", () => {
     expect((await defaultListProcessesStrict()).some((row) => row.pid === process.pid)).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
   });
+});
+
+
+it.runIf(process.platform === "linux")("a fresh native census preserves foreground identity and detects PID reuse after a home read", async () => {
+  const root = fakeProc(1700000000, {
+    51: { stat: stat(51, "sh", "S", 1, 51, 52, 100), cmdline: "sh\0" },
+    52: { stat: stat(52, "codex", "S", 51, 52, 52, 200), cmdline: "codex\0" },
+  });
+  serveProcRoot(root);
+  const census = new ProcessCensus({ list: opts => listNativeProcessesOrThrow(opts) });
+  const tmux = { getPanePid: async () => 51 };
+  const first = await observeCodexPaneProcess({ target: "%1", tmux, listProcesses: () => census.list() });
+  expect(first?.process.pid).toBe(52);
+  fs.writeFileSync(path.join(root, "52", "stat"), stat(52, "codex", "S", 51, 52, 52, 300));
+  const last = await observeCodexPaneProcess({ target: "%1", tmux, listProcesses: () => census.listFresh() });
+  expect(last?.process.pid).toBe(52);
+  expect(last?.fingerprint).not.toBe(first?.fingerprint);
+});
+
+
+it.skipIf(process.platform === "win32")("a fresh native observation cannot join an older census still in flight", async () => {
+  let finish!: (rows: Awaited<ReturnType<typeof readProcessTable>>) => void;
+  const older = new Promise<Awaited<ReturnType<typeof readProcessTable>>>(resolve => { finish = resolve; });
+  const row = (pid: number) => ({ pid, ppid: 1, executableName: "sh", command: "sh", startedAt: "start" });
+  const shared = vi.spyOn(processTable, "readProcessTable").mockReturnValue(older);
+  const fresh = vi.spyOn(processTable, "readProcessTableCensusNow").mockResolvedValue({ rows: [row(2)], permissionHiddenPids: [] });
+  try {
+    const result = listNativeProcessesOrThrow({ fresh: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    finish([row(1)]);
+    expect((await result).map(process => process.pid)).toEqual([2]);
+  } finally { finish([]); shared.mockRestore(); fresh.mockRestore(); }
 });

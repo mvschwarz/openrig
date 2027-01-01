@@ -51,7 +51,7 @@ Diagnostic limits: 128 admitted requests per monotonic minute, 128 active traces
 1 KiB per record and 1024 outstanding diagnostic writes. Overflow drops diagnostic
 observations, never requests. The existing 1 MiB log plus three rotated files and
 0600 file modes apply. The worker writes asynchronously; HTTP observation never
-waits for fsync or the synchronous slow-operation BEGIN barrier.
+waits for fsync.
 
 Records carry cumulative `rejected` (admission refused), `expired` and
 `observerErrors` counters and writer

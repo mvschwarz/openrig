@@ -50,6 +50,9 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { codexObservationHomeForSession } from "../src/domain/seat-runtime-home.js";
+import NativeDatabase from "better-sqlite3";
 
 describe("SeatHandoverService", () => {
   let db: Database.Database;
@@ -187,6 +190,36 @@ describe("SeatHandoverService", () => {
     }
     return discovered;
   }
+
+  it.each(["fresh", "discovered"])("refuses a pending rename before the %s handover starts or commits", async source => {
+    const { node } = seedSeat();
+    const discovered = seedDiscovery();
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-handover',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace", source: source === "fresh" ? "fresh" : `discovered:${discovered.id}` });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringMatching(/rename-handover.*rig seat rename/s) });
+    expect(respawnPane).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(sessionRegistry.getSessionsForRig(node.rigId)).toHaveLength(1);
+  });
+
+  it("refuses a pending rename introduced after handover preflight at the binding commit", async () => {
+    const { node } = seedSeat();
+    const discovered = seedDiscovery();
+    const before = sessionRegistry.getBindingForNode(node.id);
+    hasSession.mockImplementationOnce(async () => {
+      db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+        VALUES ('rename-at-commit',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+        .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+      return true;
+    });
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace", source: `discovered:${discovered.id}` });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringContaining("rename-at-commit") });
+    expect(sessionRegistry.getBindingForNode(node.id)).toEqual(before);
+    expect(sessionRegistry.getSessionsForRig(node.rigId)).toHaveLength(1);
+    expect(discoveryRepo.getDiscoveredSession(discovered.id)?.status).toBe("active");
+  });
 
   function durableRows(): string {
     const tables = ["nodes", "sessions", "bindings", "discovered_sessions", "events"] as const;
@@ -1349,6 +1382,44 @@ describe("SeatHandoverService", () => {
     expect(packet).toContain("user: finish the atom");
     expect(packet).toContain("/home/.claude/projects/x/abc.jsonl");
     expect(packet.toLowerCase()).toContain("honest-degraded");
+  });
+
+  it.each(["copied", "missing", "unverified"])("fresh route selects the departing Codex record independently of a %s next-launch home", async next => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "handover-observed-home-"));
+    try {
+      const { node, sessionId } = seedSeat({ runtime: "codex" });
+      const running = path.join(root, "running"), selected = path.join(root, "next");
+      const seed = (home: string, content: string) => {
+        fs.mkdirSync(home);
+        const rollout = path.join(home, "rollout.jsonl");
+        fs.writeFileSync(rollout, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant",
+          content: [{ type: "output_text", text: content }] } }) + "\n" + JSON.stringify({ type: "event_msg", payload: {
+          type: "token_count", info: { last_token_usage: { input_tokens: 10 }, model_context_window: 100 } } }) + "\n");
+        const state = new NativeDatabase(path.join(home, "state_5.sqlite"));
+        state.exec("CREATE TABLE threads(id TEXT, rollout_path TEXT)");
+        state.prepare("INSERT INTO threads VALUES ('departing-thread', ?)").run(rollout); state.close();
+      };
+      seed(running, "live predecessor A");
+      if (next !== "missing") seed(selected, "stale copy B");
+      db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: selected }), node.id);
+      db.prepare("UPDATE sessions SET resume_token = 'departing-thread' WHERE id = ?").run(sessionId);
+      const store = new ContextUsageStore(db, { stateDir: root, codexHome: running,
+        resolveCodexObservationHome: sessionName => codexObservationHomeForSession(db, sessionName, {
+          observe: async target => { expect(target).toBe("%0"); return { pid: 42, fingerprint: "departing:42:start" }; },
+          readHome: async () => next === "unverified" ? undefined : running,
+        }) });
+      const setup = createTestApp(db, { tmux: tmux(), adapters: { codex: codexAdapter() }, appDeps: { contextUsageStore: store } });
+      const response = await setup.app.request("/api/seat/handover/dev-impl%40seat-rig", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "review regression", source: "fresh" }) });
+      expect(await response.json()).toMatchObject({ ok: true });
+      const packet = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(packet).not.toContain("stale copy B");
+      if (next === "unverified") expect(packet).toContain("Predecessor recap unavailable");
+      else {
+        expect(packet).toContain("live predecessor A");
+        expect(packet).toContain(path.join(running, "rollout.jsonl"));
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("recap leg (B16): an unresolved recap rides the packet as a NAMED unavailable line, never a silent omission", async () => {

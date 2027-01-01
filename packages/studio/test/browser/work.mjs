@@ -30,7 +30,7 @@ const ctx = () => {
     if (path === "/api/places/work/projects") return { ok: true, projects: [] };
     if (path.startsWith("/api/places/work/list")) return { ok: true, items: items() };
     if (path.startsWith("/api/places/work/item/")) {
-      const id = decodeURIComponent(path.split("/").pop()), r = [...H.rows, H.decided].find((x) => x.qitemId === id);
+      const id = decodeURIComponent(path.split("?")[0].split("/").pop()), r = [...H.rows, H.decided].find((x) => x.qitemId === id);
       return r ? { ok: true, item: toItem(r, { who }), history: [{ state: "pending", at: "2026-11-22T01:00:00Z" }, { state: r.state, at: "2026-11-22T01:05:00Z" }] } : { ok: false, why: "This item isn't available here." };
     }
     if (path.startsWith("/api/places/work/home/")) return { home: decodeURIComponent(path.split("/").pop()) === H.rows[2].qitemId ? "needs" : "work", layer: "current" };

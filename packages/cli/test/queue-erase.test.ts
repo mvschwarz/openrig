@@ -36,7 +36,7 @@ describe("rig queue erase", () => {
   let errors: string[];
   beforeEach(() => {
     vi.unstubAllEnvs();
-    vi.stubEnv("OPENRIG_SESSION_NAME", "ops-admin@n-ops");
+    vi.stubEnv("OPENRIG_SESSION_NAME", "ops-admin@acme");
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "queue-erase-"));
     errors = [];
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -48,13 +48,13 @@ describe("rig queue erase", () => {
 
   it("reads a members file (one per line, comments skipped) and sends a dry run unless --apply", async () => {
     const file = path.join(dir, "members.txt");
-    fs.writeFileSync(file, "# account n-acct\na-one@n-acct\n\n  b-two@n-acct  \n");
+    fs.writeFileSync(file, "# account acct\na-one@acct\n\n  b-two@acct  \n");
     const { deps, posts } = makeDeps();
     await run(deps, "--members", file);
     await run(deps, "--members", file, "--apply");
     expect(posts).toEqual([
-      { path: "/api/queue/erase", body: { apply: false, members: ["a-one@n-acct", "b-two@n-acct"] } },
-      { path: "/api/queue/erase", body: { apply: true, members: ["a-one@n-acct", "b-two@n-acct"] } },
+      { path: "/api/queue/erase", body: { apply: false, members: ["a-one@acct", "b-two@acct"] } },
+      { path: "/api/queue/erase", body: { apply: true, members: ["a-one@acct", "b-two@acct"] } },
     ]);
   });
 
@@ -68,7 +68,7 @@ describe("rig queue erase", () => {
 
   it("passes the account rig with the members, and a ledger of report entries as given", async () => {
     const members = path.join(dir, "members.json");
-    fs.writeFileSync(members, JSON.stringify(["a-one@n-acct"]));
+    fs.writeFileSync(members, JSON.stringify(["a-one@acct"]));
     const ledger = path.join(dir, "ledger.json");
     const entries = [{ qitemId: "qitem-1", action: "scrub", state: "done" }, "qitem-2"];
     fs.writeFileSync(ledger, JSON.stringify(entries));
@@ -76,7 +76,7 @@ describe("rig queue erase", () => {
     await run(deps, "--members", members, "--rig", "rig-acct-id", "--apply");
     await run(deps, "--ids", ledger, "--apply");
     expect(posts).toEqual([
-      { path: "/api/queue/erase", body: { apply: true, members: ["a-one@n-acct"], rig: "rig-acct-id" } },
+      { path: "/api/queue/erase", body: { apply: true, members: ["a-one@acct"], rig: "rig-acct-id" } },
       { path: "/api/queue/erase", body: { apply: true, ids: entries } },
     ]);
   });
@@ -107,8 +107,8 @@ describe("rig queue erase", () => {
     expect(process.exitCode).toBe(1);
     expect(posts).toEqual([]);
     expect(errors.join("\n")).toMatch(/Nothing was erased/);
-    await run(deps, "--routine", "--actor", "erase-runner@n-ops");
-    expect(posts).toEqual([{ path: "/api/queue/erase", body: { apply: false, routine: true, actorSession: "erase-runner@n-ops" } }]);
+    await run(deps, "--routine", "--actor", "erase-runner@acme");
+    expect(posts).toEqual([{ path: "/api/queue/erase", body: { apply: false, routine: true, actorSession: "erase-runner@acme" } }]);
   });
 
   it("a daemon refusal exits nonzero", async () => {

@@ -550,7 +550,10 @@ export async function hydrateSnapshot(
       passive<PairRequestsRead>("pairing requests", async () => ({ requests: (await client.pairRequests()).requests, readAt: new Date().toISOString() })),
     ]);
     let daemonTarget = "unreported";
-    try { daemonTarget = new URL(client.baseUrl).origin; } catch { /* no raw invalid target */ }
+    try {
+      const url = new URL(client.baseUrl);
+      daemonTarget = url.origin + url.pathname.replace(/\/$/, "");
+    } catch { /* no raw invalid target */ }
     return { ...emptySnapshot(), config, configError, controlPlane, connections, pairRequests, daemonTarget, hydratedAt: new Date().toISOString(), readErrors };
   }
 

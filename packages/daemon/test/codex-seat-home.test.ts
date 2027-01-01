@@ -177,10 +177,12 @@ it("context usage finds a thread's state in a declared seat home", () => {
   const f = fixture(); seed(f.seatHome, "seat-thread");
   const db = new Database(":memory:");
   try {
-    db.exec("CREATE TABLE rigs(id TEXT, env_json TEXT); CREATE TABLE nodes(id TEXT, rig_id TEXT, env_json TEXT);");
+    db.exec("CREATE TABLE rigs(id TEXT, env_json TEXT); CREATE TABLE nodes(id TEXT, rig_id TEXT, env_json TEXT, runtime TEXT, account_home TEXT); CREATE TABLE sessions(id TEXT, node_id TEXT, session_name TEXT, created_at TEXT);");
     db.prepare("INSERT INTO rigs VALUES ('rig', NULL)").run();
-    db.prepare("INSERT INTO nodes VALUES ('node', 'rig', ?)").run(JSON.stringify({ CODEX_HOME: f.seatHome }));
-    const store = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.daemonHome } as any);
-    expect((store as any).resolveCodexStateDbPaths()).toContain(path.join(f.seatHome, "state_5.sqlite"));
+    db.prepare("INSERT INTO nodes VALUES ('node', 'rig', ?, 'codex', NULL)").run(JSON.stringify({ CODEX_HOME: f.seatHome }));
+    db.exec("INSERT INTO sessions VALUES ('session', 'node', 'seat@rig', '2026-01-01')");
+    const store = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.daemonHome });
+    expect(store.readCodexTranscriptPathForSession("seat-thread", "seat@rig")).toBe(path.join(f.seatHome, "rollout.jsonl"));
+    expect(store.readCodexTranscriptPath("seat-thread")).toBeNull();
   } finally { db.close(); }
 });

@@ -26,7 +26,7 @@ function fixture() {
   const controller = new StartupController({ client, home: "/private/instance", startDaemon, onWork, onNative, onChange: () => {},
     probe: async () => JSON.stringify(probeState === "down" ? { state: "down", discovery: { header: { lastActivityAt: null }, foundOnHost: [], whereWorkStopped: [] } } : { state: probeState }),
   });
-  return { controller, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; } };
+  return { controller, client, seat, posts, startDaemon, onWork, onNative, response: (fn: typeof response) => { response = fn; }, down: () => { probeState = "down"; } };
 }
 async function chooseOperator(f: ReturnType<typeof fixture>) { await f.controller.open(); await f.controller.key("enter"); }
 
@@ -97,6 +97,25 @@ describe("TUI startup choices", () => {
     expect(f.posts).toEqual([]);
     expect(f.onWork).toHaveBeenCalledWith(expect.objectContaining({ rigId: "r1" }), expect.objectContaining({ nodeId: "n1" }));
   });
+  // A kept name another seat now runs under: the review says who holds it and where a fresh start would begin, ahead of the
+  // forecast's own reason and beside the fresh choice. A provider prerequisite still comes first. Red before: the reason hid it.
+  it("shows who holds a kept name and where a fresh start begins, ahead of the forecast's reason, beside the fresh choice", async () => {
+    const f = fixture();
+    f.seat.observed = { state: "address_conflict", sessionName: "reader@kernel", detail: "other-agent@kernel now runs under reader@kernel, "
+      + "the name this seat last ran under, so that terminal isn't this seat's. Nothing was started; stop that seat or free the name, "
+      + "then retry, or start this seat fresh under its own address operator-agent@kernel." };
+    f.seat.freshAllowed = true;
+    await chooseOperator(f);
+    const text = startupLines(f.controller.state).map((line) => line.text).join("\n");
+    expect(text).toContain("other-agent@kernel now runs under reader@kernel");
+    expect(text).toContain("start this seat fresh under its own address operator-agent@kernel");
+    expect(text).not.toContain("No native history identity was recorded");
+    expect(text).toContain("f  Consider a fresh conversation");
+    f.controller.state.rig!.seats[0]!.prerequisite = "codex is unavailable or unauthenticated. Repair it and retry.";
+    const gated = startupLines(f.controller.state).map((line) => line.text).join("\n");
+    expect(gated).toContain("codex is unavailable or unauthenticated");
+    expect(gated).not.toContain("other-agent@kernel now runs under");
+  });
   it("makes terminal transport repair a separate action with no seat launch", async () => {
     const f = fixture();
     f.seat.observed.state = "transport_unavailable"; f.seat.freshAllowed = false;
@@ -124,6 +143,16 @@ describe("TUI startup choices", () => {
   it("with no kernel rig, a daemon-only start points at choosing a rig or setting up a kernel", () => {
     expect(daemonOnlyNotice([{ name: "work" }])).toBe("Daemon started; this start didn't start any seats. Choose a rig, or press k to set up a kernel.");
   });
+  it("leaves a removed rig behind when returning to work after refresh", async () => {
+    const f = fixture();
+    await chooseOperator(f);
+    vi.spyOn(f.client, "rigsSummary").mockResolvedValue([]);
+    await f.controller.key("r");
+    expect(f.controller.state.page).toBe("rigs");
+    await f.controller.key("w");
+    expect(f.onWork).toHaveBeenCalledWith(undefined);
+  });
+
   it("decline and refresh invalidate fresh consent with no launch effect", async () => {
     const f = fixture(); await chooseOperator(f);
     await f.controller.key("f"); expect(f.controller.state.page).toBe("confirm");

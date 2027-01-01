@@ -189,6 +189,28 @@ export function tmuxAttachCommand(session: string, command: readonly string[] = 
   return `${tmuxOnDaemonServer(command)} attach -t ${shellWord(target)}`;
 }
 
+/** The command that stops exactly the named session on the daemon's server (`kill-session -t =<name>:`), as a person copies it.
+ *  On native Windows psmux holds a session whose name Windows can't use under its bound physical name, so the target is that
+ *  name, as tmuxAttachCommand's is, with the same command formatting. */
+export function tmuxKillSessionCommand(session: string, command: readonly string[] = daemonAttachCommand): string {
+  if (!command[0] || [...command, ...daemonServerArgs, session].some(value => value.includes("\0"))) throw new Error("Invalid kill command argv");
+  if (process.platform !== "win32") {
+    // A stop names the daemon's server by its socket's path, even when that's tmux's default socket or a named one in
+    // tmux's standard directory: copied into a shell attached to another server, or with another TMUX_TMPDIR, the bare or
+    // -L form would act on that server's session of the same name. The daemon chose the standard directory at startup
+    // (tmuxServerArgs), so it's /tmp/tmux-<uid>, whatever TMUX_TMPDIR reads now.
+    const uid = process.getuid?.();
+    const standard = daemonServerArgs.length === 0 ? "default" : daemonServerArgs.length === 2 && daemonServerArgs[0] === "-L" ? daemonServerArgs[1]! : null;
+    const server = standard === null || uid === undefined ? tmuxOnDaemonServer(command)
+      : `${command.map(value => shellWord(value)).join(" ")} -S ${shellWord(path.join("/tmp", `tmux-${uid}`, standard))}`;
+    return `${server} kill-session -t ${shellWord(`=${session}:`, true)}`;
+  }
+  const target = escapeFinalSeparator("=" + bindNativeSessionName(session).physical);
+  const argv = [...command, ...daemonServerArgs, "kill-session", "-t", target];
+  if (argv.some(value => value === "" || value.includes('"'))) return nativeViewerCommand(argv, "powershell.exe");
+  return `${tmuxOnDaemonServer(command)} kill-session -t ${shellWord(target)}`;
+}
+
 /** `tmux set-window-option -t <window> -u window-size` on the daemon's server, for one window by its id (`@N`): drops
  *  that window's own `window-size`, so it follows the value it inherits again. */
 export function tmuxUnsetWindowSizeCommand(window: string): string {

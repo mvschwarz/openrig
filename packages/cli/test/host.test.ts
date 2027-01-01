@@ -408,7 +408,7 @@ describe("rig host doctor — stepwise distinct errors + three-valued posture", 
     const learned = { hostId: "host-0b0b0b0b", firstObservedAt: "x", lastObservedAt: "x" };
     fs.writeFileSync(path.join(dir, "host-bindings.json"), JSON.stringify({ version: 1, bindings: { "box-b": learned, "old-box-b": learned } }));
     expect(replyRouteFromDisk("host-0b0b0b0b")?.id).toBe("old-box-b");
-    expect(resolveCrossHostTarget("pm@some-rig@host-0b0b0b0b", undefined)).toMatchObject({ ok: true, sugarHost: "old-box-b" });
+    expect(await resolveCrossHostTarget("pm@some-rig@host-0b0b0b0b", undefined)).toMatchObject({ ok: true, sugarHost: "old-box-b" });
     expect(replyRouteFromDisk("host-unknown")).toBeNull();
   });
 

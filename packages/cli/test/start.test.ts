@@ -77,6 +77,11 @@ describe("rig start (OPR.0.3.4.1)", () => {
           res.end(JSON.stringify(data));
           return;
         }
+        if (method === "GET" && url === "/api/ps" && routes["/api/ps"]) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(routes["/api/ps"]!(req, body)));
+          return;
+        }
         const nodesMatch = method === "GET" && url.match(/^\/api\/rigs\/([^/]+)\/nodes$/);
         if (nodesMatch) nodesReads++;
         if (nodesMatch && routes["/api/rigs/:id/nodes"]) {
@@ -926,6 +931,78 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(exitCode).toBe(1);
     const applyBodies = upBodies.filter((b) => b.plan !== true);
     expect(applyBodies).toHaveLength(0);
+  });
+
+  it("#5275: a kernel started with Claude's sign-in unconfirmed says started, not ready, and each seat it couldn't check; --json carries kernelSignIn", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    routes["/api/kernel/status"] = () => ({ kernel_state: "ready", sign_in_unconfirmed: note,
+      agents: [{ session_name: "advisor-lead@kernel", runtime: "claude-code", startup_status: "ready" }] });
+    // This daemon serves no rig list (an empty 404 the client can't read), so the seat's sign-in can't be checked: unknown, never ready.
+    const unreadable = "the rig list couldn't be read (The daemon returned an unreadable response (HTTP 404).)";
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last"]); });
+    const output = human.logs.join("\n");
+    expect(output).toContain("Kernel started, but its Claude seats' sign-in isn't confirmed.");
+    expect(output).toContain(`  ${note}`);
+    expect(output).toContain(`  Couldn't check whether advisor-lead@kernel needs attention: ${unreadable}.`);
+    expect(output).not.toContain("Kernel ready.");
+    expect(human.exitCode).not.toBe(1);
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last", "--json"]); });
+    expect(JSON.parse(json.logs.find(line => line.startsWith("{"))!).kernelSignIn).toEqual({ claudeSignIn: "unconfirmed", note, attention: {
+      attention: [], unknown: [{ seat: "advisor-lead@kernel", why: unreadable }],
+      signIn: { note, seats: ["advisor-lead@kernel"], confirmed: [], unconfirmed: [], signedOut: [] } } });
+  });
+
+  it("#5275: a kernel that failed on a seat's Claude sign-in gives that seat only the fresh launch, not the detail's continue advice", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    const detail = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+    routes["/api/kernel/status"] = () => ({ kernel_state: "bootstrap_failed", detail, sign_in_unconfirmed: note,
+      agents: [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }] });
+    routes["/api/ps"] = () => [{ rigId: "k1", rigName: "kernel" }] as never;
+    routes["/api/rigs/:id/nodes"] = () => [{ canonicalSessionName: "queue-worker@kernel", runtime: "claude-code", needsAttention: true,
+      startupStatus: "attention_required", latestError: detail, agentActivity: { state: "unknown", reason: "provider_auth_error",
+        evidenceSource: "runtime_hook", rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } }] as never;
+    const { logs, exitCode } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "start", "--last"]); });
+    const output = logs.join("\n");
+    expect(output).toContain("Kernel failed to start: state=bootstrap_failed, detail=Claude is running but cannot continue until the user "
+      + "logs in.; The seat hasn't read its startup context.\n");
+    expect(output).toContain(`  ${note}`);
+    expect(output).toContain("  queue-worker@kernel needs attention: provider_auth_error (authentication_failed).");
+    expect(output).toContain('    rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
+    expect(output).not.toContain("rig seat continue 'queue-worker@kernel'");
+    expect(exitCode).toBe(1);
+  });
+
+  it("#5275: a refused --fresh after a failed kernel restore carries the detail without the signed-out seat's continue advice", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    const detail = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + "After resolving it in queue-worker@kernel, run: rig seat continue 'queue-worker@kernel'";
+    const stripped = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context.";
+    routes["/api/kernel/status"] = () => ({ kernel_state: "bootstrap_failed", existing_restore: "finished", detail, sign_in_unconfirmed: note,
+      agents: [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }] });
+    routes["/api/ps"] = () => [{ rigId: "k1", rigName: "kernel" }] as never;
+    routes["/api/rigs/:id/nodes"] = () => [{ canonicalSessionName: "queue-worker@kernel", runtime: "claude-code", needsAttention: true,
+      startupStatus: "attention_required", latestError: detail, agentActivity: { state: "unknown", reason: "provider_auth_error",
+        evidenceSource: "runtime_hook", rawEvent: "StopFailure", rawSubtype: "authentication_failed", stale: false } }] as never;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "start", "--all", "--json", "--fresh", "not-a-seat"]);
+    });
+    const json = logs.find(line => line.startsWith("{") && line.includes("kernelStatus"))!;
+    expect(JSON.parse(json)).toMatchObject({ status: "started_with_errors",
+      kernelRestore: { state: "failed", detail: stripped }, kernelStatus: { state: "bootstrap_failed", detail: stripped } });
+    expect(json).not.toContain("rig seat continue 'queue-worker@kernel'");
+    expect(exitCode).toBe(1);
+
+    // A kernel whose sign-in was confirmed keeps the detail as recorded, in both fields.
+    routes["/api/kernel/status"] = () => ({ kernel_state: "bootstrap_failed", existing_restore: "finished", detail,
+      agents: [{ session_name: "queue-worker@kernel", runtime: "claude-code", startup_status: "attention_required" }] });
+    const confirmed = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "start", "--all", "--json", "--fresh", "not-a-seat"]);
+    });
+    expect(JSON.parse(confirmed.logs.find(line => line.startsWith("{") && line.includes("kernelStatus"))!)).toMatchObject({
+      kernelRestore: { state: "failed", detail }, kernelStatus: { state: "bootstrap_failed", detail } });
   });
 
   // ---- IDEMPOTENT RERUN ----

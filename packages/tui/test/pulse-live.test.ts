@@ -337,6 +337,13 @@ describe("PULSE view increment 3 — Lanes LIVE (NOW / JUST FINISHED / UP NEXT +
     expect(jf.count).toBe(3);
   });
 
+  it("keeps the newest finish in the five-row window across an unreadable timestamp", () => {
+    const recentlyFinished = [20, 30, 40, 50, null, 1].map((minutes, i) =>
+      attn({ qitemId: String(i), state: "done", summary: String(minutes), tsUpdated: minutes === null ? "unknown" : ago(minutes * 60_000) }));
+    const lane = buildPulseModel(liveSnap({ recentlyFinished }), NOW).lanes[1];
+    expect(lane.rows.map(row => row.label)).toEqual(["1", "20", "30", "40", "50"]);
+  });
+
   it("JUST FINISHED: clocks read in the TUI's time zone, and an unreadable stamp shows none", () => {
     const snap = liveSnap({
       recentlyFinished: [

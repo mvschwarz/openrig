@@ -9,6 +9,18 @@ const seat = (node, logicalId, extra = {}) => ({ node, seat: `${logicalId.replac
 const names = (nodes) => nodes.map((n) => n.name);
 const find = (nodes, id) => { for (const { node } of walkTopology(nodes)) if (node.id === id) return node; return null; };
 
+test("topology compares names numerically and uses IDs to break equivalent name ties", () => {
+  const { nodes } = buildTopology({
+    apps: [
+      { id: "z-2", name: "desk2", app: "codex" },
+      { id: "first", name: "Desk1", app: "codex" },
+      { id: "last", name: "desk10", app: "codex" },
+      { id: "a-2", name: "DESK02", app: "codex" },
+    ],
+  });
+  assert.deepEqual(nodes[0].children.map((node) => node.id), ["net:first", "net:a-2", "net:z-2", "net:last"]);
+});
+
 test("a seat's one name: its session name before the @, else pod-member, never a dotted id when its pod is known", () => {
   assert.equal(seatName({ node: "n", seat: "dev-build@kernel", logicalId: "dev.build", pod: "dev" }), "dev-build");
   assert.equal(seatName({ node: "n", seat: null, logicalId: "dev.build", pod: "dev" }), "dev-build", "the pod is part of its name");
@@ -212,4 +224,12 @@ test("kit 1.22.1: Mistral and Grok are chat apps; their kind is Chat agent", asy
   for (const app of ["mistral", "grok"]) { assert.equal(placeOf(app), "chat", app); assert.equal(KINDS[app], "Chat agent", app); }
   assert.deepEqual([APPS.mistral, APPS.grok], ["Mistral", "Grok"]);
   assert.equal(placeOf("hermes"), "personal", "Hermes is a personal agent"); assert.equal(placeOf("openclaw"), "personal"); assert.equal(placeOf("cursor"), "coding"); assert.equal(placeOf("mistral"), "chat"); assert.equal(placeOf("nobody-knows"), "internet", "an unknown app is Other agents")
+});
+
+// Kit 1.36.3: a Gemini CLI agent on a named computer read "on the internet".
+test("Gemini CLI is a coding agent, grouped with Claude Code and Codex; the Gemini chat app stays a chat app", async () => {
+  const { placeOf, CODING } = await import("../web/kit/topology.mjs");
+  assert.ok(CODING.has("gemini-cli"));
+  assert.equal(placeOf("gemini-cli"), "coding");
+  assert.equal(placeOf("gemini"), "chat");
 });

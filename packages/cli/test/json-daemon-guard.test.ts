@@ -18,6 +18,7 @@ import { restoreCommand } from "../src/commands/restore.js";
 import { rigCommand } from "../src/commands/rig.js";
 import { seatCommand } from "../src/commands/seat.js";
 import { skillCommand } from "../src/commands/skill.js";
+import { streamCommand } from "../src/commands/stream.js";
 
 function unreachableDaemonDeps(): LifecycleDeps {
   return {
@@ -61,38 +62,60 @@ const cases: Array<[string, Factory, string[]]> = [
   ["seat runtime-home", seatCommand as Factory, ["seat", "runtime-home", "impl@demo"]],
   ["seat set-resume-token", seatCommand as Factory, ["seat", "set-resume-token", "impl@demo", "--token-stdin", "--reason", "test"]],
   ["skill audit", skillCommand as Factory, ["skill", "audit"]],
+  ["stream emit", streamCommand as Factory, ["stream", "emit", "--source", "impl@demo", "--body", "hello"]],
+  ["stream list", streamCommand as Factory, ["stream", "list"]],
+  ["stream show", streamCommand as Factory, ["stream", "show", "item-1"]],
+  ["stream archive", streamCommand as Factory, ["stream", "archive", "item-1"]],
+  ["stream subscribe", streamCommand as Factory, ["stream", "subscribe", "impl@demo"]],
+  ["stream unsubscribe", streamCommand as Factory, ["stream", "unsubscribe", "impl@demo"]],
+  ["stream subscriptions", streamCommand as Factory, ["stream", "subscriptions"]],
+  ["stream read", streamCommand as Factory, ["stream", "read"]],
+  ["stream act", streamCommand as Factory, ["stream", "act", "item-1", "--work", "qitem-1"]],
 ];
+
+async function runUnreachable(makeCommand: Factory, argv: string[]) {
+  const clientFactory = vi.fn();
+  const program = new Command();
+  program.exitOverride();
+  program.addCommand(makeCommand({
+    lifecycleDeps: unreachableDaemonDeps(),
+    clientFactory,
+    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+    readStdin: async () => "token",
+  } as never));
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { stdout.push(args.join(" ")); });
+  const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { stderr.push(args.join(" ")); });
+  const previousExitCode = process.exitCode;
+  process.exitCode = undefined;
+  let exitCode: number | string | undefined;
+  try {
+    await program.parseAsync(["node", "rig", ...argv, "--json"]);
+  } finally {
+    exitCode = process.exitCode;
+    process.exitCode = previousExitCode;
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  }
+  return { stdout, stderr, exitCode, clientFactory };
+}
 
 describe("--json when the daemon cannot be reached", () => {
   it.each(cases)("%s prints the guard error as JSON and exits 1", async (_name, makeCommand, argv) => {
-    const clientFactory = vi.fn();
-    const program = new Command();
-    program.exitOverride();
-    program.addCommand(makeCommand({
-      lifecycleDeps: unreachableDaemonDeps(),
-      clientFactory,
-      readFile: (p: string) => fs.readFileSync(p, "utf-8"),
-      readStdin: async () => "token",
-    } as never));
-    const stdout: string[] = [];
-    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { stdout.push(args.join(" ")); });
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const previousExitCode = process.exitCode;
-    process.exitCode = undefined;
-    let exitCode: number | string | undefined;
-    try {
-      await program.parseAsync(["node", "rig", ...argv, "--json"]);
-    } finally {
-      exitCode = process.exitCode;
-      process.exitCode = previousExitCode;
-      logSpy.mockRestore();
-      errSpy.mockRestore();
-    }
-
+    const { stdout, exitCode, clientFactory } = await runUnreachable(makeCommand, argv);
     expect(exitCode).toBe(1);
     expect(clientFactory).not.toHaveBeenCalled();
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({
       error: { fact: expect.any(String), consequence: expect.any(String), action: expect.any(String) },
     });
+  });
+
+  it("stream watch keeps the guard error out of its item stream", async () => {
+    const { stdout, stderr, exitCode, clientFactory } = await runUnreachable(streamCommand as Factory, ["stream", "watch"]);
+    expect(exitCode).toBe(1);
+    expect(clientFactory).not.toHaveBeenCalled();
+    expect(stdout).toEqual([]);
+    expect(stderr.join("\n")).toContain("Error:");
   });
 });

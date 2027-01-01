@@ -177,9 +177,17 @@ export interface SeatSwitchReport {
   next?: string;
 }
 
+/** #2771: one rig's view of the read model, or why no single rig was picked. */
+export type RigReadModelResult =
+  | { ok: true; model: FourBlockReadModel }
+  | { ok: false; code: "unknown_rig"; message: string }
+  | { ok: false; code: "rig_ambiguous"; message: string; candidates: string[] };
+
 export interface ProviderService {
   /** The ONE four-block read model; the filtered block routes are projections of this. */
   getReadModel(): Promise<FourBlockReadModel>;
+  /** `rig` is an id or a unique active name. Optional so older or stub services answer 503. */
+  getRigReadModel?(rig: string): Promise<RigReadModelResult>;
   /** Resolve the target/seat state at call time (validate-at-use) and return the safety verdict. */
   precheck(input: ProviderPrecheckInput, seatRestart?: SeatRestart, claudeSeat?: ClaudeSeatRelaunch): Promise<PrecheckResult>;
   /** Precheck-gated switch; returns an explicit business outcome (never a transport error). With the seat's restart it

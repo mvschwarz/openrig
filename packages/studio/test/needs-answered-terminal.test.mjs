@@ -15,6 +15,8 @@ for (const [name, extra, link] of [
   // The asker comes first, as on the open card: an agent that asked on a person's behalf has the link; a person asking through an agent doesn't.
   ['agent asker', {asker:{kind:'agent',name:'dev-build',address:'dev-build@starter'},from:{kind:'person',name:'Maya',address:'maya@external'}}, true],
   ['person asker', {asker:{kind:'person',name:'Maya',address:'maya@external'}}, false],
+  // An agent that has left: no one to reach, on the receipt as on the open card.
+  ['gone agent', {senderGone:{note:'dev-build was removed from starter.'}}, false],
 ]) test(`the immediate answered receipt retains only ${name}'s available terminal`, async () => {
   const id='qitem-terminal-'+name.replaceAll(' ','-');
   const item={id,title:'Choose word matching',revision:'dr-1',layer:'current',open:true,

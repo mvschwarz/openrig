@@ -271,6 +271,41 @@ describe("dependency graph re-entry through a routed exit", () => {
     expect(runtime.trailLog.listForInstance(run.id)).toHaveLength(4);
   });
 
+  it("moves the frontier to the step a waiting exit routes to, so that step can close", async () => {
+    const run = await start(`workflow:
+  id: waiting-route
+  version: 1
+  entry: {role: owner}
+  roles:
+    owner: {preferred_targets: [owner@rig]}
+  steps:
+    - id: implement
+      actor_role: owner
+      depends_on: []
+      allowed_exits: [handoff]
+    - id: review
+      actor_role: owner
+      depends_on: [implement]
+      allowed_exits: [done, waiting]
+      next_hop: {on: {waiting: chase}}
+    - id: chase
+      actor_role: owner
+      depends_on: [review]
+      allowed_exits: [done]
+`);
+    const implemented = await project(run.id, run.entry, "handoff");
+    const reviewPacket = packetFor(implemented, "review");
+    const routed = await runtime.project({ instanceId: run.id, currentPacketId: reviewPacket,
+      actorSession: "owner@rig", exit: "waiting" });
+    expect(routed.nextStepIds).toEqual(["chase"]);
+    const chasePacket = packetFor(routed, "chase");
+    expect(routed.instance.currentFrontier).toEqual([chasePacket]);
+    expect(routed.instance.status).toBe("active");
+
+    const chased = await project(run.id, chasePacket, "done");
+    expect(chased.instance.status).toBe("completed");
+  });
+
   it("opens the gate when the clock steps back in a run with no routed exit", async () => {
     clock = new Date("2026-10-05T10:00:00.000Z");
     const run = await start(STRAIGHT);

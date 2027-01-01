@@ -27,6 +27,10 @@ import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js"
 import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
 import { ProviderAccountRefsRepository } from "../src/domain/provider/provider-account-refs.js";
 import { ProviderAccountAssignmentsRepository } from "../src/domain/provider/provider-account-assignments.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { buildCodexResumeDisplay, codexResumeDisplayNotes, CODEX_RESUME_VERSION_NOT_RECORDED } from "../src/domain/native-resume-probe.js";
+import { codexMemberLaunch, validateCodexMemberPermissions } from "../src/domain/codex-member-permissions.js";
+import { observeCodexSandbox, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 
 // No test here may read a real Codex home: the fake io answers every native-thread read. The real resolver is watched for
 // the whole file, and any call fails the test that made it.
@@ -124,6 +128,8 @@ interface WorldOptions {
   paneCommandBefore?: string;
   /** #3385: the launcher's openrig-core upgrade step, recorded in `calls`; its answer is why the upgrade still waits. */
   upgrade?: (nodeId: string, home: string) => Promise<string | undefined>;
+  /** #5016: the launch facts the fake resume builder returns with its command, as the Codex adapter's builder does. */
+  appliedLaunch?: AppliedLaunchObservation;
 }
 
 const dbs: Database.Database[] = [];
@@ -275,6 +281,8 @@ function world(options: WorldOptions = {}) {
   const launches: Array<{ command: string; resumeToken: string }> = [];
   /** The Codex home each resume proof was asked to read. */
   const proofHomes: Array<string | undefined> = [];
+  /** The built commands the operation reported as dispatched (resumeCommandDispatched). */
+  const dispatched: string[] = [];
   const builds: Array<{ running?: unknown; launchWrapper?: string[]; launchShell?: string }> = [];
   /** Whether each resume command was built as a preview (one that may not write the Codex config). */
   const previews: boolean[] = [];
@@ -346,7 +354,7 @@ function world(options: WorldOptions = {}) {
         + `${binding.effort ? ` -c 'model_reasoning_effort="${binding.effort}"'` : ""} -s workspace-write`
         + `${running?.networkOverride ? " -c 'sandbox_workspace_write.network_access=true'" : ""} resume`
         + `${(running?.addDirs ?? []).map((dir) => ` --add-dir '${dir}'`).join("")} '${opts.resumeToken}'`;
-      return { ok: true as const, core, command: `env CODEX_HOME='${HOME}' ${core}` };
+      return { ok: true as const, core, command: `env CODEX_HOME='${HOME}' ${core}`, ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendResumeCommand(_session: string, command: string, resumeToken: string, _nodeId?: string, home?: string): Promise<HarnessLaunchResult> {
       launches.push({ command, resumeToken });
@@ -361,6 +369,9 @@ function world(options: WorldOptions = {}) {
       proofHomes.push(home);
       maybeThrow("verifyResumeInPane");
       return options.launch ?? { ok: true };
+    },
+    resumeCommandDispatched(command: string): void {
+      dispatched.push(command);
     },
     ...(options.upgrade ? {
       async upgradeCorePluginForResume(nodeId: string, home: string): Promise<string | undefined> {
@@ -411,7 +422,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, eventBus, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
+  return { db, eventBus, service, node, session, calls, launches, dispatched, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -1226,6 +1237,18 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
       "verifyResumeInPane", "restore remain-on-exit null"]);
   });
 
+  // The direct respawn runs the built command itself, so it reports the dispatch, and the adapter commits what
+  // that build deferred until then (sendResumeCommand does this for a typed command). A respawn that fails reports nothing.
+  it("direct-native: the respawned command is reported as dispatched; a respawn that fails reports nothing", async () => {
+    const ok = world({ shape: "direct_native", remainOnExit: null });
+    await ok.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    // Red before this change: nothing was reported, so the adapter never committed the build's deferred roots.
+    expect(ok.dispatched).toEqual([`env CODEX_HOME='${HOME}' codex -m 'gpt-5.5' -s workspace-write resume '${TOKEN}'`]);
+    const failed = world({ shape: "direct_native", throwAt: "respawnPane", remainOnExit: null });
+    await failed.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    expect(failed.dispatched).toEqual([]);
+  });
+
   it("direct-native failure keeps the dead pane held and says so", async () => {
     const w = world({ shape: "direct_native", remainOnExit: "off", launch: { ok: false, error: "readiness timeout", recovery: "attention_required" } });
     const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
@@ -1239,6 +1262,99 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
     rigRepo.addNode(rigRepo.findRigsByName("r")[0]!.id, "dev.peer", { runtime: "codex", cwd: "/work" });
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(result).toMatchObject({ peers: [{ logicalId: "dev.peer", home: "unknown", effect: expect.stringContaining("Not restarted; account unverified") }] });
+  });
+});
+
+// #5016: the printed recovery command picks a workspace-write envelope's writable_roots form from the Codex version in the
+// seat's current launch facts. An in-place restart keeps the occupant generation, so a replacement it dispatched records its
+// own facts there, as a Claude in-place restart does; one it never dispatched leaves them as they were.
+describe("#5016: an in-place restart records the replacement's launch facts for the printed recovery command", () => {
+  const envelope = validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "never" });
+  const launchFacts = (codexVersion?: string): AppliedLaunchObservation =>
+    ({ ...codexMemberLaunch(envelope).observation, ...(codexVersion ? { codexVersion } : {}) });
+  /** The seat's last managed launch recorded `prior`; the store is what the printed command reads. */
+  const recorded = (w: ReturnType<typeof world>, prior: AppliedLaunchObservation) => {
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.recordGeneration(w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid, prior)).toBe(true);
+    return store;
+  };
+  /** The printed recovery command and its notes, from the seat's current launch facts. */
+  const printed = (store: AppliedLaunchObservationStore, nodeId: string) => {
+    const input = { codexPermissions: envelope, recordedLaunch: store.readCurrent(nodeId) };
+    return { command: buildCodexResumeDisplay(TOKEN, input).command, notes: codexResumeDisplayNotes(input) };
+  };
+
+  it.each(["shell_backed", "direct_native"] as const)("%s: a restart onto Codex 0.178.0 records it, so the printed command leaves writable_roots out", async (shape) => {
+    // Red before: the restart kept the 0.177.4 launch's facts, so the printed command still sent writable_roots=[], the
+    // older Codex's form, with no note.
+    const w = world({ shape, ...(shape === "direct_native" ? { remainOnExit: null } : {}), appliedLaunch: launchFacts("0.178.0") });
+    const store = recorded(w, launchFacts("0.177.4"));
+    expect(printed(store, w.node.id).command).toContain("sandbox_workspace_write.writable_roots=[]");
+    // A plan builds the same command and records nothing.
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(store.readCurrent(w.node.id)?.codexVersion).toBe("0.177.4");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up Codex 0.178.0" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified", paneShape: shape });
+    expect(store.readCurrent(w.node.id)).toMatchObject(launchFacts("0.178.0"));
+    const after = printed(store, w.node.id);
+    expect(after.command).not.toContain("writable_roots");
+    expect(after.notes).toEqual([]);
+  });
+
+  it("a restart back onto Codex 0.177.4 records it, so the printed command sends writable_roots=[] again", async () => {
+    // Red before: the 0.178.0 launch's facts stayed, so the printed command left writable_roots out for a seat now on 0.177.4.
+    const w = world({ appliedLaunch: launchFacts("0.177.4") });
+    const store = recorded(w, launchFacts("0.178.0"));
+    expect(printed(store, w.node.id).command).not.toContain("writable_roots");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "roll back to Codex 0.177.4" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(store.readCurrent(w.node.id)?.codexVersion).toBe("0.177.4");
+    expect(printed(store, w.node.id)).toEqual({ command: expect.stringContaining("sandbox_workspace_write.writable_roots=[]"), notes: [] });
+  });
+
+  it("a replacement whose Codex version wasn't read clears the recorded one, and the printed command says it isn't recorded", async () => {
+    // Red before: the 0.177.4 launch's version stayed, so the printed command kept writable_roots=[] with no note.
+    const w = world({ appliedLaunch: launchFacts() });
+    const store = recorded(w, launchFacts("0.177.4"));
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up the new Codex" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(store.readCurrent(w.node.id)).not.toBeNull();
+    expect(store.readCurrent(w.node.id)?.codexVersion).toBeUndefined();
+    expect(printed(store, w.node.id)).toEqual({ command: expect.not.stringContaining("writable_roots"), notes: [CODEX_RESUME_VERSION_NOT_RECORDED] });
+  });
+
+  it("the real resume builder's facts, which leave out a version it didn't read, clear the recorded one too", async () => {
+    // Red before: the 0.177.4 launch's version stayed. The adapter leaves the key out rather than setting it empty, so the
+    // restart has to clear it instead of merging over it.
+    const w = world({ realResumeBuilder: "without_env" });
+    const store = recorded(w, { ...observeCodexSandbox("-s workspace-write"), networkOverride: false, codexVersion: "0.177.4" });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up the new Codex" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(store.readCurrent(w.node.id)).toMatchObject({ value: "workspace-write", networkOverride: false });
+    expect(store.readCurrent(w.node.id)?.codexVersion).toBeUndefined();
+  });
+
+  it.each(["shell_backed", "direct_native"] as const)("%s: a replacement that started but wasn't proven records its facts: it was started with the relaunch's arguments", async (shape) => {
+    // Red before: the 0.177.4 launch's facts stayed, though the 0.178.0 relaunch was started in the pane.
+    const w = world({ shape, remainOnExit: "off", appliedLaunch: launchFacts("0.178.0"),
+      launch: { ok: false, error: "Codex resume could not be proven within the resume window: no_log_row.", recovery: "attention_required", resumeUnproven: true } });
+    const store = recorded(w, launchFacts("0.177.4"));
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up Codex 0.178.0" })).toMatchObject({ ok: true, outcome: "incomplete" });
+    expect(store.readCurrent(w.node.id)?.codexVersion).toBe("0.178.0");
+  });
+
+  it.each<[string, WorldOptions, string]>([
+    ["Codex survives TERM and KILL", { codexIgnoresSignals: true }, "not_started"],
+    ["the direct-native pane can't be held", { shape: "direct_native", remainOnExit: "off", holdFails: "write" }, "not_started"],
+    ["the resume command couldn't be typed", { launch: { ok: false, error: "Failed to send launch command: injected" } }, "incomplete"],
+  ])("nothing dispatched (%s): the recorded launch facts stay as they were", async (_label, options, outcome) => {
+    // Green before and after: a replacement that never started runs nothing new, so the prior launch's facts still hold.
+    const w = world({ ...options, appliedLaunch: launchFacts("0.178.0") });
+    const store = recorded(w, launchFacts("0.177.4"));
+    const before = store.readCurrent(w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up Codex 0.178.0" })).toMatchObject({ ok: true, outcome });
+    expect(store.readCurrent(w.node.id)).toEqual(before);
+    expect(printed(store, w.node.id).command).toContain("sandbox_workspace_write.writable_roots=[]");
   });
 });
 
@@ -2085,7 +2201,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         ? w.launches[0]!.command
         : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
       expect(launchedCommand).toContain(expectedPrefix);
-      expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
+      expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
       expect(launchedCommand).toContain(`'${TOKEN}' -C '/work' --add-dir '/shared/one'`);
       // The running Codex kept its login shell, so the relaunch does too.
       expect(launchedCommand).not.toContain("allow_login_shell");
@@ -2137,7 +2253,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect(w.builds).toEqual([{ running: { networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] } }]);
     expect("launchWrapper" in w.builds[0]!).toBe(false);
     expect("launchShell" in w.builds[0]!).toBe(false);
-    expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' resume '${TOKEN}'`);
+    expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer="user"' -m 'gpt-5.5' resume '${TOKEN}'`);
     expect(w.launches[0]!.command).not.toContain("mtn");
   });
 
@@ -2637,5 +2753,51 @@ describe("the conversation plugin override on an in-place restart", () => {
     const plan = await world({ codexConfigHome: home(NAMED), codexVersion: "0.150.1", runningArgs: `${BASE} resume ${TOKEN}` })
       .service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(plan).toMatchObject({ ok: true, warnings: [expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin openrig@openrig-app out of this seat")] });
+  });
+});
+
+// A floor seat started before OpenRig named the person as its Codex approvals reviewer gains that flag on its first
+// in-place restart: it's OpenRig's own launch flag, not drift. Another reviewer on the running Codex still refuses.
+describe("the approvals reviewer on an in-place restart", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
+  const REVIEWER = 'approvals_reviewer="user"';
+  const BASE = "-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false";
+  function home(config = ""): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "inplace-reviewer-")); roots.push(root);
+    const dir = path.join(root, "codex");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "activity-relay.cjs"), "");
+    fs.writeFileSync(path.join(dir, "config.toml"), config);
+    return dir;
+  }
+
+  it("restarts a floor seat started without it, and the relaunch names the person", async () => {
+    const w = world({ codexConfigHome: home(), runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`-c '${REVIEWER}'`);
+  });
+
+  it("a reviewer already passed is no change; another reviewer on the running Codex still refuses", async () => {
+    expect(await world({ codexConfigHome: home(), runningArgs: `${BASE} -c ${REVIEWER} resume ${TOKEN}` }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: true });
+    expect(await world({ codexConfigHome: home(), runningArgs: `${BASE} -c approvals_reviewer="auto_review" resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config approvals_reviewer"] } });
+  });
+
+  it("a seat whose Codex config names a reviewer restarts without the flag", async () => {
+    const w = world({ codexConfigHome: home('approvals_reviewer = "auto_review"\n'), runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).not.toContain("approvals_reviewer");
+  });
+
+  it("a seat running with the person as reviewer whose Codex config now names one is refused, not relaunched under the config's", async () => {
+    const w = world({ codexConfigHome: home('approvals_reviewer = "auto_review"\n'), runningArgs: `${BASE} -c ${REVIEWER} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config approvals_reviewer"] } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: false, code: "settings_drift" });
+    expect(w.launches).toEqual([]);
   });
 });

@@ -16,6 +16,10 @@ import { contextSampleOwnership } from "./context-sample-ownership.js";
 
 /** Default polling interval: 30 seconds. */
 export const DEFAULT_POLL_INTERVAL_MS = 30_000;
+/** Codex seats whose context reads run together in a poll (see startCodexBatch). */
+export const CODEX_READ_BATCH = 4;
+type CodexRead = { kind: "read"; sample: ContextUsage } | { kind: "skipped" } | { kind: "failed"; error: unknown };
+const codexCanRead = (session: { runtime: string | null; resume_token: string | null }) => session.runtime === "codex" && !!session.resume_token;
 
 interface EligibleSession {
   node_id: string;
@@ -111,14 +115,22 @@ export class ContextMonitor {
     const sessions = this.getEligibleSessions();
     // One pass per poll: the seats re-checked this poll share their process listings; the next poll starts fresh.
     const pass = new ObservationPass();
-    for (const session of sessions) {
-      if (!this.isCurrentSession(session, true)) continue;
+    const codexReads = new Map<EligibleSession, Promise<CodexRead>>();
+    for (const [index, session] of sessions.entries()) {
+      if (!this.isCurrentSession(session, true)) {
+        // A read this seat's batch already began is waited for and its result dropped, so the next batch never runs
+        // beside it and the poll never ends before it.
+        await codexReads.get(session);
+        continue;
+      }
+      if (codexCanRead(session) && !codexReads.has(session)) this.startCodexBatch(sessions, index, pass, codexReads);
       let observed: ContextUsage | null = null;
       let sampleAccepted = false;
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
-          const sample = this.readContextUsage(session);
+          const sample = await this.takeContextUsage(session, pass, codexReads);
+          if (!this.isCurrentSession(session, true)) continue;
           observed = this.store.persist(session.node_id, sample);
           sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
@@ -145,6 +157,7 @@ export class ContextMonitor {
           }
         } catch {
           observed = null;
+          if (!this.isCurrentSession(session, true)) continue;
           // One bad session must not crash polling for others
           try {
             this.store.persist(session.node_id, this.store.unknownUsage("parse_error"));
@@ -332,7 +345,35 @@ export class ContextMonitor {
     `).all(...(nodeId === undefined ? [] : [nodeId])) as EligibleSession[];
   }
 
-  private readContextUsage(session: EligibleSession) {
+  /** Starts this Codex seat's context read and those of the next Codex seats after it, up to CODEX_READ_BATCH, together.
+   *  Each runs as a pass participant, so their post-read process checks share one listing begun after every one of
+   *  their calls. Only the reads run ahead: persisting, readiness and compaction stay in the poll's order below. A
+   *  batch starts only when the poll reaches its first seat, so no sample is read more than one batch ahead of use. */
+  private startCodexBatch(sessions: EligibleSession[], index: number, pass: ObservationPass,
+    reads: Map<EligibleSession, Promise<CodexRead>>): void {
+    const batch = sessions.slice(index).filter(session => codexCanRead(session) && !reads.has(session)).slice(0, CODEX_READ_BATCH);
+    for (const session of batch) {
+      reads.set(session, pass.participate(async (): Promise<CodexRead> => {
+        try {
+          // The same check the poll makes before a read; a seat that changed is read again, inline, if it is current then.
+          if (!this.isCurrentSession(session, true)) return { kind: "skipped" };
+          return { kind: "read", sample: await this.readContextUsage(session, pass) };
+        } catch (error) {
+          return { kind: "failed", error };
+        }
+      }));
+    }
+  }
+
+  private async takeContextUsage(session: EligibleSession, pass: ObservationPass, reads: Map<EligibleSession, Promise<CodexRead>>) {
+    const read = reads.get(session);
+    if (!read) return this.readContextUsage(session, pass);
+    const result = await read;
+    if (result.kind === "failed") throw result.error;
+    return result.kind === "read" ? result.sample : this.readContextUsage(session, pass);
+  }
+
+  private readContextUsage(session: EligibleSession, pass: ObservationPass) {
     // A Pi seat's usage arrives as persisted entries its runner posts (no sidecar to poll), so the same tick
     // reads the store the runner already wrote — one sampler, not a second one.
     if (session.runtime === "pi") {
@@ -340,10 +381,10 @@ export class ContextMonitor {
     }
 
     if (session.runtime === "codex") {
-      return this.store.readCodexAndNormalize({
+      return this.store.readObservedCodexAndNormalize({
         threadId: session.resume_token,
         sessionName: session.session_name,
-      });
+      }, pass);
     }
 
     // Launched Claude seats receive the collector in launch settings. Only an adopted session needs its cwd updated.

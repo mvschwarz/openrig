@@ -87,3 +87,20 @@ test("the page: a 503 that isn't the no-Python answer is unknown: 'Couldn't chec
   assert.doesNotMatch(h, /data-signin-no-python|Python/);
   assert.equal(noPython({ ok: false, status: 503 }), false); assert.equal(noPython(NOPY), true);
 });
+
+// A 503 whose body stalls after its headers is read only while the page waits: when the page goes, the read to the apps runtime goes too.
+test("the host: a sign-in 503 that stalls after its headers is let go when the page goes", async (t) => {
+  let closed = false;
+  const sdk = http.createServer((req, res) => { res.writeHead(503, { "content-type": "application/json" }); res.write("{"); req.socket.on("close", () => { closed = true; }); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => { sdk.closeAllConnections?.(); sdk.close(); });
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: false, appsRoot: null, roots: {},
+    origins: [], dataDir: null, studioDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}` };
+  const h = await createHost(cfg, {}); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { s.closeAllConnections?.(); s.close(); }); cfg.port = s.address().port;
+  const ac = new AbortController();
+  const asked = fetch(`http://127.0.0.1:${cfg.port}/api/signin`, { signal: ac.signal }).catch(() => "gone");
+  await new Promise((r) => setTimeout(r, 200));
+  ac.abort(); await asked;
+  for (let i = 0; i < 20 && !closed; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(closed, true, "the runtime's stalled answer is let go with the page");
+});

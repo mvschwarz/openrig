@@ -36,8 +36,8 @@ export interface PredecessorRecapResolverDeps {
   /** Claude: the name-keyed sidecar carries `transcript_path` + `session_id`; both ride the read so
    *  the caller can verify WHOSE record the name currently points at. */
   readClaudeRecord: (sessionName: string) => { transcriptPath: string | null; sessionId: string | null };
-  /** Codex: normalized usage carries `rollout_path`; resolve it from the thread id (resume token). */
-  readCodexTranscriptPath: (args: { threadId: string | null; sessionName: string }) => string | null;
+  /** Codex: resolve the departing thread in its verified running home, independently of the next launch's home. */
+  readCodexTranscriptPath: (args: { threadId: string | null; sessionName: string }) => string | null | Promise<string | null>;
   /** Look up the departing session's resume token by node + session name (codex thread id; for a
    *  claude row this is the predecessor's session uuid — the sidecar-ownership verifier). */
   lookupResumeToken: (nodeId: string, sessionName: string) => string | null;
@@ -66,13 +66,16 @@ export function recapFromRecord(path: string, opts: { parseExchanges?: (path: st
   return { recap: recap.map((ex) => boundExchange(ex, maxChars)), recordPath: path };
 }
 
-export function makePredecessorRecapResolver(deps: PredecessorRecapResolverDeps): PredecessorRecapResolver {
-  return ({ nodeId, runtime, sessionName }): PredecessorRecapResolution => {
+export function makePredecessorRecapResolver(deps: PredecessorRecapResolverDeps) {
+  return async ({ nodeId, runtime, sessionName }: Parameters<PredecessorRecapResolver>[0]): Promise<PredecessorRecapResolution> => {
     let path: string | null;
     if (runtime === "codex") {
       const threadId = deps.lookupResumeToken(nodeId, sessionName);
       if (!threadId) return { unavailableReason: "no resume token recorded for the departing codex session" };
-      path = deps.readCodexTranscriptPath({ threadId, sessionName });
+      path = await deps.readCodexTranscriptPath({ threadId, sessionName });
+      if (deps.lookupResumeToken(nodeId, sessionName) !== threadId) {
+        return { unavailableReason: "the departing codex conversation changed while its record was being resolved" };
+      }
       if (!path) return { unavailableReason: `no rollout record found for codex thread ${threadId}` };
     } else {
       const record = deps.readClaudeRecord(sessionName);

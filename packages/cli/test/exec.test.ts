@@ -198,6 +198,26 @@ describe("rig exec", () => {
     expect(readRows(h.queueFile)["qitem-task"]!.state).toBe("in-progress");
   }, 30_000);
 
+  it("#4903: reports the run's events in order: started, the session, its updates, finished, then the terminal outcome", async () => {
+    const eventsFile = join(mkdtempSync(join(tmpdir(), "exec-events-")), "events.jsonl");
+    const h = setup("scenario:reply PONG", { EXEC_EVENTS_FILE: eventsFile });
+    const started = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(started.code).toBe(0);
+    const run = await ended(h, startedId(started.out)!);
+    const events = await until(() => {
+      if (!existsSync(eventsFile)) return undefined;
+      const lines = readFileSync(eventsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown>; at?: string });
+      return lines.at(-1)?.type === "run.outcome" ? lines : undefined;
+    });
+    // The run record's states, as the issue's run.state has them: requested (when rig exec run recorded it), started, finished.
+    expect(events.map((e) => e.type)).toEqual(["run.state", "run.state", "session.bound", "prompt.started", "session.update", "session.update", "session.update", "run.state", "run.outcome"]);
+    expect(events[0]!.data).toEqual({ state: "requested" });
+    expect(events[0]!.at).toBe(run.requestedAt);
+    expect(events[1]!.data).toEqual({ state: "started" });
+    expect(events[7]!.data).toEqual({ state: "finished" });
+    expect(events[8]!.data).toEqual({ outcome: "completed", stopReason: "end_turn" });
+  }, 30_000);
+
   it("keeps running after the calling CLI exits, and records the outcome as the agent's report", async () => {
     const h = setup("scenario:slow");
     const started = await rig(h, ["run", "qitem-task", "--harness", "claude"]);
@@ -216,6 +236,19 @@ describe("rig exec", () => {
     expect(status.out).toContain("finished, outcome completed: the agent ended its turn (end_turn)");
     expect(status.out).toContain("The outcome is the agent's report, not acceptance: the row stays open for its custodian to judge and close.");
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
+  }, 40_000);
+
+  it("waits for the existing run selected by queue row and prints one final JSON record", async () => {
+    const h = setup("scenario:slow");
+    const detached = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(detached.code, detached.out).toBe(0);
+    const runId = startedId(detached.out);
+    expect(runId).toBeDefined();
+
+    const waited = await rig(h, ["status", "qitem-task", "--wait", "--json"]);
+    expect(waited.code).toBe(0);
+    expect(JSON.parse(waited.out)).toMatchObject({ runId, state: "finished", outcome: "completed" });
+    expect(runIds(h)).toEqual([runId]);
   }, 40_000);
 
   it.each([

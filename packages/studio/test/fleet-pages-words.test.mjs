@@ -146,6 +146,13 @@ test("Needs you with paired machines its read didn't ask: the line, beside (neve
   assert.match(part.innerHTML, /Needs you may be incomplete: Dock couldn't be checked just now/); assert.match(part.innerHTML, /Questions your teams on Rosa's laptop and Dock ask you don't show here yet/);
 });
 
+test("Needs you with a paired machine that isn't connected: said once, never as 'may be incomplete'", async () => {
+  const e = fakeEl({ innerHTML: "" });
+  await needs.main(e, { layer: "current", stream: "all" }, needsCtx(needsBody({ machinesCovered: ["laptop", "m-dock"], machinesOff: [{ name: "Dock", since: null }] }), MACHINES), signal); await settle();
+  assert.equal((e.innerHTML.match(/Dock isn't connected yet, so questions from its teams show here once it is\./g) ?? []).length, 1, e.innerHTML);
+  assert.doesNotMatch(e.innerHTML, /may be incomplete|couldn't be checked/);
+});
+
 test("Needs you with no paired machines, or every one asked: no line", async () => {
   for (const [body, machines] of [[needsBody({ machinesCovered: [] }), NONE], [needsBody({ machinesCovered: ["laptop", "m-dock"] }), MACHINES], [needsBody({ machinesCovered: null }), MACHINES]]) {
     const e = fakeEl({ innerHTML: "" });
@@ -183,9 +190,9 @@ test("Files with no folders here and paired machines: this machine's name and wh
   for (const roots of [{ roots: [] }, { ok: false, why: "No folders are shared on this machine.", none: true }]) {
     const el = fakeEl({});
     await filesPlace.main(el, { root: "", path: "" }, filesCtx(roots, MACHINES), signal);
-    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Locations\.<\/p>/, el.innerHTML);
+    assert.match(el.innerHTML, /<p class="v2-sub">harbor-box shares no folders\. Your other machines' shared folders are listed under Machines\.<\/p>/, el.innerHTML);
   }
-  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Locations.");
+  assert.equal(FWORDS.noFoldersFleet("harbor-box"), "harbor-box shares no folders. Your other machines' shared folders are listed under Machines.");
 });
 
 test("Files on a paired machine: its folders through home's Core, read only; its own line when it shares none or can't be read; text only", async () => {
@@ -202,7 +209,7 @@ test("Files on a paired machine: its folders through home's Core, read only; its
     "/api/places/machinefiles/laptop/tree?root=m%3Alaptop%3Awork&path=plan.md": { ok: false, status: 404 },
     "/api/places/machinefiles/laptop/read?root=m%3Alaptop%3Awork&path=plan.md": { text: "hello", truncated: false } };
   const ctx = { workspace: "harbor-box", href: (t) => (t.file ? `/files/${encodeURIComponent(t.file.root)}/${t.file.path}` : "/"), api: async (p) => reads[p] ?? { ok: false, status: 404 } };
-  const at = async (route) => { const inner = fakeEl({}), el = fakeEl({ querySelector: () => inner }); await filesPlace.main(el, route, ctx, signal); return `${el.innerHTML}\n${inner.innerHTML}`; };
+  const at = async (route) => { const inner = fakeEl({ querySelector: () => null }), el = fakeEl({ querySelector: () => inner }); await filesPlace.main(el, route, ctx, signal); return `${el.innerHTML}\n${inner.innerHTML}`; };
   const laptop = await at({ root: "m:laptop", path: "" });
   assert.match(laptop, /<h1 class="v2-title">Rosa's laptop<\/h1><p class="v2-sub">1 folder shared · read only here<\/p>/); assert.match(laptop, />work</);
   assert.match(await at({ root: "m:m-dock", path: "" }), /Dock shares no folders\. Its owner can share some with OPENRIG_FILES_ALLOWLIST on its OpenRig\./);
@@ -210,11 +217,11 @@ test("Files on a paired machine: its folders through home's Core, read only; its
   assert.match(folder, /<a href="\/files\/m%3Alaptop\/">Rosa's laptop<\/a>[\s\S]*?<span aria-current="page">work<\/span>/, "crumbs: the machine's name, then the folder's");
   assert.match(folder, /plan\.md/);
   const file = await at({ root: "m:laptop:work", path: "plan.md" });
-  assert.match(file, /Read only: change it on Rosa's laptop\./); assert.doesNotMatch(file, /download=/, "no download: raw bytes stay on that machine");
+  assert.match(file, /Read only: change it on Rosa's laptop\./); assert.match(file, /href="\/api\/studio\/files\/raw\?root=m%3Alaptop%3Awork&amp;path=plan\.md" download="plan\.md"/, "Download, from that machine's bytes");
   assert.match(file, /<article class="doc">[\s\S]*?<p>hello<\/p>/, "its markdown, read through home's Core");
   reads["/api/places/machinefiles/laptop/tree?root=m%3Alaptop%3Awork&path=shot.png"] = { ok: false, status: 404 };
   const pic = await at({ root: "m:laptop:work", path: "shot.png" });
-  assert.doesNotMatch(pic, /<img/); assert.match(pic, /Pictures, PDFs and pages open on Rosa's laptop itself; this Studio shows its text files\./);
+  assert.match(pic, /<img alt="shot\.png" src="\/api\/studio\/files\/raw\?root=m%3Alaptop%3Awork&amp;path=shot\.png"/, "shown here, from that machine's bytes"); assert.doesNotMatch(pic, /itself/);
 });
 
 test("Files with no paired machines keeps its line; a real refusal keeps its reason; folders shared here are listed as before", async () => {
@@ -283,7 +290,7 @@ test("the host answers /api/signin* with kind signin_unset only when it has no s
 
 // ---- The header's network chooser ----
 test("the chooser: never joined is 'No network'; a network connection that ended is 'Not connected' (Core's binding says which)", async () => {
-  const HUB = "hub@n-harbor";
+  const HUB = "lead@ship@host-1a2b3c4d";
   const coreOf = (bindings) => createCoreNetwork({}, { get: async (p) => (p === "/api/network/bindings" ? { status: 200, body: bindings } : { status: 404, body: null }), lead: "lead@ship", log() {} });
   // No binding at all: the module says notSetUp, so the host's info carries no network and the chooser says "No network".
   const never = await coreOf([]).presence();
@@ -291,7 +298,7 @@ test("the chooser: never joined is 'No network'; a network connection that ended
   assert.deepEqual(chooserOf({ list: null, hasNetwork: false, read: true }), { name: "", none: true, state: "" });
   // A binding Core still records, disconnected: it was on a network and that ended. The host's info says network: true, and the chooser
   // says "Not connected" (something broke), never "No network".
-  const ended = await coreOf([{ id: "b1", hubSeat: HUB, localSession: "lead@ship", state: "disconnected", updatedAt: "2026-12-03T18:28:21Z" }]).presence();
+  const ended = await coreOf([{ id: "b1", hubSeat: HUB, networkId: "netharbor", localSession: "lead@ship", state: "disconnected", updatedAt: "2026-12-03T18:28:21Z" }]).presence();
   assert.equal(ended.ended?.state, "disconnected"); assert.equal(ended.notSetUp, undefined);
   assert.deepEqual(chooserOf({ list: null, hasNetwork: true, read: true }), { name: "Not connected", none: false, state: "off" });
 });

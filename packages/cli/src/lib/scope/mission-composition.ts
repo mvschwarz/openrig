@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { parseDocument } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 import { ScopeCliError } from "./types.js";
 import { pendingCompletedSliceRefs, markSliceRegistrationsVerified } from "./slice-claims.js";
 import {
@@ -207,8 +207,32 @@ function loadMissionComposition(missionPath: string): LoadedComposition | null {
 }
 
 function renderEdit(loaded: LoadedComposition, members: MissionSliceMembership[]): MissionCompositionEdit {
-  loaded.document.setIn(["composition", "slices"], members);
-  return { manifestPath: loaded.manifestPath, original: loaded.original, updated: String(loaded.document) };
+  const { document } = loaded;
+  const slices = document.getIn(["composition", "slices"]);
+  if (isSeq(slices)) {
+    // An alias to an anchor in this list would follow a change of that entry, or
+    // break when it is removed. Write such aliases out as the value they stand for.
+    const anchors = new Set<string>();
+    visit(slices, { Value: (_, node) => { if (node.anchor) anchors.add(node.anchor); } });
+    visit(document, { Alias: (_, alias) => anchors.has(alias.source) ? document.createNode(alias.toJS(document)) : undefined });
+    // Authored comments and extra keys live on the existing nodes, so reuse them.
+    const authored = new Map(loaded.members.map((member, index) => [member.ref, { node: slices.items[index], active: member.active }]));
+    if (slices.items.length === 0) slices.flow = false;
+    slices.items = members.map((member) => {
+      const entry = authored.get(member.ref);
+      if (!entry || !isMap(entry.node)) return document.createNode(member);
+      if (entry.active !== member.active) {
+        // An authored tag such as `!!str` would turn the new flag into text.
+        const flag = entry.node.get("active", true);
+        if (isScalar(flag)) flag.tag = undefined;
+        entry.node.set("active", member.active);
+      }
+      return entry.node;
+    });
+  } else {
+    document.setIn(["composition", "slices"], members);
+  }
+  return { manifestPath: loaded.manifestPath, original: loaded.original, updated: document.toString({ lineWidth: 0 }) };
 }
 
 function assertSafeRelative(ref: string): void {

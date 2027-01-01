@@ -62,6 +62,14 @@ describe("evaluateProtection (PL-016 Item 6)", () => {
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
+  it.each(["loop: &loop { again: *loop }", "loop: &loop [*loop]"])("keeps references after a recursive YAML alias: %s", loop => {
+    const spec = join(specRoot, "agent.yaml");
+    writeFileSync(spec, `${loop}\nsession_source:\n  mode: agent_image\n  ref:\n    value: protected-image\n`);
+    const statuses = evaluateProtection({ images: [makeImage({ name: "protected-image" }), makeImage({ name: "unrelated" })], specRoots: [specRoot] });
+    expect(statuses[0]).toMatchObject({ protected: true, references: [spec] });
+    expect(statuses[1]).toMatchObject({ protected: false, references: [] });
+  });
+
   it("protects pinned images", () => {
     const result = evaluateProtection({
       images: [makeImage({ name: "pinned", pinned: true })],

@@ -298,6 +298,9 @@ const codexIdentity = record({
 const claudeIdentity = record({
   orgId: nullable(str), limitId: str, email: nullable(str), orgName: nullable(str), subscriptionType: nullable(str), source: str,
 });
+const claudeTokenIdentity = record({
+  source: oneOf("configured credential label"), credentialLabel: str, credentialRef: str, limitId: str,
+});
 /** The views' identity label reads keys of both providers' identities, whatever the row's provider, so every one of
  *  them is checked on every identity: absent, or the type the label expects. */
 const anyIdentityKeys = record({
@@ -328,12 +331,32 @@ const usageRowFields = {
   accountHistory: optional(oneOf("linked", "unknown")),
   lastObservedExhausted: optional(nullable(record({ at: str, window: nullable(str), evidence: str }))),
   savedProfile: optional(oneOf("not linked")),
+  // #5203: optional, so a host from before it stays valid; each host's row keeps its own facts (never merged or summed).
+  codexCredits: optional(record({
+    credits: nullable(record({ hasCredits: nullable(bool), unlimited: nullable(bool), balance: nullable(str) })),
+    spendControlReached: nullable(bool),
+    observedAt: str,
+    freshness: oneOf(...FRESHNESS),
+    freshnessReason: optional(str),
+    creditAvailability: oneOf("available", "unavailable", "unknown"),
+    availabilityReason: optional(str),
+  })),
+  // #5537: optional for the same reason.
+  claudeCredits: optional(record({
+    observedAt: str,
+    freshness: oneOf(...FRESHNESS),
+    freshnessReason: optional(str),
+    creditAvailability: oneOf("available", "unavailable", "unknown"),
+    availabilityReason: optional(str),
+  })),
 };
 
 /** A served row with every field the grouping and the views read, typed as provider-types.ts says. */
 export function isUsageRow(v: unknown): v is ProviderUsageAllowance {
   if (!isRecord(v) || (v["provider"] !== "codex" && v["provider"] !== "claude")) return false;
-  const identity = v["provider"] === "codex" ? codexIdentity : claudeIdentity;
+  // A Claude token probe's identity is the operator's credential label, not the account `claude auth status` reports.
+  const tokenProbe = isRecord(v["source"]) && v["source"]["kind"] === "claude_token_probe";
+  const identity = v["provider"] === "codex" ? codexIdentity : tokenProbe ? claudeTokenIdentity : claudeIdentity;
   return nullable((id) => identity(id) && anyIdentityKeys(id))(v["identity"]) && record(usageRowFields)(v);
 }
 

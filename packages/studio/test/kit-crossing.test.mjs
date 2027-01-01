@@ -17,7 +17,16 @@ test("networkAgentHref refuses anything but an /account address over https (or r
   for (const bad of ["http://app.openrig.ai/account?n=1", "https://app.openrig.ai/networks", "javascript:alert(1)", "https://evil.example/account/../x", ""])
     assert.equal(networkAgentHref(bad, "a"), "", bad);
   assert.equal(networkAgentHref("/account", ""), "");
-  assert.equal(networkAgentHref("/account", "x".repeat(129)), "");
+  assert.equal(networkAgentHref("/account", "x".repeat(258)), "");
+});
+
+test("networkAgentHref takes an agent's whole address: the longest name on the network at its longest location, and a network's id", () => {
+  // Red before: anything over 128 characters gave no link, so an agent with a long name and location had none.
+  const local = `${"p".repeat(60)}-${"s".repeat(60)}@${"r".repeat(6)}`, location = `L${"o".repeat(63)}`, network = `n${"e".repeat(62)}`;
+  for (const address of [`${local}@${location}`, `${local}@${location}@${network}`]) {
+    assert.equal(networkAgentHref("/account?n=net1", address), `/account?n=net1&view=agents&agent=${encodeURIComponent(address)}`, `${address.length}`);
+  }
+  assert.equal(`${local}@${location}@${network}`.length, 257);
 });
 
 test("networkAgentLink: an arrow link to the agent's page on the network, escaped; none without an https network address or words", () => {

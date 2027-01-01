@@ -428,6 +428,43 @@ describe("GET /api/watchdog/list filters and pages in the repository", () => {
     expect(text.length * 20).toBeLessThan(unfiltered.text.length);
   });
 
+  it("filters exact policy names before decorating, and combines policy with state, target and pagination", async () => {
+    const artifact = jobsRepo.register({
+      policy: "artifact-pool-ready",
+      specYaml: "policy: artifact-pool-ready\ntarget: alpha@rig\ncontext:\n  pools:\n    - path: /tmp/pool\n",
+      targetSession: "alpha@rig",
+      intervalSeconds: 60,
+      registeredBySession: "ops@kernel",
+    });
+    clock += 1_000;
+    const first = register("alpha@rig");
+    register("beta@rig");
+    jobsRepo.stop(register("alpha@rig").jobId);
+    clock += 1_000;
+    const second = register("alpha@rig");
+
+    expect(await get("?policy=artifact-pool-ready")).toMatchObject({
+      status: 200, body: { jobs: [artifact], nextAfter: null },
+    });
+    expect(invalidSpec).toHaveBeenCalledExactlyOnceWith(artifact);
+    invalidSpec.mockClear();
+    expect(await get("?policy=artifact-pool")).toMatchObject({
+      status: 200, body: { jobs: [], nextAfter: null },
+    });
+    expect(invalidSpec).not.toHaveBeenCalled();
+
+    const query = "?policy=periodic-reminder&state=active&target=alpha%40rig&limit=1";
+    const page = await get(query);
+    expect(page.status).toBe(200);
+    expect(page.body).toEqual({ jobs: [first], nextAfter: first.jobId });
+    expect(invalidSpec).toHaveBeenCalledExactlyOnceWith(first);
+    invalidSpec.mockClear();
+    const next = await get(`${query}&after=${pageOf(page.body).nextAfter}`);
+    expect(next.status).toBe(200);
+    expect(next.body).toEqual({ jobs: [second], nextAfter: null });
+    expect(invalidSpec).toHaveBeenCalledExactlyOnceWith(second);
+  });
+
   it("a state and target with a limit pages through every match exactly once, in registration then id order", async () => {
     const all = retain();
     const expected = all.filter((j) => j.state === "stopped" && j.targetSession === "beta@rig").map((j) => j.jobId);

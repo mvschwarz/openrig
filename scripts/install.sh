@@ -2,6 +2,19 @@
 # Opt-in wrapper over the manual install commands. Also accepts a download piped
 # to sh; define the complete program before starting any child commands.
 
+# Keep the case patterns outside command substitution: macOS /bin/sh parses the closing ) as its end.
+install_quote() {
+  printf "'"
+  install_rest=$1
+  while :; do
+    case "$install_rest" in
+      *\'*) printf '%s' "${install_rest%%\'*}" "'\\''"; install_rest=${install_rest#*\'} ;;
+      *) printf '%s' "$install_rest"; break ;;
+    esac
+  done
+  printf "'"
+}
+
 install_failed() {
   install_exit=$1
   shift
@@ -82,16 +95,9 @@ install_path_hint() {
         sh|bash|zsh|dash|ksh) printf 'For %s, run this now and add the same line to its startup file if needed:\n' "${SHELL##*/}" ;;
         *) printf '%s\n' 'Shell not identified as sh/bash/zsh. For a POSIX-style shell, run:' ;;
       esac
-      # Single-quote the literal directory, including apostrophes, without an external tool.
-      printf "  export PATH='"
-      install_rest=$install_prefix/bin
-      while :; do
-        case "$install_rest" in
-          *\'*) printf '%s' "${install_rest%%\'*}" "'\\''"; install_rest=${install_rest#*\'} ;;
-          *) printf '%s' "$install_rest"; break ;;
-        esac
-      done
-      printf '%s\n' "':\"\$PATH\""
+      printf "  export PATH="
+      install_quote "$install_prefix/bin"
+      printf '%s\n' ":\"\$PATH\""
       ;;
   esac
   printf '%s\n' 'Then check in your own shell: command -v rig' \
@@ -136,17 +142,7 @@ install_main() {
   install_provider_args=
   if [ -n "$install_providers" ]; then
     set -- --providers "$install_providers"
-    install_provider_args=$(
-      printf " --providers '"
-      install_rest=$install_providers
-      while :; do
-        case "$install_rest" in
-          *\'*) printf '%s' "${install_rest%%\'*}" "'\\''"; install_rest=${install_rest#*\'} ;;
-          *) printf '%s' "$install_rest"; break ;;
-        esac
-      done
-      printf "'"
-    )
+    install_provider_args=" --providers $(install_quote "$install_providers")"
     install_provider_plan="Selected providers: $install_providers; setup skips providers not selected."
   else
     set --

@@ -25,6 +25,7 @@ import { addHumanFragment, loadHumanRegistry } from "../../daemon/src/domain/gat
 import { setDefaultPerson } from "../../daemon/src/domain/gateway/participants.js";
 import { makeQueuePorts } from "../../daemon/src/domain/gateway/slack/queue-access.js";
 import { buildOutboundMessage } from "../../daemon/src/domain/gateway/slack/message.js";
+import { outsideWait, outsideWaitOver } from "../../daemon/src/domain/network/network-requests.js";
 import { createHash, randomBytes } from "node:crypto";
 import { addGrant, McpHttpConfigError, readGrantServiceHeader, startMcpHttpServer } from "../src/mcp-http.js";
 import { mcpCommand } from "../src/commands/mcp.js";
@@ -32,8 +33,11 @@ import { mcpCommand } from "../src/commands/mcp.js";
 const INITIALIZE = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "probe", version: "1" } } };
 const SCHEMA = "openrig.grant/v1";
 const KEY = `${"8977f2dc0000aaaa1111bbbb"}.cus_VVMAexample01.${"ab".repeat(24)}`;
+/** The caller's seat here, as the rows it writes carry it. */
 const CALLER = "cus-vvmaexample01-caller@team-a";
 const INSTANCE = "core-test-01";
+/** A seat's agent address as a grant names it: pod-seat@rig@location, at this instance unless another location is given. */
+const at = (seat: string, location = INSTANCE) => `${seat}@${location}`;
 
 /** The grant service's active answer for KEY, as grantV1 builds it. Core reads only principal.id of the principal. */
 const active = (extra: Record<string, unknown> = {}) => ({
@@ -41,7 +45,7 @@ const active = (extra: Record<string, unknown> = {}) => ({
   principal: { id: "cus_VVMAexample01", kind: "external_caller", label: "External caller …mple01" },
   grant: { id: "8977f2dc0000aaaa1111bbbb", version: 6, updated_at: "2026-10-26T10:30:00.000Z", expires_at: null, cache_seconds: 0, revocation: "per_request" },
   environment: { id: "team-a", core_instance: INSTANCE, studio: "https://studio.example", lead: "lead@team-a" },
-  seat: CALLER, rigs: ["team-a"], artifact_roots: ["proof"], access_class: "work",
+  seat: at(CALLER), rigs: ["team-a"], artifact_roots: ["proof"], access_class: "work",
   objects: { queue: ["create", "show", "list"], artifact: ["read"] }, team: { id: "software-factory", version: "1" },
   ...extra,
 });
@@ -152,7 +156,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     const caller = principal.startsWith("cus_") ? CALLER : "issuer-helper@team-a";
     if (caller !== CALLER) seat("team-a", "issuer-helper");
     const key = `${"8977f2dc0000aaaa1111bbbb"}.${principal}.${"ab".repeat(24)}`;
-    answer = () => [200, active({ principal: { id: principal }, seat: caller })];
+    answer = () => [200, active({ principal: { id: principal }, seat: at(caller) })];
     const ask = await connect((await listen()).url, key);
     const result = await ask("rig_queue_create", { destination: "lead@team-a", body: "Read this caller's task" });
     expect(result.isError).toBe(false);
@@ -552,9 +556,10 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
         [() => [200, active({ schema: "openrig.legacy.grant/v1" })], 503, "grant_authority_unavailable"],
         [() => [200, "<html>preview login</html>"], 503, "grant_authority_unavailable"],
         [() => [200, active({ environment: { id: "team-a", core_instance: "another-core" } })], 503, "grant_authority_unavailable"],
-        [() => [200, active({ rigs: ["team-b"] })], 503, "grant_authority_unavailable"],
+        // A seat whose rig isn't one of the grant's rigs: asking again gets the same answer, so it isn't "try again later".
+        [() => [200, active({ rigs: ["team-b"] })], 502, "grant_unusable"],
         [() => [200, active({ grant: { ...active().grant, expires_at: "2026-01-01T00:00:00.000Z" } })], 401, "unauthenticated"],
-        [() => [200, active({ seat: "cus-nobody01-caller@team-a" })], 503, "seat_unavailable"],
+        [() => [200, active({ seat: at("cus-nobody01-caller@team-a") })], 503, "seat_unavailable"],
       ];
       for (const [next, status, error] of cases) {
         answer = next;
@@ -584,6 +589,40 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     }
   });
 
+  it("refuses a grant whose seat isn't an agent address, or is a seat at another machine, in words naming what's wrong and never as try again later", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const served = await listen();
+      const refusal = async (): Promise<[number, { error: string; message: string }]> => {
+        const res = await post(served.url, { Authorization: `Bearer ${KEY}` });
+        return [res.status, (await res.json()) as { error: string; message: string }];
+      };
+      // The seat before agent addresses (two parts), one with a network after it, and ones with an empty part: none is
+      // pod-seat@rig@location.
+      for (const seat of [CALLER, `${at(CALLER)}@net7f3a9c`, `@team-a@${INSTANCE}`, `${CALLER}@`]) {
+        answer = () => [200, active({ seat })];
+        const [status, body] = await refusal();
+        expect([status, body.error], seat).toEqual([502, "grant_unusable"]);
+        expect(body.message, seat).toContain(`names its seat as ${JSON.stringify(seat)}, which isn't an agent address: pod-seat@rig@location, three parts.`);
+        expect(body.message, seat).not.toMatch(/finishing setup|Try again later/);
+      }
+      // An address at another machine isn't a seat of this instance, as the seat or as one of its further seats.
+      answer = () => [200, active({ seat: at(CALLER, "host-5e6f7a8b") })];
+      expect(await refusal()).toEqual([502, { error: "grant_unusable",
+        message: `This connection's grant names the seat ${at(CALLER, "host-5e6f7a8b")}, at host-5e6f7a8b, not at this machine (${INSTANCE}), so it isn't served here.` }]);
+      answer = () => [200, active({ seats: [at(CALLER), at("review@team-a", "host-5e6f7a8b")] })];
+      expect(await refusal()).toEqual([502, { error: "grant_unusable",
+        message: `This connection's grant names the seat ${at("review@team-a", "host-5e6f7a8b")}, at host-5e6f7a8b, not at this machine (${INSTANCE}), so it isn't served here.` }]);
+      // A further seat of the old shape is an unusable list, which is ignored as before: the connection is its one seat.
+      answer = () => [200, active({ seats: [at(CALLER), "review@team-a"] })];
+      expect((await post(served.url, { Authorization: `Bearer ${KEY}` })).status).toBe(200);
+      expect(quiet.mock.calls.flat().join("\n")).toContain("names unusable seats, so this connection acts as its one seat");
+      expect(rows()).toBe(0);
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
   /** Seats created as `rig import --materialize-only` creates them, through the daemon's own route: nodes with no session
    *  and no occupant. */
   async function unlaunched(rigName: string, logicalIds: string[]) {
@@ -605,7 +644,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     return rig.id;
   }
   /** The grant service's active answer naming a seat in its own rig. */
-  const grantForSeat = (seat: string) => active({ seat, rigs: [seat.split("@")[1]] });
+  const grantForSeat = (seat: string) => active({ seat: at(seat), rigs: [seat.split("@")[1]] });
   const count = (table: "sessions" | "nodes") => (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
 
   it("serves a seat that was created but never launched as the grant's seat, through a create and show, and creates or launches nothing", async () => {
@@ -906,7 +945,7 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
 
     it("a person's answer from a conversation joined as another of the grant's seats is still recorded as the person", async () => {
       register(PERSON, true);
-      answer = () => [200, { ...grantFor(PERSON), seats: [CALLER, "review@team-a"] }];
+      answer = () => [200, { ...grantFor(PERSON), seats: [at(CALLER), at("review@team-a")] }];
       const asPerson = await connect((await listen()).url);
       const row = await ask(`${PERSON}@external`);
       const handle = (await asPerson("rig_join", { seat: "review@team-a" })).structured.handle as string;
@@ -1342,6 +1381,25 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     });
   });
 
+  it("projects the nested conversation question through the external grant just like a single-item read", async () => {
+    thisHostsDaemon();
+    seat("team-a", "lead");
+    const asExternal = await connect((await listen()).url);
+    const created = await asExternal("rig_queue_create", {
+      qitemId: "qitem-external-answer-call", destination: "lead@team-a", body: "Question",
+      answerConversation: { id: "external-call", position: 0 },
+    });
+    expect(created.isError).toBe(false);
+    const hidden = await create("lead@team-b", "impl@team-b", "Hidden dependency");
+    repo.update({ qitemId: created.structured.qitemId, actorSession: "lead@team-a", state: "blocked", blockedOn: hidden.qitemId });
+    // The existing single-question projection is the control for a referenced row outside the grant.
+    const single = await asExternal("rig_queue_show", { qitemId: created.structured.qitemId });
+    expect(single.structured.item.blockedOn).toBeNull();
+    const grouped = await asExternal("rig_queue_show", { conversationId: "external-call" });
+    expect(grouped.structured).toMatchObject({ outcome: "attention", item: { qitemId: created.structured.qitemId, blockedOn: null } });
+    expect(JSON.stringify(grouped.structured)).not.toContain(hidden.qitemId);
+  });
+
   it("reaches only the external caller's own items and the team's questions to it: never team-internal, another caller's, another rig's or a person's", async () => {
     const served = await listen();
     const asExternal = await connect(served.url);
@@ -1663,6 +1721,58 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
   });
 
+  it("keeps a not-taken network wait's kind and state for an assistant: it names no other item", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work to a gone agent");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "not-taken", hubQitemId: null, localQitemId: null, blockerState: "woken-not-taken", observedAt: "2026-01-01T00:00:00.000Z", since: "2025-12-31T23:50:00.000Z" };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: wait });
+  });
+
+  it("projects an outside contact's wait as that wait, without the contact or the hub's words", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, observedAt: "2026-01-01T00:00:00.000Z",
+      message: "The hub can't reach the outside contact outside:lnkSECRET just now, so nothing was sent. This request waits and is tried again under the same id (SECRET words)." };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    // Red before: it read as a wait on another request, which isn't what it waits on.
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null,
+      message: "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.", observedAt: wait.observedAt } });
+    expect(shown.text).not.toContain("SECRET");
+    expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
+  });
+
+  it("shows an outside contact's wait notes in history as their facts, without the contact or the hub's words (CodeRabbit)", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work");
+    const peer = "outside:lnkSECRETcontact";
+    const waits = outsideWait({ peer }, { message: "SECRET words" });
+    const over = outsideWaitOver({ peer, hub_qitem_id: "qitem-SECRET-hub" });
+    const team = `Asked ${peer} for the draft.`;
+    repo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: waits });
+    repo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: over });
+    repo.update({ qitemId: id, actorSession: "lead@team-a", transitionNote: team });
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    const notes = shown.structured.transitions.map((t: { transitionNote?: string | null }) => t.transitionNote).filter(Boolean);
+    // Red before: the history carried the contact's address and the hub's own words.
+    expect(notes).toEqual(expect.arrayContaining([
+      "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.",
+      "The wait for this request's outside contact is over: the hub has the request now, and its answer comes back here.",
+      "Asked (an outside contact) for the draft.",
+    ]));
+    expect(shown.text).not.toContain("SECRET");
+    expect(shown.text).not.toContain("outside:lnk");
+    // The local history keeps each note whole.
+    const stored = db.prepare("SELECT transition_note AS note FROM queue_transitions WHERE qitem_id = ? AND transition_note IS NOT NULL").all(id) as { note: string }[];
+    expect(stored.map((s) => s.note)).toEqual(expect.arrayContaining([waits, over, team]));
+  });
+
   it("shows only note counts and times to an external caller and keeps the owner's previews", async () => {
     const { asExternal, mine } = await externalAndLead();
     const qitemId = await mine("Review the draft");
@@ -1787,9 +1897,13 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       answer = () => [503, { schema: SCHEMA, status: "unavailable" }];
       const outage = await raw(served.url, "POST", { Authorization: `Bearer ${KEY}` });
       expect([outage.status, outage.headers["www-authenticate"]]).toEqual([503, undefined]);
-      answer = () => [200, active({ seat: "cus-nobody01-caller@team-a" })];
+      answer = () => [200, active({ seat: at("cus-nobody01-caller@team-a") })];
       const noSeat = await raw(served.url, "POST", { Authorization: `Bearer ${KEY}` });
       expect([noSeat.status, noSeat.headers["www-authenticate"]]).toEqual([503, undefined]);
+      // A grant this server can't act on (a seat that isn't an agent address) is refused in words, with no challenge either.
+      answer = () => [200, active({ seat: CALLER })];
+      const unusable = await raw(served.url, "POST", { Authorization: `Bearer ${KEY}` });
+      expect([unusable.status, unusable.headers["www-authenticate"], JSON.parse(unusable.body).error]).toEqual([502, undefined, "grant_unusable"]);
       // A valid key is served as before.
       answer = () => [200, active()];
       expect((await raw(served.url, "POST", { Authorization: `Bearer ${KEY}` })).status).toBe(200);

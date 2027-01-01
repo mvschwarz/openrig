@@ -33,6 +33,10 @@ export function bundleInstallError(data: Record<string, unknown>, includeWarning
   const error = data.error ?? data.errors ?? "Install failed";
   const lines = (Array.isArray(error) ? error : [error]).map(String);
   if (typeof data.detail === "string") lines.push(data.detail);
+  // A compatibility refusal says which version the bundle needs and which is here.
+  for (const failure of Array.isArray(data.failures) ? data.failures : []) {
+    if (typeof failure?.description === "string") lines.push(failure.description);
+  }
   for (const conflict of Array.isArray(data.conflicts) ? data.conflicts : []) {
     if (typeof conflict?.description === "string") lines.push(conflict.description);
   }

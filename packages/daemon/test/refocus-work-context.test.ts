@@ -47,7 +47,9 @@ case "$1 $2" in
 esac
 printf '{}'
 `);
-  writeFileSync(join(root, "bin/python"), "#!/bin/sh\nprintf 'TRACE OK'\n");
+  // The stand-in reads its input first, as the real trace script does with held work. One that exits without reading
+  // races the hook's write: spawnSync can then report EPIPE, and the hook counts the trace as failed and keeps it pending.
+  writeFileSync(join(root, "bin/python"), "#!/bin/sh\ncat >/dev/null\nprintf 'TRACE OK'\n");
   chmodSync(join(root, "bin/rig"), 0o755);
   chmodSync(join(root, "bin/python"), 0o755);
 });

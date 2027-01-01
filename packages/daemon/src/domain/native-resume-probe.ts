@@ -1,9 +1,14 @@
-import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { claudeMcpPromptServer, currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { CODEX_BOX_RULE, codexBoxTop, codexRuledBoxPrompt } from "./codex-pane-patterns.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudePostureFlag, codexPostureArg } from "../adapters/yolo-mode.js";
 import { operationalLaunchArg } from "../adapters/kernel-authority.js";
 import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
-import { codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexMemberEnvelope, codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexResumeEnvelopeArgs } from "./codex-rebuild-permissions.js";
+import { codexReviewerArg } from "./codex-approvals.js";
+import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultApplies } from "./codex-network-default.js";
+import { codexResumeKeepsSavedRoots } from "./codex-version.js";
 import {
   observeCodexSandbox,
   type AppliedLaunchObservation,
@@ -60,6 +65,8 @@ export function claudeResumeSignInEvidence(probe: Pick<NativeResumeProbeResult, 
 
 // Claude's auto-mode footer row, which Claude draws under its composer.
 const CLAUDE_AUTO_MODE_FOOTER = /^[ \t]*⏵⏵ auto mode on \(shift\+tab to cycle\)(?:[ \t]+·[^\r\n]*)?[ \t]*$/m;
+// Claude's bypass-permissions footer row. Like the auto-mode footer it makes a headerless composer Claude's drawn screen.
+const CLAUDE_BYPASS_FOOTER = /^[ \t]*⏵⏵ bypass permissions on \(shift\+tab to cycle\)(?:[ \t]+·[^\r\n]*)?[ \t]*$/m;
 
 export interface ProbeShellReadyInput {
   paneCommand: string | null;
@@ -156,7 +163,27 @@ export function buildCodexResumeDisplay(
   const choice = permissions ? codexMemberLaunch(permissions) : undefined;
   // Derive displayed flags from the same three inputs adapters/codex-resume.ts uses (the member's permission choice,
   // envelope or filesystem; resolved posture with an empty env so ambient OPENRIG_YOLO never leaks; and operationalLaunchArg).
-  const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, {}, effectivePosture);
+  // A workspace-write envelope prints the resume form of the Codex version the seat's last managed launch recorded, as the
+  // managed resume picks its form from its own version (#5016). On Codex 0.178.0 and later an envelope with no writable
+  // roots of its own leaves writable_roots out, as the managed resume does, so running the printed command keeps the
+  // conversation's saved folders instead of replacing them; an older Codex gets writable_roots=[], so it doesn't take that
+  // key from its configuration. With no recorded version the 0.178.0-and-later form is printed, and the recovery notes say
+  // so (codexResumeDisplayNotes).
+  const recordedVersion = input.recordedLaunch?.codexVersion;
+  const keepsSavedRoots = recordedVersion === undefined || codexResumeKeepsSavedRoots(recordedVersion);
+  const envelopeArgs = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write" && keepsSavedRoots
+    ? codexResumeEnvelopeArgs(codexMemberEnvelope(permissions)) : choice?.args;
+  const posture = choice ? profileArg + envelopeArgs : codexPostureArg(profileArg, {}, effectivePosture);
+  // The plain floor's network choice is made at launch from Codex's own configuration (codexNetworkDefaultArg), so the
+  // printed command repeats the choice the seat's last managed launch recorded, including a decision against it. With
+  // none recorded it adds nothing, and the recovery notes say so.
+  const networkArg = !choice && input.recordedLaunch?.networkOverride === true && codexNetworkDefaultApplies(observeCodexSandbox(posture))
+    ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
+  // The managed resume names the person as the approvals reviewer on the floor and on-request, so the printed command does
+  // too. It goes by the seat's settings alone: it can't read the seat's Codex config, where a reviewer the config names
+  // makes the managed resume leave the flag out.
+  const reviewerArg = codexReviewerArg(permissions ? permissions.approval
+    : codexNetworkDefaultApplies(observeCodexSandbox(posture)) ? "floor" : undefined, []);
   const postureArg = posture + operationalLaunchArg(
     "codex",
     choice
@@ -167,7 +194,7 @@ export function buildCodexResumeDisplay(
           nonInterruptive: input.nonInterruptive,
           launchPosture: effectivePosture,
         },
-  );
+  ) + reviewerArg + networkArg;
   const daemonOptOut = (input.codexDaemonOptOut ?? input.recordedLaunch?.daemonOptOut) === true;
   const command = buildCodexResumeCore(
     resumeToken,
@@ -284,6 +311,32 @@ export function buildCodexResumeDisplay(
     status: isSameSandboxUnrecordedApproval ? "recorded_uncertain" : "recorded_difference",
     label: composeCodexResumeLabel(`launched with ${recordedFlags}; a resume now uses ${currentFlags}`, hasLaunchWrapper),
   };
+}
+
+export const CODEX_NETWORK_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch added "
+  + "-c sandbox_workspace_write.network_access=true, so this command leaves network access to Codex's configuration, which "
+  + "may keep it off; without it, rig in the seat can't reach the OpenRig daemon. The managed launch adds it only when "
+  + "Codex's configuration sets no network choice and no managed requirement could restrict it; then add it right after "
+  + "-s workspace-write, as the managed launch does.";
+
+export const CODEX_RESUME_VERSION_NOT_RECORDED = "Not recorded which Codex version this seat last launched with, so this "
+  + "command has the form Codex 0.178.0 and later take: it leaves writable_roots out, so Codex restores the folders the "
+  + "conversation saved. With an older Codex, add -c 'sandbox_workspace_write.writable_roots=[]', as the managed resume "
+  + "does there; without it, that Codex takes writable_roots from its configuration.";
+
+/** What the printed Codex resume command can't repeat because the seat's last managed launch didn't record it (#5016),
+ *  for the notes beside the command: the plain floor's network choice, and the Codex version that decides the
+ *  writable_roots form of a workspace-write envelope with no writable roots of its own. A recorded fact gives no note. */
+export function codexResumeDisplayNotes(input: CodexResumeDisplayInput = {}): string[] {
+  const permissions = input.codexPermissions;
+  if (!permissions) {
+    const profileArg = input.codexConfigProfile ? ` -p ${shellQuote(input.codexConfigProfile)}` : "";
+    const plainFloor = codexNetworkDefaultApplies(observeCodexSandbox(codexPostureArg(profileArg, {}, input.resolvedPosture ?? "floor")));
+    return plainFloor && input.recordedLaunch?.networkOverride === undefined ? [CODEX_NETWORK_CHOICE_NOT_RECORDED] : [];
+  }
+  const rootsFormDiffers = !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
+    && !permissions.writable_roots?.length;
+  return rootsFormDiffers && input.recordedLaunch?.codexVersion === undefined ? [CODEX_RESUME_VERSION_NOT_RECORDED] : [];
 }
 
 export function buildNativeResumeDisplay(
@@ -474,6 +527,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is still drawing its workspace trust check for the folder's pre-approved tool permissions.",
       };
     }
+    const additionalDirectory = claudeAdditionalDirectoryPrompt(paneContent);
+    if (additionalDirectory === "live") {
+      return {
+        status: "attention_required",
+        code: "claude_additional_directory_gate",
+        detail: "Claude is asking whether to add a working directory. Review the directory and choose in the seat's terminal. OpenRig does not answer this prompt.",
+      };
+    }
+    if (additionalDirectory === "partial") {
+      return { status: "inconclusive", code: "awaiting_runtime", detail: "Claude is still drawing its additional-directory trust prompt." };
+    }
     if (looksLikeClaudeTrustPrompt(paneContent)) {
       return {
         status: "inconclusive",
@@ -481,11 +545,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is waiting for workspace trust approval before the session can become interactive.",
       };
     }
-    if (currentClaudeMcpMenu(paneContent) || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+    // Whether a project's MCP server runs is the person's choice: OpenRig never answers this prompt. The prompt for one
+    // server names it, so the reason does too.
+    const mcpPrompt = currentClaudeMcpMenu(paneContent);
+    if (mcpPrompt || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+      const server = mcpPrompt ? claudeMcpPromptServer(mcpPrompt) : null;
       return {
         status: "inconclusive",
         code: "mcp_gate",
-        detail: "Claude is waiting for project MCP server approval before the session can become interactive.",
+        detail: server
+          ? `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`
+          : "Claude is waiting for project MCP server approval before the session can become interactive.",
       };
     }
     const loginRefusal = currentClaudeLoginRefusal(paneContent);
@@ -512,13 +582,14 @@ export function assessNativeResumeProbe(
       };
     }
     const autoModeScreen = /(^|\n)\s*❯/.test(paneContent) && CLAUDE_AUTO_MODE_FOOTER.test(paneContent);
+    const bypassScreen = /(^|\n)\s*❯/.test(paneContent) && CLAUDE_BYPASS_FOOTER.test(paneContent);
     if (paneCommand === "claude" && input.claudeResumeIdentityVerified !== false) {
       return {
         status: "resumed",
         code: "active_runtime",
         detail: "Claude is the active foreground process in the probe pane.",
-        // An auto-mode composer whose header scrolled out is Claude's drawn screen, not the process alone.
-        ...(autoModeScreen ? {} : { foregroundOnly: true as const }),
+        // An auto-mode or bypass composer whose header scrolled out is Claude's drawn screen, not the process alone.
+        ...(autoModeScreen || bypassScreen ? {} : { foregroundOnly: true as const }),
       };
     }
     if (autoModeScreen) {
@@ -698,8 +769,22 @@ const CLAUDE_GATED_GRANTS_MARK_ROW =
 const CLAUDE_TRUST_FOOTER = "Enter to confirm · Esc to cancel";
 const CLAUDE_TRUST_YES = "Yes, I trust this folder";
 const CLAUDE_TRUST_EXIT = "No, exit";
+const CLAUDE_DIRECTORY_HEADING = "Adding a new directory:";
+const CLAUDE_DIRECTORY_YES = "Yes, add it";
+const CLAUDE_DIRECTORY_NO = "No, start without it";
+const CLAUDE_DIRECTORY_FOOTER = "enter to confirm · esc to exit";
 // An option row of Claude's select: an optional cursor (❯ or ›), an optional "1." and a "Yes, …" or "No, …" label.
 const CLAUDE_TRUST_OPTION_ROW = /^\s*([❯›]\s*)?(?:\d+\.\s+)?((?:Yes|No), .*?)\s*$/;
+
+/** Claude 2.1.357's added-directory prompt is a separate review, never the auto-driven plain cwd trust prompt.
+ *  Its options can remain visible after a long directory path scrolls the heading out of the capture. */
+function claudeAdditionalDirectoryPrompt(paneContent: string): "live" | "partial" | null {
+  const rows = claudeTrustRows(paneContent).filter(row => row.trim());
+  const options = rows.map(row => CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2]);
+  const yes = options.includes(CLAUDE_DIRECTORY_YES), no = options.includes(CLAUDE_DIRECTORY_NO);
+  if (!yes && !no && !rows.some(row => row.trim() === CLAUDE_DIRECTORY_HEADING)) return null;
+  return yes && no && rows.at(-1)?.trim() === CLAUDE_DIRECTORY_FOOTER ? "live" : "partial";
+}
 
 /** The gated-grants backstop on Claude's current screen (claudeCurrentRows): "live" when it is complete ("Enter to
  *  confirm · Esc to cancel" is the last drawn row, with "Yes, I trust this folder" above it); "partial" while it is
@@ -926,7 +1011,7 @@ function isClaudeVersionHeader(line: string): boolean {
 }
 
 /** Whether row `at` sits inside the content of a trust dialog drawn on these rows (#2820): below the dialog's heading
- *  ("Accessing workspace:") or a mark of the gated-grants backstop, with no reply of Claude's or input frame between
+ *  (workspace access or an additional directory) or a mark of the gated-grants backstop, with no reply or input frame between
  *  them, and above the dialog's end. The dialog ends at its last footer ("Enter to confirm · Esc to cancel") before a
  *  reply or an input frame. A row with a footer below it is inside; a row with no footer below it is inside while the
  *  dialog is still being drawn, and outside once the footer of the dialog's options block, above the row, closed it:
@@ -937,24 +1022,25 @@ function isClaudeVersionHeader(line: string): boolean {
  *  drawn, is a known limit of a textual boundary. */
 function insideClaudeTrustDialog(rows: string[], at: number): boolean {
   const isReply = (row: string) => /^[●⏺]/.test(row);
-  const isFooter = (row: string) => row.trim() === CLAUDE_TRUST_FOOTER;
   let heading = -1;
   for (let index = at - 1; index >= 0 && heading < 0; index--) {
     const row = rows[index]!;
     if (isReply(row)) return false;
-    if (row.trim() === "Accessing workspace:" || CLAUDE_GATED_GRANTS_MARK_ROW.test(row)) heading = index;
+    if (row.trim() === "Accessing workspace:" || row.trim() === CLAUDE_DIRECTORY_HEADING || CLAUDE_GATED_GRANTS_MARK_ROW.test(row)) heading = index;
   }
   if (heading < 0 || hasClaudeInputFrame(rows.slice(heading, at))) return false;
+  const additionalDirectory = rows[heading]!.trim() === CLAUDE_DIRECTORY_HEADING;
+  const isFooter = (row: string) => row.trim() === (additionalDirectory ? CLAUDE_DIRECTORY_FOOTER : CLAUDE_TRUST_FOOTER);
   for (let index = at + 1; index < rows.length; index++) {
     const row = rows[index]!;
     if (isReply(row) || (CLAUDE_INPUT_RULE.test(row) && /^\s*❯/.test(rows[index + 1] ?? ""))) break;
     if (isFooter(row)) return true;
   }
   // No footer below: the dialog is still being drawn, unless a footer above the row closed it. Only the footer of the
-  // dialog's own options block closes it, so it counts only below one of its options ("Yes, I trust this folder", which
-  // both the plain prompt and the backstop draw); a row of the dialog's text equal to the footer, above the options,
-  // does not.
-  const option = rows.findIndex((row, index) => index > heading && index < at && CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2] === CLAUDE_TRUST_YES);
+  // dialog's own options block closes it, so it counts only below its affirmative option (workspace trust or
+  // additional-directory approval); a row of the dialog's text equal to the footer, above the options, does not.
+  const option = rows.findIndex((row, index) => index > heading && index < at
+    && CLAUDE_TRUST_OPTION_ROW.exec(row)?.[2] === (additionalDirectory ? CLAUDE_DIRECTORY_YES : CLAUDE_TRUST_YES));
   return option < 0 || !rows.slice(option + 1, at).some(isFooter);
 }
 
@@ -1141,11 +1227,14 @@ function currentCodexAuthRefusal(paneContent: string, paneCommand: string): bool
   if (!lines[end]!.trimEnd().endsWith(".") && CLOSING_PUNCTUATION_ROW.test(lines[end + 1] ?? "")) end++;
   const after = lines.slice(end + 1);
   let inputAt = -1;
-  for (let i = after.length - 1; i >= 0 && inputAt < 0; i--) if (CODEX_INPUT_ROW.test(after[i]!)) inputAt = i;
+  for (let i = after.length - 1; i >= 0 && inputAt < 0; i--) {
+    if (CODEX_BOX_RULE.test(after[i]!)) inputAt = codexRuledBoxPrompt(after, i);
+    else if (CODEX_INPUT_ROW.test(after[i]!)) inputAt = i;
+  }
   const below = inputAt < 0 ? [] : after.slice(inputAt + 1);
   const composer = inputAt >= 0 && hasCodexComposer(after[inputAt]!)
     && below.some(isCodexModelFooterLine) && !below.some((line) => CODEX_MESSAGE_ROW.test(line));
-  const rows = (composer ? after.slice(0, inputAt) : after).filter((line) => line.trim() !== "");
+  const rows = (composer ? after.slice(0, codexBoxTop(after, inputAt)) : after).filter((line) => line.trim() !== "");
   if (rows.length === 0) return true;
   return !composer && rows.length === 1 && SHELL_COMMANDS.has(paneCommand)
     && !CODEX_MESSAGE_ROW.test(rows[0]!) && SHELL_PROMPT_END.test(rows[0]!);

@@ -174,6 +174,40 @@ describe("MissionControlReadLayer (PL-005 Phase A; 7 views)", () => {
     expect(result.rows).toHaveLength(10);
   });
 
+  it.each(["my-queue", "human-gate"] as const)("%s shows a human gate older than 50 newer active items", async (view) => {
+    const gate = await queueRepo.create({
+      sourceSession: "src@rig",
+      destinationSession: "human-operator@kernel",
+      body: "an old approval",
+      tier: "human-gate",
+      summary: "test summary (FR-4 human-routed fixture)",
+      evidenceRef: "proof/test-evidence.md",
+    });
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2026-01-01T00:00:00.000Z", gate.qitemId);
+    for (let i = 0; i < 50; i++) {
+      await queueRepo.create({ sourceSession: "src@rig", destinationSession: "human-operator@kernel", body: `newer task ${i}`,
+        summary: "test summary (FR-4 human-routed fixture)", evidenceRef: "proof/test-evidence.md" });
+    }
+    const result = await readLayer.readView(view);
+    expect(result.rows.map((row) => (row as Record<string, unknown>).qitemBody)).toEqual(["an old approval"]);
+  });
+
+  it("recent-ships shows an item closed most recently, however long ago it was created", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 41; i++) {
+      const created = await queueRepo.create({ sourceSession: "src@rig", destinationSession: "agent@rig", body: `ship ${i}` });
+      queueRepo.update({ qitemId: created.qitemId, actorSession: "agent@rig", state: "done", closureReason: "no-follow-on" });
+      ids.push(created.qitemId);
+    }
+    // ship 0 was created first and closed last; every other item was created and closed in order.
+    const stamp = (i: number) => `2026-01-01T00:${String(i).padStart(2, "0")}:00.000Z`;
+    ids.forEach((id, i) => db.prepare("UPDATE queue_items SET ts_created = ?, ts_updated = ? WHERE qitem_id = ?")
+      .run(stamp(i), i === 0 ? "2026-01-02T00:00:00.000Z" : stamp(i), id));
+    const result = await readLayer.readView("recent-ships");
+    expect((result.rows[0] as Record<string, unknown>).qitemBody).toBe("ship 0");
+    expect(result.rows).toHaveLength(10);
+  });
+
   it("active-work sorts priority-first (critical > high > routine > background)", async () => {
     await queueRepo.create({ sourceSession: "s@r", destinationSession: "d@r", body: "x", priority: "routine" });
     await queueRepo.create({ sourceSession: "s@r", destinationSession: "d@r", body: "x", priority: "critical" });

@@ -462,7 +462,8 @@ describe("PUBLIC bin ownership (guard finding 1 — the wrapper is the real fron
     });
     try {
       const run = tmux(["new-session", "-d", "-s", session, "-x", "120", "-y", "30",
-        `OPENRIG_HOME=${quote(home)} OPENRIG_URL=http://127.0.0.1:9 ${quote(process.execPath)} ${quote(binWrapper)}; printf '%s' $? > ${quote(exitFile)}; sleep 15`]);
+        // The CLI can still be flushing its cache when the private tmux server hangs up and the test removes home.
+        `NODE_DISABLE_COMPILE_CACHE=1 OPENRIG_HOME=${quote(home)} OPENRIG_URL=http://127.0.0.1:9 ${quote(process.execPath)} ${quote(binWrapper)}; printf '%s' $? > ${quote(exitFile)}; sleep 15`]);
       expect(run.status, diagnostic(run)).toBe(0);
       let text = "";
       for (let i = 0; i < 20 && !/EXPLORER|mission control could not start|Usage: rig/.test(text); i++) {

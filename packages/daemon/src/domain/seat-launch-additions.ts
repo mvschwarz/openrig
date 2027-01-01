@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
@@ -242,7 +243,7 @@ export function seatLaunchAdditionPathsForNode(db: { prepare(sql: string): { get
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    return row && row.runtime === "claude-code" ? seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime }) : undefined;
+    return row && row.runtime === "claude-code" ? seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, storageKey: seatStorageKey(db, nodeId), runtime: row.runtime }) : undefined;
   } catch {
     return undefined;
   }
@@ -355,7 +356,7 @@ export function seatLaunchAdditionsForNode(
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
     if (!row || row.runtime !== "claude-code") return undefined;
-    return seatLaunchAdditions(seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime }));
+    return seatLaunchAdditions(seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, storageKey: seatStorageKey(db, nodeId), runtime: row.runtime }));
   } catch {
     return undefined;
   }

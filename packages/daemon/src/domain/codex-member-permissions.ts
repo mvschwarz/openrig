@@ -84,18 +84,22 @@ export function validateCodexMemberPermissions(value: unknown, label = "codex_pe
   for (const key of ["network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"]) {
     if (raw[key] !== undefined && typeof raw[key] !== "boolean") throw new Error(`${label}.${key}: expected true or false`);
   }
-  const roots = raw.writable_roots ?? [];
-  if (!Array.isArray(roots)) throw new Error(`${label}.writable_roots: expected a list of absolute paths`);
-  const writableRoots: string[] = [];
-  roots.forEach((root: unknown, index) => {
-    if (typeof root !== "string" || !root.trim() || !isAbsolute(root) || /[\0\r\n]/.test(root)) {
-      throw new Error(`${label}.writable_roots[${index}]: expected an absolute path without newlines`);
-    }
-    writableRoots.push(root);
-  });
+  let writableRoots: string[] | undefined;
+  if (raw.writable_roots !== undefined) {
+    if (!Array.isArray(raw.writable_roots)) throw new Error(`${label}.writable_roots: expected a list of absolute paths`);
+    const roots: string[] = [];
+    raw.writable_roots.forEach((root: unknown, index) => {
+      if (typeof root !== "string" || !root.trim() || !isAbsolute(root) || /[\0\r\n]/.test(root)) {
+        throw new Error(`${label}.writable_roots[${index}]: expected an absolute path without newlines`);
+      }
+      roots.push(root);
+    });
+    writableRoots = roots;
+  }
   return {
     sandbox: "workspace-write", approval,
-    network_access: raw.network_access === true, writable_roots: writableRoots,
+    network_access: raw.network_access === true,
+    ...(writableRoots !== undefined ? { writable_roots: writableRoots } : {}),
     exclude_tmpdir_env_var: raw.exclude_tmpdir_env_var === true, exclude_slash_tmp: raw.exclude_slash_tmp === true,
   };
 }

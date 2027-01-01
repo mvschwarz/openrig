@@ -6,14 +6,21 @@ import { esc } from "./html.mjs";
 import { networkAgentHref } from "../kit/crossing.mjs";
 
 /**
+ * Where the link goes, or "" when there's nowhere to go: only to the network's https page.
+ * @param {{ network: { url?: string } | null | undefined, seat: string, section?: string }} o (as networkAgentLink's)
+ */
+export function networkAgentLinkHref({ network, seat, section = "" }) {
+  const url = String(network?.url ?? "");
+  return /^https:\/\//.test(url) ? networkAgentHref(url, seat, section) : "";
+}
+
+/**
  * The link's HTML, or "" when there's nowhere to go.
  * @param {{ network: { url?: string } | null | undefined, seat: string, label: string, section?: string }} o
- *   network: the agent's network, with its https page (url); seat: the agent's name on that network (the part of its hub address before
- *   "@"); label: the link's words; section: conv | work | about (the network page's section to open).
+ *   network: the agent's network, with its https page (url); seat: the agent's address on that network (pod-seat@rig@location, as the
+ *   network page keys it: ?view=agents&agent=<address>); label: the link's words; section: conv | work | about (the network page's section).
  */
 export function networkAgentLink({ network, seat, label, section = "" }) {
-  const url = String(network?.url ?? "");
-  if (!/^https:\/\//.test(url) || !label) return "";
-  const href = networkAgentHref(url, seat, section);
+  const href = label ? networkAgentLinkHref({ network, seat, section }) : "";
   return href ? `<a class="or-arrow" href="${esc(href)}" data-network-agent-link>${esc(label)}</a>` : "";
 }

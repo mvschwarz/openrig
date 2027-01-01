@@ -69,6 +69,11 @@ function readAgents(daemon, key, now) {
   return p;
 }
 export function _resetAgents() { agentCache.clear(); agentInflight.clear(); }
+/** Every seat's launch folder, from the same cached read (no read of its own): where a change's repository may be checked out. */
+export async function seatCwdsOf(daemon, cfg) {
+  await agentsOf(daemon, cfg).catch(() => null);
+  return [...new Set(agentCache.get(cfg?.daemon ?? "")?.cwd?.values() ?? [])];
+}
 /** A seat's launch folder (Core's node cwd), from the shared, cached agents read: no read of its own. null when unknown. */
 export async function seatCwdOf(daemon, cfg, session) {
   await agentsOf(daemon, cfg).catch(() => null);
@@ -86,7 +91,7 @@ export const personAddress = (/** @type {any} */ person) => (person?.unattribute
  * Everything a request needs to turn rows into items. Reads the store's three records once per request; an unreadable record is
  * reported (`missing`) and its values are drawn as unknown.
  */
-export async function requestContext({ viewer, daemon, cfg, netName = null, netId = null }) {
+export async function requestContext({ viewer, daemon, cfg, netName = null, netId = null, netAddress = null }) {
   const person = personOf(viewer);
   const agents = await agentsOf(daemon, cfg);
   const store = storeFor(cfg);
@@ -101,7 +106,8 @@ export async function requestContext({ viewer, daemon, cfg, netName = null, netI
   // viewer. The host marks a local request actorLocal and sets actorSession to the configured customer there, so a verified actor alone
   // doesn't make it so. A host that doesn't send actorLocal (older) counts only a verified or admitted person on the request.
   const door = !!viewer && (viewer.actorLocal === false || (viewer.actorLocal !== true && !!(viewer.actorEntityId || viewer.admittedEmail)));
-  const who = { person, agents, personAddresses: [], people: Array.isArray(viewer?.people) ? viewer.people : [], door, netName: typeof netName === "function" ? netName : null, netId: typeof netId === "function" ? netId : null };
+  const who = { person, agents, personAddresses: [], people: Array.isArray(viewer?.people) ? viewer.people : [], door, netName: typeof netName === "function" ? netName : null, netId: typeof netId === "function" ? netId : null,
+    netAddress: typeof netAddress === "function" ? netAddress : null };
   // Later lasts until the person brings it back, or until the Core item changes after it was set aside (then it needs a fresh look).
   // The VIEWED person's own record: Later and Withdrawn are each person's view of the team's items.
   const layerOf = (/** @type {string} */ id, /** @type {string | null | undefined} */ hostId, /** @type {string | null | undefined} */ tsUpdated) => {

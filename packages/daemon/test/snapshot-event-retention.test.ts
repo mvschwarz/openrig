@@ -2,7 +2,7 @@
 // by kind, as periodic ones are,
 // so a busy team's database doesn't grow with every launch. A restore still finds the newest usable snapshot of each kind,
 // and an explicit choice of a pruned one says plainly that it's gone. Real SQLite, the real repository and capture.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -144,6 +144,66 @@ describe("event snapshots are kept by kind", () => {
       expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
     });
 
+    it("keeps different doomed comeback stops for multiple nodes without decoding the history per node", () => {
+      const rigRepo = new RigRepository(db);
+      const registry = new SessionRegistry(db);
+      const first = rigRepo.getRig(rigId)!.nodes[0]!;
+      const second = rigRepo.addNode(rigId, "other", { role: "worker", runtime: "codex" });
+      const unused = capture.captureSnapshot(rigId, "runtime-switch");
+      const firstSession = registry.registerSession(first.id, "worker@r01");
+      registry.updateStatus(firstSession.id, "running");
+      const firstStop = capture.captureSnapshot(rigId, "runtime-switch");
+      registry.updateStatus(firstSession.id, "exited");
+      const secondSession = registry.registerSession(second.id, "other@r01");
+      registry.updateStatus(secondSession.id, "running");
+      const secondStop = capture.captureSnapshot(rigId, "runtime-switch");
+      registry.updateStatus(secondSession.id, "exited");
+      const newest = capture.captureSnapshot(rigId, "runtime-switch");
+      expect(repo.selectComebackSnapshot(rigId, first.id, first.logicalId).chosen?.id).toBe(firstStop.id);
+      expect(repo.selectComebackSnapshot(rigId, second.id, second.logicalId).chosen?.id).toBe(secondStop.id);
+
+      const stored = db.prepare("SELECT data FROM snapshots WHERE rig_id = ?").all(rigId) as Array<{ data: string }>;
+      const parse = vi.spyOn(JSON, "parse");
+      try {
+        expect(repo.pruneSnapshotsByKindKeepingUsable(rigId, "runtime-switch", 1)).toBe(1);
+        // One decode to collect doomed nodes (or check the keeper), and at most one more for the shared search.
+        for (const { data } of stored) {
+          expect(parse.mock.calls.filter(([json]) => json === data).length).toBeLessThanOrEqual(2);
+        }
+      } finally { parse.mockRestore(); }
+      expect(idsOf(rigId, "runtime-switch")).toEqual([newest.id, secondStop.id, firstStop.id]);
+      expect(repo.getSnapshot(unused.id)).toBeNull();
+    });
+
+    it.each(["running", "detached"])("a recorded ambiguity with a %s second candidate keeps the conflict only when both candidates ran", (status) => {
+      const registry = new SessionRegistry(db);
+      const node = new RigRepository(db).getRig(rigId)!.nodes[0]!;
+      const session = registry.registerSession(node.id, "worker@r01");
+      registry.updateStatus(session.id, "running");
+      const resolved = capture.captureSnapshot(rigId, "runtime-switch");
+      const data = structuredClone(resolved.data);
+      const candidateId = `${session.id}-other`;
+      data.sessions.push({ ...data.sessions[0]!, id: candidateId, sessionName: "other@r01", status });
+      data.activeOccupantsByNode = { [node.id]: { kind: "ambiguous", candidateIds: [session.id, candidateId] } };
+      data.activeSessionIdByNode = { [node.id]: null };
+      const ambiguous = repo.createSnapshot(rigId, "runtime-switch", data);
+      registry.updateStatus(session.id, "exited");
+      const newest = capture.captureSnapshot(rigId, "runtime-switch");
+      const kept = status === "running" ? ambiguous : resolved;
+      const pruned = status === "running" ? resolved : ambiguous;
+      const selection = repo.selectComebackSnapshot(rigId, node.id, node.logicalId);
+      if (status === "running") {
+        expect(selection.chosen).toBeNull();
+        expect(selection.conflict?.snapshotId).toBe(ambiguous.id);
+      } else {
+        expect(selection.chosen?.id).toBe(resolved.id);
+        expect(selection.conflict).toBeUndefined();
+      }
+      expect(repo.pruneSnapshotsByKindKeepingUsable(rigId, "runtime-switch", 1)).toBe(1);
+      expect(idsOf(rigId, "runtime-switch")).toEqual([newest.id, kept.id]);
+      expect(repo.getSnapshot(pruned.id)).toBeNull();
+    });
+
     // Periodic captures go by the periodic scheduler's own retention, which doesn't ask what comeback needs. While comeback's
     // choice for a node is a periodic capture, the event capture it would fall back to stays, through both retentions.
     it("keeps the event capture comeback falls back to while its choice is a periodic capture that can age out", () => {
@@ -152,16 +212,19 @@ describe("event snapshots are kept by kind", () => {
       const session = registry.registerSession(node.id, "worker@r01");
       registry.updateStatus(session.id, "running");
       const event = capture.captureSnapshot(rigId, "fresh-launch");
+      const olderPeriodic = capture.captureSnapshot(rigId, "auto-periodic");
       const periodic = capture.captureSnapshot(rigId, "auto-periodic");
       expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(periodic.id);
       registry.updateStatus(session.id, "exited");
-      // Ten fresh launches (each capture prunes its kind), then ten periodic captures pruned as the periodic scheduler does.
+      // Ten fresh launches (each capture prunes its kind), then ten periodic captures put both running periodics past retention.
       for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "fresh-launch");
       expect(idsOf(rigId, "fresh-launch")).toContain(event.id);
-      for (let i = 0; i < 10; i++) {
-        capture.captureSnapshot(rigId, "auto-periodic");
-        repo.pruneSnapshotsByKind(rigId, "auto-periodic", 10);
-      }
+      for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "auto-periodic");
+      expect(repo.pruneSnapshotsByKindKeepingUsable(rigId, "auto-periodic", 10)).toBe(1);
+      expect(idsOf(rigId, "auto-periodic")).toContain(periodic.id);
+      expect(idsOf(rigId, "auto-periodic")).not.toContain(olderPeriodic.id);
+      expect(idsOf(rigId, "fresh-launch")).toContain(event.id);
+      repo.pruneSnapshotsByKind(rigId, "auto-periodic", 10); // the periodic scheduler can still age out the chosen source
       expect(idsOf(rigId, "auto-periodic")).not.toContain(periodic.id);
       expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(event.id);
     });

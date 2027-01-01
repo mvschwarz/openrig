@@ -21,118 +21,51 @@ import { createMcpHandler, type AuthInfo } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { DaemonClient } from "./client.js";
-import { createMcpServer, mintUnknownSender, type McpAccess, type UnfilledSeat, type McpInstructionExtension } from "./mcp-server.js";
+import { createMcpServer, mintUnknownSender, toolCallReporter, type McpAccess, type UnfilledSeat, type McpInstructionExtension } from "./mcp-server.js";
 import { getOpenRigHome } from "./openrig-compat.js";
 import { MCP_PRESENCE_FILE, presenceRecorder } from "./mcp-presence.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { localCallerProfile, normalizeCallerResolution, type CallerResolver } from "./mcp-caller-resolver.js";
 import { resolveStartupProofEndpoint } from "./commands/startup-proof.js";
 
-/** One caller's grant. Only the token's sha256 is stored. */
-export type McpGrant = {
-  name: string;
-  tokenSha256: string;
-  seat: string;
-  rigs: string[];
-  roots: string[];
-  workspace: boolean;
-  owner: boolean;
-  /** #3512: the registered person this connection may answer the team's questions for (`--person <entity_id>`), their
-   *  address being <id>@external. Absent: no person tools, as before. */
-  person?: string;
-  /** Optional scoped work capabilities; omitted keeps this grant's existing rig/workspace/owner behavior. */
-  objects?: Record<string, string[]>;
-  peerSeats?: string[];
-  readOnly?: boolean;
-  newWorkRetryAfterSeconds?: number;
-  /** Further seats beside `seat` this caller may choose to act as, one conversation at a time (rig_join). Absent: one seat,
-   *  exactly as before. */
-  seats?: string[];
-  createdAt: string;
-};
+import { MCP_PERSON_ENTITY_ID as PERSON_ENTITY_ID, readStoredGrants, readGrants, withGrantsLock, writeGrants, type McpGrant } from "@openrig/daemon/mcp-grants";
+export { mcpTokenFilePath, readGrants, withGrantsLock, pinGrantSeatIdentities, previewGrantSeatIdentities, type McpGrant } from "@openrig/daemon/mcp-grants";
 
-type StoredMcpGrant = Omit<McpGrant, "person"> & { person?: unknown };
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
-export function mcpTokenFilePath(home: string = getOpenRigHome()): string {
-  return nodePath.join(home, "mcp-http-tokens.json");
-}
-
-/** An entry as token add writes it. A blank seat would act as the env's seat, and a string would become a set of its
- *  characters, so any other shape makes the file unreadable. */
-function isGrant(entry: unknown): entry is StoredMcpGrant {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-  const grant: Partial<Record<keyof StoredMcpGrant, unknown>> = entry;
-  const text = (value: unknown) => typeof value === "string" && value.trim() !== "";
-  const list = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === "string");
-  const flag = (value: unknown) => typeof value === "boolean";
-  return text(grant.name) && typeof grant.tokenSha256 === "string" && text(grant.seat)
-    && list(grant.rigs) && list(grant.roots) && flag(grant.workspace) && flag(grant.owner);
-}
-
-/** The configured grants, or null when there is no token file (auth not configured). A file that can't be read or parsed,
- *  or holds a grant with malformed required fields, throws so it cannot be mistaken for "no auth". */
-function readStoredGrants(file: string): StoredMcpGrant[] | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
-  }
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || !("principals" in parsed) || !Array.isArray(parsed.principals)) {
-    throw new Error(`${file} must hold { "principals": [...] }`);
-  }
-  return parsed.principals.map((entry: unknown, index: number) => {
-    if (!isGrant(entry)) {
-      throw new Error(`${file}: grant ${index + 1} is malformed; each needs a name, a tokenSha256, a non-blank seat, and lists of rigs and roots`);
+/** Resolve acting seats without falling back to former names. An unavailable peer is omitted with a note;
+ * the remaining capabilities stay unchanged. Repeated on every HTTP request, including initialized conversations. */
+export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>, note: (message: string) => void = () => {}): Promise<McpGrant> {
+  if (!grant.seatNodes) return grant;
+  const peerSeats = Array.isArray(grant.peerSeats) ? grant.peerSeats : [];
+  const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...peerSeats])];
+  const resolved = new Map<string, string>();
+  const nodes = new Map<string, string>();
+  const acting = new Set([grant.seat, ...(grant.seats ?? [])]);
+  for (const name of references) {
+    const nodeId = Object.hasOwn(grant.seatNodes, name) ? grant.seatNodes[name] : undefined;
+    if (nodeId === undefined) { resolved.set(name, name); continue; }
+    let address: string | null;
+    try { address = nodes.get(nodeId) ?? await resolve(nodeId); }
+    catch (error) { if (acting.has(name)) throw error; address = null; }
+    if (!address) {
+      if (acting.has(name)) throw new Error(`Grant ${JSON.stringify(grant.name)} names an unavailable seat identity`);
+      note(`Peer ${JSON.stringify(name)} is unavailable and is omitted from this request's grant.`);
+      continue;
     }
-    return entry;
-  });
-}
-
-/** Only a valid optional person binding reaches consumers. Grant edits retain the stored fields. */
-export function readGrants(file: string, onUnusablePerson?: (grantName: string) => void): McpGrant[] | null {
-  return readStoredGrants(file)?.map(({ person, seats, ...stored }) => {
-    // Only the usable further seats: non-blank strings. A grant with none acts as its one seat, as before.
-    const usable = Array.isArray(seats) ? [...new Set((seats as unknown[]).flatMap((s) => typeof s === "string" && s.trim() ? [s.trim()] : []))] : [];
-    const grant = usable.length > 0 ? { ...stored, seats: usable } : stored;
-    if (typeof person === "string" && PERSON_ENTITY_ID.test(person)) return { ...grant, person };
-    if (person !== undefined) onUnusablePerson?.(grant.name);
-    return grant;
-  }) ?? null;
-}
-
-/** Holds the token file's lock for one read, modify and publish, so a concurrent add and revoke can't each publish a copy
- *  that drops the other's change. A lock left by a crashed command names itself after the wait. */
-export async function withGrantsLock<T>(file: string, update: () => T, waitMs = 5_000): Promise<T> {
-  const lock = `${file}.lock`;
-  fs.mkdirSync(nodePath.dirname(file), { recursive: true });
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, "wx", 0o600));
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      if (Date.now() >= deadline) throw new Error(`Another rig mcp token command holds ${lock}. If none is running, remove that file and try again.`);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    nodes.set(nodeId, address);
+    resolved.set(name, address);
   }
-  try {
-    return update();
-  } finally {
-    fs.rmSync(lock, { force: true });
+  const seatNodes: Record<string, string> = {};
+  for (const name of acting) {
+    if (!Object.hasOwn(grant.seatNodes, name)) continue;
+    const nodeId = grant.seatNodes[name];
+    const address = resolved.get(name);
+    if (nodeId !== undefined && address !== undefined) seatNodes[address] = nodeId;
   }
-}
-
-function writeGrants(file: string, grants: StoredMcpGrant[]): void {
-  fs.mkdirSync(nodePath.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify({ principals: grants }, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, file);
-  fs.chmodSync(file, 0o600);
+  return { ...grant, seatNodes, seat: resolved.get(grant.seat)!,
+    ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
+    ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.flatMap(s => { const address = resolved.get(s); return address ? [address] : []; }) } : {}) };
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -207,7 +140,7 @@ export type McpPrincipal = { source: string; id: string; grant?: string; version
 /** One request's caller as this server decided it: no seat, access or principal for the loopback local owner. */
 type RequestCaller = { seat?: string; access?: McpAccess; principal?: McpPrincipal; signal: AbortSignal;
   /** An authenticated caller's further seats (rig_join), and the digest of its credential, which signs their handles. */
-  seats?: readonly string[]; credential?: string };
+  seats?: readonly string[]; seatNodes?: Readonly<Record<string, string>>; credential?: string };
 
 const queueWaitCall = z.object({ method: z.literal("tools/call"), id: z.union([z.string(), z.number()]),
   params: z.union([
@@ -226,9 +159,6 @@ export const GRANT_SCHEMA = "openrig.grant/v1";
 const GRANT_KEY = /^[a-f0-9]{24}\.[a-z]{2,8}_[A-Za-z0-9]{8,64}\.[a-f0-9]{48}$/;
 /** An instance id as the grant service takes it. */
 const INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** A person's gateway entity id, as the daemon's registry takes it (ENTITY_ID_PATTERN): their address is <id>@external. */
-const PERSON_ENTITY_ID = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
-
 export type GrantServiceOptions = {
   /** The grant endpoint. It must be https, except on loopback. */
   url: string;
@@ -294,6 +224,15 @@ const NOT_VALID_HERE = "This credential isn't valid here: it's unknown or was re
 const unavailable = (log: string): Refusal => ({
   status: 503, error: "grant_authority_unavailable", message: "The grant authority can't answer now, so this request isn't served. Try again later.", log,
 });
+/** The grant authority answered a grant this server can't act on as it is, in words: what's wrong with it. Never read as
+ *  "try again later", since asking again gets the same answer. */
+const unusableGrant = (message: string, log?: string): Refusal => ({ status: 502, error: "grant_unusable", message, ...(log ? { log } : {}) });
+
+/** An agent's address in a grant: exactly three non-empty parts, `pod-seat@rig@location`, compared byte for byte. */
+const grantAddress = (value: unknown): string[] | null => {
+  const parts = typeof value === "string" ? value.split("@") : [];
+  return parts.length === 3 && parts.every((part) => part !== "" && !/\s/.test(part)) ? parts : null;
+};
 
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string" && item !== "");
 
@@ -309,11 +248,10 @@ function fairUseThrottle(value: unknown): number | undefined | "unusable" {
   return Math.min(600, Math.max(1, Math.ceil(seconds)));
 }
 
-/** A member grant (`connection: "member"`) before its room is read from this daemon: the participant's hub address
- *  (`seat`), the networks it's a member of (`rigs`, each the network's rig name in the hub), the member's person, and the
- *  account's installation id for this Core in the granting network (`environment.installation_id`), when the service
- *  names it: which enrollment here the participant was bound through. */
-type MemberGrant = { hubSeat: string; networks: readonly string[]; person?: string; installation?: string };
+/** A member grant (`connection: "member"`) before its room is read from this daemon: the participant's address on the
+ *  network (`seat`, `pod-seat@rig@location`), its connection (`grant.connection`, the `con_…` id its binding here is
+ *  found by, which names it alone), and the member's person. */
+type MemberGrant = { hubSeat: string; connection: string; person?: string };
 
 /** One request's caller from the grant service's answer for its key. A refusal never falls back to the token file or
  *  the env's seat. */
@@ -339,19 +277,28 @@ async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: s
   if (body.status === "expired") return unauthenticated("This credential has expired.");
   // malformed (this server's request), unavailable, or anything else.
   if (body.status !== "active" || res.status !== 200) return unavailable(`HTTP ${res.status} answered status ${JSON.stringify(body.status)}`);
-  const { principal, grant, environment, seat, rigs, artifact_roots: roots, access_class: accessClass, objects, person } = body;
-  const seatRig = typeof seat === "string" ? seat.split("@") : [];
+  const { principal, grant, environment, seat: address, rigs, artifact_roots: roots, access_class: accessClass, objects, person } = body;
+  const seatParts = grantAddress(address);
   const problem = typeof principal?.id !== "string" || principal.id === "" ? "principal.id"
     : typeof grant?.id !== "string" || grant.id === "" ? "grant.id"
     : environment?.core_instance !== instance ? "environment.core_instance"
-    : seatRig.length !== 2 || seatRig[0] === "" ? "seat"
-    : !strings(rigs) || !rigs.includes(seatRig[1]!) ? "rigs"
     : !strings(roots) ? "artifact_roots"
     : accessClass !== "work" ? "access_class"
     : !objects || typeof objects !== "object" || Array.isArray(objects) || !Object.values(objects).every(strings) ? "objects"
     : grant.expires_at !== null && grant.expires_at !== undefined && !(Date.parse(grant.expires_at) > Date.now()) ? "expired" : null;
   if (problem === "expired") return unauthenticated("This credential has expired.");
   if (problem) return unavailable(`an active answer with an unusable ${problem}`);
+  // The seat is the caller's agent address on the network, pod-seat@rig@location, and its rig (part 2) is one of `rigs`.
+  // A grant of another shape is refused in words naming the shape: asking again gets the same answer.
+  if (!seatParts) {
+    return unusableGrant(`This connection's grant names its seat as ${JSON.stringify(address)}, which isn't an agent address: pod-seat@rig@location, three parts. The network's grant service and this OpenRig need versions that agree on addresses.`,
+      `grant ${grant.id} names an unusable seat ${JSON.stringify(address)}`);
+  }
+  if (!strings(rigs) || !rigs.includes(seatParts[1]!)) {
+    return unusableGrant(`This connection's grant names its seat ${address}, but its rigs don't include that seat's rig (${seatParts[1]}).`,
+      `grant ${grant.id}'s rigs don't include ${seatParts[1]}`);
+  }
+  const seat = address as string;
   // The person who owns this connection, when the service vouches for one. It's optional, and an unusable one withholds
   // only the person tools: every other tool the grant names is served as before.
   const personId = typeof person?.entity_id === "string" && PERSON_ENTITY_ID.test(person.entity_id) ? person.entity_id : undefined;
@@ -368,8 +315,8 @@ async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: s
   // Further seats this connection may choose between, one conversation at a time (rig_join), each named as `seat` is: an
   // unusable list is ignored, and the connection acts as its one seat, as before.
   const seatList = body.seats;
-  const further = Array.isArray(seatList) && seatList.every((s) => typeof s === "string" && s.split("@").length === 2 && s.split("@")[0] !== ""
-    && rigs.includes(s.split("@")[1])) ? [...new Set(seatList as string[])].filter((s) => s !== seat) : [];
+  const further = Array.isArray(seatList) && seatList.every((s) => { const parts = grantAddress(s); return !!parts && rigs.includes(parts[1]!); })
+    ? [...new Set(seatList as string[])].filter((s) => s !== seat) : [];
   if (seatList !== undefined && seatList !== null && further.length === 0 && !(Array.isArray(seatList) && seatList.every((s) => s === seat))) {
     console.error(`rig mcp serve --http: grant ${grant.id} names unusable seats, so this connection acts as its one seat`);
   }
@@ -378,26 +325,27 @@ async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: s
   // access. For a member, `objects` isn't its tool list; only the service's narrowing to reads (no queue create, as for
   // an account that isn't working) carries over.
   if (body.connection === "member") {
-    // The installation the grant was issued for, when the service names it: the binding here made through the enrollment
-    // with that installation is this member's seat (memberRoom). An older service names none, and a null or empty value
-    // says the same (a seat with none recorded). Any other value that isn't a string is an answer this server can't use,
-    // never read as no installation.
-    const named: unknown = environment.installation_id;
-    const installation = named === undefined || named === null || named === "" ? undefined : named;
-    if (installation !== undefined && typeof installation !== "string") {
-      return unavailable("an active answer with an unusable environment.installation_id");
-    }
     const reads = !(objects.queue ?? []).includes("create");
-    // The room is the network of the caller's own hub seat, which `rigs` was checked to name. A grant may list more of
-    // this instance's networks, but this seat is admitted to that one, and the daemon's answer rule checks that same
-    // binding: another listed network never widens the room. Its work is reached through a grant for a seat bound there.
-    return { seat, member: { hubSeat: seat, networks: [seatRig[1]!], ...(personId ? { person: personId } : {}),
-      ...(typeof installation === "string" ? { installation } : {}) },
+    // The member's binding here is found by its connection (`grant.connection`, the con_ id), never by its address, and
+    // the room is that binding's network (memberRoom). A grant without one is refused in words, never widened.
+    const connection = grant.connection;
+    if (typeof connection !== "string" || connection === "") {
+      return unusableGrant("This member grant doesn't name its connection (grant.connection), which this version of OpenRig finds the member's seat by, so it isn't served.",
+        `member grant ${grant.id} names no connection`);
+    }
+    return { seat, member: { hubSeat: seat, connection, ...(personId ? { person: personId } : {}) },
       access: { principal: principal.id, owner: false, rigs: [], roots: [], workspace: false, ...(reads ? { readOnly: true } : {}),
         ...(typeof throttle === "number" ? { newWorkRetryAfterMs: throttle * 1_000 } : {}) },
       principal: { source: "grant-service", id: principal.id, grant: grant.id, ...version } };
   }
-  return { seat, ...(further.length > 0 ? { seats: further } : {}), access: { principal: principal.id, owner: false, rigs, roots, workspace: false,
+  // Any other caller acts as a seat on this instance: its address names this machine, and the seat is its first two parts.
+  const local = (parts: string[]) => `${parts[0]}@${parts[1]}`;
+  const elsewhere = [seat, ...further].find((s) => grantAddress(s)![2] !== instance);
+  if (elsewhere) {
+    return unusableGrant(`This connection's grant names the seat ${elsewhere}, at ${grantAddress(elsewhere)![2]}, not at this machine (${instance}), so it isn't served here.`,
+      `grant ${grant.id} names ${elsewhere}, not a seat at ${instance}`);
+  }
+  return { seat: local(seatParts), ...(further.length > 0 ? { seats: further.map((s) => local(grantAddress(s)!)) } : {}), access: { principal: principal.id, owner: false, rigs, roots, workspace: false,
       external: { objects, grant: { id: grant.id, ...version }, ...(personId ? { person: personId } : {}),
         ...(typeof throttle === "number" ? { throttle: { retryAfterSeconds: throttle } } : {}) } },
     principal: { source: "grant-service", id: principal.id, grant: grant.id, ...version } };
@@ -436,89 +384,52 @@ const ROOM_SEAT_READS = 8;
 
 /** A member grant's room on this instance, read from the daemon's network bindings within the request's budget
  *  (`signal`, which every read here takes).
- *  - Its own seat is the seat of the one active binding that is the grant's participant, never chosen by the list's
- *    order, and with how that was known (`basis`):
- *    - The grant names its installation (`installation`): the binding to the grant's hub address made through the
- *      enrollment that has that installation now, and was listed under it ("installation"). A binding to that address
- *      made through another enrollment is another network's participant of the same spelling, so it's never chosen.
- *      With none, a binding made with a hub URL ("hub-binding"): it records no installation, so the grant neither
- *      confirms nor contradicts it.
- *    - The grant names none (an older grant service): the one binding to the grant's hub address ("assumed").
- *    Two such bindings are refused (seat_ambiguous); none is seat_unavailable.
+ *  - Its own seat is the seat of the one active binding whose connection is the grant's (`grant.connection`): the hub's id
+ *    for that participant, which names it alone, never its address, which a rename moves. None is refused in words naming
+ *    the connection (seat_unavailable), never widened.
  *  - The room is the seats with an active binding in the same room as its own. A binding made through an enrollment is
  *    in that enrollment's room: the hub URL it stores is the account's front for the network's handle, which a rename
- *    changes, so it doesn't name the room. A binding made with a hub URL is in the room of that network on that hub:
- *    an active participant is unique by hub and address, so two hubs' networks with one name are two rooms. The two
- *    kinds never share a room, and a seat that only shares a rig or a host with a bound seat isn't in it.
+ *    changes, so it doesn't name the room. A binding made with a hub URL is in the room of the network the hub said it's
+ *    on (its network id), on that hub. The two kinds never share a room, and a seat that only shares a rig or a host
+ *    with a bound seat isn't in it. The room's network is its own binding's network id, never read from an address.
  *  - A binding follows its node, so each seat is that node's current names, from whoami: its session, the queue address
  *    it's known by (senderAddress, which whoami checks resolves back to the node), and its rig. A bound node with no
  *    session isn't in the room until it has one.
  *  The own seat must be read. Another seat that can't be read in the budget is left out, never put in on a guess, and
  *  counted. */
 async function memberRoom(daemonUrl: string, member: MemberGrant, signal: AbortSignal): Promise<{ seat: string; seats: string[]; rigs: string[]; unread: number;
-  binding: NonNullable<McpAccess["room"]>["binding"] } | Refusal> {
+  networks: string[]; binding: NonNullable<McpAccess["room"]>["binding"] } | Refusal> {
   const base = daemonUrl.replace(/\/+$/, "");
   const get = (path: string) => fetch(`${base}${path}`, { signal });
   let listed: unknown;
-  let enrollments: unknown;
   try {
     const res = await get("/api/network/bindings");
     if (!res.ok) return unavailable(`the network bindings answered HTTP ${res.status}`);
-    ({ bindings: listed, installations: enrollments } = (await res.json()) as { bindings?: unknown; installations?: unknown });
+    ({ bindings: listed } = (await res.json()) as { bindings?: unknown });
   } catch (err) {
     return unavailable(`the network bindings couldn't be read: ${(err as Error).message}`);
   }
   if (!Array.isArray(listed)) return unavailable("the network bindings answered without a list");
-  // A grant that names its installation is checked against the enrollments here, so an answer without them can't say.
-  if (member.installation !== undefined && !Array.isArray(enrollments)) return unavailable("the network bindings answered without their enrollments");
-  const networkOf = (hubSeat: string) => hubSeat.slice(hubSeat.lastIndexOf("@") + 1);
   const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
-  type Bound = { id: string; nodeId: string; hubSeat: string; hubUrl: string; enrollment: string | null; listedUnder: string | null };
+  type Bound = { id: string; nodeId: string; hubUrl: string; connection: string | null; network: string | null; enrollment: string | null };
   const active = listed.flatMap((binding): Bound[] => {
-    const { id, state, hubSeat, hubUrl, nodeId, installationId, accountInstallationId } = (binding ?? {}) as Record<string, unknown>;
-    return state === "active" && typeof id === "string" && typeof nodeId === "string" && typeof hubSeat === "string" && typeof hubUrl === "string"
-      // `installationId` is the enrollment here a binding was made through (null for one made with a hub URL), and
-      // `accountInstallationId` the account's installation its name was listed under.
-      ? [{ id, nodeId, hubSeat, hubUrl, enrollment: text(installationId), listedUnder: text(accountInstallationId) }] : [];
+    const { id, state, hubUrl, nodeId, installationId, connectionId, networkId } = (binding ?? {}) as Record<string, unknown>;
+    return state === "active" && typeof id === "string" && typeof nodeId === "string" && typeof hubUrl === "string"
+      // `installationId` is the enrollment here a binding was made through (null for one made with a hub URL).
+      ? [{ id, nodeId, hubUrl, connection: text(connectionId), network: text(networkId), enrollment: text(installationId) }] : [];
   });
-  // Each active enrollment here, by its id here, with the account's installation id it has now.
-  const installationOf = new Map((Array.isArray(enrollments) ? enrollments : []).flatMap((enrollment): Array<[string, string]> => {
-    const { id, installationId } = (enrollment ?? {}) as Record<string, unknown>;
-    return typeof id === "string" && typeof installationId === "string" ? [[id, installationId]] : [];
-  }));
-  const named = active.filter((binding) => binding.hubSeat === member.hubSeat);
-  const notHere = { status: 503, error: "seat_unavailable", message: "This connection's seat isn't connected on this instance.",
-    log: member.installation === undefined
-      ? `The member grant named ${member.hubSeat}, which no active network binding here has a session for`
-      : `The member grant named ${member.hubSeat} under installation ${member.installation}, which no active network binding here made through that installation, or made with a hub URL, has a session for` };
-  const ambiguous = (count: number, which: string): Refusal => ({ status: 503, error: "seat_ambiguous",
-    message: "This connection's seat is connected here from more than one hub, and its grant doesn't say which, so it isn't served.",
-    log: `The member grant named ${member.hubSeat}, which ${count} active network bindings here ${which} have; nothing in the grant chooses between them` });
-  let own: Bound;
-  let basis: NonNullable<McpAccess["room"]>["binding"]["basis"];
-  if (member.installation !== undefined) {
-    const confirmed = named.filter((binding) => binding.enrollment !== null && installationOf.get(binding.enrollment) === member.installation
-      && binding.listedUnder === member.installation);
-    const direct = named.filter((binding) => binding.enrollment === null);
-    if (confirmed.length > 1) return ambiguous(confirmed.length, `made through installation ${member.installation}`);
-    if (confirmed.length === 1) {
-      own = confirmed[0]!;
-      basis = "installation";
-    } else {
-      if (direct.length > 1) return ambiguous(direct.length, "made with a hub URL");
-      if (direct.length === 0) return notHere;
-      own = direct[0]!;
-      basis = "hub-binding";
-    }
-  } else {
-    if (named.length === 0) return notHere;
-    if (named.length > 1) return ambiguous(named.length, "on different hubs or enrollments");
-    own = named[0]!;
-    basis = "assumed";
+  const named = active.filter((binding) => binding.connection === member.connection);
+  const notHere = { status: 503, error: "seat_unavailable", message: `This connection (${member.connection}) has no active binding on this instance, so its seat isn't served here.`,
+    log: `The member grant named the connection ${member.connection} (${member.hubSeat}), which no active network binding here has` };
+  if (named.length === 0) return notHere;
+  if (named.length > 1) {
+    return { status: 503, error: "seat_ambiguous", message: `This connection (${member.connection}) is held by more than one binding here, so it isn't served.`,
+      log: `The member grant named the connection ${member.connection}, which ${named.length} active network bindings here have` };
   }
+  const own = named[0]!;
   const room = own.enrollment !== null
     ? active.filter((binding) => binding.enrollment === own.enrollment)
-    : active.filter((binding) => binding.enrollment === null && binding.hubUrl === own.hubUrl && networkOf(binding.hubSeat) === networkOf(own.hubSeat));
+    : active.filter((binding) => binding.enrollment === null && binding.hubUrl === own.hubUrl && own.network !== null && binding.network === own.network);
   type RoomSeat = { sessionName: string; senderAddress: string | null; rigName: string | null };
   const seatOf = async (nodeId: string): Promise<RoomSeat | null | Refusal> => {
     try {
@@ -554,8 +465,8 @@ async function memberRoom(daemonUrl: string, member: MemberGrant, signal: AbortS
       else add(other);
     }
   }
-  return { seat: mine.sessionName, seats: [...seats], rigs: [...rigs].sort(), unread,
-    binding: { id: own.id, basis, ...(own.enrollment !== null ? { enrollment: own.enrollment } : { hubUrl: own.hubUrl }) } };
+  return { seat: mine.sessionName, seats: [...seats], rigs: [...rigs].sort(), unread, networks: own.network ? [own.network] : [],
+    binding: { id: own.id, basis: "connection", ...(own.enrollment !== null ? { enrollment: own.enrollment } : { hubUrl: own.hubUrl }) } };
 }
 
 /** Provider-owned removal, separate from ordinary MCP work grants. Core treats every reference/token as opaque. */
@@ -704,6 +615,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
   // the caller decided below, handed over as the request's authInfo. A caller with no seat writes as this process's one
   // unknown sender, so its later requests carry the label rig_whoami named and a same-id create retry matches.
   const unknownSender = mintUnknownSender();
+  // Each call's tool and outcome, counted by this machine's daemon (no caller, grant or principal is reported).
+  const countToolCall = toolCallReporter(new DaemonClient(opts.daemonUrl));
   // Legacy HTTP is stateless: cancellation arrives on a separate request/server instance.
   // Bind only active queue waits to the authenticated credential and RPC id, never another caller's wait.
   const queueWaits = new Map<string, Set<AbortController>>();
@@ -715,8 +628,8 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     const person = caller.access?.external ? caller.access.external.person : caller.access?.room ? caller.access.room.person : caller.access?.person;
     const client = makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access));
     const proofSeat = caller.credential && caller.access?.external ? caller.seat : undefined;
-    return createMcpServer(client, { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
-      requestSignal: caller.signal, instructions: opts.instructions,
+    return createMcpServer(client, { seat: caller.seat, seatNodes: caller.seatNodes, access: caller.access, principalSource: caller.principal?.source,
+      requestSignal: caller.signal, instructions: opts.instructions, countToolCall,
       taskDestination: opts.taskDestination, presenceFile: () => presenceFile, frontDoor: opts.frontDoor === true,
       unknownSender, ...(opts.unfilledSeat ? { unfilledSeat: opts.unfilledSeat } : {}),
       ...(opts.queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds: opts.queueWaitCeilingSeconds } : {}),
@@ -783,7 +696,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     }
     if ("status" in room) return room;
     return { seat: room.seat, principal: caller.principal, access: { ...caller.access,
-      room: { seats: room.seats, rigs: room.rigs, hubSeat: caller.member.hubSeat, networks: caller.member.networks, binding: room.binding,
+      room: { seats: room.seats, rigs: room.rigs, hubSeat: caller.member.hubSeat, connection: caller.member.connection, networks: room.networks, binding: room.binding,
         ...(caller.member.person ? { person: caller.member.person } : {}), ...(room.unread > 0 ? { unreadSeats: room.unread } : {}) } } };
   };
 
@@ -837,9 +750,14 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 404, { error: "not_found", message: "The MCP endpoint is /mcp." });
       return;
     }
+    const controller = new AbortController();
+    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
+    res.once("close", disconnect);
+    res.once("finish", () => res.off("close", disconnect));
     let access: McpAccess | undefined;
     let seat: string | undefined;
     let seats: readonly string[] | undefined;
+    let seatNodes: Readonly<Record<string, string>> | undefined;
     let principal: McpPrincipal | undefined;
     let authenticated = false;
     let body: unknown;
@@ -912,11 +830,37 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       if (grants !== null) authSeen = true;
       if (grants !== null) {
         const token = bearer(req);
-        const grant = token ? grantFor(grants, token) : null;
-        if (!grant) {
+        const heldGrant = token ? grantFor(grants, token) : null;
+        if (!heldGrant) {
           refuse(res, unauthenticated(token ? NOT_VALID_HERE : NO_BEARER));
           return;
         }
+        let grant: McpGrant;
+        const lookup = new AbortController(), lookupSignal = AbortSignal.any([controller.signal, lookup.signal]);
+        const lookupTimer = setTimeout(() => lookup.abort(), resolverTimeout);
+        lookupTimer.unref?.();
+        try {
+          grant = await resolveGrantSeatIdentities(heldGrant, async (nodeId) => {
+            const response = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ nodeId, compact: "1" })}`,
+              { signal: lookupSignal });
+            if (!response.ok) return null;
+            const value: unknown = await response.json();
+            if (!value || typeof value !== "object" || !("identity" in value) || !value.identity || typeof value.identity !== "object") return null;
+            const identity = value.identity;
+            if (!("nodeId" in identity) || identity.nodeId !== nodeId || !("sessionName" in identity)
+              || typeof identity.sessionName !== "string" || !identity.sessionName) return null;
+            // A removed/archived node may still have a saved name. It must not borrow that name's later holder.
+            const named = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ sessionName: identity.sessionName, compact: "1" })}`,
+              { signal: lookupSignal });
+            if (!named.ok) return null;
+            const current: unknown = await named.json();
+            return current && typeof current === "object" && "identity" in current && current.identity && typeof current.identity === "object"
+              && "nodeId" in current.identity && current.identity.nodeId === nodeId ? identity.sessionName : null;
+          }, message => console.error(`rig mcp serve --http: ${message}`));
+        } catch {
+          refuse(res, { status: 503, error: "seat_unavailable", message: "This grant's seat identity is unavailable.", log: "A pinned token-file seat could not be resolved" });
+          return;
+        } finally { clearTimeout(lookupTimer); }
         access = { principal: grant.name, owner: grant.owner === true, rigs: grant.rigs ?? [], roots: grant.roots ?? [], workspace: grant.workspace === true,
           ...(grant.person !== undefined ? { person: grant.person } : {}) };
         const profile = localCallerProfile(grant, (field, repair) => {
@@ -932,6 +876,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
         if (profile.newWorkRetryAfterSeconds !== undefined) access.newWorkRetryAfterMs = profile.newWorkRetryAfterSeconds * 1000;
         seat = grant.seat;
         seats = grant.seats;
+        seatNodes = grant.seatNodes;
         // A token-file grant has a name and nothing more: no grant id or version is invented for it.
         principal = { source: "file", id: grant.name };
         authenticated = true;
@@ -951,10 +896,6 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 403, { jsonrpc: "2.0", error: { code: -32000, message: `Invalid Host header: ${req.headers.host}` }, id: null });
       return;
     }
-    const controller = new AbortController();
-    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
-    res.once("close", disconnect);
-    res.once("finish", () => res.off("close", disconnect));
     const credential = createHash("sha256").update(bearer(req) ?? "local-owner").digest("hex");
     const keyFor = (id: string | number) => JSON.stringify([credential, id]);
     const cancel = cancelCall.safeParse(body);
@@ -966,7 +907,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       active.add(controller);
       queueWaits.set(key, active);
     }
-    const caller: RequestCaller = { seat, access, principal, signal: controller.signal,
+    const caller: RequestCaller = { seat, seatNodes, access, principal, signal: controller.signal,
       ...(authenticated ? { credential } : {}), ...(seats && seats.length > 0 ? { seats } : {}) };
     (req as http.IncomingMessage & { auth?: AuthInfo }).auth = { token: "", clientId: principal?.id ?? "local-owner", scopes: [], extra: { caller } };
     try { await serveMcp(req, res, body); }

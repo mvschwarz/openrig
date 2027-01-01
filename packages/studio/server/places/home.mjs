@@ -20,7 +20,7 @@ import nodePath from "node:path";
 import { pieceLink, realDate, parsePiece, MAX_BYTES, pressDir } from "./lib/press.mjs";
 import { refreshPressFrom, machineNameOf } from "./lib/press-from.mjs";
 import { readStreams } from "./lib/press-streams.mjs";
-import { readPress, dayOf, readFile, dayLabel, ownerDay, placeOf, frameHtml, FRAME_HEADERS, pressStat, storyMarks, cardsHtml, zoneOf } from "./lib/press-read.mjs";
+import { readPress, dayOf, readFile, dayLabel, ownerDay, placeOf, frameHtml, withReader, FRAME_HEADERS, pressStat, storyMarks, cardsHtml, zoneOf } from "./lib/press-read.mjs";
 import { findPress, filtersOf } from "./lib/press-find.mjs";
 
 const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
@@ -135,7 +135,7 @@ async function piece(req, res, { json, cfg, daemon, viewer, args }, date, kind, 
   const olderOne = kind === "front-page" ? older?.front : kind === "journal" ? older?.journals.get(slug) : older?.posts.get(slug);
   if (wantOlder || (slot && slot.source === "older")) {
     if (!olderOne) return json(res, 404, { ok: false, why: NOT_HERE });
-    const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName });
+    const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netAddress: args?.netAddress });
     const w = await servedWaiting(c, daemon, cfg);
     const e = olderOne.edition ?? null, dg = olderOne.digest ?? null;
     await resolveMentions(e?.sections ? e : null, c, daemon, w, cfg, dg ? dg.lines.map((l) => l.links) : []);
@@ -198,7 +198,8 @@ function frame(req, res, { cfg }, date, kind, slug) {
     if (!doc) return send(404, "This page marks no stories, so it has no Cards.");
   }
   // The page's own path: its Studio links carry it, so the page they open offers "← Back to <piece>" (web/shell/back.mjs).
-  return send(200, frameHtml(doc, String(req.headers?.host ?? ""), String(req.url ?? "/"), `/home/${date}/${kind === "front-page" ? "front-page" : `journals/${slug}`}`));
+  // A page with no styling of its own (a journal written as plain HTML) gets the reading style (withReader).
+  return send(200, withReader(frameHtml(doc, String(req.headers?.host ?? ""), String(req.url ?? "/"), `/home/${date}/${kind === "front-page" ? "front-page" : `journals/${slug}`}`), doc));
 }
 
 /** Home's one line about a Press read from a paired machine, when its latest read didn't come back whole. Its time in the owner's zone.

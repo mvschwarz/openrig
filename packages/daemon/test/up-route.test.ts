@@ -97,7 +97,7 @@ describe("Up API route", () => {
     expect((await res.json()).code).toBe("no_snapshot");
   });
 
-  it("restores the sole archived rig by name when no active rig has that name", async () => {
+  it("restores the sole archived rig by name when no active rig has that name, and unarchives it", async () => {
     const rig = rigRepo.createRig("archived-restore");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker" });
     const session = sessionRegistry.registerSession(node.id, "worker@archived-restore");
@@ -115,7 +115,31 @@ describe("Up API route", () => {
     });
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "restored", rigId: rig.id });
+    const body = await res.json();
+    expect(body).toMatchObject({ status: "restored", rigId: rig.id, unarchived: { rigId: rig.id, applied: true } });
+    // The rig running again isn't left hidden; the answer says it was unarchived, and rig ps lists it.
+    expect(body.warnings.join("\n")).toContain(`Rig "archived-restore" was archived; restoring it by name unarchived it`);
+    expect(db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rig.id)).toMatchObject({ archived_at: null });
+    expect(rigRepo.findUnarchivedRigsByName("archived-restore").map((r) => r.id)).toEqual([rig.id]);
+  });
+
+  it("a plan for a sole archived rig says it would unarchive it, and leaves it archived", async () => {
+    const rig = rigRepo.createRig("archived-plan");
+    rigRepo.addNode(rig.id, "worker", { role: "worker" });
+    rigRepo.archiveRig(rig.id);
+    const res = await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: "archived-plan", plan: true }) });
+    const body = await res.json();
+    expect(body).toMatchObject({ unarchived: { rigId: rig.id, applied: false } });
+    expect(body.warnings.join("\n")).toContain("would also unarchive it");
+    expect((db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rig.id) as { archived_at: string | null }).archived_at).not.toBeNull();
+  });
+
+  it("an active rig of the name keeps its archived namesake archived", async () => {
+    const archived = rigRepo.createRig("kept-archived"); rigRepo.archiveRig(archived.id);
+    rigRepo.createRig("kept-archived");
+    await app.request("/api/up", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceRef: "kept-archived" }) });
+    expect((db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(archived.id) as { archived_at: string | null }).archived_at).not.toBeNull();
   });
 
   it("keeps two active rigs with the same name ambiguous", async () => {
@@ -265,7 +289,9 @@ describe("Up API route", () => {
     expect(restored.status).toBe(200);
     expect(await restored.json()).toMatchObject({ status: "restored", snapshotKind: "auto-pre-down" });
     expect(restoreSpy).toHaveBeenCalledWith(snapshotId, expect.any(Object));
-    expect(tmuxAdapter.sendText).toHaveBeenCalledWith("r00-fresh-down-up-worker", expect.stringContaining("--resume 'fresh-native-session'"));
+    // The seat comes back under the name its fresh occupant ran as (rig down keeps that session's row), not the derived
+    // r00-fresh-down-up-worker this asserted before restore kept a seat's newest launched session name.
+    expect(tmuxAdapter.sendText).toHaveBeenCalledWith("worker@fresh-down-up", expect.stringContaining("--resume 'fresh-native-session'"));
   });
 
   // A workspace restored onto another home (the lost-host exercise): `rig up <rig> --existing --cwd <dir>` launches the

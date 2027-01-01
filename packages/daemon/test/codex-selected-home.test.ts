@@ -8,12 +8,17 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import * as codexRuntime from "../src/adapters/codex-runtime-adapter.js";
+import * as nativeProcesses from "../src/domain/native-process-lineage.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { ObservationPass } from "../src/domain/process-observation-pass.js";
 
 const exec = promisify(execFile), roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
@@ -35,6 +40,102 @@ function fixture() {
   const run = (cmd: string) => exec('/bin/bash', ['--noprofile', '--norc', '-c', `. ${shellQuote(rc)}; ${cmd}`], { cwd, env, timeout: 5000 });
   return { root, home, selected, cwd, bin, env, tmux, fsOps, launch, run, firstConfig };
 }
+
+it("the composed context poll shares fresh process tables with readiness, and every home capture keeps its own later identity check", async () => {
+  const f = fixture();
+  vi.spyOn(os, "homedir").mockReturnValue(f.home);
+  for (const [key, value] of Object.entries(f.env)) vi.stubEnv(key, value);
+  vi.stubEnv("OPENRIG_DB", path.join(f.root, "poll.sqlite")); vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+  vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  // Three seats, each with its own shell and Codex process, so every home capture and identity check names its seat.
+  const seats = [["one", 41], ["two", 51], ["three", 61]] as const;
+  const started = "Sat Oct  3 00:00:00 2026";
+  const rows = seats.flatMap(([, shell]) => [
+    { pid: shell, ppid: 1, pgid: shell, tpgid: shell + 1, executableName: "sh", command: "-sh", startedAt: started },
+    { pid: shell + 1, ppid: shell, pgid: shell + 1, tpgid: shell + 1, executableName: "codex", command: "codex", argv: ["/opt/codex"], startedAt: started },
+  ]);
+  // Each listing returns its own array, numbered when it BEGINS, so a check can name the listing it used.
+  let listing = 0;
+  const listingOf = new WeakMap<object, number>();
+  const list = vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(async () => {
+    const table = rows.map(row => ({ ...row }));
+    listingOf.set(table, ++listing);
+    return table;
+  });
+  // Every home capture, with the number of listings begun before it.
+  const captures: Array<{ pid: number; afterListing: number }> = [];
+  const homes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockImplementation(async pids => {
+    for (const pid of pids) captures.push({ pid, afterListing: listing });
+    // Each seat's read takes a different time (20/40/60 ms, inside the 250 ms gather), so another seat's table can
+    // begin while this one is still reading.
+    await new Promise(resolve => setTimeout(resolve, 20 * (1 + seats.findIndex(([, shell]) => pids.includes(shell + 1)))));
+    return new Map(pids.map(pid => [pid, f.selected]));
+  });
+  // Every pane observation the home resolver makes: its seat's Codex pid, the listing its table came from, and how many
+  // listings had begun when it asked for that table (after the home read and the second pane lookup).
+  const observations: Array<{ target: string; pid: number | null; listing: number | undefined; askedAfter: number }> = [];
+  const observe = nativeProcesses.observeCodexPaneProcess;
+  vi.spyOn(nativeProcesses, "observeCodexPaneProcess").mockImplementation(async input => {
+    let used: number | undefined, askedAfter = listing;
+    const listProcesses = input.listProcesses && (async () => { askedAfter = listing; const table = await input.listProcesses!(); used = listingOf.get(table); return table; });
+    const observed = await observe({ ...input, listProcesses });
+    observations.push({ target: input.target, pid: observed?.process.pid ?? null, listing: used, askedAfter });
+    return observed;
+  });
+  const { createDaemon } = await import("../src/startup.js");
+  const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
+    cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+  try {
+    const repo = new RigRepository(daemon.db), registry = new SessionRegistry(daemon.db), rig = repo.createRig("poll");
+    for (const [member] of seats) {
+      const node = repo.addNode(rig.id, member, { runtime: "codex", cwd: f.cwd });
+      const name = `${member}@poll`, session = registry.registerSession(node.id, name);
+      registry.updateStatus(session.id, "running"); registry.updateStartupStatus(session.id, "failed");
+      registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: `%${member}` });
+      daemon.db.prepare("UPDATE sessions SET resume_token = 'fixture-thread' WHERE id = ?").run(session.id);
+    }
+    const shellOf = new Map<string, number>(seats.map(([member, shell]) => [`%${member}`, shell]));
+    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockImplementation(async target => shellOf.get(target) ?? null);
+    const adapter = daemon.deps.runtimeAdapters!.codex;
+    vi.spyOn(adapter, "checkReady").mockImplementation(async (_binding, options) => {
+      expect(options?.observationPass).toBeInstanceOf(ObservationPass);
+      const read = options!.observationPass!.lister(codexRuntime.defaultListProcessesOrThrow);
+      await read(); await read();
+      return { ready: false, code: "awaiting_runtime", reason: "fixture waiting" };
+    });
+    // Each seat's observations in one poll come in pairs: the first observation, then the identity check.
+    const checksOf = (poll: typeof observations) => seats.map(([member, shell]) => {
+      const mine = poll.filter(o => o.target === `%${member}`);
+      expect(mine.map(o => o.pid)).toEqual([shell + 1, shell + 1]);
+      return mine[1]!;
+    });
+    // At most the 5 listings the shared poll makes for 3 seats (serial: 7; unshared: 4 per seat, 12); every one a fresh
+    // OS read.
+    const sharedListings = (calls: number) => {
+      expect(calls).toBeLessThanOrEqual(5);
+      expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
+    };
+    list.mockClear(); listing = 0;
+    await daemon.contextMonitor.pollOnce();
+    expect(homes).toHaveBeenCalledTimes(3);
+    expect(captures.map(c => c.pid).sort()).toEqual([42, 52, 62]);
+    // Every capture keeps its own later identity check: the table that check used began after that seat's capture.
+    const cold = checksOf(observations.splice(0));
+    for (const [k, [, shell]] of seats.entries()) {
+      const capture = captures.find(c => c.pid === shell + 1)!;
+      expect(cold[k]!.listing).toBeGreaterThan(capture.afterListing);
+      expect(cold[k]!.listing).toBeGreaterThan(cold[k]!.askedAfter);
+    }
+    sharedListings(list.mock.calls.length);
+    // The warm poll reuses each verified home (no capture), and still checks every seat's identity again.
+    list.mockClear(); listing = 0;
+    await daemon.contextMonitor.pollOnce();
+    expect(homes).toHaveBeenCalledTimes(3);
+    expect(captures).toHaveLength(3);
+    for (const check of checksOf(observations.splice(0))) expect(check.listing).toBeGreaterThan(check.askedAfter);
+    sharedListings(list.mock.calls.length);
+  } finally { await closeComposedDaemon(daemon); }
+}, 60000);
 
 it.each(["fresh", "resume", "fork", "legacy"])("explicit home wins over pane rc for %s; executable PATH is retained", async kind => {
   const f = fixture(), launch = f.launch(true);
@@ -101,7 +202,7 @@ it("adapter capture and context usage read the selected root", async () => {
   const a = new CodexRuntimeAdapter({ tmux: f.tmux as any, fsOps: f.fsOps, codexHome: f.selected, resolveHomeDirByPid: () => f.home });
   expect(await (a as any).readThreadIdFromLogs(42)).toBe('second');
   const db = new Database(':memory:');
-  try { const s = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.selected } as any); expect((s as any).resolveCodexStateDbPaths()).toEqual([path.join(f.selected, 'state_5.sqlite')]); }
+  try { const s = new ContextUsageStore(db, { stateDir: f.root, codexHomeDir: f.home, codexHome: f.selected }); expect(s.readCodexTranscriptPath('second')).toBe(path.join(f.selected, 'rollout.jsonl')); }
   finally { db.close(); }
 });
 it("seatless startup, disable and projection preserve the other home's bytes; startup readers share the selection", async () => {
@@ -130,7 +231,7 @@ it("seatless startup, disable and projection preserve the other home's bytes; st
     expect(fs.readFileSync(config, 'utf8')).toContain(f.cwd);
     expect((first.deps.pluginDiscoveryService as any).opts.codexCacheDir).toBe(path.join(f.selected, 'plugins/cache'));
     seed(f.selected, 'second');
-    expect((first.deps.contextUsageStore as any).resolveCodexStateDbPaths()).toEqual([path.join(f.selected, 'state_5.sqlite')]);
+    expect(first.deps.contextUsageStore?.readCodexTranscriptPath('second')).toBe(path.join(f.selected, 'rollout.jsonl'));
     expect(await (first.deps.resumeMetadataRefresher as any).readCodexThreadIdByPid(42, 'Sat Oct  3 00:00:00 2026')).toBe('second');
     expect(fs.readFileSync(f.firstConfig)).toEqual(before);
   } finally { await closeComposedDaemon(first); }
@@ -167,6 +268,54 @@ it("the startup current-model reader reads the daemon's home, then each declared
     expect(await read(42, identity)).toBe('daemon');
     expect(await read(42, 'Sat Oct  3 00:00:00 2037')).toBeUndefined();
   } finally { await closeComposedDaemon(daemon); }
+}, 60000);
+
+it.each(["member", "rig", "account-switch"])("startup model reporting reads the recorded seat's %s home before any token-count event", async selection => {
+  const f = fixture(), own = path.join(f.root, "reporting seat home");
+  fs.mkdirSync(own); seed(own, "reporting-thread");
+  vi.spyOn(os, "homedir").mockReturnValue(f.home);
+  for (const [key, value] of Object.entries(f.env)) vi.stubEnv(key, value);
+  vi.stubEnv("OPENRIG_DB", path.join(f.root, "reporting.sqlite"));
+  vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+  vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  const startedAt = "Sat Oct  3 00:00:00 2026";
+  const processes = async () => [
+    { pid: 41, ppid: 1, pgid: 41, tpgid: 42, executableName: "sh", command: "-sh", startedAt },
+    { pid: 42, ppid: 41, pgid: 42, tpgid: 42, executableName: "codex", command: "codex resume reporting-thread", argv: ["/opt/codex", "resume", "reporting-thread"], startedAt },
+  ];
+  vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(processes);
+  const observedHomes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockResolvedValue(new Map([[42, own]]));
+  const { createDaemon } = await import("../src/startup.js");
+  const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
+    cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+  try {
+    const rigs = new RigRepository(daemon.db), sessions = new SessionRegistry(daemon.db);
+    const rig = rigs.createRig("reporting"), node = rigs.addNode(rig.id, "reporter", { runtime: "codex", cwd: f.cwd });
+    if (selection === "member") daemon.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: own }), node.id);
+    else if (selection === "rig") daemon.db.prepare("UPDATE rigs SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: own }), rig.id);
+    else daemon.db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(own, node.id);
+    const sessionName = "reporter@reporting", session = sessions.registerSession(node.id, sessionName);
+    sessions.updateStatus(session.id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: sessionName, tmuxPane: "%reporting" });
+    const reader = daemon.deps.currentModelReader;
+    if (!reader) throw Error("startup did not compose the current-model reader");
+    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockResolvedValue(41);
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now + 5_000);
+    fs.writeFileSync(path.join(own, "rollout.jsonl"), JSON.stringify({ timestamp: new Date(now + 2_000).toISOString(),
+      type: "turn_context", payload: { model: "seat-model" } }) + "\n");
+    // A next-launch change can hold the same thread UUID but a different model. The running process stays in own.
+    const next = path.join(f.root, "next launch home"); fs.mkdirSync(next); seed(next, "reporting-thread");
+    fs.writeFileSync(path.join(next, "rollout.jsonl"), JSON.stringify({ timestamp: new Date(now + 2_000).toISOString(),
+      type: "turn_context", payload: { model: "next-launch-decoy" } }) + "\n");
+    if (selection === "member") daemon.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: next }), node.id);
+    else if (selection === "rig") daemon.db.prepare("UPDATE rigs SET env_json = ? WHERE id = ?").run(JSON.stringify({ CODEX_HOME: next }), rig.id);
+    else daemon.db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(next, node.id);
+    // Public reporting API on the actual startup-composed reader: no copied callback or private-field access.
+    expect(await reader.observe({ nodeId: node.id, canonicalSessionName: sessionName, runtime: "codex", sessionStatus: "running" }, processes))
+      .toMatchObject({ status: "observed", model: "seat-model", source: "codex-turn-context", reason: null });
+    expect(observedHomes).toHaveBeenCalledWith([42]);
+  } finally { vi.useRealTimers(); await closeComposedDaemon(daemon); }
 }, 60000);
 
 it.each([

@@ -119,7 +119,8 @@ describe("a deliberately stopped current fresh seat does not block its siblings"
     const body = await result.json();
     expect(result.status, JSON.stringify(body)).toBe(200);
     expect(body.snapshotId).toBe(f.snapshot.id);
-    expect(body.nodes.find((n: { logicalId: string }) => n.logicalId === "paused").status).toBe("awaiting-decision");
+    expect(body.nodes.some((n: { logicalId: string }) => n.logicalId === "paused")).toBe(false);
+    expect(body.keptDown).toEqual([expect.objectContaining({ logicalId: "paused", restoreCommand: expect.any(String) })]);
   });
 
   it.each(["cli", "explorer"].flatMap(entry => ["token", "no-token", "fresh-policy"].map(mode => ({ entry, mode: mode as "token" | "no-token" | "fresh-policy" }))))(
@@ -132,7 +133,7 @@ describe("a deliberately stopped current fresh seat does not block its siblings"
       expect(planned.status).toBe(200);
       const plan = await planned.json();
       expect(plan).toMatchObject({ snapshot: { id: f.snapshot.id }, wouldCaptureCurrentState: false, mutated: false });
-      expect(plan.nodes.find((n: { logicalId: string }) => n.logicalId === "paused").intendedAction).toBe("awaiting-decision");
+      expect(plan.nodes.find((n: { logicalId: string }) => n.logicalId === "paused").intendedAction).toBe("kept-down");
       for (const { node, session } of f.others) {
         expect(plan.nodes.find((n: { logicalId: string }) => n.logicalId === node.logicalId))
           .toMatchObject({ occupantSessionId: session.id, intendedAction: "resume-original" });
@@ -141,7 +142,8 @@ describe("a deliberately stopped current fresh seat does not block its siblings"
       expect(f.db.prepare("SELECT total_changes() AS n").get()).toEqual(before);
       const applied = await up(false); expect(applied.status).toBe(200);
       const result = await applied.json();
-      expect(result.nodes.find((n: { logicalId: string }) => n.logicalId === "paused").status).toBe("awaiting-decision");
+      expect(result.nodes.some((n: { logicalId: string }) => n.logicalId === "paused")).toBe(false);
+      expect(result.keptDown).toEqual([expect.objectContaining({ logicalId: "paused", restoreCommand: expect.any(String) })]);
       expect(restore).toHaveBeenCalledExactlyOnceWith(f.snapshot.id, expect.any(Object));
       expect(f.snapshot.id).not.toBe(f.earlierRunning.id);
       for (const { node } of f.others) {

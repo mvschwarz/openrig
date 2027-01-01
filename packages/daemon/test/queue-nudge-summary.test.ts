@@ -301,18 +301,39 @@ describe("queue wake nudge carries the stored summary", () => {
 
 
   it("#2895 (a): a create or handoff from a sender rig send can't reach ends with the plain note, not a rig send line", async () => {
-    const h = makeHarness({ isSenderSendable: (sender) => sender !== "planner@global" });
+    const planner = ["planner", "global"].join("@");
+    // Nobody registered: the note says so, and that registering someone is the operator's setup step, not a way to reach the sender.
+    const h = makeHarness({ isSenderSendable: (sender) => sender !== planner,
+      loadHumanRegistry: () => ({ ok: false, error: "no human configured", noHumans: true }) });
+    const note = `↩ No reply by rig send: ${planner} has no session. If a person sent it, rig gateway human list --json shows nobody registered here yet, `
+      + `so there's no reply route. Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" `
+      + `--delivery-class <A|B|C|D> --default), not a way to reach ${planner}.`;
     try {
       const row = await h.repo.create({ sourceSession: "planner@global", destinationSession: "dev@rig", body: "work" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(1));
-      expect(h.calls[0]!.text.split("\n").at(-1)).toBe("↩ No reply by rig send: planner@global has no session.");
+      expect(h.calls[0]!.text.split("\n").at(-1)).toBe(note);
       await h.repo.handoff({ qitemId: row.qitemId, fromSession: "planner@global", toSession: "reviewer@rig", body: "next" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(2));
-      expect(h.calls[1]!.text.split("\n").at(-1)).toBe("↩ No reply by rig send: planner@global has no session.");
+      expect(h.calls[1]!.text.split("\n").at(-1)).toBe(note);
       // A sender it can reach keeps the ordinary hint.
       await h.repo.create({ sourceSession: "lead@rig", destinationSession: "dev@rig", body: "more" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(3));
       expect(h.calls[2]!.text.split("\n").at(-1)).toBe('↩ Reply: rig send lead@rig "..."');
+    } finally { await settle(); h.db.close(); }
+  });
+
+  it("a sender rig send can't reach is pointed to the registered default person, as a way to find a recipient, not proof", async () => {
+    const [sender, owner, worker] = [["person", "notes-team"].join("@"), ["owner", "external"].join("@"), ["dev", "rig"].join("@")];
+    const person = { entityId: "owner", class: "human", displayName: "Owner", address: owner, connectorBindings: [], prefs: {} };
+    const h = makeHarness({ isSenderSendable: (s) => s !== sender, loadHumanRegistry: () => ({ ok: true, entities: [person] }) as unknown as LoadResult });
+    try {
+      await h.repo.create({ sourceSession: sender, destinationSession: worker, body: "work" });
+      await vi.waitFor(() => expect(h.calls).toHaveLength(1));
+      expect(h.calls[0]!.text.split("\n").at(-1)).toBe(`↩ No reply by rig send: ${sender} has no session. If a person sent it, reply to their `
+        + `registered address (rig gateway human list --json lists who's registered, with their addresses; the default person is ${owner}, which finds a recipient but `
+        + `doesn't prove ${sender} is them).`);
+      // Only the teaching changed: the row stays addressed as created, and nobody was registered or rerouted.
+      expect(h.calls[0]!.session).toBe(worker);
     } finally { await settle(); h.db.close(); }
   });
 

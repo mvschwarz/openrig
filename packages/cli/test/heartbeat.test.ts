@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { heartbeatCommand, analyzeHeartbeat } from "../src/commands/heartbeat.js";
+import { heartbeatCommand, analyzeHeartbeat, nudgeSendResult } from "../src/commands/heartbeat.js";
 
 const NOW = new Date("2026-04-24T12:00:00Z");
 
@@ -81,6 +81,48 @@ describe("rig heartbeat", () => {
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    { checkout: "11:59:45", proof: null, expected: "checked-out" },
+    { checkout: "11:59:45", proof: "11:59:00", expected: "checked-out" },
+    { checkout: "11:50:00", proof: "11:49:00", expected: "unproven" },
+    { checkout: "11:59:45", proof: "11:59:50", expected: "proven-active" },
+  ])("scopes heartbeat to the current checkout: $expected, prior proof $proof", ({ checkout, proof, expected }) => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      entry({ id: "reclaimed", state: "in-progress", body: [
+        "2026-04-24T08:00:00Z - in-progress",
+        "2026-04-24T09:00:00Z - pending",
+        ...(proof ? [`2026-04-24T${proof}Z - proof: updated src/task.ts`] : []),
+        `2026-04-24T${checkout}Z - in-progress`,
+      ].join("\n") }),
+    ]));
+    const [item] = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW, firstProofSeconds: 60, heartbeatSeconds: 3600 }).items;
+    expect(item?.checkoutAt).toBe(`2026-04-24T${checkout}Z`);
+    expect(item?.executionState).toBe(expected);
+    if (expected === "proven-active") expect(item?.lastProof?.at).toBe(`2026-04-24T${proof}Z`);
+    else expect(item?.lastProof).toBeNull();
+  });
+
+  it("does not restart a checkout when a proof note repeats in-progress", () => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      entry({ id: "continuous", state: "in-progress", body: [
+        "2026-04-24T08:00:00Z - in-progress",
+        "2026-04-24T11:59:00Z - in-progress; proof: updated src/task.ts",
+      ].join("\n") }),
+    ]));
+    const [item] = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW }).items;
+    expect(item?.checkoutAt).toBe("2026-04-24T08:00:00Z");
+    expect(item?.executionState).toBe("proven-active");
+  });
+
+  it("keeps the task after an entry with no body", () => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      "---", "id: previous", "state: done", "---",
+      entry({ id: "current", state: "in-progress", body: "Work started" }),
+    ]));
+    const report = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW });
+    expect(report.items.map(item => item.id)).toEqual(["current"]);
   });
 
   it.each(["\n", "\r\n"])("reports durable queue entries with line ending %j", async (newline) => {
@@ -320,5 +362,18 @@ describe("rig heartbeat", () => {
     const parsed = JSON.parse(logs.join("\n"));
     expect(parsed.nudgeResults).toHaveLength(2);
     expect(parsed.nudgeResults.map((result: { id: string }) => result.id).sort()).toEqual(["stalled", "unproven"]);
+  });
+
+  // rig send exits 1 for a held message, so a held nudge reports failed, not sent. It prints only its result line, which is
+  // then its message, rather than execFile's "Command failed: rig send <seat> <the whole nudge>" line. Red before: no
+  // such mapping, and a held nudge's send exited 0, so it read as sent.
+  it("a nudge whose send exits nonzero is not sent; its message is what the send printed, error lines first", () => {
+    const failed = new Error("Command failed: rig send dev-impl@alpha [heartbeat-nudge] Your task is stalled.");
+    expect(nudgeSendResult(failed, "Retained, not delivered to dev-impl@alpha. Held, not delivered.\n", ""))
+      .toEqual({ ok: false, message: "Retained, not delivered to dev-impl@alpha. Held, not delivered." });
+    expect(nudgeSendResult(failed, "Recorded, not delivered to dev-impl@gone.\n", "Destination status: No live seat by this name.\n"))
+      .toEqual({ ok: false, message: "Destination status: No live seat by this name." });
+    expect(nudgeSendResult(failed, "", "")).toEqual({ ok: false, message: failed.message });
+    expect(nudgeSendResult(null, "Sent to dev-impl@alpha\n", "")).toEqual({ ok: true, message: "Sent to dev-impl@alpha" });
   });
 });

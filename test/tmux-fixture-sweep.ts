@@ -26,7 +26,8 @@ import path from "node:path";
 //                         (SIGTERM skips "exit" hooks), kill every fixture whose name
 //                         carries THIS worker's pid.
 //   STARTUP REAP        — on setup start, kill fixtures whose worker pid is dead
-//                         (residue of killed workers, from this run or earlier ones).
+//                         (residue of killed workers, from this run or earlier ones), and the runner
+//                         check's servers whose check pid is dead (a SIGKILLed check can't end its own).
 // Reaping is idempotent, so the first worker of a run sweeps the residue and the rest
 // confirm nothing.
 
@@ -57,6 +58,9 @@ const available = tmuxAvailable();
 
 /** The worker pid sits directly after this prefix and nowhere else; the suffix is opaque. */
 const fixturePattern = /^openrig-fx-(\d+)(?:$|-)/;
+
+/** The runner conformance check (docs/reference/runner-conformance) names its server for its own pid. */
+const runnerCheckPattern = /^openrig-runner-check-(\d+)$/;
 
 /** A fixture socket name for THIS worker: `openrig-fx-<pid>-<suffix>`. */
 export function tmuxFixtureName(suffix: string): string {
@@ -135,11 +139,100 @@ export function sweepStaleTmuxServers(): void {
   if (!available) return;
   for (const dir of tmuxSocketDirs()) {
     for (const name of listSockets(dir)) {
-      const worker = fixtureWorkerPid(name);
-      if (worker === undefined || pidAlive(worker)) continue;
+      const owner = fixtureWorkerPid(name) ?? Number(runnerCheckPattern.exec(name)?.[1] ?? Number.NaN);
+      if (Number.isNaN(owner) || pidAlive(owner)) continue;
       killServer(name, dir);
     }
   }
+}
+
+// Ad hoc `tmux -S <path>` servers a test starts under the worker's own TMPDIR (an `o-XXXXXX` folder,
+// see hermetic-env.setup.ts) carry no fixture name. Removing that folder deletes their socket and
+// leaves them running unreachable, so they are found by process instead: a tmux process whose `-S`
+// argument names a path inside the folder. tmux keeps its argv on Linux and macOS.
+
+/** The file in a worker TMPDIR naming the worker that made it. */
+export const OWNER_PID_FILE = ".owner-pid";
+
+/** The `-S` socket path in effect in a tmux command line, or undefined. Only options before the command are
+ *  read; when `-S` is given more than once the last one wins, as in tmux. */
+export function tmuxSocketArg(args: string[]): string | undefined {
+  if (path.basename(args[0] ?? "") !== "tmux") return undefined;
+  let socket: string | undefined;
+  for (let i = 1; i < args.length && args[i]!.startsWith("-"); i++) {
+    const flag = args[i]!;
+    if (flag === "--") break;
+    if (flag === "-S") { socket = args[i + 1]; i++; continue; }
+    if (flag.startsWith("-S")) { socket = flag.slice(2); continue; }
+    if (["-L", "-f", "-c", "-T"].includes(flag)) i++;
+  }
+  return socket;
+}
+
+/** Running tmux processes started with `-S`, with their socket path. */
+function socketTmuxProcesses(): { pid: number; socketPath: string }[] {
+  if (process.platform !== "linux" && process.platform !== "darwin") return [];
+  const ps = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8", timeout: 5_000 });
+  if (ps.error || ps.status !== 0) return [];
+  const found: { pid: number; socketPath: string }[] = [];
+  for (const line of String(ps.stdout).split("\n")) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const socketPath = tmuxSocketArg(match[2]!.trim().split(/\s+/));
+    // A relative path depends on the process's own working directory, which `ps` does not show: skip it
+    // rather than resolve it against ours.
+    if (socketPath && path.isAbsolute(socketPath) && pid !== process.pid) found.push({ pid, socketPath: path.normalize(socketPath) });
+  }
+  return found;
+}
+
+/** SIGTERM the processes and wait for them to end; SIGKILL what is left. A server told to exit stays up while a
+ *  foreground `run-shell` job runs, and its socket folder is removed right after this returns: a server still
+ *  running then could never be reached again. */
+function stop(pids: number[]): void {
+  // A zombie has ended (a client whose parent has not reaped it yet): /proc tells, where there is one.
+  const running = (pid: number) => {
+    if (!pidAlive(pid)) return false;
+    try { return !/^\S+ \(.*\) Z /s.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
+  };
+  const waitFor = (rounds: number) => {
+    for (let i = 0; i < rounds && pids.some(running); i++) spawnSync("sleep", ["0.1"], { stdio: "ignore", timeout: 1_000 });
+  };
+  for (const pid of pids) {
+    try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+  }
+  waitFor(20);
+  for (const pid of pids.filter(running)) {
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  }
+  waitFor(10);
+}
+
+/** Stop every tmux server (or client) whose `-S` socket is `root` itself (a kept sibling's socket entry) or lives under it. */
+export function killTmuxServersUnder(root: string): void {
+  const exact = path.resolve(root);
+  const prefix = exact + path.sep;
+  stop(socketTmuxProcesses().filter(({ socketPath }) => socketPath === exact || socketPath.startsWith(prefix)).map(({ pid }) => pid));
+}
+
+/** Stop `-S` servers inside dead workers' TMPDIRs (`<base>/o-*` carrying an owner pid that is gone): the
+ *  residue of a worker killed before its own cleanup ran. A folder without an owner file, or one a test
+ *  retained (`.openrig-retained`), is left alone. */
+export function sweepStaleTmpdirTmuxServers(base: string): void {
+  const root = path.resolve(base);
+  const stale: number[] = [];
+  for (const { pid, socketPath } of socketTmuxProcesses()) {
+    if (!socketPath.startsWith(root + path.sep)) continue;
+    const [top, entry] = path.relative(root, socketPath).split(path.sep);
+    if (!top?.startsWith("o-")) continue;
+    let owner: number;
+    try { owner = Number(fs.readFileSync(path.join(root, top, OWNER_PID_FILE), "utf8").trim()); } catch { continue; }
+    if (!Number.isInteger(owner) || owner <= 0 || pidAlive(owner)) continue;
+    if (entry && fs.existsSync(path.join(root, top, entry, ".openrig-retained"))) continue;
+    stale.push(pid);
+  }
+  stop(stale);
 }
 
 const installed = Symbol.for("openrig.test.tmux-sweep-installed");

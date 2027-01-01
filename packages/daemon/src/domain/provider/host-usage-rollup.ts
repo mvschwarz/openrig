@@ -17,6 +17,8 @@
 //        host: they surface as a first-class `conflicting_seat_windows` anomaly
 //        plus an explicit_unknown host state — never a silent merge, never an
 //        averaged/fabricated number. The conflicting facts stay visible.
+//        #5537: the host row compares its CURRENT readings only; an old one no
+//        longer conflicts. deriveUsageLimitPools still compares all of them.
 //   (iii) usage-limit granularity rides ONLY what the C3 rows already carry
 //        (window / usedPercent / resetsAt / asOf) — nothing coerced, nothing
 //        invented. Codex has NO remaining-meter lane yet (C2 is a later seam),
@@ -28,6 +30,7 @@
 // (the PRD's MH-lane later).
 
 import type { ProviderKind, ProviderSignal, SignalWindow } from "./provider-types.js";
+import { isReadablePercent, unreadablePercentReason, unreadableResetReason, USAGE_CLOCK_TOLERANCE_MS, USAGE_FRESH_FOR_MS } from "./usage-reading.js";
 
 /** Nearing = the shipped default advisory threshold on the C3-carried percentage. */
 export const NEARING_THRESHOLD_PERCENT = 80;
@@ -100,6 +103,71 @@ export function rollupHostUsage(input: HostUsageRollupInput): HostUsageRow[] {
   return rows;
 }
 
+/** A Claude seat's status-line reading of one window that reports a number, whatever the number is. */
+export function isStatuslineMeter(s: ProviderSignal): boolean {
+  return s.sourceClass === "provider_statusline" && typeof s.usedPercent === "number";
+}
+
+/** (ii) conflict detection per window: under host==account, every seat reading the SAME
+ *  window must see the SAME reset schedule (within sampling skew). A wider spread means
+ *  the seats are watching DIFFERENT accounts — the invariant is falsified for this host.
+ *  The caller chooses the readings: the host row passes its current ones, the usage-limit pools all of them. */
+export function conflictingSeatWindows(meterRows: ProviderSignal[], now: string): HostUsageConflictAnomaly[] {
+  const anomalies: HostUsageConflictAnomaly[] = [];
+  const byWindow = new Map<string, ProviderSignal[]>();
+  for (const s of meterRows) {
+    const key = s.window ?? "unknown";
+    byWindow.set(key, [...(byWindow.get(key) ?? []), s]);
+  }
+  for (const [windowKey, group] of byWindow) {
+    const withResets = group.filter((s) => typeof s.resetsAt === "string");
+    if (withResets.length < 2) continue;
+    const times = withResets.map((s) => Date.parse(s.resetsAt!)).filter(Number.isFinite);
+    if (times.length < 2) continue;
+    if (Math.max(...times) - Math.min(...times) > CONFLICTING_RESETS_EPSILON_MS) {
+      anomalies.push({
+        kind: "conflicting_seat_windows",
+        window: windowKey as SignalWindow | "unknown",
+        seats: [...new Set(withResets.map((s) => s.seatSession).filter((x): x is string => typeof x === "string"))],
+        evidence:
+          `seats report divergent ${windowKey} reset schedules on one host: ` +
+          withResets.map((s) => `${s.seatSession ?? "?"} resets_at=${s.resetsAt}`).join(" vs "),
+        asOf: now,
+      });
+    }
+  }
+  return anomalies;
+}
+
+interface ReadingProblem {
+  kind: "unreadable" | "stale";
+  reason: string;
+  /** its reset is known and still to come */
+  resetAhead: boolean;
+  /** its reset is known and has passed */
+  resetPassed: boolean;
+}
+
+/** #5537: why a status-line reading says nothing about the present, or null when it does. It is current until its own
+ *  `staleAfter`; without one, for USAGE_FRESH_FOR_MS after it was read. */
+function readingProblem(s: ProviderSignal, now: string): ReadingProblem | null {
+  const nowMs = Date.parse(now);
+  const asOfMs = Date.parse(s.asOf);
+  const staleAfterMs = typeof s.staleAfter === "string" ? Date.parse(s.staleAfter) : NaN;
+  const resetMs = typeof s.resetsAt === "string" ? Date.parse(s.resetsAt) : null;
+  const problem = (kind: ReadingProblem["kind"], reason: string): ReadingProblem => ({
+    kind, reason: `${s.seatSession ?? "a seat"}'s ${s.window ?? "unnamed"} window ${reason}`,
+    resetAhead: resetMs !== null && resetMs > nowMs, resetPassed: resetMs !== null && resetMs <= nowMs,
+  });
+  if (!isReadablePercent(s.usedPercent)) return problem("unreadable", unreadablePercentReason(s.usedPercent));
+  // A readable 100% is at the limit even when its reset can't be read: then only the lift time is unknown.
+  if (resetMs !== null && !Number.isFinite(resetMs) && s.usedPercent < 100) return problem("unreadable", unreadableResetReason(s.resetsAt));
+  if (!Number.isFinite(asOfMs) || asOfMs - nowMs > USAGE_CLOCK_TOLERANCE_MS) return problem("unreadable", `has a reading time that can't be used: ${s.asOf}`);
+  if (resetMs !== null && resetMs <= nowMs) return problem("stale", `reset at ${s.resetsAt} and was last read at ${s.asOf}`);
+  const current = Number.isFinite(staleAfterMs) ? nowMs < staleAfterMs : nowMs - asOfMs <= USAGE_FRESH_FOR_MS;
+  return current ? null : problem("stale", `was last read at ${s.asOf}`);
+}
+
 // ——— Claude: seat-keyed statusline readings and typed provider failures ———
 
 function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
@@ -107,9 +175,7 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   if (lane.length === 0) return null; // no claude deployment presence → no row
   const freshAtLimit = freshAtLimitSignals(lane, input.now);
 
-  const meterRows = lane.filter(
-    (s) => s.sourceClass === "provider_statusline" && typeof s.usedPercent === "number",
-  );
+  const meterRows = lane.filter(isStatuslineMeter);
 
   const windows: HostUsageWindowFact[] = meterRows.map((s) => ({
     window: s.window ?? "unknown",
@@ -138,32 +204,28 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
     return { ...base, state: "explicit_unknown", unknownReason: reason };
   }
 
-  // (ii) conflict detection per window: under host==account, every seat reading the SAME
-  // window must see the SAME reset schedule (within sampling skew). A wider spread means
-  // the seats are watching DIFFERENT accounts — the invariant is falsified for this host.
-  const anomalies: HostUsageConflictAnomaly[] = [];
-  const byWindow = new Map<string, ProviderSignal[]>();
-  for (const s of meterRows) {
-    const key = s.window ?? "unknown";
-    byWindow.set(key, [...(byWindow.get(key) ?? []), s]);
-  }
-  for (const [windowKey, group] of byWindow) {
-    const withResets = group.filter((s) => typeof s.resetsAt === "string");
-    if (withResets.length < 2) continue;
-    const times = withResets.map((s) => Date.parse(s.resetsAt!)).filter(Number.isFinite);
-    if (times.length < 2) continue;
-    if (Math.max(...times) - Math.min(...times) > CONFLICTING_RESETS_EPSILON_MS) {
-      anomalies.push({
-        kind: "conflicting_seat_windows",
-        window: windowKey as SignalWindow | "unknown",
-        seats: [...new Set(withResets.map((s) => s.seatSession).filter((x): x is string => typeof x === "string"))],
-        evidence:
-          `seats report divergent ${windowKey} reset schedules on one host: ` +
-          withResets.map((s) => `${s.seatSession ?? "?"} resets_at=${s.resetsAt}`).join(" vs "),
-        asOf: input.now,
-      });
-    }
-  }
+  // #5537: only current, readable readings decide the state. The others stay visible in `windows`.
+  const judged = meterRows.map((signal) => ({ signal, problem: readingProblem(signal, input.now) }));
+  const usable = judged.filter((r) => r.problem === null).map((r) => r.signal);
+  // One exception: usage can't fall before its reset, and a seat that hit its limit sends no new readings. So an old
+  // 100% holds until its reset, unless a current reading of the same window says otherwise.
+  const heldAtLimit = judged.filter(({ signal, problem }) => problem?.kind === "stale" && problem.resetAhead && signal.usedPercent === 100
+    && !usable.some((u) => u.window === signal.window)).map((r) => r.signal);
+  const deciding = [...usable, ...heldAtLimit];
+  // The readings of windows that no reading decides: how full those windows are is unknown.
+  const undecided = judged.filter(({ signal, problem }) => problem !== null && !deciding.some((d) => d.window === signal.window));
+  // Such a window may be exhausted when its reading says 100%, or a percentage that can't be read, and its reset isn't
+  // known to have passed. Then nobody knows when the limit lifts.
+  const maybeExhausted = undecided.filter(({ signal, problem }) => !problem!.resetPassed
+    && (signal.usedPercent === 100 || !isReadablePercent(signal.usedPercent)));
+  const unknownFromUndecided = (): HostUsageRow => {
+    // An unreadable value is named before an old one: it's the one somebody may have to look into.
+    const problems = undecided.map((r) => r.problem!);
+    const shown = problems.find((p) => p.kind === "unreadable") ?? problems[0]!;
+    return { ...base, state: "explicit_unknown", unknownReason: `${shown.kind}_reading: ${shown.reason}` };
+  };
+
+  const anomalies = conflictingSeatWindows(usable, input.now);
   if (anomalies.length > 0) {
     return {
       ...base,
@@ -174,17 +236,22 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
     };
   }
 
-  const maxUsed = Math.max(...meterRows.map((s) => s.usedPercent!));
+  if (deciding.length === 0) {
+    if (freshAtLimit.length > 0) return { ...base, state: "limited" };
+    return unknownFromUndecided();
+  }
+
+  const maxUsed = Math.max(...deciding.map((s) => s.usedPercent!));
   if (maxUsed >= 100) {
-    const exhausted = meterRows.filter((s) => s.usedPercent! >= 100);
+    const exhausted = deciding.filter((s) => s.usedPercent! >= 100);
     // Every exhausted window must reset before the provider limit can lift.
     // Preserve source timestamps, compare instants (not lexical offsets), and
-    // omit a lift time when any blocking window has no usable reset evidence.
+    // omit a lift time when any window that blocks, or may block, has no usable reset evidence.
     const resets = exhausted.map((s) => s.resetsAt);
     const knownResets = resets.filter((reset): reset is string =>
       typeof reset === "string" && Number.isFinite(Date.parse(reset)),
     );
-    const resetsAt = knownResets.length === resets.length
+    const resetsAt = knownResets.length === resets.length && maybeExhausted.length === 0
       ? knownResets.reduce((latest, reset) => Date.parse(reset) > Date.parse(latest) ? reset : latest)
       : undefined;
     return { ...base, state: "limited", ...(resetsAt !== undefined ? { resetsAt } : {}) };
@@ -193,6 +260,8 @@ function rollupClaude(input: HostUsageRollupInput): HostUsageRow | null {
   // identify a window or its reset. Preserve conflicting-window handling above this branch.
   if (freshAtLimit.length > 0) return { ...base, state: "limited" };
   if (maxUsed >= NEARING_THRESHOLD_PERCENT) return { ...base, state: "nearing" };
+  // Only ok claims room, and nobody can claim it for a window whose usage is unknown.
+  if (undecided.length > 0) return unknownFromUndecided();
   return { ...base, state: "ok" };
 }
 

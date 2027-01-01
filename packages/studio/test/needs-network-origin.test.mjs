@@ -30,3 +30,14 @@ test("a network item's card says it came from the network agent, by name or not;
   const local = await draw([itemOf("l1", { from: { kind: "agent", name: "impl", address: "impl@team" } })]);
   assert.match(local, /from impl/); assert.doesNotMatch(local, /via the network/);
 });
+
+// The network web app's shape: "From <name>" plus the asker's address, muted monospace. A row whose asker the network doesn't list now
+// (its connection is known, its address may be another agent's since) has no address to show.
+test("a network ask says who it's from by name, then the asker's address in muted monospace", async () => {
+  const h = await draw([itemOf("n3", { network: { from: "Advisor", fromId: "advisor-lead@kernel@cloud1", fromAddress: "advisor-lead@kernel@cloud1" } })]);
+  assert.match(h, /from Advisor via the network <span class="or-address" data-agent-address>advisor-lead@kernel@cloud1<\/span>/);
+  const none = await draw([itemOf("n4", { network: { from: "Advisor" } })]);
+  assert.match(none, /from Advisor via the network/); assert.doesNotMatch(none, /data-agent-address/);
+  const flat = await draw([itemOf("n5", { network: { from: "Old", fromAddress: "old-lead@n-net7f3a9c" } })]);
+  assert.doesNotMatch(flat, /@n-net7f3a9c/, "never the flat form");
+});

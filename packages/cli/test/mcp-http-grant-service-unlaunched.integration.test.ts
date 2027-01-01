@@ -61,7 +61,8 @@ it("serves a materialized, never-launched caller seat over a grant service on a 
       principal: { id: "cus_VVMAexample01", kind: "external_caller" },
       grant: { id: "8977f2dc0000aaaa1111bbbb", version: 6, expires_at: null, revocation: "per_request" },
       environment: { id: RIG, core_instance: instance, lead: LEAD },
-      seat, rigs: [RIG], artifact_roots: [], access_class: "work", objects: { queue: ["create", "show", "list"] },
+      // The grant names the seat by its agent address at this machine: the seat it acts as is the first two parts.
+      seat: `${seat}@${instance}`, rigs: [RIG], artifact_roots: [], access_class: "work", objects: { queue: ["create", "show", "list"] },
     })));
   });
   await new Promise<void>((resolve) => service.listen(0, "127.0.0.1", resolve));

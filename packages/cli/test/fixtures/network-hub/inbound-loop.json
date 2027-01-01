@@ -2,10 +2,12 @@
   "schema": "network-hub-contract/v1",
   "scenario": "inbound-loop",
   "description": "A hub item for the participant is taken into the local queue, picked up there, and its result closes it on the hub.",
-  "recordedFrom": "The network connector of @openrig/cli 0.7.23 against a hub that answers application/json (never SSE). Seats, ids, times and texts are synthetic.",
+  "recordedFrom": "Hand-updated to OpenRig 0.8.2's hub shape (agent addresses pod-seat@rig@location, connection ids on every item and transition, rig_team's you and its members' connections, and the connector's clientInfo version 2) from a recording of the network connector of @openrig/cli 0.7.23 against a hub that answers application/json (never SSE). Not re-recorded against a 0.8.2 hub. Seats, ids, times and texts are synthetic.",
   "participant": {
-    "hubSeat": "alex@team",
-    "token": "<TOKEN>"
+    "hubSeat": "dev-impl@lab@host-1a2b3c4d",
+    "token": "<TOKEN>",
+    "connection": "con_alex",
+    "network": "net7f3a9c"
   },
   "normalize": {
     "match": [
@@ -14,7 +16,8 @@
       "authorization",
       "rpcMethod",
       "tool",
-      "arguments"
+      "arguments",
+      "clientInfo"
     ],
     "argumentsFor": [
       "tools/call"
@@ -49,7 +52,7 @@
   "passes": [
     {
       "pass": 1,
-      "does": "Take: the pending list names the item (without its body), the connector claims it, shows it for the body, and notes it queued."
+      "does": "Take: the binding already has its ids, so it matches its work by connection; the pending list names the item (without its body), the connector claims it, shows it for the body, and notes it queued."
     },
     {
       "pass": 2,
@@ -77,7 +80,7 @@
             "capabilities": {},
             "clientInfo": {
               "name": "openrig-network-connector",
-              "version": "1"
+              "version": "2"
             }
           },
           "jsonrpc": "2.0",
@@ -305,7 +308,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "[{\"pickup\":{\"state\":\"unclaimed\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:01.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"pending\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"summary\":\"Summarize the notes\",\"humanIntent\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":null,\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"fieldsElided\":[\"body\",\"evidenceRef\",\"humanDetail\",\"waiting\",\"chainOfRecord\",\"replyTo\",\"humanQuestions\",\"humanAnswers\",\"delegatedDecision\"]}]"
+                "text": "[{\"pickup\":{\"state\":\"unclaimed\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:01.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":null,\"state\":\"pending\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"summary\":\"Summarize the notes\",\"humanIntent\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":null,\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"fieldsElided\":[\"body\",\"evidenceRef\",\"humanDetail\",\"waiting\",\"chainOfRecord\",\"replyTo\",\"humanQuestions\",\"humanAnswers\",\"delegatedDecision\"]}]"
               }
             ],
             "structuredContent": {
@@ -317,8 +320,11 @@
                   "qitemId": "qitem-hub-1",
                   "tsCreated": "2026-01-01T00:00:01.000Z",
                   "tsUpdated": "2026-01-01T00:00:01.000Z",
-                  "sourceSession": "lead@team",
-                  "destinationSession": "alex@team",
+                  "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+                  "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": null,
                   "state": "pending",
                   "priority": "routine",
                   "tier": null,
@@ -391,7 +397,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:09.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null}"
+                "text": "{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:09.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null}"
               }
             ],
             "structuredContent": {
@@ -399,14 +405,17 @@
                 "state": "working"
               },
               "waiting": {
-                "owner": "alex@team",
+                "owner": "dev-impl@lab@host-1a2b3c4d",
                 "state": "in-progress"
               },
               "qitemId": "qitem-hub-1",
               "tsCreated": "2026-01-01T00:00:01.000Z",
               "tsUpdated": "2026-01-01T00:00:09.000Z",
-              "sourceSession": "lead@team",
-              "destinationSession": "alex@team",
+              "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+              "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+              "sourceConnection": "con_lead",
+              "destinationConnection": "con_alex",
+              "claimedByConnection": "con_alex",
               "state": "in-progress",
               "priority": "routine",
               "tier": null,
@@ -474,12 +483,12 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"viewer\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:09.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-1\",\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"lead@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
+                "text": "{\"viewer\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:09.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-1\",\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"orch-lead@acme@host-5e6f7a8b\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
               }
             ],
             "structuredContent": {
               "viewer": {
-                "seat": "alex@team",
+                "seat": "dev-impl@lab@host-1a2b3c4d",
                 "principal": null,
                 "grant": "grant-1",
                 "you": true
@@ -489,14 +498,17 @@
                   "state": "working"
                 },
                 "waiting": {
-                  "owner": "alex@team",
+                  "owner": "dev-impl@lab@host-1a2b3c4d",
                   "state": "in-progress"
                 },
                 "qitemId": "qitem-hub-1",
                 "tsCreated": "2026-01-01T00:00:01.000Z",
                 "tsUpdated": "2026-01-01T00:00:09.000Z",
-                "sourceSession": "lead@team",
-                "destinationSession": "alex@team",
+                "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+                "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+                "sourceConnection": "con_lead",
+                "destinationConnection": "con_alex",
+                "claimedByConnection": "con_alex",
                 "state": "in-progress",
                 "priority": "routine",
                 "tier": null,
@@ -530,7 +542,7 @@
                 "destinationClass": "unroutable",
                 "ownerNotificationLevel": null,
                 "createdBy": {
-                  "seat": "lead@team",
+                  "seat": "orch-lead@acme@host-5e6f7a8b",
                   "principal": null,
                   "grant": null,
                   "you": false
@@ -543,7 +555,10 @@
                   "ts": "2026-01-01T00:00:01.000Z",
                   "state": "pending",
                   "transitionNote": "created",
-                  "actorSession": "lead@team",
+                  "actorSession": "orch-lead@acme@host-5e6f7a8b",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": null,
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -551,7 +566,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "lead@team",
+                    "seat": "orch-lead@acme@host-5e6f7a8b",
                     "principal": null,
                     "grant": null,
                     "you": false
@@ -563,7 +578,10 @@
                   "ts": "2026-01-01T00:00:09.000Z",
                   "state": "in-progress",
                   "transitionNote": "claimed",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -571,7 +589,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -617,7 +635,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:12.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null}"
+                "text": "{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:12.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null}"
               }
             ],
             "structuredContent": {
@@ -625,14 +643,17 @@
                 "state": "working"
               },
               "waiting": {
-                "owner": "alex@team",
+                "owner": "dev-impl@lab@host-1a2b3c4d",
                 "state": "in-progress"
               },
               "qitemId": "qitem-hub-1",
               "tsCreated": "2026-01-01T00:00:01.000Z",
               "tsUpdated": "2026-01-01T00:00:12.000Z",
-              "sourceSession": "lead@team",
-              "destinationSession": "alex@team",
+              "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+              "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+              "sourceConnection": "con_lead",
+              "destinationConnection": "con_alex",
+              "claimedByConnection": "con_alex",
               "state": "in-progress",
               "priority": "routine",
               "tier": null,
@@ -683,7 +704,7 @@
             "capabilities": {},
             "clientInfo": {
               "name": "openrig-network-connector",
-              "version": "1"
+              "version": "2"
             }
           },
           "jsonrpc": "2.0",
@@ -866,7 +887,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "[{\"pickup\":{\"state\":\"working\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:12.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"summary\":\"Summarize the notes\",\"humanIntent\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"fieldsElided\":[\"body\",\"evidenceRef\",\"humanDetail\",\"waiting\",\"chainOfRecord\",\"replyTo\",\"humanQuestions\",\"humanAnswers\",\"delegatedDecision\"]}]"
+                "text": "[{\"pickup\":{\"state\":\"working\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:12.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"summary\":\"Summarize the notes\",\"humanIntent\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"fieldsElided\":[\"body\",\"evidenceRef\",\"humanDetail\",\"waiting\",\"chainOfRecord\",\"replyTo\",\"humanQuestions\",\"humanAnswers\",\"delegatedDecision\"]}]"
               }
             ],
             "structuredContent": {
@@ -878,8 +899,11 @@
                   "qitemId": "qitem-hub-1",
                   "tsCreated": "2026-01-01T00:00:01.000Z",
                   "tsUpdated": "2026-01-01T00:00:12.000Z",
-                  "sourceSession": "lead@team",
-                  "destinationSession": "alex@team",
+                  "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+                  "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "state": "in-progress",
                   "priority": "routine",
                   "tier": null,
@@ -997,12 +1021,12 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"viewer\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:21.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-2\",\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"lead@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":11,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:12.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Queued for the connected local seat. Not picked up yet.\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":12,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:21.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Picked up by the local seat at 2026-01-01T00:00:13.000Z.\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
+                "text": "{\"viewer\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:21.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-2\",\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"orch-lead@acme@host-5e6f7a8b\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":11,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:12.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Queued for the connected local seat. Not picked up yet.\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":12,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:21.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Picked up by the local seat at 2026-01-01T00:00:13.000Z.\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
               }
             ],
             "structuredContent": {
               "viewer": {
-                "seat": "alex@team",
+                "seat": "dev-impl@lab@host-1a2b3c4d",
                 "principal": null,
                 "grant": "grant-1",
                 "you": true
@@ -1012,14 +1036,17 @@
                   "state": "working"
                 },
                 "waiting": {
-                  "owner": "alex@team",
+                  "owner": "dev-impl@lab@host-1a2b3c4d",
                   "state": "in-progress"
                 },
                 "qitemId": "qitem-hub-1",
                 "tsCreated": "2026-01-01T00:00:01.000Z",
                 "tsUpdated": "2026-01-01T00:00:21.000Z",
-                "sourceSession": "lead@team",
-                "destinationSession": "alex@team",
+                "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+                "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+                "sourceConnection": "con_lead",
+                "destinationConnection": "con_alex",
+                "claimedByConnection": "con_alex",
                 "state": "in-progress",
                 "priority": "routine",
                 "tier": null,
@@ -1053,7 +1080,7 @@
                 "destinationClass": "unroutable",
                 "ownerNotificationLevel": null,
                 "createdBy": {
-                  "seat": "lead@team",
+                  "seat": "orch-lead@acme@host-5e6f7a8b",
                   "principal": null,
                   "grant": null,
                   "you": false
@@ -1066,7 +1093,10 @@
                   "ts": "2026-01-01T00:00:01.000Z",
                   "state": "pending",
                   "transitionNote": "created",
-                  "actorSession": "lead@team",
+                  "actorSession": "orch-lead@acme@host-5e6f7a8b",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": null,
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1074,7 +1104,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "lead@team",
+                    "seat": "orch-lead@acme@host-5e6f7a8b",
                     "principal": null,
                     "grant": null,
                     "you": false
@@ -1086,7 +1116,10 @@
                   "ts": "2026-01-01T00:00:09.000Z",
                   "state": "in-progress",
                   "transitionNote": "claimed",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1094,7 +1127,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1106,7 +1139,10 @@
                   "ts": "2026-01-01T00:00:12.000Z",
                   "state": "in-progress",
                   "transitionNote": "Queued for the connected local seat. Not picked up yet.",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1114,7 +1150,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1126,7 +1162,10 @@
                   "ts": "2026-01-01T00:00:21.000Z",
                   "state": "in-progress",
                   "transitionNote": "Picked up by the local seat at 2026-01-01T00:00:13.000Z.",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1134,7 +1173,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1183,7 +1222,7 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"pickup\":{\"state\":\"terminal\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"done\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:24.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"done\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":\"ok\",\"targetRepo\":null,\"deliveryOutcome\":null}"
+                "text": "{\"pickup\":{\"state\":\"terminal\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"done\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:24.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"done\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":\"ok\",\"targetRepo\":null,\"deliveryOutcome\":null}"
               }
             ],
             "structuredContent": {
@@ -1191,14 +1230,17 @@
                 "state": "terminal"
               },
               "waiting": {
-                "owner": "alex@team",
+                "owner": "dev-impl@lab@host-1a2b3c4d",
                 "state": "done"
               },
               "qitemId": "qitem-hub-1",
               "tsCreated": "2026-01-01T00:00:01.000Z",
               "tsUpdated": "2026-01-01T00:00:24.000Z",
-              "sourceSession": "lead@team",
-              "destinationSession": "alex@team",
+              "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+              "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+              "sourceConnection": "con_lead",
+              "destinationConnection": "con_alex",
+              "claimedByConnection": "con_alex",
               "state": "done",
               "priority": "routine",
               "tier": null,
@@ -1266,12 +1308,12 @@
             "content": [
               {
                 "type": "text",
-                "text": "{\"viewer\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"terminal\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"done\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:24.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"done\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":\"ok\",\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-3\",\"closingTransition\":{\"transitionId\":13,\"ts\":\"2026-01-01T00:00:24.000Z\",\"state\":\"done\",\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"actorSession\":\"alex@team\",\"transitionNote\":null},\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"lead@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"lead@team\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":11,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:12.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Queued for the connected local seat. Not picked up yet.\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":12,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:21.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Picked up by the local seat at 2026-01-01T00:00:13.000Z.\",\"actorSession\":\"alex@team\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":13,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:24.000Z\",\"state\":\"done\",\"transitionNote\":null,\"actorSession\":\"alex@team\",\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"alex@team\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
+                "text": "{\"viewer\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":\"grant-1\",\"you\":true},\"item\":{\"pickup\":{\"state\":\"terminal\"},\"waiting\":{\"owner\":\"dev-impl@lab@host-1a2b3c4d\",\"state\":\"done\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:24.000Z\",\"sourceSession\":\"orch-lead@acme@host-5e6f7a8b\",\"destinationSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"state\":\"done\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":\"ok\",\"targetRepo\":null,\"deliveryOutcome\":null,\"decisionRevision\":\"dr1-fixture-3\",\"closingTransition\":{\"transitionId\":13,\"ts\":\"2026-01-01T00:00:24.000Z\",\"state\":\"done\",\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"transitionNote\":null},\"destinationClass\":\"unroutable\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},\"transitions\":[{\"transitionId\":9,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:01.000Z\",\"state\":\"pending\",\"transitionNote\":\"created\",\"actorSession\":\"orch-lead@acme@host-5e6f7a8b\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"orch-lead@acme@host-5e6f7a8b\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":10,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:09.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"claimed\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":11,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:12.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Queued for the connected local seat. Not picked up yet.\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":12,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:21.000Z\",\"state\":\"in-progress\",\"transitionNote\":\"Picked up by the local seat at 2026-01-01T00:00:13.000Z.\",\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":13,\"qitemId\":\"qitem-hub-1\",\"ts\":\"2026-01-01T00:00:24.000Z\",\"state\":\"done\",\"transitionNote\":null,\"actorSession\":\"dev-impl@lab@host-1a2b3c4d\",\"sourceConnection\":\"con_lead\",\"destinationConnection\":\"con_alex\",\"claimedByConnection\":\"con_alex\",\"closureReason\":\"no-follow-on\",\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"dev-impl@lab@host-1a2b3c4d\",\"principal\":null,\"grant\":null,\"you\":null}}]}"
               }
             ],
             "structuredContent": {
               "viewer": {
-                "seat": "alex@team",
+                "seat": "dev-impl@lab@host-1a2b3c4d",
                 "principal": null,
                 "grant": "grant-1",
                 "you": true
@@ -1281,14 +1323,17 @@
                   "state": "terminal"
                 },
                 "waiting": {
-                  "owner": "alex@team",
+                  "owner": "dev-impl@lab@host-1a2b3c4d",
                   "state": "done"
                 },
                 "qitemId": "qitem-hub-1",
                 "tsCreated": "2026-01-01T00:00:01.000Z",
                 "tsUpdated": "2026-01-01T00:00:24.000Z",
-                "sourceSession": "lead@team",
-                "destinationSession": "alex@team",
+                "sourceSession": "orch-lead@acme@host-5e6f7a8b",
+                "destinationSession": "dev-impl@lab@host-1a2b3c4d",
+                "sourceConnection": "con_lead",
+                "destinationConnection": "con_alex",
+                "claimedByConnection": "con_alex",
                 "state": "done",
                 "priority": "routine",
                 "tier": null,
@@ -1325,13 +1370,16 @@
                   "state": "done",
                   "closureReason": "no-follow-on",
                   "closureTarget": null,
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "transitionNote": null
                 },
                 "destinationClass": "unroutable",
                 "ownerNotificationLevel": null,
                 "createdBy": {
-                  "seat": "lead@team",
+                  "seat": "orch-lead@acme@host-5e6f7a8b",
                   "principal": null,
                   "grant": null,
                   "you": false
@@ -1344,7 +1392,10 @@
                   "ts": "2026-01-01T00:00:01.000Z",
                   "state": "pending",
                   "transitionNote": "created",
-                  "actorSession": "lead@team",
+                  "actorSession": "orch-lead@acme@host-5e6f7a8b",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": null,
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1352,7 +1403,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "lead@team",
+                    "seat": "orch-lead@acme@host-5e6f7a8b",
                     "principal": null,
                     "grant": null,
                     "you": false
@@ -1364,7 +1415,10 @@
                   "ts": "2026-01-01T00:00:09.000Z",
                   "state": "in-progress",
                   "transitionNote": "claimed",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1372,7 +1426,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1384,7 +1438,10 @@
                   "ts": "2026-01-01T00:00:12.000Z",
                   "state": "in-progress",
                   "transitionNote": "Queued for the connected local seat. Not picked up yet.",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1392,7 +1449,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1404,7 +1461,10 @@
                   "ts": "2026-01-01T00:00:21.000Z",
                   "state": "in-progress",
                   "transitionNote": "Picked up by the local seat at 2026-01-01T00:00:13.000Z.",
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": null,
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1412,7 +1472,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1424,7 +1484,10 @@
                   "ts": "2026-01-01T00:00:24.000Z",
                   "state": "done",
                   "transitionNote": null,
-                  "actorSession": "alex@team",
+                  "actorSession": "dev-impl@lab@host-1a2b3c4d",
+                  "sourceConnection": "con_lead",
+                  "destinationConnection": "con_alex",
+                  "claimedByConnection": "con_alex",
                   "closureReason": "no-follow-on",
                   "closureTarget": null,
                   "identityProvenance": "transport:v1",
@@ -1432,7 +1495,7 @@
                   "ownerNotificationKind": null,
                   "ownerNotificationLevel": "RECORD",
                   "actor": {
-                    "seat": "alex@team",
+                    "seat": "dev-impl@lab@host-1a2b3c4d",
                     "principal": null,
                     "grant": null,
                     "you": null
@@ -1460,7 +1523,7 @@
             "capabilities": {},
             "clientInfo": {
               "name": "openrig-network-connector",
-              "version": "1"
+              "version": "2"
             }
           },
           "jsonrpc": "2.0",

@@ -31,6 +31,12 @@ export interface PluginVendorFs {
   mkdirp(path: string): void;
   listFiles(dir: string): string[];
   rmrf?(path: string): void;
+  /** Remove an empty folder (fails if it isn't). Optional: without it, folders a removal empties stay. */
+  rmdir?(path: string): void;
+  /** Whether the path is a plain file, not a link or anything else (lstat). Optional: without it every listed entry counts as one. */
+  isPlainFile?(path: string): boolean;
+  /** Whether the path itself is a symbolic link (lstat). Optional: without it the copy's own folder is taken as a folder. */
+  isLink?(path: string): boolean;
   /** Move a folder (same filesystem). Optional: without it a left-out skill's folder stays, and the log says so. */
   rename?(from: string, to: string): void;
   /** Source file permission bits (for mode-preserving vendor staging). Optional: no-op if absent. */
@@ -44,6 +50,8 @@ export interface PluginVendorServiceDeps {
   userPluginsDir: string;
   fs: PluginVendorFs;
   logger?: (...args: unknown[]) => void;
+  /** Where each bundled plugin's shipped history is (<dir>/<plugin>.shipped.json). Default: plugin-history beside vendoredAssetsDir. */
+  shippedHistoryDir?: string;
 }
 
 const PLUGIN_MANIFESTS = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] as const;
@@ -55,6 +63,10 @@ export function coreLeaveOutSkills(raw: unknown): string[] {
   return String(raw ?? "").split(",").map((id) => id.trim()).filter((id) => SKILL_NAME.test(id));
 }
 const GLOBAL_VENDOR_VERSION = ".openrig-vendor-version";
+/** A bundled plugin's shipped history (<assets>/plugin-history/<plugin>.shipped.json, outside assets/plugins, where every entry is a
+ *  plugin folder): { <rel>: [<sha256>, ...] }, every file each published release shipped in it. It lets the first start of a copy made
+ *  before its record existed recognise OpenRig's own files there. */
+export const SHIPPED_HISTORY_SUFFIX = ".shipped.json";
 
 function parseNumericVersion(raw: string, source: string): number[] {
   const value = raw.trim();
@@ -78,9 +90,11 @@ export class PluginVendorService {
   private userPluginsDir: string;
   private fs: PluginVendorFs;
   private logger: (...args: unknown[]) => void;
+  private shippedHistoryDir: string;
 
   constructor(deps: PluginVendorServiceDeps) {
     this.vendoredAssetsDir = deps.vendoredAssetsDir;
+    this.shippedHistoryDir = deps.shippedHistoryDir ?? nodePath.join(nodePath.dirname(deps.vendoredAssetsDir), "plugin-history");
     this.userPluginsDir = deps.userPluginsDir;
     this.fs = deps.fs;
     this.logger = deps.logger ?? (() => {});
@@ -168,6 +182,11 @@ export class PluginVendorService {
     }
 
     const sourceVersion = this.pluginVersion(sourceDir);
+    // What this version ships into the copy (a left-out skill never), as the copy holds it. Read only once the copy's own
+    // authority and version say this start acts on it: a newer installed copy is left as it is without reading these.
+    const readUpdates = (): Array<[string, FileContent]> => this.fs.listFiles(sourceDir)
+      .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
+      .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
     if (this.fs.exists(targetDir)) {
       const hasTargetManifest = PLUGIN_MANIFESTS.some((rel) => this.fs.exists(nodePath.join(targetDir, rel)));
       if (!hasTargetManifest) {
@@ -184,24 +203,34 @@ export class PluginVendorService {
         // Equal versions make the installed bytes authoritative. Still repair
         // mode on byte-identical paths: this is metadata reconciliation, not a
         // rollback, and preserves the established executable-helper repair.
+        // A file that can't be read gets no mode repair; the rest are repaired (the retirement below says what it couldn't read).
         for (const relPath of this.fs.listFiles(sourceDir)) {
           const srcPath = nodePath.join(sourceDir, relPath);
           const destPath = nodePath.join(targetDir, relPath);
-          if (
-            this.fs.exists(destPath) &&
-            hashContent(this.read(destPath)) === hashContent(platformPluginFile(pluginName, relPath, this.read(srcPath)))
-          ) {
-            this.preserveMode(srcPath, destPath);
-          }
+          try {
+            if (
+              this.fs.exists(destPath) &&
+              hashContent(this.read(destPath)) === hashContent(platformPluginFile(pluginName, relPath, this.read(srcPath)))
+            ) {
+              this.preserveMode(srcPath, destPath);
+            }
+          } catch { /* unread: no repair for this file */ }
         }
         this.logger(`[plugin-vendor] bundled '${pluginName}' ${sourceVersion} equals installed ${targetVersion}; leaving installed bytes unchanged`);
+        // Every start, not only an upgrade: a copy upgraded before this ran still holds files its version dropped. That reads
+        // every bundled file; one it can't read keeps the copy and its record as they are, and the start goes on.
+        let shippedNow: Array<[string, FileContent]>;
+        try { shippedNow = readUpdates(); }
+        catch (error) {
+          this.logger(`[plugin-vendor] couldn't read the bundled '${pluginName}' files (${(error as Error).message}); nothing removed, the record kept, and a later start tries again`);
+          return;
+        }
+        this.removeRetired(pluginName, sourceVersion, targetDir, shippedNow, leftOut);
         return;
       }
     }
 
-    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir)
-      .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
-      .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
+    const updates = readUpdates();
     if (!this.preserveBeforeRefresh(targetDir, updates)) return;
     this.fs.mkdirp(targetDir);
 
@@ -218,6 +247,168 @@ export class PluginVendorService {
       this.write(destPath, content);
       this.preserveMode(srcPath, destPath);
     }
+    this.removeRetired(pluginName, sourceVersion, targetDir, updates, leftOut);
+  }
+
+  /** <home>/plugin-vendor/<plugin>.files.json (VendorRecord): what this version ships into the copy, and OpenRig's retired files still there. It
+   *  sits outside the copy, so the copy holds only the plugin's own files (Codex approves its hooks by hashing the whole folder). */
+  private recordPath(pluginName: string): string {
+    return nodePath.join(nodePath.dirname(this.userPluginsDir), "plugin-vendor", `${pluginName}.files.json`);
+  }
+
+  /**
+   * Move out of the copy each file this version no longer ships that is OpenRig's own and unchanged, into
+   * <home>/backups/managed-refresh/<uuid>/ like every file a refresh replaces. OpenRig's own means a plain file whose bytes match:
+   * - evidence an OLDER version left (its record of what it shipped here, or a retired file a start couldn't move yet). A record this
+   *   same version wrote may be a different build's (a packaged build ships a skill a source checkout doesn't), so it isn't evidence;
+   * - or what some release shipped at that path (the shipped history), consulted on every start.
+   * Anything else is the person's: a changed file, an added one, or a link or other non-plain entry (never followed). A skill folder
+   * no longer shipped that holds any of that stays whole, in place, and the log names it; so does a changed file elsewhere. Their own
+   * skills and files are left alone and not named. Then the record is written: this version's files, plus the evidence for OpenRig's
+   * retired files still here (a move or a read failed), so a later start can finish. Nothing here refuses or stops the start.
+   */
+  private removeRetired(pluginName: string, version: string, targetDir: string, updates: Array<[string, FileContent]>, leftOut: ReadonlySet<string>): void {
+    const slash = (rel: string) => rel.split(nodePath.sep).join("/");
+    const recordPath = this.recordPath(pluginName);
+    const shipped = new Set(updates.map(([rel]) => slash(rel)));
+    const older = (v: unknown): v is string => { try { return typeof v === "string" && compareVersions(v, version) < 0; } catch { return false; } };
+    // A copy whose own folder is a link reaches a tree OpenRig didn't make: nothing in it is retired, and its record stays.
+    try {
+      if (this.fs.isLink?.(targetDir)) {
+        this.logger(`[plugin-vendor] '${pluginName}' at ${targetDir} is a link, so files it no longer ships aren't removed there`);
+        return;
+      }
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't check whether ${targetDir} is a link (${(error as Error).message}); nothing removed, and a later start tries again`);
+      return;
+    }
+    // A record that exists but can't be read is kept as it is, and nothing is retired this start: treating it as absent
+    // would rewrite it without the evidence a later start needs.
+    let prior: VendorRecord = {};
+    if (this.fs.exists(recordPath)) {
+      try {
+        const parsed: unknown = JSON.parse(this.fs.readFile(recordPath));
+        // Valid JSON that isn't a record (null, a list, a number) is as unreadable as broken JSON.
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a record");
+        prior = parsed as VendorRecord;
+      }
+      catch (error) {
+        this.logger(`[plugin-vendor] couldn't read ${recordPath} (${(error as Error).message}); kept as it is, nothing removed, and a later start tries again`);
+        return;
+      }
+    }
+    const evidence = new Map<string, { sha256: string; version: string }>();
+    if (older(prior.version)) {
+      for (const [rel, sha256] of Object.entries(prior.files ?? {})) if (typeof sha256 === "string") evidence.set(rel, { sha256, version: prior.version });
+    }
+    for (const [rel, kept] of Object.entries(prior.unresolved ?? {})) {
+      if (typeof kept?.sha256 === "string" && older(kept.version)) evidence.set(rel, { sha256: kept.sha256, version: kept.version });
+    }
+    const moved = new Set<string>();
+    // Whether the copy was read through to the end: a scan that failed proves nothing about what's there.
+    let scanned = false;
+    try {
+      const historyFile = this.readJson<Record<string, unknown>>(nodePath.join(this.shippedHistoryDir, `${pluginName}${SHIPPED_HISTORY_SUFFIX}`)) ?? {};
+      // Only the history's own entries that are lists of hashes: a file named like an object property (constructor) isn't one.
+      const history: Record<string, string[] | undefined> = Object.create(null);
+      for (const [rel, hashes] of Object.entries(historyFile)) if (Array.isArray(hashes)) history[rel] = hashes.filter((h): h is string => typeof h === "string");
+      const skillOf = (rel: string) => { const [top, skill, ...rest] = rel.split("/"); return top === "skills" && skill !== undefined && rest.length > 0 ? skill : null; };
+      const stillShipped = new Set([...shipped].map(skillOf).filter((id): id is string => id !== null));
+      const ours: string[] = [], theirs = new Map<string, string>();   // theirs: rel -> "changed" | "added" | "not a plain file"
+      for (const rel of this.fs.listFiles(targetDir).map(slash)) {
+        if (shipped.has(rel)) continue;
+        const skill = skillOf(rel);
+        if (skill !== null && leftOut.has(skill)) continue;   // leaveOut moves the whole folder
+        if (!evidence.has(rel) && history[rel] === undefined) { theirs.set(rel, "added"); continue; }
+        // A link (or anything else not a plain file) is the person's: what it points to says nothing about the link itself.
+        if (this.fs.isPlainFile && !this.fs.isPlainFile(nodePath.join(targetDir, rel))) { theirs.set(rel, "not a plain file"); continue; }
+        const hash = hashContent(this.read(nodePath.join(targetDir, rel)));
+        if (evidence.get(rel)?.sha256 === hash || (history[rel] ?? []).includes(hash)) ours.push(rel);
+        else theirs.set(rel, "changed");
+      }
+      // A path OpenRig shipped that's now something the file list doesn't show (an empty folder) is the person's too.
+      if (this.fs.isPlainFile) {
+        for (const rel of new Set([...evidence.keys(), ...Object.keys(history)])) {
+          if (shipped.has(rel) || theirs.has(rel) || ours.includes(rel)) continue;
+          const skill = skillOf(rel);
+          if (skill !== null && leftOut.has(skill)) continue;
+          const abs = nodePath.join(targetDir, rel);
+          if (this.fs.exists(abs) && !this.fs.isPlainFile(abs)) theirs.set(rel, "not a plain file");
+        }
+      }
+      // A skill is whole or gone: a dropped skill holding anything of the person's stays as it is, all of it.
+      const keptSkills = new Map<string, string[]>();
+      for (const [rel, how] of theirs) {
+        const skill = skillOf(rel);
+        // A file the person added counts only in a skill OpenRig also has files in here: otherwise it's the person's own skill.
+        if (skill !== null && !stillShipped.has(skill) && (how !== "added" || ours.some((r) => skillOf(r) === skill))) {
+          keptSkills.set(skill, [...(keptSkills.get(skill) ?? []), `${rel} ${how}`]);
+        }
+      }
+      for (const [skill, why] of keptSkills) {
+        this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships skill ${skill}, but it holds a change of the person's (${why.join(", ")}); kept as it is at ${nodePath.join(targetDir, "skills", skill)}`);
+      }
+      const loose = [...theirs].filter(([rel, how]) => { const skill = skillOf(rel); return how !== "added" && (skill === null || stillShipped.has(skill)); }).map(([rel, how]) => `${rel} (${how})`);
+      if (loose.length > 0) {
+        this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${loose.join(", ")}, but what's here isn't what OpenRig shipped there (or is a platform-adjusted copy from before this release); kept in place`);
+      }
+      const retired = ours.filter((rel) => { const skill = skillOf(rel); return skill === null || !keptSkills.has(skill); });
+      if (retired.length > 0 && !this.fs.rename) {
+        this.logger(`[plugin-vendor] can't remove ${retired.join(", ")} from '${pluginName}' here (no move available); left in place`);
+      } else if (retired.length > 0) {
+        const backupDir = nodePath.join(nodePath.dirname(this.userPluginsDir), "backups", "managed-refresh", randomUUID());
+        for (const rel of retired) {
+          const from = nodePath.join(targetDir, rel), to = nodePath.join(backupDir, rel);
+          try { this.fs.mkdirp(nodePath.dirname(to)); this.fs.rename!(from, to); moved.add(rel); }
+          catch (error) { this.logger(`[plugin-vendor] couldn't move ${from} (${(error as Error).message}); it stays, and a later start tries again`); }
+        }
+        // The folders that emptied go too (a whole dropped skill), deepest first; never the copy itself.
+        const dirs = new Set([...moved].flatMap((rel) => rel.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
+        for (const dir of [...dirs].sort((a, b) => b.split("/").length - a.split("/").length)) {
+          const abs = nodePath.join(targetDir, dir);
+          try { if (this.fs.rmdir && this.fs.listFiles(abs).length === 0) this.fs.rmdir(abs); }
+          catch (error) {
+            // Gone already is fine; anything else leaves an empty folder, and says so.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              this.logger(`[plugin-vendor] couldn't remove the emptied folder ${abs} (${(error as Error).message}); it stays, empty`);
+            }
+          }
+        }
+        if (moved.size > 0) this.logger(`[plugin-vendor] '${pluginName}' ${version} no longer ships ${moved.size} file(s) here, unchanged since OpenRig wrote them: moved them to ${backupDir}: ${[...moved].join(", ")}`);
+      }
+      scanned = true;
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't check '${pluginName}' for files it no longer ships (${(error as Error).message}); left as they are, and a later start tries again`);
+    }
+    // The record: what this version ships here, and the evidence for OpenRig's retired files still here. Written only when it changes.
+    // After a scan that failed, every unmoved file's evidence is kept: a path that then reads as absent may only be unreadable.
+    const unresolved: Record<string, { sha256: string; version: string }> = {};
+    for (const [rel, kept] of evidence) {
+      if (shipped.has(rel) || moved.has(rel)) continue;
+      try { if (!scanned || this.fs.exists(nodePath.join(targetDir, rel))) unresolved[rel] = kept; } catch { unresolved[rel] = kept; }
+    }
+    const record = `${JSON.stringify({ version, files: Object.fromEntries(updates.map(([rel, content]) => [slash(rel), hashContent(content)])),
+      ...(Object.keys(unresolved).length > 0 ? { unresolved } : {}) }, null, 1)}\n`;
+    try {
+      if (!this.fs.exists(recordPath) || this.fs.readFile(recordPath) !== record) {
+        this.fs.mkdirp(nodePath.dirname(recordPath));
+        // Replaced whole: written beside it, then moved over it, so a failed write leaves the previous record readable.
+        if (this.fs.rename) {
+          const staged = `${recordPath}.${randomUUID()}.tmp`;
+          this.fs.writeFile(staged, record);
+          this.fs.rename(staged, recordPath);
+        } else {
+          this.fs.writeFile(recordPath, record);
+        }
+      }
+    } catch (error) {
+      this.logger(`[plugin-vendor] couldn't record what '${pluginName}' ${version} ships at ${recordPath} (${(error as Error).message})`);
+    }
+  }
+
+  private readJson<T>(path: string): T | null {
+    if (!this.fs.exists(path)) return null;
+    try { return JSON.parse(this.fs.readFile(path)) as T; } catch { this.logger(`[plugin-vendor] ignoring unreadable ${path}`); return null; }
   }
 
   /** A plugin file as the fs reads it exactly: bytes when it can, else text. */
@@ -256,12 +447,15 @@ export class PluginVendorService {
    * dropping executable bits on nested plugin helpers (e.g. claude-compaction-restore/
    * scripts/*.mjs, 0755). This vendor-staging hop (assets -> ~/.openrig/plugins) runs
    * UPSTREAM of the adapter CWD projection, so an unfixed mode here strands 0644 in the
-   * staged copy that the adapters then faithfully preserve. No-op when the fs adapter does
-   * not expose mode primitives (keeps existing mock-fs callers unaffected).
+   * staged copy that the adapters then faithfully preserve. The owner keeps write
+   * permission whatever the source's mode: a read-only install (a Nix store path is
+   * 0444) would otherwise leave read-only copies that the next refresh can't write
+   * over. No-op when the fs adapter does not expose mode primitives (keeps existing
+   * mock-fs callers unaffected).
    */
   private preserveMode(src: string, dest: string): void {
     if (!this.fs.statMode || !this.fs.chmod) return;
-    const srcMode = this.fs.statMode(src) & 0o777;
+    const srcMode = (this.fs.statMode(src) & 0o777) | 0o200;
     if ((this.fs.statMode(dest) & 0o777) !== srcMode) this.fs.chmod(dest, srcMode);
   }
 
@@ -340,6 +534,14 @@ export class PluginVendorService {
   }
 }
 
+/** <home>/plugin-vendor/<plugin>.files.json: the version that wrote it, what that version ships into the copy (path -> sha256), and the
+ *  evidence for OpenRig's retired files a start couldn't move yet (path -> the sha256 and the version that shipped it). */
+interface VendorRecord {
+  version?: string;
+  files?: Record<string, string>;
+  unresolved?: Record<string, { sha256: string; version: string }>;
+}
+
 /** A plugin file's content: its bytes, or its text from an fs that only reads text. */
 type FileContent = string | Uint8Array;
 
@@ -371,6 +573,9 @@ export function nodePluginVendorFs(): PluginVendorFs {
       return r;
     },
     rename: (from, to) => fs.renameSync(from, to),
+    rmdir: (p) => fs.rmdirSync(p),
+    isPlainFile: (p) => fs.lstatSync(p).isFile(),
+    isLink: (p) => fs.lstatSync(p).isSymbolicLink(),
     statMode: (p) => fs.statSync(p).mode,
     chmod: (p, m) => fs.chmodSync(p, m),
   };
