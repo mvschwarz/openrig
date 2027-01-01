@@ -3239,8 +3239,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
         send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
       else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
       else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
-      // The write is settled; a slow read must not keep the next send on hold.
-      if (!signal.aborted) void refresh().catch(() => null);
+      if (!signal.aborted) await refresh().catch(() => null);
     } catch {
       // Preparation failed before the request: its own words and selected picture are still available.
       send.status = NET_PICTURE_TOO_BIG;
