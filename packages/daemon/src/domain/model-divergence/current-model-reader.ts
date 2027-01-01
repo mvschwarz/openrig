@@ -27,6 +27,8 @@ export interface ModelObservation {
   observedAt: string | null;
   generation: string | null;
   reason: string | null;
+  /** The Claude Code version that wrote the record, when it's known. */
+  clientVersion?: string;
 }
 
 /** Public reasons contain no transcript paths, record contents, process commands or errors. */
@@ -175,7 +177,7 @@ export class CurrentModelReader {
     const at = fact.observedAt ? Date.parse(fact.observedAt) : NaN;
     if (!Number.isFinite(boot) || !Number.isFinite(at)) return { ok: false, reason: "the newest model record can't be placed after the current occupant's boot" };
     if (at <= boot) return { ok: false, reason: "no model record from the current occupant yet" };
-    return { ok: true, model: fact.model };
+    return { ok: true, model: fact.model, ...(fact.clientVersion ? { clientVersion: fact.clientVersion } : {}) };
   }
 
   /** Re-select identity each time; only unchanged file facts are reused, never occupant verdicts. */
@@ -364,7 +366,8 @@ export class CurrentModelReader {
         const at = Date.parse(fact.observedAt);
         if (at <= boot) return unknown("record-predates-current-occupant");
         if (at > (this.deps.now ?? Date.now)()) return unknown("record-time-in-future");
-        return { status: "observed", model: fact.model, source: node.runtime === "omp" ? "omp-assistant-response" : fact.source, observedAt: fact.observedAt, generation, reason: null };
+        return { status: "observed", model: fact.model, source: node.runtime === "omp" ? "omp-assistant-response" : fact.source, observedAt: fact.observedAt, generation, reason: null,
+          ...(fact.clientVersion ? { clientVersion: fact.clientVersion } : {}) };
       } };
     } catch { return unknown("native-read-unavailable"); }
   }
