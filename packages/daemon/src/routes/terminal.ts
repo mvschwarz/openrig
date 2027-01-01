@@ -1,5 +1,5 @@
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
-import { readTerminalMode, writeTerminalMode } from "../domain/terminal/terminal-mode.js";
+import { TALK_AVAILABLE, readTerminalMode, writeTerminalMode } from "../domain/terminal/terminal-mode.js";
 import { isTerminalMode } from "../terminal/talk-gate.js";
 // OPR.0.4.6.02 C3 — the terminal-provider-ride daemon routes.
 //
@@ -214,14 +214,16 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
   });
 
-  // This machine's agent terminals: Talk (default; talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads
-  // it; a change goes through the terminal's own bearer (the Studio sends who asked as `by`).
-  app.get("/mode", (c) => c.json({ ok: true, ...readTerminalMode() }));
+  // This machine's agent terminals: Talk (talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads it; a
+  // change goes through the terminal's own bearer (the Studio sends who asked as `by`). `talk`: whether Talk can be turned on at all
+  // (terminal-mode.ts: not in this release, so it's always Full terminal and the Studio shows no switch).
+  app.get("/mode", (c) => c.json({ ok: true, ...readTerminalMode(), talk: TALK_AVAILABLE }));
   app.post("/mode", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null, diagnosticContext: "terminal" }), async (c) => {
     let body: { mode?: unknown; by?: unknown } | null = null;
     try { body = await c.req.json(); } catch { body = null; }
     if (!body || !isTerminalMode(body.mode)) return c.json({ ok: false, code: "body_invalid", error: "mode must be talk or full" }, 400);
-    try { return c.json({ ok: true, ...writeTerminalMode(body.mode, typeof body.by === "string" ? body.by : null) }); }
+    if (body.mode === "talk" && !TALK_AVAILABLE) return c.json({ ok: false, code: "talk_unavailable", error: "Talk isn't available in this release. Terminals stay Full terminal." }, 409);
+    try { return c.json({ ok: true, ...writeTerminalMode(body.mode, typeof body.by === "string" ? body.by : null), talk: TALK_AVAILABLE }); }
     catch { return c.json({ ok: false, code: "mode_not_saved", error: "The terminal mode couldn't be saved." }, 500); }
   });
 

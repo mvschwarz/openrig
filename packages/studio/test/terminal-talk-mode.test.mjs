@@ -33,13 +33,39 @@ async function world(t, extra = {}) {
 
 test("reads Talk by default, and a change records who this request acts as (not a name the page sends), with Core's terminal token", async (t) => {
   const w = await world(t);
-  assert.deepEqual((await w.get()).body, { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true });
+  assert.deepEqual((await w.get()).body, { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true, talk: true });
   const r = await w.set({ mode: "full", by: "someone-else" });
-  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, mode: "full", by: "maya", byName: "Maya", at: "2026-12-25T08:00:00.000Z", canChange: true });
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, mode: "full", by: "maya", byName: "Maya", at: "2026-12-25T08:00:00.000Z", canChange: true, talk: true });
   const post = w.seen.find((x) => x.method === "POST");
   assert.equal(post.auth, "Bearer term-token");
   assert.deepEqual(JSON.parse(post.body), { mode: "full", by: "maya" });
   assert.equal((await w.set({ mode: "open" })).status, 400);
+});
+
+test("a Core with no Talk (this release): Full terminal, no switch, and turning Talk on is refused in plain words", async (t) => {
+  const seen = [];
+  const core = http.createServer(async (req, res) => {
+    let body = ""; for await (const c of req) body += c;
+    seen.push({ method: req.method, url: req.url, body });
+    if (req.url === "/api/terminal/mode" && req.method === "GET") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ ok: true, mode: "full", by: null, at: null, talk: false })); }
+    if (req.url === "/api/terminal/mode" && req.method === "POST") { res.writeHead(409, { "content-type": "application/json" }); return res.end(JSON.stringify({ ok: false, code: "talk_unavailable", error: "Talk isn't available in this release. Terminals stay Full terminal." })); }
+    res.writeHead(200, { "content-type": "application/json" }); res.end("{}");
+  });
+  await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
+  const cfg = { port: 0, daemon: `http://127.0.0.1:${core.address().port}`, bearer: "op-token", terminalBearer: "term-token", workspace: "W", lead: "team-lead@team",
+    owner: { name: "Maya" }, person: "maya", writes: true, appsRoot: null, roots: {}, origins: [], paneGeometry: async () => null, sdkRuntime: null };
+  const h = await createHost(cfg, { boxChat: { handle: async () => [403, {}] } }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const origin = `http://127.0.0.1:${cfg.port}`;
+  const got = await (await fetch(`${origin}/api/studio/terminal/mode`)).json();
+  assert.deepEqual(got, { ok: true, mode: "full", by: null, byName: null, at: null, canChange: true, talk: false });
+  const r = await fetch(`${origin}/api/studio/terminal/mode`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify({ mode: "talk" }) });
+  assert.equal(r.status, 409);
+  assert.deepEqual(await r.json(), { ok: false, why: "Talk isn't available in this release. Terminals stay Full terminal." });
+  // The Terminal tab: no Talk | Full terminal switch, and no mode line (every terminal is Full terminal, as before Talk).
+  const slot = fakeEl({ innerHTML: "" });
+  await termModeInto(slot, { workspace: "Mac mini", api: async () => got }, new AbortController().signal);
+  assert.doesNotMatch(slot.innerHTML, /data-tmode|Talk|Full terminal/);
 });
 
 test("a Studio that doesn't make changes reads the mode and can't change it", async (t) => {
