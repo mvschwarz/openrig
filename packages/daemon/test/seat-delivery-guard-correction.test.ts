@@ -11,6 +11,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { StandbySends } from "../src/domain/standby-send.js";
+import { confirmedUnwrittenRetry } from "../src/domain/draft-aware-delivery.js";
 
 // Real services and private SQLite; terminal/file effects are injected, never executed.
 function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) => Promise<string>; realPanes?: boolean } = {}) {
@@ -129,6 +130,30 @@ describe("a send that waits while the daemon puts its seat to sleep", () => {
       const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 600 });
       expect(sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
       expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  // A retained conditional retry settles by confirmedUnwrittenRetry (both settlement paths): the answer a seat that fell
+  // asleep during the wait gives must return the retry to retained custody, not fail the held message.
+  it("a retained retry whose seat falls asleep during its wait for idle goes back to retained, and only when nothing was written", async () => {
+    let reads = 0;
+    const f: ReturnType<typeof fixture> = fixture({ exec: async command => {
+      if (command.includes("capture-pane") && ++reads === 20) putToSleep(f);
+      return command.includes("list-panes") ? "%1|0|/inert|80|24|1\n"
+        : command.startsWith("tmux show-environment") ? "OPENRIG_NODE_ID=a\n"
+        : command.startsWith("tmux display-message") && command.includes("#{pid}") ? "$1|4242|1700000000"
+        : command.includes("#{session_id}") ? "$1" : "";
+    } });
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const asleep = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 600 });
+      expect(asleep).toMatchObject({ reason: "seat_asleep", inputPhase: "not_reached", sent: false });
+      expect(confirmedUnwrittenRetry(asleep)).toBe(true);
+      // Never when input may have been written, and the ordinary uncertain shapes stay out.
+      expect(confirmedUnwrittenRetry(asleep, true)).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, inputPhase: "attempted" })).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, sent: true } as never)).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, reason: "seat_gone" } as never)).toBe(false);
     } finally { f.db.close(); }
   });
 
