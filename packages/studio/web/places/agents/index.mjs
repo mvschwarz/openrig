@@ -337,6 +337,8 @@ export function rigGroups(agents, lead) {
 // Pins and unsent drafts are kept per workspace in THIS browser (localStorage), so they survive reload, new tabs and the
 // wall's drawer switches. The tab fallback is scoped too; older unscoped values are retained without guessing their workspace.
 export const kept = (ctx) => {
+  // Home and the Conversation use the receiving place's same tab store, even when durable storage is blocked.
+  const tab = ctx.store.forPlace?.("agents") ?? ctx.store;
   // A pending write belongs to the workspace that opened it, even if the shell's live getter changes meanwhile.
   const prefix = `studio:${(ctx.workspaceKey ?? ctx.workspace) || "-"}:agents:`;
   const k = (key) => prefix + key;
@@ -345,14 +347,14 @@ export const kept = (ctx) => {
       try {
         const v = localStorage.getItem(k(key)); if (v !== null) return JSON.parse(v);
         // An untouched recovered draft follows a durable clear, while a failed write still keeps this tab's words.
-        if (missingIsClear && ctx.store.get(k("write-failed:" + key), false) !== true) return d;
+        if (missingIsClear && tab.get(k("write-failed:" + key), false) !== true) return d;
       } catch { /* storage off: the workspace's tab store */ }
-      return ctx.store.get(k(key), d);
+      return tab.get(k(key), d);
     },
     set(key, v) {
       let saved = false;
       try { if (v === "" || v === null || v === undefined) localStorage.removeItem(k(key)); else localStorage.setItem(k(key), JSON.stringify(v)); saved = true; } catch { /* storage off */ }
-      ctx.store.set(k(key), v); ctx.store.set(k("write-failed:" + key), !saved); return saved;
+      tab.set(k(key), v); tab.set(k("write-failed:" + key), !saved); return saved;
     },
   };
 };
@@ -2110,7 +2112,7 @@ export const TMODE = Object.freeze({
   keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
   // An agent that quit (Core's Talk words, the same line), and in it the words that are the page's own Restart.
-  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
+  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again.",
   restartIt: "Restart it",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
@@ -2121,7 +2123,8 @@ export async function termModeInto(slot, ctx, signal) {
   // then runs on the machine as is); back to Talk needs no ask. Where it makes no changes: the mode in words.
   /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
   const draw = (m, { why = "", asking = false } = {}) => {
-    if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
+    // No Talk on this Core (m.talk false): every terminal is Full terminal, so there's no switch and nothing to say.
+    if (!m?.ok || m.talk === false) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
     const full = m.mode === "full", by = m.byName ?? null;
     const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
     const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;

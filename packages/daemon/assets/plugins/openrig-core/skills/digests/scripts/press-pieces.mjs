@@ -644,9 +644,10 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const desk = new Map();
   for (const j of inBandJournals) { const had = desk.get(j.slug); if (!had || j.date > had.date || (j.date === had.date && Date.parse(j.at ?? "") > Date.parse(had.at ?? ""))) desk.set(j.slug, j); }
   const journals = [...desk.values()];
-  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Every journal in the band counts, so a post
-  // the set-aside one used isn't told again as another post.
-  const used = new Set(inBandJournals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
+  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Only the journals shown count: a post only
+  // the set-aside one drew on (the day before's correction) is in no journal on this page, and today's journal starts after that
+  // correction, so it's told here as another post or nowhere.
+  const used = new Set(journals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
   const other = posts.filter((x) => !used.has(`${x.date}/${x.slug}`));
   // What's waiting on people: every open Needs you item (its title and workstream), plus any ref the band's pieces link that isn't open now.
   // From every journal in the band, not only the one shown per workstream: a ref only the day before's in-band correction links still counts.

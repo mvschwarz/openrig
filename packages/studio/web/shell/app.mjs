@@ -2,6 +2,7 @@
 // The shell draws the top bar, the tool strip, each place's sidebar frame («, », ⌘B, click the current place again, the phone's
 // full-screen sidebar), the right-hand viewer, and routes paths to places. A place draws only inside its two slots.
 import { createScrolls, createBackRestore } from "./scrolls.mjs";
+import { placeStore } from "./place-store.mjs";
 import { backOf, backWords } from "./back.mjs";
 import { PLACES } from "./registry.mjs";
 import { esc } from "./html.mjs";
@@ -92,7 +93,7 @@ export function go(to, { replace = false } = {}) {
 
 // ---------- the ctx every place gets ----------
 function ctxFor(place, read = S.read ?? cache.reader()) {
-  const ns = `studio:${place.id}:`, at = viewerAt;   // the ctx belongs to the viewer it was built for
+  const at = viewerAt;   // the ctx belongs to the viewer it was built for
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
@@ -120,10 +121,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get workspaceKey() { return String(S.info.workspace || ""); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
-    store: {
-      get: (k, d = null) => { try { const v = sessionStorage.getItem(ns + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-      set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
-    },
+    store: placeStore(place.id),
     badge: (n) => { if (viewerAt !== at) return; S.badges[place.id] = n; drawStrip(); },   // a view mounted for a previous viewer writes nothing into the next one's strip
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
     get cloud() { return siteLinks(S.info, deskOf()); },
