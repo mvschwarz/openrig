@@ -1251,11 +1251,12 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
-/** Whether some project folder under these roots records `id` as its own. */
-async function anyFolderRecords(roots, id) {
+/** The ids the project folders under these roots record as their own. */
+async function folderIds(roots) {
+  const ids = new Set();
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base))
-    if (metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1") === id) return true;
-  return false;
+    ids.add(metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1"));
+  return ids;
 }
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
@@ -1606,7 +1607,16 @@ export async function handle(req, res, args) {
   const { path, viewer, daemon: core, json, cfg } = normalize(args);
   if (req.method !== "GET") return false;
   // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
-  const daemon = foldingAliases(core, async () => { await readCatalog(core); return aliasMap(catalogEntries()); });
+  // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
+  let recorded = null;
+  const recordedIds = () => (recorded ??= folderIds(roots));
+  const daemon = foldingAliases(core, async () => {
+    await readCatalog(core);
+    const map = aliasMap(catalogEntries());
+    if (!map.size) return map;
+    const ids = await recordedIds();
+    return new Map([...map].filter(([alias]) => !ids.has(alias)));
+  });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
   // A paired machine Work couldn't read just now: said with the answer (its projects as of when), and a plan it can't find names that
@@ -1640,11 +1650,14 @@ export async function handle(req, res, args) {
   const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
   const projectOf = async (/** @type {string} */ name) => {
     const id = aliasMap(catalogEntries()).get(name);
-    return id && !(await anyFolderRecords(roots, name)) ? id : name;
+    return id && !(await recordedIds()).has(name) ? id : name;
   };
   if (!onOneMachine && url.searchParams.get("project")) {
     await readCatalog(core);
-    if (!boundedMissions) url.searchParams.set("project", await projectOf(url.searchParams.get("project") ?? ""));
+    const named = url.searchParams.get("project") ?? "";
+    if (!boundedMissions) url.searchParams.set("project", await projectOf(named));
+    // A name no folder can have (`old:site`) needs no look through the folders: it is read as its project before the name is checked.
+    else if (!DIR.test(named)) url.searchParams.set("project", aliasMap(catalogEntries()).get(named) ?? named);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");

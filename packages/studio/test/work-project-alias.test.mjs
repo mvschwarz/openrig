@@ -112,3 +112,20 @@ test("a folder that records the asked-for name keeps it, though this machine's C
   assert.equal(plan.ok, true, plan.why);
   assert.equal(plan.mission.project, "site");
 });
+
+test("a bounded missions read accepts an alias that isn't a folder name", async () => {
+  const { get } = setup({ rows: [], projects: [{ id: "site", aliases: ["old:site"] }] });
+  for (const q of ["project=old%3Asite&missions=1", "project=old%3Asite&missions=1&bounded=1"]) {
+    const plan = await get("/plan", q);
+    assert.equal(plan.ok, true, `${q}: ${plan.why}`);
+    assert.deepEqual(plan.missions.map((m) => m.id), ["launch"], q);
+  }
+});
+
+test("a folder-recorded project keeps its own rows, though this machine's Core calls its id another project's alias", async () => {
+  const rows = [{ ...row("qitem-1", "site", "2026-01-02T00:00:00Z"), tags: ["project:site", "mission:launch"] }];
+  const { get } = setup({ rows, projects: [{ id: "elsewhere", aliases: ["site"] }] });
+  const plan = await get("/plan", "project=site&mission=launch");
+  assert.equal(plan.ok, true, plan.why);
+  assert.match(JSON.stringify(plan), /qitem-1/);
+});
