@@ -12,7 +12,7 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { OutputClock, TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -374,7 +374,9 @@ export function registerTerminalWs(
               // Not read yet isn't a state to say: only the input it holds back says so.
               if (!(f.shell && f.why === "unread")) {
                 const now = f.shell ? `shell:${f.why}` : "agent";
-                if (now !== said) { said = now; sendTalk(f.shell ? { type: "talk-front", shell: true, why: f.why, line: talkLine(f, machineLabel) } : { type: "talk-front", shell: false }); }
+                // In Full terminal the line says what's there, not Talk's way out of it (typing already goes through).
+                const full = modeNow() === "full";
+                if (now !== said) { said = now; sendTalk(f.shell ? { type: "talk-front", shell: true, why: f.why, line: full && f.why !== "unread" ? TALK_WORDS[f.why === "quit" ? "quitFull" : "plainFull"] : talkLine(f, machineLabel) } : { type: "talk-front", shell: false }); }
               }
               frontTimer = setTimeout(look, TALK_FRONT_MS);
             };

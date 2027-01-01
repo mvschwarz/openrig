@@ -140,7 +140,7 @@ const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/open
 import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProcess, observeCodexForkProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { codexPluginContentHash, shippedCodexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { platformPluginFile } from "../domain/windows-claude-plugin-hooks.js";
-import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
+import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 import { CODEX_TOOL_HOOKS_RESOURCE, CODEX_TOOL_HOOK_LABEL, OPENRIG_ACTIVITY_HOOK_EVENTS, codexToolHookRecordPath, parseCodexToolHookRecord, parseCodexToolHooks, planCodexToolHooks, withoutDeclaredToolHooks, type CodexToolHook, type ToolHookEventPlan } from "../domain/codex-tool-hooks.js";
@@ -2829,6 +2829,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(src, dest);
           record(dest, src, content);
         }
+        // Copied whole: a file its source gains later makes the copy behind it (seatSkillsBehindSource).
+        if (seatSkillsRoot && entry.category === "skill" && notProjected.length === 0) recordSeatSkillFolderCopied(seatSkillsRoot, targetDir, entry.absolutePath);
         const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
         if (pluginLoss) warnings.push(pluginLoss);
       } else {
@@ -4787,28 +4789,32 @@ export async function defaultListProcessesOrThrow(): Promise<CodexProcess[]> {
 }
 
 function findCodexDescendantPids(
-  processes: Array<{ pid: number; ppid: number; command: string }>,
+  processes: CodexProcess[],
   parentPid: number
 ): number[] {
-  const childrenByParent = new Map<number, Array<{ pid: number; command: string }>>();
+  const childrenByParent = new Map<number, CodexProcess[]>();
   for (const proc of processes) {
     const siblings = childrenByParent.get(proc.ppid) ?? [];
-    siblings.push({ pid: proc.pid, command: proc.command });
+    siblings.push(proc);
     childrenByParent.set(proc.ppid, siblings);
   }
 
   const matches: number[] = [];
-  const visit = (pid: number): void => {
-    for (const child of childrenByParent.get(pid) ?? []) {
-      visit(child.pid);
-      if (commandLooksLikeCodex(child.command)) {
-        matches.push(child.pid);
-      }
+  const seen = new Set([parentPid]);
+  const root = processes.find(row => row.pid === parentPid);
+  const stack = [root ?? { pid: parentPid, command: "", startedAt: undefined }];
+  // Visit siblings right to left, then reverse for child-first lookup in census order.
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    if (parent.pid !== parentPid && commandLooksLikeCodex(parent.command)) matches.push(parent.pid);
+    for (const child of childrenByParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
+      stack.push(child);
     }
-  };
-
-  visit(parentPid);
-  return matches;
+  }
+  return matches.reverse();
 }
 
 /** #3385: the version folders Codex keeps for openrig-core in `cacheRoot` other than `version`: none when there's no cache

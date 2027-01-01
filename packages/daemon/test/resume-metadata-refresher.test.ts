@@ -80,6 +80,37 @@ describe("ResumeMetadataRefresher", () => {
     expect(list).toHaveBeenCalledTimes(8);
   });
 
+  // A Claude seat's matching sample is stamped as before. A seat with an unproven launch waiting
+  // is settled only through a fresh read of the pane's Claude process and its session id, which carries the pid; a seat
+  // with nothing waiting takes no extra read.
+  it("settles a waiting Claude seat through the pid-bearing session-id read, and reads nothing extra for one not waiting", async () => {
+    const stamp = vi.fn();
+    const proven = vi.fn();
+    const sessionRegistry = { markResumeProbeResult: stamp } as unknown as SessionRegistry;
+    const start = "Sun Oct 11 12:00:00 2026";
+    const tmux = mockTmux({ getPanePid: vi.fn(async (name: string) => Number(name)) });
+    const rows = [10, 30].flatMap(pid => [
+      { pid, ppid: 1, pgid: pid, tpgid: pid + 1, executableName: "bash", command: "bash", startedAt: start },
+      { pid: pid + 1, ppid: pid, pgid: pid + 1, tpgid: pid + 1, executableName: "claude", command: "claude", startedAt: start },
+    ]);
+    const list = vi.fn(async () => rows);
+    const refresher = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter: tmux, onResumeProven: proven,
+      resumeProofWanted: (sessionId) => sessionId === "10",
+      contextUsageStore: { readSidecar: () => ({ ok: true as const, data: { session_id: "token", sampled_at: new Date(Date.parse(start) + 1000).toISOString() } }) },
+      claudeStartedAtForPass: pass => name => observeClaudePaneStartedAt({ target: name, tmux, listProcesses: pass.lister(list) }),
+    });
+    const capture = vi.spyOn(refresher, "captureClaudeSessionId").mockImplementation(async (name, opts) => {
+      Object.assign(opts!.seen!, { pid: Number(name) + 1, startedAt: start });
+      return "token";
+    });
+    const seats = [10, 30].map(pid => ({ sessionId: String(pid), sessionName: String(pid), runtime: "claude-code", resumeType: "claude_id", resumeToken: "token" }));
+    await refresher.refresh(seats, { fillNullOnly: true });
+    expect(stamp).toHaveBeenCalledTimes(2);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(proven).toHaveBeenCalledTimes(1);
+    expect(proven).toHaveBeenCalledWith("10", { pid: 11, startedAt: start, token: "token" });
+  });
+
   it("PERF FIX 2 — the periodic snapshot refresh is SINGLE-ATTEMPT per codex seat: no x8 retry burst under failing discovery", async () => {
     const sessionRegistry = {
       isForkClaimingHeldToken: vi.fn(() => false),

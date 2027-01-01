@@ -69,7 +69,7 @@ These are auto-delivered to every rig; their name+description are already in you
 - **messaging-the-human** — composing a message to the human. Plain language, no insider jargon.
 - **agent-operated-workflows** — a bounded real-world procedure needs an agent to interpret state and operate exact tools, or you are deciding whether ordinary code should own the loop.
 - **agent-operated-software** — you are designing or operating an ongoing application whose live backend includes OpenRig agents.
-- **software-for-agents** — compatibility redirect for the former `agent-operated-software` name; remove in 0.6.0.
+- **software-for-agents** — the former name of `agent-operated-software`, kept as a compatibility redirect to it.
 - **openrig-skills** — this index (you're reading it). Always loaded; the entry point to everything below.
 
 ### Load when your role or task calls for it (repo-shipped, profile-selected)
@@ -91,6 +91,7 @@ These ship in the OpenRig repo and reach a seat when its profile selects them. T
 - **watchdog** — monitoring or recovering a seat (health, restore, stuck state).
 - **session-source-fork** — forking a session's source/context.
 - **context-engineering** — designing context systems. Provisional and non-normative: current OpenRig skills, explicit rulings, and measured practice outrank it on any conflict.
+- **setting-up-urgent-texts** — a person wants their team's urgent questions to reach their phone by text (SMS) beside Slack, or their text route needs pausing, removing or fixing. Load `rig context get skills/core/setting-up-urgent-texts/SKILL.md`.
 - **working-with-an-openrig-team** — a person's own agent in an app (Claude Code, Codex, Cursor, VS Code) works with their team through `rig mcp serve`: hand work over, follow it, answer the team's questions, read results. The `openrig` app plugin loads it; a seat helping someone connect an app can open it with `rig context get skills/core/working-with-an-openrig-team/SKILL.md`.
 
 Pod handbooks (load when you're in that pod):

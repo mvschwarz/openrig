@@ -212,6 +212,11 @@ test("a seat at a prompt: Core refused so the message couldn't answer it; that's
   assert.equal(talkOutcome({ status: 200, body: { ok: false, outcome: "refused", remote: { reason: "something_else" } } }), "refused");
 });
 
+test("a send that seat's machine kept as a queue row at a prompt is 'queued', never 'delivered' (#5108)", () => {
+  const r = { status: 200, body: { ok: true, outcome: "queued", remote: { ok: true, outcome: "queued", sent: false, qitemId: "qitem-1" } } };
+  assert.equal(talkOutcome(r), "queued");
+});
+
 test("a seat whose session is gone there: Core's session_missing is 'gone', never 'try again'", () => {
   assert.equal(talkOutcome({ status: 200, body: { ok: false, outcome: "refused", remoteStatus: 404, remote: { reason: "session_missing", sent: false } } }), "gone");
 });

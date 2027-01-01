@@ -15,7 +15,7 @@ import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
-import { writeRecord } from "../server/places/lib/decisions.mjs";
+import { writeRecord, clip } from "../server/places/lib/decisions.mjs";
 import { createHost } from "../server/host.mjs";
 
 const dirs = [];
@@ -31,8 +31,12 @@ const askRow = () => ({
 
 export function fakeCore() {
   const rows = new Map([[ASK, askRow()],
-    [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z" }],
-    [REVIEW, { qitemId: REVIEW, summary: "README", body: "README now says no database setup is needed, per Importer database: SQLite.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z" }],
+    // The lead's body names the decision too: it's the lead's words, so it's never shown as the citing agent's.
+    [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Move the importer tests over, per Importer database: SQLite.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z",
+      notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-build@greystone", text: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress" }] }],
+    // Closed by its agent with a note: the note is that agent's words.
+    [REVIEW, { qitemId: REVIEW, summary: "README", body: "Update the README.", resolution: "Done.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z",
+      notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-review@greystone", text: "README now says no database setup is needed, per Importer database: SQLite.", state: "done" }] }],
     [DONE_ROW, { qitemId: DONE_ROW, summary: "old", state: "done", destinationSession: "x@greystone", sourceSession: "y@greystone", tags: [] }]]);
   const stream = [], actions = [], posts = [];
   let seq = 0;
@@ -53,7 +57,7 @@ export function fakeCore() {
       return { status: 200, body: [...rows.values()].filter((r) => (!dd || r.destinationSession === dd) && (!st || r.state === st)) };
     }
     m = u.pathname.match(/^\/api\/queue\/([^/]+)\/transitions$/);
-    if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: (r.notes ?? []).map((n, k) => ({ transitionId: k + 1, qitemId: r.qitemId, transitionNote: n.text, actorSession: n.by })) } : { status: 404, body: null }; }
+    if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: (r.notes ?? []).map((n, k) => ({ transitionId: k + 1, qitemId: r.qitemId, transitionNote: n.text ?? null, actorSession: n.by, ...(n.state ? { state: n.state } : {}) })) } : { status: 404, body: null }; }
     m = u.pathname.match(/^\/api\/queue\/([^/]+)$/);
     if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: r } : { status: 404, body: null }; }
     return { status: 404, body: null };
@@ -410,6 +414,73 @@ test("cited in: the citing agent's sentence is found in its own notes on the row
   assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]), [["dev-ci@greystone", "The job uses SQLite, per Importer database: SQLite."]]);
 });
 
+// A lead's body, a resolution someone else closed with, an answer or another agent's note can name the decision: none is the citing
+// agent's words, so none is shown under its name; with no words of its own, the page's neutral line is shown.
+test("cited in: only the citing agent's own words are its sentence, never the lead's body, another's resolution or another agent's note", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const MIXED = "qitem-20261123045900-ffffffff", NONE = "qitem-20261123045901-abababab";
+  core.rows.set(MIXED, { qitemId: MIXED, summary: "CI job", body: "Use Importer database: SQLite for this job.", state: "in-progress", destinationSession: "dev-ci@greystone", sourceSession: "lead@greystone", tags: ["project:importer"],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-ci@greystone", text: "The job uses SQLite, per Importer database: SQLite.", state: "in-progress" },
+      { by: "someone@greystone", text: "Also on Importer database: SQLite, someone else.", state: "in-progress" }, { by: "lead@greystone", text: "Lead again: Importer database: SQLite stands.", state: "in-progress" }] });
+  core.rows.set(NONE, { qitemId: NONE, summary: "Docs", body: "Write it up per Importer database: SQLite.", resolution: "Closed by the lead per Importer database: SQLite.", state: "done",
+    answers: [{ text: "An answer naming Importer database: SQLite." }], destinationSession: "dev-docs@greystone", sourceSession: "lead@greystone", tags: [],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "dev-docs@greystone", text: "Working on it.", state: "in-progress" }, { by: "lead@greystone", state: "done" }] });
+  core.cite(id, "dev-ci@greystone", MIXED); core.cite(id, "dev-docs@greystone", NONE);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  const by = Object.fromEntries(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]));
+  assert.equal(by["dev-ci@greystone"], "The job uses SQLite, per Importer database: SQLite.", "its own note, not the lead's body or a later note by others");
+  assert.equal(by["dev-docs@greystone"] ?? null, null, "no words of its own: no sentence, so the page shows its neutral line");
+});
+
+// A resolution isn't proof of who wrote it: a later note keeps the row's closed state under its own author, and a reopened row's resolution
+// keeps the earlier closer's words ahead of the new outcome.
+test("cited in: a lead's resolution is never the citing agent's sentence, after the agent's own closed-state note or after a reopen it closed", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const NOTED = "qitem-20261123050000-cdcdcdcd", REOPENED = "qitem-20261123050001-efefefef";
+  core.rows.set(NOTED, { qitemId: NOTED, summary: "Fixtures", body: "Fix the fixtures.", resolution: "Closed per Importer database: SQLite.", state: "done", destinationSession: "dev-fx@greystone", sourceSession: "lead@greystone", tags: [],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "lead@greystone", state: "done" }, { by: "dev-fx@greystone", text: "Read the result.", state: "done" }] });
+  core.rows.set(REOPENED, { qitemId: REOPENED, summary: "Seeds", body: "Seed the data.", resolution: "Closed per Importer database: SQLite.\nReopened and finished: seeded.", state: "done", destinationSession: "dev-seed@greystone", sourceSession: "lead@greystone", tags: [],
+    notes: [{ by: "lead@greystone", text: "created", state: "pending" }, { by: "lead@greystone", state: "done" }, { by: "lead@greystone", text: "reopened", state: "pending" },
+      { by: "dev-seed@greystone", text: "Seeded it.", state: "done" }] });
+  core.cite(id, "dev-fx@greystone", NOTED); core.cite(id, "dev-seed@greystone", REOPENED);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  const by = Object.fromEntries(one.body.decision.citedIn.map((c) => [c.agent, c.sentence ?? null]));
+  assert.deepEqual(by, { "dev-fx@greystone": null, "dev-seed@greystone": null }, "neither gets the lead's resolution: the page shows its neutral line");
+});
+
+// In a walk, one agent that cited again on the same row filled Cited in with the same line 50 times, and pushed the other agents' citations
+// out of the newest 50.
+test("cited in: one entry per agent and row, at its latest citation; the rest counted are other citations, not repeats", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  for (let i = 0; i < 60; i++) core.cite(id, "dev-build@greystone", BUILD);
+  core.cite(id, "dev-review@greystone", BUILD);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.qitemId]), [["dev-review@greystone", REVIEW], ["dev-build@greystone", BUILD], ["dev-review@greystone", BUILD]]);
+  assert.equal(one.body.decision.citedMore, undefined, "nothing is hidden: three distinct citations");
+  assert.equal(one.body.decision.cited, 62, "the count is still every act");
+});
+
+test("cited in: a long sentence is cut at a word and marked, never mid-word", () => {
+  const long = `Following Importer database: SQLite, I ${"rewrote the fixtures, ".repeat(30)}and the noticeboard.`;
+  const out = clip(long);
+  assert.ok(out.length <= 400, String(out.length));
+  assert.match(out, / (rewrote|the|fixtures)…$/, out.slice(-30));
+  assert.equal(clip("Short, per Importer database: SQLite."), "Short, per Importer database: SQLite.");
+  assert.match(clip("x".repeat(500)), /^x{399}…$/, "one long word is cut at the limit");
+  // A surrogate pair across the cut is never split: the cut backs off one unit, still within 400 units, and the result is well-formed.
+  const split = clip("x".repeat(398) + "😀" + " tail".repeat(5));
+  assert.equal(split, "x".repeat(398) + "…");
+  assert.ok(split.length <= 400 && split.isWellFormed());
+  const whole = clip("x".repeat(397) + "😀" + "y".repeat(20));
+  assert.equal(whole, "x".repeat(397) + "😀" + "…", "a pair wholly inside the cut stays");
+  const emoji = clip("😀".repeat(300));
+  assert.ok(emoji.isWellFormed() && emoji.length <= 400 && emoji.endsWith("…"), "a long run of emoji leaves no half pair");
+});
+
 test("a write that doesn't name the view it was made from is refused, like a stale one; nothing changes", async () => {
   const core = fakeCore(), cfg = cfgOf();
   const id = (await decideInNeeds(core, cfg)).body.decision.id;
@@ -720,6 +791,38 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   const shown = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "SQLite.", kind: "standing", reach: "rig" } });
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
+});
+
+// On a local Studio the person who decides is the configured person's seat, or human@host when none is registered. The writer's own link
+// to the ask row is theirs, not an agent citing it, so Cited in and the count leave it out.
+for (const person of ["owner@shop", "human@host"]) {
+  test(`cited in: the person's own link to the ask row isn't a citation (decided as ${person})`, async () => {
+    const core = fakeCore(), cfg = cfgOf();
+    const w = await writeRecord(core.d, { title: "Pages: one file", decision: "One file.", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:40:00Z", source: ASK, project: "importer" }, person);
+    assert.equal(w.ok, true);
+    assert.deepEqual(core.actions.map((a) => a.readerSession), [person], "the writer linked the ask row");
+    core.cite(w.id, "dev-build@greystone", BUILD);
+    const one = await call(decisions, core.d, cfg, { p: `/${w.id}` });
+    assert.deepEqual(one.body.decision.citedIn.map((c) => c.agent), ["dev-build@greystone"]);
+    assert.equal(one.body.decision.cited, 1);
+  });
+}
+
+// Opening a decision reads each citation's row for its sentence; opening it again (or its drawer) within the cache window doesn't.
+test("cited in: reopening the detail reads no citation's row again", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  core.cite(id, "dev-build@greystone", BUILD);
+  let rowReads = 0;
+  const counted = Object.assign(async (p, ...rest) => { if (p.startsWith("/api/queue/") && (p.includes(REVIEW) || p.includes(BUILD))) rowReads++; return core.d(p, ...rest); }, core.d);
+  const first = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.equal(first.body.decision.citedIn.length, 2);
+  const afterFirst = rowReads;
+  assert.ok(afterFirst >= 2, String(afterFirst));
+  const again = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.deepEqual(again.body.decision.citedIn.map((c) => c.sentence), first.body.decision.citedIn.map((c) => c.sentence));
+  assert.equal(rowReads, afterFirst, "the second open reads no row");
 });
 
 test("a multi-question ask whose earlier part was answered in words (Core keeps them as a typed answer) records those words at that question's place", async () => {

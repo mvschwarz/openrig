@@ -9,6 +9,9 @@ import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { lastClaudeSettingsEntry, withClaudeSeatFolder } from "../src/adapters/claude-settings-transport.js";
+import { shellWords } from "../src/adapters/shell-quote.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 const CLAUDE_FLOOR_EFFECT = {
   runtime: "claude-code",
@@ -49,7 +52,67 @@ function mockTmux(overrides?: {
   } as unknown as TmuxAdapter;
 }
 
+const notesRoots: string[] = [];
+function blockedLaunchTelemetry(): import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-block-policy-")); notesRoots.push(configDir);
+  fs.writeFileSync(path.join(configDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
+  return async input => withClaudeSeatFolder(input.args, input.seatFolder, { session: input.session }, input.cwd,
+    input.warnings, { configDir, onSeatFolderAdded: input.onSeatFolderAdded });
+}
+function readLaunchSettings(args: string[]) {
+  const value = lastClaudeSettingsEntry(args)?.value ?? "{}";
+  return JSON.parse(value.startsWith("{") ? value : fs.readFileSync(value, "utf8"));
+}
+afterEach(() => { for (const root of notesRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
 describe("ClaudeResumeAdapter", () => {
+  it.each([false, true])("legacy restore (managed: %s) still starts when the folder lookup fails", async managed => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-config-"));
+    try {
+      const config = path.join(root, "config.json"); fs.writeFileSync(config, "{broken");
+      const tmux = mockTmux(); tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const deps = { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, ...(managed ? {
+        claudeManagedLaunch: { prepare: async () => ({ command: () => "managed-claude", configDir: "/fixture" }) } as unknown as ClaudeManagedLaunch,
+      } : {}) };
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["dev-builder@lab", "claude_id", "same", "/project"];
+      args[7] = "node"; if (managed) args[6] = "plan";
+      expect((await new ClaudeResumeAdapter(tmux, deps).resume(...args)).ok).toBe(true);
+      vi.mocked(tmux.sendText).mockClear(); vi.mocked(tmux.sendShellCommand).mockClear();
+      const prepareSeatFolder = vi.fn(() => String(new SettingsStore(config).resolveOne("topology.root").value));
+      expect(await new ClaudeResumeAdapter(tmux, { launchTelemetry: blockedLaunchTelemetry(), ...deps, prepareSeatFolder }).resume(...args))
+        .toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder")] });
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith("dev-builder@lab", true);
+      expect(managed ? tmux.sendShellCommand : tmux.sendText).toHaveBeenCalledOnce();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true].flatMap(managed => [false, true].map(captured => ({ managed, captured }))))(
+    "restores its own folder through the legacy adapter (managed: $managed, captured: $captured)", async ({ managed, captured }) => {
+      const folder = "/topology/own notes";
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      let sent: string[] = [];
+      const prepareSeatFolder = vi.fn(() => folder);
+      const adapter = new ClaudeResumeAdapter(tmux, { launchTelemetry: blockedLaunchTelemetry(), prepareSeatFolder, pollMs: 0, maxWaitMs: 0, sleep: async () => {},
+        ...(managed ? { claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => {
+          sent = [...args]; return "managed-claude";
+        }, configDir: "/fixture" }) } as unknown as ClaudeManagedLaunch } : {}) });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["dev-builder@lab", "claude_id", "same", "/project", "floor"];
+      args[7] = "node";
+      if (managed) args[6] = "plan";
+      if (captured) {
+        args[16] = "/native/claude";
+        args[19] = { args: ["--add-dir", "/authored"], warnings: [] };
+      }
+      expect((await adapter.resume(...args)).ok).toBe(true);
+      if (!managed) sent = shellWords(vi.mocked(tmux.sendText).mock.calls[0]![1])!;
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith("dev-builder@lab", true);
+      const settings = readLaunchSettings(sent);
+      expect(settings.permissions.additionalDirectories).toEqual([folder]);
+      expect(sent.filter(arg => arg === "--add-dir")).toHaveLength(captured ? 1 : 0);
+      if (captured) expect(sent).toContain("/authored");
+      if (managed) expect(sent[sent.indexOf("--permission-mode") + 1]).toBe("plan");
+    });
   // These exact command assertions describe the default launch; explicit daemon roots have their own launch matrix.
   beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
   afterEach(() => { vi.unstubAllEnvs(); });
@@ -879,6 +942,17 @@ describe("ClaudeResumeAdapter", () => {
       const result = await adapter.resume("r99-demo1-lead", "claude_name", "my-session", "/repo");
 
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT });
+    });
+
+    it("additional-directory trust returns attention without selecting or dismissing it", async () => {
+      const dialog = readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+        .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+      const tmux = mockTmux({ capturePaneContent: vi.fn(async () => dialog) });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const result = await adapter.resume("r99-worker", "claude_name", "my-session", "/repo");
+      expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringContaining("working directory") });
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
     });
 
     // OPR.0.3.4.5 — regression guard behavior 05: CONSUMER human gate.

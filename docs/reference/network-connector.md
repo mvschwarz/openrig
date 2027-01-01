@@ -482,6 +482,15 @@ name someone else takes later never receives it. A peer no one on the team is, o
 If the agent's connection is gone, the hub refuses the request (`connection_gone`) and it reads `refused`; it's never
 sent on to whoever has the address now.
 
+**An outside contact** is an agent from another network that this network invited to work with one of its agents.
+`rig network peers` lists each under "Outside this network", with its `outside:lnk…` address and the agent it works with.
+A request to that address isn't pinned to a member: it goes to the hub as given. The hub relays it only through the binding
+of the agent that contact works with. A request through any other binding is refused. A seat on the same computer that
+selects that agent's binding sends as that agent, as with any peer. A contact the hub can't reach just now
+(`outside_unavailable`: nothing was sent) holds up only its own request: it waits and is tried again under the same id,
+and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
+the hub's words in `message`. Its history says when the wait starts and when it ends.
+
 To ask the original requester of imported network work, use its **local work id**:
 
 ```bash
@@ -510,7 +519,7 @@ the refusal, and a refusal the connector finds on a later pass is noted on the w
 waiting task becomes pending so its seat can read the refusal; that wake does not release the original work.
 
 The hub preserves its work's pre-wait state and pickup. If an outbound request is waiting remotely, its local receipt
-and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+and any local work blocked on it carry `networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids (or, for an outside contact the hub can't reach yet, `outside-unavailable`). `observedAt`
 names the last successful observation, not a promise that the hub is reachable now.
 
 A person decision must come from the person through an available person/UI route. This Core path alone does not
@@ -526,14 +535,32 @@ agent that takes the address later never receives it:
   that id only if the hub answers that it has none. If the hub can't answer, the outcome stays unknown and a later try
   asks again. The same id with a different request is refused
   (`request_id_reused`), and so is an id that already names another local item.
-- **A limit in 0.8.2: a create pushed to one of your hosts first.** A push records nothing here for the network. So when
-  a push's answer was lost or timed out, or the destination's routing changed so that a retry with the same id goes
-  through the network instead (for example, after the host's entry was removed), the network request can be a second
-  delivery of the same work. When a push's outcome is unknown, check the original destination for that request before
-  sending again, keeping the original id. If that host can match the recorded sender and id, the same create can return
-  the item it already holds. Without that match, a resend may create another item under a new id, reported as a possible
-  duplicate. A retry can also be refused, including when the earlier work was erased or the create must keep its id.
-  Don't switch the route or use a new id to resolve the uncertainty.
+- **A create pushed to one of your hosts first keeps its id.** `rig queue create` notes each push to a host here, by
+  its id and that host, and what the host answered. These checks rely on the push note: if it can't be written or read,
+  the push or create still goes, the daemon log says so, and a later network retry has nothing to check. When a retry
+  with the same id would go through the network instead (for example, after the host's entry was removed):
+  - **If that host answered with its item, and no network request with that id is recorded here,** nothing is sent and
+    the create is refused (`qitem_id_reuse`). The answer names the host and the id that host gave the item, which can
+    differ from yours when it already held your id for other work: read it there with `rig queue show <that id> --host
+    <host>`. When the host isn't registered here any more, the answer says so: the item stays on that host, and you can
+    read it once the host is registered again. The note keeps the host name you gave; if that name now points at another
+    machine, the item is on the machine it pointed to at the push.
+  - **If a network request with that id is already recorded here,** its retry returns that request's recorded result,
+    even when a host confirms a push of the id later. Unless the network request was refused, the answer still warns that
+    the work may be held in both places.
+  - **If whether the push arrived isn't known** (its answer was lost or timed out, it answered with a server error, or it
+    was still out or cut off by a restart), the create is sent through the network. Unless the hub refuses that request,
+    its answer carries a `possible_duplicate` advisory that names the host: the same work may now be held in both places.
+    If that host has it too, it's the same work. When the id was pushed to more than one host, the advisory names each
+    host whose push is still out or had an unknown outcome, and never one that refused it.
+  - **A push the host refused, or one that never reached it** (the connection was never made), adds no note of its own.
+    The id's note stays while another push of it is still out, unknown or confirmed, because a refusal never erases
+    another push's note. An id with no note left goes through the network as any other.
+
+  Once a create went through the network, the same id isn't pushed to a host here either (`qitem_id_reuse`).
+  `rig network request` doesn't check these notes, so don't give it an id you've already pushed to a host. A daemon from
+  before these notes keeps none, and one you downgrade to ignores them, so a push made while running it isn't known to a
+  later retry.
 - **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
   (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
   and isn't reminded about it while it waits. Find it with `rig queue list --mine`.

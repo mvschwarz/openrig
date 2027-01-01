@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ContextPackLibraryService } from "../src/domain/context-packs/context-pack-library-service.js";
@@ -79,6 +79,24 @@ describe("GET /library/by-ref/profile — situation-composed delivery (Atom 4b)"
   });
 
   const url = (qs: string) => `/api/context-packs/library/by-ref/profile?ref=${encodeURIComponent("packs/world")}&${qs}`;
+
+  it.each([["codex-coverage", "codex"], ["guided", "claude"]])("explains the shipped %s profile's situation limit and a usable default", async (profile, runtime) => {
+    const packDir = join(libRoot, "packs", "world");
+    for (const file of ["manifest.yaml", "start-here.md", "build-your-world.md", "boundaries.md", "claims.yaml", "verify-world.sh"]) {
+      writeFileSync(join(packDir, file), readFileSync(new URL(`../context-packs-src/world-public/${file}`, import.meta.url)));
+    }
+    lib.scan();
+    const rejected = await app.request(url(`situation=post-compaction&runtime=${runtime}&profile=${profile}`));
+    expect(rejected.status).toBe(400);
+    const error = await rejected.json();
+    expect(error.error).toBe("profile_situation_mismatch");
+    expect(error.message).toContain("supported situations: fresh");
+    expect(error.message).toContain("without --profile");
+    const fallback = await app.request(url(`situation=post-compaction&runtime=${runtime}`));
+    expect(fallback.status).toBe(200);
+    const composed = await fallback.json();
+    expect(composed.pieces.map((piece: { atomId: string }) => piece.atomId)).toEqual(["enter-the-world", "author-a-world", "know-the-edges"]);
+  });
 
   describe("community runtime profiles", () => {
     function runtimePack(runtime: string) {

@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { networkInterfaces } from "node:os";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import type Database from "better-sqlite3";
+import { addressOfSeatNode } from "../domain/seat-address-identity.js";
 
 /**
  * P21 sender-provenance chokepoint — the ONE shared route helper that generalizes P18's inline
@@ -82,6 +83,18 @@ export function localSeatAddress(session: string, db: Database.Database | undefi
 export function transportSenderSession(c: Context): string | undefined {
   const raw = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
   return raw ? canonicalSenderSession(raw) : undefined;
+}
+
+/** Resolve a local call's pinned node when its effect happens, retaining legacy/deleted-node behavior.
+ * Like the session header this is cooperative attribution, not a new authority or refusal. */
+export function senderAtEffect(c: Context, db: Database.Database, session: string): () => string {
+  const nodeId = fromLocalCaller(c) && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true" && session.split("@").length === 2
+    ? c.req.header("x-openrig-caller-node")?.trim() : undefined;
+  return () => {
+    const address = nodeId ? addressOfSeatNode(db, nodeId) : null;
+    if (nodeId) c.header("X-OpenRig-Caller-Session", address ?? session);
+    return address ?? session;
+  };
 }
 
 function transportProvenance(c: Context): Exclude<IdentityProvenance, "relay:v1"> {

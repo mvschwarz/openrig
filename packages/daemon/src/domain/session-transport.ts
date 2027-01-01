@@ -186,6 +186,10 @@ const LIVE_WORKING_ROW_PATTERN = new RegExp(String.raw`^(?:\S\s+)?Working(?:\s*$
   String.raw`|\s*(?:…|\.{3})\s*(?:${LIVE_TIMER_PAREN}|$)|\s*$|\b.*${LIVE_TIMER_PAREN})`);
 const MID_WORK_PATTERNS_UNDER_IDLE_PROMPT = MID_WORK_PATTERNS.map(pattern =>
   pattern === WORKING_WORD_PATTERN ? LIVE_WORKING_ROW_PATTERN : pattern);
+// A flush-left row that could be Codex's running status: cut to fit ("Exploring (…", "• Exploring (6m 1"), or holding a
+// timer ("• Exploring (6m 12s)"). Not proof of work, but it keeps a box found above the last three rows from reading idle.
+// A row starting with the prompt glyph is a submitted message, which Codex also cuts to one row.
+const CODEX_POSSIBLE_STATUS_ROW = /^[^\s›»].*(?:…|\((?:\d+[hms]?(?:\s+\d+[hms]?)*)?(?:\s*•.*)?|\(\d+[hms](?:\s+\d+[hms])*\)(?:\s+·.*)?)$/;
 
 // Idle-prompt patterns: empty prompt line (no typed text after the char).
 // Lines like '❯ Working on a task.' have text after the prompt char and
@@ -359,6 +363,17 @@ export function writtenFact(result: SendResult): WrittenFact {
   return "unknown";
 }
 
+/** A wake attempt's receipt from a transport send. Deposited for the seat's hook bridge is `queued-not-started` on the
+ *  bridge's route: nothing was typed, and the bridge hands it over at the seat's next stop. Everything else reads as the
+ *  send's own outcome (readSendOutcome) on the terminal route. */
+export function sendReceipt(result: SendResult): import("./wake-records.js").WakeReceipt {
+  if (result.outcome === "bridged" || result.reason === "hook_bridge_claimed") {
+    return { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge" };
+  }
+  const read = readSendOutcome(result, writtenFact(result));
+  return { fact: read.fact, reporter: read.reporter, route: "terminal", ...(read.renderVerified ? { renderVerified: true } : {}) };
+}
+
 /** The text reached the seat's input, or may have: the sends a usage-limit record describes. */
 function reachedInput(result: SendResult): boolean {
   const fact = writtenFact(result);
@@ -527,6 +542,8 @@ export interface ClassifyPaneOptions {
   currentClaudeDialogueOnly?: boolean;
   /** Opted-in typing guards retain styling and cursor evidence for this read. */
   composerSnapshot?: ComposerSnapshot;
+  /** A styled probe can distinguish Codex's placeholder from the same words typed by hand. */
+  codexPlaceholderFaint?: boolean;
   runtime?: string | null;
   /** The seat's runtime when the caller knows it but classifies without one (structural polling reads most screens as an
    *  unknown runtime's). Only Claude-only readings consult it, so a Codex, Pi or OMP seat never reads Claude's own held
@@ -1033,11 +1050,15 @@ function endsAtOmpApproval(linesBelowHints: string[]): boolean {
 }
 
 export function classifyPaneActivity(paneContent: string, options: ClassifyPaneOptions = {}): PaneActivityClassification {
+  let drawnInputRow: { line: number; text: string } | null = null;
+  let boxHoldsInput = false;
   if (options.composerSnapshot) {
     const snapshot = options.composerSnapshot;
-    const { ghost } = inspectComposerInput(snapshot, options.runtime);
+    const { ghost, state } = inspectComposerInput(snapshot, options.runtime);
+    boxHoldsInput = state !== "empty";
     const lines = styledTextLines(snapshot.screen).map(line => line.text);
     if (ghost) {
+      drawnInputRow = { line: ghost.line, text: lines[ghost.line]! };
       lines[ghost.line] = lines[ghost.line]!.slice(0, ghost.offset);
       lines.splice(ghost.line + 1, ghost.continuationRows);
     }
@@ -1095,6 +1116,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const idlePromptLine = trailingNonBlank.find((line) =>
     IDLE_PROMPT_PATTERNS.some((pattern) => pattern.test(line))
   );
+  // A wrapped status line or a closing rule can put Codex's prompt above the last three rows.
+  const boxPrompt = options.runtime === "codex" && !boxHoldsInput
+    ? codexEmptyBoxPromptRow(paneContent, drawnInputRow) : undefined;
   const idleStatusBarLine = IDLE_STATUS_BAR_PATTERNS.some((pattern) => pattern.test(lastLine))
     ? lastLine
     : null;
@@ -1215,7 +1239,7 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   }
 
   const midWorkEvidence = findPatternEvidence(recentLines, [
-    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS)
+    ...((idlePromptLine ?? boxPrompt) ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS)
       .filter(pattern => !(codexNoCurrentChoice && pattern === COMPOSER_SELECTION_SCAN_PATTERN)),
     CLAUDE_LIVE_STATUS_PATTERN,
     ...(options.timerlessStatusIsLive ? [CLAUDE_TIMERLESS_STATUS_PATTERN] : []),
@@ -1233,9 +1257,11 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // message blocks come in between. So under the placeholder, that row anywhere in the capture is
   // the turn still running. Only the status-row signature counts at that range: completed prose
   // ("Working tree is clean.") further up is history, and the 8-line generic check below still applies.
+  // Over a box found above the last three rows or read with the cursor, a live working row or queued input anywhere
+  // also counts.
   const placeholderMidWork = idlePromptLine && CODEX_EMPTY_COMPOSER_PATTERN.test(idlePromptLine)
     ? findPatternEvidence(lastNonBlank, [CODEX_TURN_STATUS_PATTERN])
-    : null;
+    : boxPrompt ? findPatternEvidence(lastNonBlank, [CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_PENDING_INPUT_ROW]) : null;
   if (placeholderMidWork) {
     return {
       state: "agent_active",
@@ -1259,11 +1285,13 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     };
   }
 
-  if (idlePromptLine) {
+  // Codex shows "<key> to interrupt" under the box for as long as it works, whatever key is bound.
+  if (boxPrompt && options.codexPlaceholderFaint !== false
+    && !paneContent.split("\n").some(line => CODEX_POSSIBLE_STATUS_ROW.test(line.trimEnd()) || /\bto interrupt\b/.test(line))) {
     return {
       state: "agent_idle",
       reason: "idle_prompt",
-      evidence: truncateEvidence(idlePromptLine),
+      evidence: truncateEvidence(boxPrompt),
     };
   }
 
@@ -1290,6 +1318,8 @@ export async function probeSessionActivity(input: {
   currentClaudeDialogueOnly?: boolean;
   /** Supplied only by an active draft-aware send; ordinary observations stay unchanged. */
   composerSnapshot?: () => Promise<ComposerSnapshot | null>;
+  /** Require a faint Codex placeholder before a tall footer can unlock an idle wait. */
+  verifyCodexPlaceholder?: boolean;
   /** The seat's community harness (`communityHarnessOf`): its idle-looking screen reads unknown. */
   communityHarness?: string | null;
   /** Ordinary sends keep existing community idle readings; an OpenClaw turn error is advisory, not a picker. */
@@ -1416,7 +1446,9 @@ export async function probeSessionActivity(input: {
       ? opts ? tmuxAdapter.capturePaneScreen(readTarget, opts) : tmuxAdapter.capturePaneScreen(readTarget)
       : opts ? tmuxAdapter.capturePaneContent(readTarget, 20, opts) : tmuxAdapter.capturePaneContent(readTarget, 20);
     const snapshot = input.composerSnapshot ? await input.composerSnapshot().catch(() => null) : null;
-    const paneContent = snapshot?.screen ?? await capture();
+    const styledCodex = input.verifyCodexPlaceholder && !snapshot;
+    const captured = snapshot?.screen ?? await capture(styledCodex ? { escapeSequences: true } : undefined);
+    const paneContent = styledCodex && captured ? styledTextLines(captured).map(line => line.text).join("\n") : captured;
     const capturedAt = new Date().toISOString();
     const classifyOptions = {
       timerlessStatusIsLive: input.timerlessStatusIsLive === true,
@@ -1424,6 +1456,7 @@ export async function probeSessionActivity(input: {
       postCompactTurnBoundary: input.postCompactTurnBoundary === true,
     };
     const paneClassification = classifyPaneActivity(paneContent ?? "", { ...classifyOptions,
+      codexPlaceholderFaint: styledCodex ? promptTextIsFaint(captured ?? "") : undefined,
       composerSnapshot: snapshot ?? undefined, runtime });
     let classification = communityHarnessPaneActivity(paneClassification, input.communityHarness, paneContent ?? "");
     if (input.communityHarnessSendProbe) {
@@ -1911,6 +1944,14 @@ function codexInputBox(pane: string, allowNativePath = true): { text: string; ro
   return { text: rows.join("\n").trimStart().slice(1).replace(/\s+/g, ""), rows: stripBoxGlyph(rows), lines, inputAt, frameAt };
 }
 
+/** A bare glyph can be a draft of spaces. Keep the placeholder as evidence even when a cursor read stripped it. */
+export function codexEmptyBoxPromptRow(pane: string, drawn: { line: number; text: string } | null = null): string | undefined {
+  const box = codexInputBox(pane);
+  if (box?.text !== "") return undefined;
+  const row = drawn?.line === box.inputAt ? drawn.text : box.lines[box.inputAt]!;
+  return CODEX_EMPTY_COMPOSER_PATTERN.test(row) ? row.trim() : undefined;
+}
+
 /** A box's rows with the prompt glyph taken off the first row (`❯`, `›`), as composerRegion does for its body. */
 function stripBoxGlyph(rows: string[]): string[] {
   return rows.map((row, i) => (i === 0 ? row.trimStart().slice(1) : row));
@@ -2385,6 +2426,12 @@ export function readInputBox(pane: string | null, runtime: "claude-code" | "code
 }
 
 export interface SendOpts {
+  /** This send is a wake OpenRig decided on its own (a notice, a compaction prompt, a held-sender notice): it is asked of
+   *  the one wake decision and recorded as an attempt with its result (wake-gate.ts). The queue's and the watchdog's
+   *  wakes are recorded where they decide, so they don't set it. */
+  wake?: Omit<import("./wake-gate.js").WakeAsk, "sessionName" | "route">;
+  /** Told the attempt id the transport's delivery evidence carries for this send, so a wake attempt can name it. */
+  onDeliveryEvidence?: (attemptId: string) => void;
   /** Internal dedicated native wake, never accepted by the transport HTTP route. */
   nativeWake?: true;
   expectedIdentity?: ExpectedConversation;
@@ -2442,6 +2489,10 @@ export interface SendOpts {
    *  is chosen, so a mode change, drain or restore that took effect while it waited is seen; false writes nothing and
    *  returns HELD_RETRY_NOT_ADMITTED, so the message stays held. Never accepted from HTTP send options. */
   retryAdmission?: () => boolean;
+  /** Internal, with retryAdmission: a kept message's retry also reads, under the delivery lease, that its seat's pane is
+   *  still live (a stop can finish while the send waits for the lease). False writes nothing and returns
+   *  HELD_RETRY_NOT_ADMITTED, as retryAdmission does. Never accepted from HTTP send options. */
+  retryAdmissionAsync?: () => Promise<boolean>;
   /** Explicit internal composer-preservation request. Managed compaction instead uses ordinary draft-delivery defaults.
    *  `"typed"` (#2575) holds only a box that reads typed or typed-with-suggestion; any other reading that isn't empty is
    *  pasted over and named in `pastedOverInputBox`, never called empty. */
@@ -2750,6 +2801,9 @@ export interface TransportReadinessChecker {
 }
 
 interface SessionTransportDeps {
+  /** Whether a Claude dialog owns the seat's input now, by the seat's own current-process report
+   *  (SeatActivityService.claudeDialogOwnsInput). Only its positive answer holds a send; absent or false changes nothing. */
+  claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   runnerChannel?: RunnerChannel;
   contextUsageStore?: ContextUsageStore;
   db: Database.Database;
@@ -2829,6 +2883,7 @@ function ownLeftoversOf(db: Database.Database): Map<string, OwnLeftover> {
 
 export class SessionTransport {
   private readonly runnerChannel?: RunnerChannel;
+  private readonly claudeDialogOwnsInput?: (nodeId: string, sessionName: string) => boolean | Promise<boolean>;
   private contextUsageStore?: ContextUsageStore;
   readonly db: Database.Database;
   readonly guardedDelivery?: DraftAwareDelivery;
@@ -2867,6 +2922,7 @@ export class SessionTransport {
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
   constructor(deps: SessionTransportDeps) {
+    this.claudeDialogOwnsInput = deps.claudeDialogOwnsInput;
     this.ownLeftovers = ownLeftoversOf(deps.db);
     this.runnerChannel = deps.runnerChannel;
     this.contextUsageStore = deps.contextUsageStore;
@@ -3213,6 +3269,22 @@ export class SessionTransport {
 
   deliveryTarget(sessionName: string) { return this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName) ?? null; }
 
+  /** Whether the seat's delivery target is a live pane: false for no target, or a pane that's dead (a stopped seat's kept
+   *  pane) or gone. One listing of every pane; where there's none (psmux lists panes per session, so it has no such
+   *  listing, or tmux didn't answer), the pane's own read, which is true for a dead or missing pane. A pane neither read
+   *  shows as dead counts as live, and the send's own guard decides, as for any send. */
+  async deliveryTargetLive(sessionName: string): Promise<boolean> {
+    const target = this.deliveryTarget(sessionName);
+    if (!target?.pane) return false;
+    const panes = await this.tmuxAdapter.readAllPaneProcesses();
+    if (panes) {
+      const pane = panes.get(target.pane);
+      if (!pane || pane.dead === true) return false;
+      if (pane.dead === false) return true;
+    }
+    return !await this.tmuxAdapter.isPaneDead(target.pane);
+  }
+
   get deliveryGuard() { return this.tmuxAdapter.deliveryGuard; }
 
   /** With an input, whether the seat's level would hold that input; without one, whether its mode holds everything. */
@@ -3367,7 +3439,40 @@ export class SessionTransport {
    * recorded usage limit while the text reached its input, add a notice saying so. Each notice is context beside the
    * send's own result, which it never changes.
    */
+  private wakeGate?: import("./wake-gate.js").WakeGate;
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+  }
+
   async send(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
+    const gate = opts?.wake ? this.wakeGate : undefined;
+    if (!gate || !opts?.wake) return this.sendCore(sessionName, text, opts);
+    const asked = gate.consider({ ...opts.wake, sessionName, route: "terminal" });
+    let transportAttemptId: string | null = null;
+    let inputEffect = false;
+    const watchInput: NonNullable<SendOpts["onInputEffect"]> = (effect, written) => { inputEffect = true; opts.onInputEffect?.(effect, written); };
+    // Only watching: a send with no observer of its own keeps the path it would have taken without one.
+    if (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) evidenceOnlyObservers.add(watchInput);
+    const observed: SendOpts = { ...opts,
+      onDeliveryEvidence: (id) => { transportAttemptId = id; opts.onDeliveryEvidence?.(id); }, onInputEffect: watchInput };
+    let result: SendResult;
+    try {
+      result = await this.sendCore(sessionName, text, observed);
+    } catch (err) {
+      // A refusal thrown before any input wrote nothing; input that was attempted or written may have landed.
+      const effect = err && typeof err === "object" ? err as { inputWritten?: boolean; inputAttempted?: boolean } : {};
+      gate.complete(asked.attemptId, { fact: inputEffect || effect.inputWritten || effect.inputAttempted ? "failed-effect-unknown" : "not-delivered",
+        reporter: "openrig-observed", route: "terminal", transportAttemptId });
+      throw err;
+    }
+    // A send of an entry already committed (a bridge fallback, a held message) names it even when its result doesn't (the
+    // bridge's claim returns no ids), so the bridge's later end finds this attempt by that entry.
+    gate.complete(asked.attemptId, { ...sendReceipt(result), outboxId: result.outboxIds?.[0] ?? opts.committedOutboxIds?.[0] ?? null,
+      transportAttemptId });
+    return result;
+  }
+
+  private async sendCore(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     // A terminal seat's shell would run the envelope lines as commands. Swap before the guard,
     // whose outbox body, hash and delivery-ID identity all key on the text actually typed.
     // Without the envelope there's no Sent: line, so stampISO is dropped too: the delivered-latency
@@ -3375,8 +3480,8 @@ export class SessionTransport {
     if (opts?.exactText !== undefined && !opts.dangerouslyInteract) {
       const { exactText, ...rest } = opts;
       // An agent seat gets the envelope; the message inside it is what a caller's delivery ID names.
-      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.send(sessionName, text, { ...rest, identityText: exactText });
-      return { ...(await this.send(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
+      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.sendCore(sessionName, text, { ...rest, identityText: exactText });
+      return { ...(await this.sendCore(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
     }
     const observe = () => { try { return this.compactionObserver?.(sessionName) ?? null; } catch { return null; } };
     const before = observe();
@@ -3406,7 +3511,7 @@ export class SessionTransport {
       opts?.onInputEffect?.(phase, written);
     };
     // Only the caller's own input-effect callback is a write-time contract; this observer alone isn't (bridgeable).
-    if (!opts?.onInputEffect) evidenceOnlyObservers.add(observer);
+    if (!opts?.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) evidenceOnlyObservers.add(observer);
     let bridgeUnavailable: string | null = null;
     // A combined wake's recheck can drop members before anything is written: the evidence admits only those it kept.
     let members: string[] | null = null;
@@ -3451,6 +3556,7 @@ export class SessionTransport {
       const admitted = outboxIds.filter((id) => { try { return Boolean(outbox.getById(id)); } catch { admissionUnknown = true; return false; } });
       // A paste the guard withheld the Enter of is named by the attempt id its receipt keeps.
       const attemptId = result.withheldPaste?.attemptId ?? randomUUID();
+      try { opts?.onDeliveryEvidence?.(attemptId); } catch { /* the evidence is recorded whatever a listener does */ }
       this.eventBus.emit({
         type: "transport.delivery_evidence", sessionName: result.sessionName ?? sessionName, seatKind: seat.kind,
         pane: seat.pane, occupantGeneration: seat.occupant, messageId: opts?.deliveryId ?? outboxIds[0] ?? attemptId, attemptId,
@@ -3739,18 +3845,24 @@ export class SessionTransport {
         // held again by a drain or a pending restore (#3991), read under the lease and again at the paste. A mode change
         // doesn't hold one the bridge already has: its pass admitted it, and it goes once, as the bridge's waiter would.
         const admitted = row.heldRetry ? this.heldRetryAdmission : undefined;
-        // The seat's tmux server didn't answer, and nothing was typed: a plain message is put back for the bridge inside the
-        // same lease, ahead of anything a waiting poll could claim.
+        // The seat's tmux server didn't answer, or the seat is at a prompt or dialog a send mustn't type into, and nothing was
+        // typed: a plain message is put back for the bridge inside the same lease, ahead of anything a waiting poll could claim.
+        // Its sender already has the bridge's receipt, so ending it failed would lose it. It's tried again only where the
+        // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
+        // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
         const keepForBridge = (attempt: SendResult) => {
-          if (attempt.reason === "tmux_unavailable" && attempt.sent === false && attempt.inputPhase === "not_reached"
+          const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
+            : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
             && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
-              || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed");
+              || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
           hookBridgeFallback: { nodeId, reason, admission: row.admission, whileLeased: keepForBridge }, actorSession: entry.senderSession,
+          wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
         if (result.reason === "hook_bridge_claimed") break;
@@ -3971,6 +4083,11 @@ export class SessionTransport {
         if (opts?.retryAdmission) {
           let admitted = false;
           try { admitted = opts.retryAdmission(); } catch { /* a check that can't be read keeps the message held */ }
+          if (!admitted) return heldRetryNotAdmitted(sessionName);
+        }
+        if (opts?.retryAdmissionAsync) {
+          let admitted = false;
+          try { admitted = await opts.retryAdmissionAsync(); } catch { /* a check that can't be read keeps the message held */ }
           if (!admitted) return heldRetryNotAdmitted(sessionName);
         }
         const taken = this.takeFromHookBridge(sessionName, ids, opts);
@@ -6038,6 +6155,28 @@ export class SessionTransport {
     if (hookActivity && permissionPending && this.hookFreshForSend(hookActivity, now)) {
       return { ...hookActivity, state: "needs_input" };
     }
+    // A Claude dialog no screen reader recognises (its settings panel, say) fires no hook, so the last hook still reads idle.
+    // The seat's own current-process report that a dialog owns input holds the send as a dialog does: nothing is typed into
+    // it. Only that positive report holds; an unread or older one changes nothing.
+    // Claude's input box recognised on screen is the hold's exit: no dialog covers it, whether or not Claude has rewritten its
+    // status since the dialog closed (closing one fires no hook).
+    if (input.runtime === "claude-code" && binding?.nodeId && await this.claudeDialogOwnsInput?.(binding.nodeId, input.sessionName)) {
+      // The pane a send goes to: the bound pane when there's a binding (a sibling pane's box says nothing about it), else the session.
+      const target = binding?.pane ?? input.sessionName;
+      const box = await this.captureInputBox(target, "claude-code", { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, target !== input.sessionName).catch(() => null);
+      const shown = box?.status;
+      // The box is there whatever its text reads as: a steady cursor (read, not moved) on its text rows shows the live box, even
+      // when the content can't be classified (a draft with the cursor moved back to its start). Classifying it stays with
+      // the draft checks; the dialog hold only asks whether the box is there.
+      // A possible suggestion needs that same cursor in the box: with no cursor read, it could be a box drawn above the
+      // dialog, and the send would type into the dialog.
+      const liveBox = (shown === "unknown" || shown === "likely-suggestion") && !!box?.cursor && !!box.input
+        && box.cursor.y >= box.input.startRow && box.cursor.y <= box.input.endRow;
+      if (!liveBox && shown !== "empty" && shown !== "typed" && shown !== "typed-with-suggestion") {
+        return { ...(hookActivity ?? { evidenceSource: "pane_heuristic" as const, evidence: null }), state: "needs_input",
+          reason: "selection_prompt", sampledAt: now.toISOString(), evidence: "Claude reports a dialog owns its input" };
+      }
+    }
     // Pane-only readiness never lets a hook authorise a send, but a fresh hook showing work or a
     // waiting person still refuses one, as it does for every other send.
     if (
@@ -6161,6 +6300,7 @@ export class SessionTransport {
     const readPane = () => probeSessionActivity({
       communityHarness, communityHarnessSendProbe: true,
       composerSnapshot,
+      verifyCodexPlaceholder: input.runtime === "codex",
       sessionName: input.sessionName,
       runtime: input.runtime,
       attachmentType: input.attachmentType as "tmux" | "external_cli" | null | undefined,

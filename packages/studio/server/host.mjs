@@ -52,7 +52,7 @@ import { protectedSeats, readProtected, watchFrame } from "./places/lib/protecte
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -63,6 +63,21 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 // odd answer): the page then says so and uses Core's canonical 90 columns. Read-only: tmux display-message changes nothing.
 // The target is `=<session>:`: a bare `=<name>` is read as a target PANE, so tmux looks for a WINDOW by that exact name
 // and prints an empty answer with exit 0 (tmux 3.6a, any session name); the colon makes it the session's active pane.
+/** Core's fresh-launch preview, as Studio acts on it (Core's convention, #5247): a known blocker is launchable false and refuses; a check
+ *  that couldn't finish (a startup source that reads unknown: /dev/null, a pipe, an unreadable file) is launchable null with warnings and
+ *  goes ahead, as the CLI does, with those warnings passed to the person (fail open). Anything else (an unreadable preview) refuses.
+ *  -> { go: boolean, warnings: string[] } */
+export function previewAllows(plan) {
+  const lp = plan?.body?.launchable;
+  if (lp === true) return { go: true, warnings: [] };
+  if (lp === null && plan?.status >= 200 && plan.status < 300) {
+    const warnings = (Array.isArray(plan.body.warnings) ? plan.body.warnings : []).filter((w) => typeof w === "string" && w.trim())
+      .slice(0, 3).map((w) => w.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 300));
+    return { go: true, warnings };
+  }
+  return { go: false, warnings: [] };
+}
+
 export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = execFile, timeoutMs = 1500 } = {}) {
   return new Promise((ok) => {
     if (typeof seat !== "string" || !/^[^\s:]{1,240}$/.test(seat)) { ok(null); return; }
@@ -726,7 +741,9 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) ,
+      // It ships its own agent skill(s) (app.json skills, provisional): the pick step then says so. Core reads and checks the folders.
+      ...(Array.isArray(m?.skills) && m.skills.some((x) => typeof x === "string" && x) ? { skills: true } : {}) });
   }
   return out;
 }
@@ -852,6 +869,11 @@ export function signinAttempt(cur, runtime) {
   const p = { "claude-code": "claude", codex: "codex" }[runtime];
   const since = cur && cur !== "failed" && p ? cur[p]?.since : null;
   return typeof since === "string" && since.length > 0 && since.length <= 64 && Number.isFinite(Date.parse(since)) ? since : null;
+}
+/** Whether this Studio answers on this computer alone: every origin it answers at is a loopback name (People's "Only this computer").
+ *  A tailnet or local network origin (Core's own `origins`) means other devices can open it. @param {{ port: number, origins?: unknown[] }} cfg */
+export function localOnly(cfg) {
+  return [...originsOf(cfg)].every((o) => { try { const h = new URL(String(o)).hostname; return h === "localhost" || h === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(h); } catch { return false; } });
 }
 export function originsOf(cfg) { return new Set([`http://127.0.0.1:${cfg.port}`, `http://localhost:${cfg.port}`, ...cfg.origins]); }
 export function requestGuard(req, cfg, { write = false, socket = false } = {}) {
@@ -981,7 +1003,8 @@ export function leadNetworkOf(r, seats, connections = []) {
 // person sees and the page's links use. Never the flat <slug>@n-<id>.
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
-    id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    id: String(a.id), ...(typeof a.legacyId === "string" && /^[A-Za-z0-9_-]{22}$/.test(a.legacyId) && a.legacyId !== a.id ? { legacyId: a.legacyId } : {}),
+    ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
     ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
     // Its group, when the network names one of the kit's five (kit topology groupOf): a coding project's session sits with the coding agents.
@@ -1021,9 +1044,22 @@ const isPageLoad = (req) => req.method === "GET" && (req.headers?.["sec-fetch-mo
   || (!req.headers?.["sec-fetch-mode"] && /\btext\/html\b/.test(String(req.headers?.accept ?? "")) && !String(req.url ?? "").startsWith("/api/")));
 /** A paired seat's session list, kept (machine|seat -> { at, ss }); see /current. */
 export const PAIRED_SESSIONS_MS = 30_000;
+/** A page back, a search or a page forward reuses a kept session list up to this old: it needs only the current session's id (a restart
+ *  changes it, and the record's generation check refuses a read of the old one), and a fresh list on that machine costs seconds a press. */
+export const PAIRED_SESSIONS_STALE_MS = 10 * 60_000;
+/** One deadline for a paired agent's whole answer: a press (page back, search, page forward), inside a paired machine's read-through
+ *  deadline; a first read, inside the page's own 15 s. */
+export const PAIRED_PRESS_MS = 9_500, PAIRED_OPEN_MS = 13_000;
+/** The words when that deadline runs out or a list can't be read: the link is too slow, never that the agent isn't there. */
+export const PAIRED_SLOW = Object.freeze({
+  press: "Couldn't read further back on this machine: the link was too slow for that read.",
+  open: "The link to that machine is too slow to read this conversation just now. Trying again…",
+  sessions: "That machine is too slow to answer just now. Trying again…",
+});
 const pairedSessions = new Map();
+const pairedSeen = new Map();   // machine|seat -> { at, mach }: an ordinary read found the seat on that machine (a press reuses it)
 /** Tests: forget the kept paired session lists. */
-export const forgetPairedSessions = () => pairedSessions.clear();
+export const forgetPairedSessions = () => { pairedSessions.clear(); pairedSeen.clear(); };
 const json = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", ...SEC }); res.end(JSON.stringify(obj)); };
 const page = (res, code, text) => { res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...SEC }); res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenRig Studio</title><p style="font:16px system-ui;padding:24px">${String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]))}</p>`); };
 const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -1247,7 +1283,7 @@ function splitBatchedFooters(t) {
   return out;
 }
 
-const CORE_WAKE = /^(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.\s*$/;   // the whole body: words after it are the seat's
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,9} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80})+\nResume each row's recorded continuation and update the row\.)\s*$/;   // the whole body: words after it are the seat's
 /** @param {unknown} text @param {{ person?: string | null }} [o] person: this Studio's own configured customer address, which its Talk sends as on
  *  the local route (host.mjs actorSession), a person's address though seat-shaped. */
 // Core's nudges to an agent about its own open work (its watchdog's parked reminder, a fired wake timer, a resolved blocker) are the
@@ -1258,6 +1294,9 @@ export const NUDGE_WORDS = { parked: "OpenRig reminded it about its open work.",
 // reminder (with or without the guidance paragraph and the "at most once" tail), a park's default wake (optionally with the continuation
 // preview), the several-rows wake, and the resolved blocker. Any other wording is an ordinary notice, never an event.
 const QID = "qitem-[A-Za-z0-9-]{8,80}", QIDS = `${QID}(?:, ${QID}){0,99}`;
+// What a row waited on, as Core names it in a resolved blocker's wake: another row, a seat, or an event (external:<name>),
+// any one word.
+const BLOCKER = "[^\\s;]{1,200}";
 const esc = (/** @type {string} */ x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PARK_HELP = esc("If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first "
   + "(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with "
@@ -1276,7 +1315,10 @@ const NUDGES = [
   [new RegExp(`^Wake timer fired for parked qitem ${QID}\\. Resume the recorded continuation and update the row\\.`
     + `(?:\\nRecorded continuation(?: \\(the first \\d+ of \\d+ characters; read the rest with rig queue show ${QID} --full\\))?: [^\\n]*\\n${WAKE_HELP})?$`), NUDGE_WORDS.wake],
   [new RegExp(`^Wake timer fired for parked qitems ${QIDS}\\. Resume each row's recorded continuation and update it\\.$`), NUDGE_WORDS.wake],
-  [new RegExp(`^Blocker ${QID} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
+  [new RegExp(`^Blocker ${BLOCKER} resolved; parked qitem ${QID} is pending\\. Resume the recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved],
+  // One blocker releasing several parked rows: Core groups them into one wake (queue-repository), a list of the rows, as many as it releases
+  // (Core sets no cap on the group, so neither does this: any count, one row line each).
+  [new RegExp(`^Blocker ${BLOCKER} resolved; \\d{1,9} parked qitems are pending:(?:\\n- ${QID})+\\nResume each row's recorded continuation and update the row\\.$`), NUDGE_WORDS.resolved]];
 /** The event line for a Core nudge's WHOLE text (surrounding blank space aside), or null. @param {unknown} text */
 export const nudgeLine = (text) => { const t = String(text ?? "").replace(/\r\n/g, "\n").trim(); return NUDGES.find(([r]) => /** @type {RegExp} */ (r).test(t))?.[1] ?? null; };
 // Core's watchdog types a periodic reminder as '[OpenRig watchdog scheduler · policy: periodic-reminder · job: <id>]' (or '· <n> jobs ·
@@ -1335,10 +1377,13 @@ export function deliveredBlocks(text, { person = null } = {}) {
     const body = typed, q = /^Queue handoff: (qitem-[A-Za-z0-9-]{8,80}) - check your queue\. Summary: ([^\n]*)/.exec(body);
     // daemon@kernel, an OpenRig-sent footer, or a From: line with no seat ('<unknown sender>') all read 'From OpenRig'.
     const seat = /^([^\s@]{1,120})@(\S{1,120})$/.exec(m[1].trim());
-    // Core's own wake notices (queue-repository: a resolved blocker, or a fired wake timer) are sent with the resolving SEAT as From:, but
+    // Core's own wake notices (queue-repository: a resolved blocker, one row or several grouped into one wake, or a fired wake timer) are sent with the resolving SEAT as From:, but
     // the words are OpenRig's, so they read 'From OpenRig' too.
     // "Sent by OpenRig" counts only as the envelope's own footer line (its last), never words anywhere in the body.
-    const openrig = !seat || seat[2] === "kernel" || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
+    // The kernel's own members (the Operator, the Advisor) are the person's team, named as Agents names them: "From Operator", never
+    // "From OpenRig" (a first build's Operator hand-offs read as OpenRig's). Only daemon@kernel, or a kernel seat Studio has no name for, is OpenRig.
+    const member = seat && seat[2] === "kernel" && !/^daemon$/i.test(seat[1]) ? kernelNameOf(m[1].trim()) : null;
+    const openrig = !seat || (seat[2] === "kernel" && !member) || /^daemon$/i.test(seat[1]) || /\n\u21a9 Sent by OpenRig[^\n]*$/.test(m[0]) || CORE_WAKE.test(body);
     const summary = (q ? q[2] : body.split("\n").find((l) => l.trim()) ?? "").trim().replace(/^From \S+ via network hub: /, "");
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
@@ -1347,7 +1392,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
     // Only a body that is exactly Core's nudge (queue-nudge-text.ts: one line, nothing after the Summary) can be a notice's wake.
     const exact = !!q && !body.slice(q[0].length).trim();
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    out.push({ sender: openrig ? "OpenRig" : member ?? seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], ...(exact ? { envelopeFrom: m[1].trim() } : {}) } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
@@ -1367,6 +1412,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
   const reloadLead = () => reloadConfig();
+  // Paired machines' names and when each last answered, kept in the data folder from the start: Needs you reads them (which machine
+  // isn't connected) before anyone opens Machines, which used to be the first to name the file.
+  if (cfg?.dataDir) machinesPlace.useKeepFile?.(path.join(cfg.dataDir, "machine-names.json"));
   // The door, loaded once before anything is served (loadDoor): a door that can't be loaded stops the host, never a host without it.
   // ctx is the SDK contract's install(ctx): route and upgradeRoute serve an already admitted request here, for a door with a listener
   // of its own. This host composes no SDK surfaces, so surfaces() lists none.
@@ -1516,10 +1564,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const linkForget = (p, b) => p === "/api/hosts/remove" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id"])
     && typeof b.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.id) && b.id !== "local";
   // A linked machine's questions reach Needs you (places/link.mjs feedOn): Core's POST
-  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }. Only turning one on, for one host id; never off, never
-  // another key.
+  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }, and Forget's turning it off ({ value: "false" }), for one
+  // host id; never another key.
   const linkFeed = (p, b) => /^\/api\/config\/feed\.subscriptions\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.enabled$/.test(p) && !p.includes("..")
-    && !!b && typeof b === "object" && JSON.stringify(b) === JSON.stringify({ value: "true" });
+    && !!b && typeof b === "object" && (JSON.stringify(b) === JSON.stringify({ value: "true" }) || JSON.stringify(b) === JSON.stringify({ value: "false" }));
   // Whether this machine takes links from its network without the extra step (places/link.mjs markedServer/setServer): Core's POST
   // /api/config/pairing.accept_network_tickets, exactly { value: "true" } or { value: "false" }. No other key.
   const linkAccept = (p, b) => p === "/api/config/pairing.accept_network_tickets" && !!b && typeof b === "object"
@@ -1588,9 +1636,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Studio with it on (this host restarts with it, so it never waits on that); the page then waits for the app to be listed.
   const appTurnOn = (p, b) => p === "/api/studio/apps/enable" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id", "wait"])
     && typeof b.id === "string" && APP_ID.test(b.id) && b.wait === false;
+  // Apps (places/apps): an app's agent (the app skills contract), exactly { seat, by } with seat an agent's session or null and by the
+  // viewer's name (attribution only). Core moves the app's skills from the old agent to the new one.
+  const appAgentSet = (p, b) => /^\/api\/studio\/app-agents\/[a-z0-9][a-z0-9._-]{0,63}$/i.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat", "by"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))
+    && typeof b.by === "string" && b.by.length <= 200;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -1616,7 +1669,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }   // sent and no answer: it may have been changed (the place reads it again)
   };
-  // A person's Needs you notes (places/settings.mjs, What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
+  // A person's Needs you notes (places/people.mjs, People › What I bring you): Core's PUT /api/gateway/human/<id>/notes with exactly { text, expect },
   // and POST .../notes/undo with exactly { of }, each as the person acting (<id>@external), which the place has checked.
   // No other path, body or session.
   const NOTES_PERSON = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -1631,7 +1684,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return { status: r.status, body: await r.json().catch(() => null) };
     } catch { return { status: 0, body: null }; }
   };
-  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null),
+  // Each place gets only its own writes: Settings its config writes, People the notes writes (never the other's).
+  const settingsCore = { get: daemon, post: (/** @type {string} */ p, /** @type {any} */ b) => settingCall("POST", p, b), del: (/** @type {string} */ p) => settingCall("DELETE", p, null) };
+  const peopleCore = { get: daemon,
     notes: { put: (/** @type {string} */ id, /** @type {any} */ b, /** @type {string} */ session) => notesCall("PUT", id, b, session),
       undo: (/** @type {string} */ id, /** @type {string} */ of, /** @type {string} */ session) => notesCall("POST", id, { of }, session) } };
   const mfCore = {
@@ -1918,10 +1973,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (runtime === "claude-code" && !(conv?.state === "none" || (conv?.state === "read" && !conv.hasUser))) continue;
         acted(seat, once, key);   // reserve before awaiting the preview; keep it after any dispatched or uncertain launch
         const s = encodeURIComponent(seat), body = { fresh: true, stop: true };
-        let previewWhy = "Core's preview didn't allow it";
+        let previewWhy = "Core's preview didn't allow it", unchecked = /** @type {string[]} */ ([]);
         const go = await holding(seat, async () => {
-          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-          if (plan.body?.launchable !== true) {
+          const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+          unchecked = allows.warnings;
+          if (!allows.go) {
             // An explicit preview refusal dispatched no launch. Once its missing input is fixed, the same sign-in
             // may try again. An unreadable preview or a lost launch reply never proves that retry is safe.
             if (plan.body?.launchable === false) {
@@ -1938,7 +1994,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         });
         if (!go) { out.push({ seat, launched: false, why: previewWhy }); continue; }
         const ok = go.status >= 200 && go.status < 300 && go.body?.ok !== false;
-        out.push({ seat, launched: ok });
+        out.push({ seat, launched: ok, ...(ok && unchecked.length ? { warnings: unchecked } : {}) });
         if (ok) launched.push({ rigId: rig.rigId, seat });
       }
     }
@@ -2339,7 +2395,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "Couldn't read" only when box-chat says Core has the read and it failed (supported: true); any other failure (an older Apps' 405, an
   // older Core read back as unreadable) shows nothing new, never a false error on every Conversation.
   const sessionsAnswer = (code, c) => {
-    if (code !== 200) return c?.supported === true ? { ok: false, why: c?.reason ?? "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
+    if (code !== 200) return c?.supported === true ? { ok: false, supported: true, why: c?.reason ?? "This agent's earlier sessions couldn't be read." } : { ok: true, supported: false };
     if (c?.supported !== true || !Array.isArray(c.sessions)) return { ok: true, supported: false };
     const current = c.sessions.find((x) => x?.current) ?? null;
     // The current session's id too: a paired seat's conversation is that session's record, read as an earlier one is (/current below).
@@ -2349,11 +2405,80 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // folders). Absent (an older Core) stays absent, so it never reads as "can't tell".
         ...(typeof x.readable === "boolean" || x.readable === null ? { readable: x.readable } : {}) })) };
   };
-  const earlierAnswer = (code, c) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
+  /** Whether a paged answer confirms the window it was asked for: one that asked a place (before, or forward) needs the provider's record
+   *  token back, the one it named when it named one. An older provider ignores the place and sends its newest messages with no token; taken
+   *  as the asked window they'd show twice and close a stretch still unread. A valid final page needs no olderFrom. @param {any} asked @param {any} c */
+  const confirmsPage = (asked, c) => !asked || (asked.before === undefined && asked.forward === undefined)
+    || (typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) && (asked.generation === undefined || asked.generation === c.generation));
+  /** A paged answer naming ANOTHER record (its token isn't the one asked with): refused, as a read that failed; the page's next full read
+   *  starts its paging again on the new record. */
+  const UNCONFIRMED_PAGE = Object.freeze({ ok: false, error: "window_unconfirmed", why: "The conversation couldn't be read." });
+  /** A paged answer with no token at all (an older provider, which ignores the place asked): its messages are shown, marked unconfirmed, with
+   *  no place to read on from, so the page never counts the stretch it asked for as read (fail open: the history stays usable, honestly).
+   *  @param {any} c */
+  const noToken = (c) => !(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation));
+  const unconfirmedPage = (/** @type {any[]} */ messages) => ({ ok: true, unconfirmed: true, messages });
+  const earlierAnswer = (code, c, asked = null) => (code === 200 && c?.gone ? { ok: false, gone: true } : code === 200 && c?.supported === false ? { ok: false, supported: false }
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
-    : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: markKnown(chatMessages(c.messages)) });
+    : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...codeOf(c) }
+    : !confirmsPage(asked, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages))) : { ...UNCONFIRMED_PAGE })
+    : { ok: true, windowed: c.windowed === true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages)) });
+  /** olderFrom: where a record read goes further back (a page back reads the window ending there, with the answer's generation token).
+   *  Only a whole offset and a 16-hex token pass. An older conversation provider sends neither, and the page then offers no page back. @param {any} c */
+  const windowFacts = (c) => ({ ...(Number.isSafeInteger(c?.olderFrom) && c.olderFrom >= 0 ? { olderFrom: c.olderFrom } : {}),
+    ...(typeof c?.generation === "string" && /^[0-9a-f]{16}$/.test(c.generation) ? { generation: c.generation } : {}) });
+  /** Core's or the conversation provider's code on a refusal: a short known-shaped word only. @param {any} c */
+  const codeOf = (c) => (typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {});
+  /** A page back through a record: ?before=<record offset from an answer's olderFrom>, optionally &after=<a line start the page already
+   *  has, where the page stops> and &generation=<the answer's token>. -> the options the conversation provider takes ({} when there's no
+   *  before), or null when any isn't well formed. @param {URLSearchParams} q */
+  const pageBack = (q) => {
+    const b = q.get("before"), af = q.get("after"), g = q.get("generation");
+    const offset = (/** @type {string} */ x) => /^\d{1,16}$/.test(x) && Number.isSafeInteger(Number(x));
+    if (b === null) return af === null && g === null ? {} : null;
+    if (!offset(b) || (af !== null && !(offset(af) && Number(af) <= Number(b))) || (g !== null && !/^[0-9a-f]{16}$/.test(g))) return null;
+    return { before: Number(b), ...(af !== null ? { after: Number(af) } : {}), ...(g !== null ? { generation: g } : {}) };
+  };
+  const PLACE_UNREADABLE = "That place in the conversation isn't one this Studio can read.";
+  const offsetText = (/** @type {string} */ x) => /^\d{1,16}$/.test(x) && Number.isSafeInteger(Number(x));
+  /** A search in one conversation: ?find=<words, 1-100 characters>, optionally &findUntil=<where the last scan stopped>, &generation=<the
+   *  first answer's token> and &tools=1 (tool output too). -> the conversation provider's options, undefined when there's no search, or null
+   *  when any isn't well formed. @param {URLSearchParams} q */
+  const searchAsk = (q) => {
+    const f = q.get("find"), u = q.get("findUntil"), g = q.get("generation"), t = q.get("tools");
+    if (f === null) return undefined;
+    if (!f.trim() || f.length > 100 || (u !== null && !(offsetText(u) && Number(u) > 0)) || (g !== null && !/^[0-9a-f]{16}$/.test(g)) || (t !== null && t !== "1")) return null;
+    return { find: f, ...(u !== null ? { findUntil: Number(u) } : {}), ...(g !== null ? { generation: g } : {}), ...(t === "1" ? { tools: true } : {}) };
+  };
+  /** A page forward from a place (a search hit opened in place, then Show later messages): ?forward=<a line start>, optionally
+   *  &forwardUntil=<where the newest window begins> and &generation. -> options, undefined, or null as searchAsk. @param {URLSearchParams} q */
+  const forwardAsk = (q) => {
+    const f = q.get("forward"), u = q.get("forwardUntil"), g = q.get("generation");
+    if (f === null) return undefined;
+    if (!offsetText(f) || (u !== null && !(offsetText(u) && Number(u) >= Number(f))) || (g !== null && !/^[0-9a-f]{16}$/.test(g))) return null;
+    return { forward: Number(f), ...(u !== null ? { forwardUntil: Number(u) } : {}), ...(g !== null ? { generation: g } : {}) };
+  };
+  /** A search's answer as the page reads it: each hit's place, id, who, when and a line of context (or that it's too long to show), where
+   *  the scan stopped and whether it reached the start. Only known-shaped values pass. @param {number} code @param {any} c */
+  const searchAnswer = (code, c) => {
+    if (code !== 200) return { ok: false, why: c?.reason ?? "This conversation couldn't be searched just now.", ...codeOf(c) };
+    if (c?.search?.supported !== true) return { ok: false, supported: false, why: "Searching this conversation needs a newer OpenRig on its machine." };
+    const hits = (Array.isArray(c.search.hits) ? c.search.hits : []).slice(0, 100).filter((h) => Number.isSafeInteger(h?.offset) && h.offset >= 0).map((h) => ({
+      offset: h.offset, from: ["user", "agent", "tool"].includes(h.from) ? h.from : "agent",
+      ...(typeof h.id === "string" && /^m-[0-9a-f]{1,64}$/.test(h.id) ? { id: h.id } : {}),
+      ...(typeof h.at === "string" && Number.isFinite(Date.parse(h.at)) ? { at: h.at } : {}),
+      ...(h.skipped === "too_long" ? { skipped: "too_long" } : { snippet: String(h.snippet ?? "").slice(0, 400) }) }));
+    return { ok: true, ...windowFacts(c), hits, ...(Number.isSafeInteger(c.search.scannedFrom) && c.search.scannedFrom >= 0 ? { scannedFrom: c.search.scannedFrom } : {}), done: c.search.done === true,
+      // How far back it has looked, for the page's progress line: when the line the scan stopped at was written, and the record's size.
+      ...(typeof c.search.scannedAt === "string" && Number.isFinite(Date.parse(c.search.scannedAt)) ? { scannedAt: c.search.scannedAt } : {}),
+      ...(Number.isSafeInteger(c.search.total) && c.search.total >= 0 ? { total: c.search.total } : {}) };
+  };
+  /** A page forward's answer: its messages, and where the next page forward begins (none: it reached the newest window). */
+  const forwardAnswer = (/** @type {number} */ code, /** @type {any} */ c, /** @type {any} */ labels = null, /** @type {any} */ asked = null) => (code !== 200
+    ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+    : !confirmsPage(asked, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, labels))) : { ...UNCONFIRMED_PAGE })
+    : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, labels)), ...(Number.isSafeInteger(c.laterFrom) && c.laterFrom >= 0 ? { laterFrom: c.laterFrom } : {}) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -2414,11 +2539,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   }
   /** The runtimes whose conversation box-chat reads from Core's record. */
   const CHAT_RUNTIMES = new Set(["claude-code", "codex"]);
-  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup } = {}) => {
+  const call = async (viewer, verb, { headers = {}, method = "GET", body, rosterLookup, before, after, generation, find, findUntil, tools, forward, forwardUntil, pressMs } = {}) => {
     if (!chat) return [503, { reason: "Conversations aren't set up on this machine." }];
     // Behind a door a send goes only as a person (asSender): box-chat would make one with no person as the configured caller.
     if (theDoor && method === "POST" && !viewer?.human?.address) return [409, { result: "refused", reason: viewer?.human?.reason ?? NO_SENDER }];
-    return chat.handle({ method, headers, viewer, socket: {} }, verb, body, rosterLookup ? { rosterLookup } : {});
+    return chat.handle({ method, headers, viewer, socket: {} }, verb, body, { ...(rosterLookup ? { rosterLookup } : {}),
+      ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}), ...(generation !== undefined ? { generation } : {}),
+      // A search (find, findUntil, tools) and a page forward (forward, forwardUntil): searchAsk / forwardAsk checked them.
+      ...(find !== undefined ? { find } : {}), ...(findUntil !== undefined ? { findUntil } : {}), ...(tools === true ? { tools } : {}),
+      ...(forward !== undefined ? { forward } : {}), ...(forwardUntil !== undefined ? { forwardUntil } : {}),
+      // The time this answer has left (a paired agent's one deadline): box-chat never takes longer.
+      ...(Number.isSafeInteger(pressMs) && pressMs > 0 ? { pressMs } : {}) });
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
@@ -2552,7 +2683,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // Its team's readable name, where its rig's spec gives one: Core's rigLabel on the node (beside its rigName), which both roster
+          // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
+          // agent's page read the team by it; a Core without it leaves every team its rig name.
+          const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
+          return { ...a, ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -2738,13 +2873,23 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // agent at a prompt then counts on a fresh Studio before anyone opens Needs you.
   const RECOVERY_BADGE_MS = 10 * 60_000;
   const RECOVERY_AT_ONCE = 6;   // paired machines' agents read at once for team recovery
-  const recoveryFor = async (viewer, { keptOnly = false, freshen = false } = {}) => {
+  // The machines not connected now (machines.mjs notConnected), or `failed` when that can't be read.
+  const offNow = (/** @type {any} */ failed = new Map()) => { try { return machinesPlace.notConnected?.(daemon) ?? failed; } catch { return failed; } };
+  // A machine whose failed read leaves nothing uncertain: one off (in offNow's answer), or one proven gone from the registry (forgotten here,
+  // or unlisted since: machines.mjs registered), as Needs you's queue read leaves such a machine out (needs.mjs remoteAsks).
+  const leftOut = (/** @type {Map<string, any>} */ off) => {
+    let reg = /** @type {{ has: (id: string) => boolean } | null} */ (null);
+    try { reg = machinesPlace.registered?.(daemon) ?? null; } catch { /* not known: nothing proven gone */ }
+    return (/** @type {string} */ id) => off.has(id) || reg?.has(id) === false;
+  };
+  const EXCUSED = Symbol("excused");   // the ids a conditions read excused as off or gone: kept on its answer, never sent
+  const recoveryRead = async (viewer, { keptOnly = false, freshen = false } = {}) => {
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
       if (!freshen || (recoveryKept && now() - recoveryKept.at < RECOVERY_MS)) return kept;
       // Past the window the badge answers with the one shared read (needs.mjs waits only RECOVERY_GRACE_MS for it, then takes the kept
       // ones), so it converges after a quiet stretch instead of answering the old count until someone opens Needs you.
-      return recoveryFor(viewer).catch(() => kept);
+      return recoveryRead(viewer).catch(() => kept);
     }
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
@@ -2789,17 +2934,29 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
       // keep its cards as they were.
       const ms = (list?.machines ?? []).slice(0, 20), reads = new Array(ms.length);
+      // A machine that isn't connected (never connected, or not heard from for a day: machines.mjs notConnected) is said in Needs you as
+      // off, and its questions show once it's back: its failed read keeps its cards as they were (its unknown keys) but doesn't make the
+      // read unread. The same holds for one forgotten meanwhile (leftOut). One that answered lately and fails now still makes it unread, and
+      // so does one that answers its agents read now (it's heard from: machines.mjs agents) while a rig of it couldn't be read.
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(RECOVERY_AT_ONCE, ms.length) }, async () => {
         for (;;) { const at = next++; if (at >= ms.length) return; reads[at] = await Promise.resolve(machinesPlace.agentsOf?.(daemon, ms[at].id)).catch(() => null); }
       }));
+      // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
+      // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
+      const off = offNow(), excused = [], excusable = leftOut(off);
+      // A machine forgotten while its read was on its way (proven gone from the registry now, with no off map) is left out, as Needs you
+      // leaves it out: its read adds no cards, keeps none as they were (no unknown keys), and leaves nothing uncertain. An unreadable
+      // registry proves nothing, so a still-listed or unknown machine's read counts as before.
+      const gone = leftOut(new Map());
       ms.forEach((m, at) => {
+        if (gone(m.id)) return;
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -2813,10 +2970,28 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const rosterUnread = !!body.readFailed || !!body.rosterFailed || (!!body.why && !!cfg.lead);
       const unread = rosterUnread || body.activityUnread || lostRigs.size || workUnread || remoteUnread;
       const value = { ...conditionHistory.note(cards, unknown), ...(unread ? { unread: true, ...((await settling()) ? { settling: true } : {}) } : {}) };
+      if (excused.length) Object.defineProperty(value, EXCUSED, { value: excused });
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
   };
+  // An answer, checked now: a machine its read excused as off that has been heard from since isn't off any more, so its failed read makes the
+  // answer unread (the badge n+), never a sure count; one forgotten since stays left out. When that can't be told, it's unread too. Run on
+  // every answer handed out, fresh or kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
+  // A card's machine, from its id (recovery.mjs conditionsOf: recovery:<kind>:<machine id>:…, "here" for this machine), else none.
+  const cardMachine = (/** @type {any} */ c) => { const m = /^recovery:(?:prompt|signin):([^:]+):/.exec(String(c?.id ?? "")); return m && m[1] !== "here" ? m[1] : null; };
+  const recoveryCheck = (/** @type {any} */ value) => {
+    const ex = value?.[EXCUSED];
+    // A machine forgotten since this answer was read (proven gone from the registry now) is left out at once: its cards go with it.
+    if (Array.isArray(value?.current) && value.current.some(cardMachine)) {
+      const gone = leftOut(new Map()), current = value.current.filter((/** @type {any} */ c) => { const m = cardMachine(c); return !m || !gone(m); });
+      if (current.length < value.current.length) { value = { ...value, current }; if (ex) Object.defineProperty(value, EXCUSED, { value: ex }); }
+    }
+    if (!ex?.length || value.unread === true) return value;
+    const off = offNow(null);
+    return off && ex.every(leftOut(off)) ? value : { ...value, unread: true };
+  };
+  const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => recoveryCheck(await recoveryRead(viewer, o));
   const freshenAgent = async (id, rigId, logical) => {
     const r = await daemon(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, 5000);
     const n = r.status === 200 && Array.isArray(r.body) ? r.body.find((x) => x && typeof x === "object" && x.logicalId === logical) : null;
@@ -2911,29 +3086,38 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
+      if (x?.skipped === "too_long") return [x];
       if (x?.from !== "user") return [x];
       const text = unwrapPasted(x.text), p = plumbingOf(text);
       return !p ? [{ ...x, text }] : p.drop ? [] : p.person !== undefined ? (p.person ? [{ ...x, text: p.person }] : []) : [{ ...x, text, notice: p.notice }];
     }).map((x) => {
-    if (x.notice?.event) return { from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };
-    if (x.notice) return { from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, original: x.text, at: x.at ?? "" };
+    // History overlap is matched by the native record's opaque id, not its words or its position in a read window.
+    const id = typeof x?.id === "string" && x.id ? { id: x.id } : {};
+    // A message too long for the provider to pass on keeps its place and size: the page says so in one line.
+    if (x?.skipped === "too_long") return { ...id, from: x.from === "user" ? "me" : x.from === "agent" ? "agent" : "other", text: "", skipped: "too_long",
+      ...(Number.isSafeInteger(x.bytes) && x.bytes > 0 ? { bytes: x.bytes } : {}),
+      ...(Number.isSafeInteger(x.bytesAtLeast) && x.bytesAtLeast > 0 ? { bytesAtLeast: x.bytesAtLeast } : {}), at: x.at ?? "" };
+    if (x.notice?.event) return { ...id, from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, event: true, original: x.text, at: x.at ?? "" };
+    if (x.notice) return { ...id, from: "other", sender: x.notice.sender, handoff: false, text: x.notice.summary, original: x.text, at: x.at ?? "" };
     // Only the explicit reference line on the person's own input links an item. Never infer an agent reply's item by proximity.
     const ref = x.from === "user" && /^About (?:([^\r\n()]{1,20}) )?\((qitem-[A-Za-z0-9-]{8,80})\)(?:: ([^\r\n]*))?\r?\n\r?\n/.exec(x.text);
-    if (ref) return { from: "me", text: x.text.slice(ref[0].length), at: x.at ?? "", about: { item: ref[2], ref: ref[1] ?? "", title: ref[3] ?? "" }, ...sentBy(x.by, labels) };
+    if (ref) return { ...id, from: "me", text: x.text.slice(ref[0].length), at: x.at ?? "", about: { item: ref[2], ref: ref[1] ?? "", title: ref[3] ?? "" }, ...sentBy(x.by, labels) };
     // A proposed Work slice or release, by its folder's absolute path (the line send writes below); linked to Files inside a root.
     const sl = x.from === "user" && /^About proposed (slice|release) \((\/[^\r\n()]{1,600})\)(?:: ([^\r\n]*))?\r?\n\r?\n/.exec(x.text);
-    if (sl) return { from: "me", text: x.text.slice(sl[0].length), at: x.at ?? "", about: { kind: sl[1], file: fileOfAbs(sl[2]), title: sl[3] ?? "" }, ...sentBy(x.by, labels) };
-    return { from: x.from === "user" ? "me" : "agent", text: x.text, at: x.at ?? "", ...(x.from === "user" ? { _by: x.by } : {}) };
+    if (sl) return { ...id, from: "me", text: x.text.slice(sl[0].length), at: x.at ?? "", about: { kind: sl[1], file: fileOfAbs(sl[2]), title: sl[3] ?? "" }, ...sentBy(x.by, labels) };
+    return { ...id, from: x.from === "user" ? "me" : "agent", text: x.text, at: x.at ?? "", ...(x.from === "user" ? { _by: x.by } : {}) };
   }).flatMap((m, i, all) => {
-    if (m.from !== "me" || m.about) return [m];
+    if (m.skipped || m.from !== "me" || m.about) return [m];
     const { _by, ...plain } = m;
     const blocks = deliveredBlocks(m.text, { person: typeof cfg.customer === "string" && cfg.customer ? cfg.customer : null });
     // A marked send is the person's own typed text: it's never an OpenRig delivery, so it isn't split.
     // sent: box-chat marked it as a person's own Studio send, whether or not this viewer has a name for the sender (the page never folds it
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
-    return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at })) : [plain];
+    // A split delivery's blocks keep the native id, each as <id>:<k>, so overlap matching still finds them.
+    return blocks ? blocks.map((b, k) => ({ ...(typeof m.id === "string" ? { id: `${m.id}:${k}` } : {}),
+      ...(b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at }) })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2941,7 +3125,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // "<address> answered:" summary. An agent's or OpenRig's block is as it was.
   const personSender = (b, labels) => {
     const a = typeof b.address === "string" ? b.address : "";
-    if (!a.endsWith("@external")) return { sender: b.sender, text: b.summary };
+    // An agent's (a member's) address goes with its name, for the name's tooltip as #5216 shows it elsewhere; a person's address never
+    // does, in any form PERSON_FROM knows (name@external, its relayed name@external@<host>, human@host).
+    if (!a.endsWith("@external")) return { sender: b.sender, ...(shownAddress(a) && !PERSON_FROM.test(a) ? { address: a } : {}), text: b.summary };
     const who = labels?.mine && a === labels.mine ? "You" : labels?.nameOf?.(a) || "Someone";
     const ans = new RegExp(`^${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} answered: `).exec(b.summary);
     return { sender: who === "You" ? "you" : who, text: ans ? `${who} answered: ${b.summary.slice(ans[0].length)}` : b.summary };
@@ -2954,11 +3140,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const id = (await actorOf(req).catch(() => null))?.id;
     return id ? `person:${id}` : null;
   };
-  const labelsFor = async (key) => {
+  const labelsFor = async (key, req = null) => {
     let hs = null; try { hs = await humans(); } catch {}
     // A person's name by the address their sends are made as: Core's own address for them, or <entityId>@external.
     const nameOf = (addr) => { const a = String(addr), [id, dom] = a.split("@"); return (hs ?? []).find((h) => h.address === a || (dom === "external" && h.id === id))?.name ?? null; };
-    return { mine: key ? sendsAs.get(key) ?? null : null, nameOf };
+    // With no sign-in, everyone at this port acts as the configured person or Core's only person (actorOf), so that person's sends are this
+    // viewer's "You" even when box-chat named no binding for the viewer: a fresh Core's installing person read as their login name
+    // ("jdoe"). With several people and no configured one, nobody is assumed: each reads as their name, as before.
+    let mine = key ? sendsAs.get(key) ?? null : null;
+    if (!mine && req) { const act = await actorOf(req); if (act.id) mine = (hs ?? []).find((h) => h.id === act.id)?.address ?? `${act.id}@external`; }
+    return { mine, nameOf };
   };
 
   // The Agents wall's batched read (in this host over box-chat's
@@ -2969,14 +3160,38 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const latestAttempt = new Map(); let attemptOrder = 0;
   const within = (p, ms) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(new Error("slow")), Math.max(0, Math.ceil(ms))); })]).finally(() => clearTimeout(t)); };
   const left = (deadline) => Math.max(0, deadline - performance.now());
+  // A record grows for writes no Conversation shows (Claude Code's file snapshots alone were 85% of one long record's recent bytes), and
+  // every growth re-read the conversation. So the cursor stays the same while the record only gains such lines: when it grew by at most
+  // QUIET_MAX, only the new bytes are read (with Core's omit and an end bound, so few cross), and if every whole new line is one of
+  // QUIET_TYPES the tile is unchanged. Anything else (a message, an attachment, a cut last line, a failed read) moves the cursor as before.
+  const QUIET_TYPES = new Set(["file-history-snapshot", "api-request", "api-request-blob", "data-flow-records", "openrig.omitted"]);
+  const QUIET_OMIT = "file-history-snapshot,api-request,api-request-blob,data-flow-records", QUIET_MAX = 8 * 1024 * 1024, QUIET_KEPT = 500;
+  const quietState = new Map();   // seat -> { gen, total, cursor }
+  const daemonGet = async (seat, query, deadline) => {
+    const r = await fetchImpl(`${cfg.daemon}/api/sessions/${encodeURIComponent(seat)}/generation-record${query}`, { headers: { accept: "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) }, signal: AbortSignal.timeout(Math.max(1, Math.ceil(left(deadline)))) });
+    return r.status === 200 ? r.json().catch(() => null) : null;
+  };
+  /** Only lines no Conversation reads were added: every whole line of the suffix is of QUIET_TYPES (an omitted one is its marker), and it
+   *  ends at a line's end. @param {unknown} suffix */
+  const onlyQuiet = (suffix) => {
+    if (typeof suffix !== "string" || !suffix.endsWith("\n")) return false;
+    return suffix.slice(0, -1).split("\n").every((l) => { try { return QUIET_TYPES.has(JSON.parse(l)?.type); } catch { return false; } });
+  };
   const recordCursor = async (seat, deadline) => {
     try {
       if (!left(deadline)) return null;
-      const b = await within((async () => {
-        const r = await fetchImpl(`${cfg.daemon}/api/sessions/${encodeURIComponent(seat)}/generation-record`, { headers: { accept: "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) }, signal: AbortSignal.timeout(Math.max(1, Math.ceil(left(deadline)))) });
-        return r.status === 200 ? r.json().catch(() => null) : null;
-      })(), left(deadline));
-      return typeof b?.generationId === "string" && b.generationId && Number.isSafeInteger(b.totalBytes) && b.totalBytes >= 0 ? createHash("sha256").update(JSON.stringify([b.generationId, b.totalBytes])).digest("hex") : null;
+      const b = await within(daemonGet(seat, "", deadline), left(deadline));
+      if (!(typeof b?.generationId === "string" && b.generationId && Number.isSafeInteger(b.totalBytes) && b.totalBytes >= 0)) return null;
+      const was = quietState.get(seat), total = b.totalBytes;
+      if (was && was.gen === b.generationId && was.total === total) return was.cursor;
+      let cursor = createHash("sha256").update(JSON.stringify([b.generationId, total])).digest("hex");
+      if (was && was.gen === b.generationId && total > was.total && total - was.total <= QUIET_MAX && left(deadline)) {
+        const d = await within(daemonGet(seat, `?sinceBytes=${was.total}&untilBytes=${total}&omit=${QUIET_OMIT}`, deadline), left(deadline)).catch(() => null);
+        if (d?.generationId === b.generationId && d.truncated !== true && onlyQuiet(d.suffix)) cursor = was.cursor;
+      }
+      quietState.delete(seat); quietState.set(seat, { gen: b.generationId, total, cursor });
+      if (quietState.size > QUIET_KEPT) quietState.delete(quietState.keys().next().value);
+      return cursor;
     } catch { return null; }
   };
   // A valid Claude read took 1,836 ms against the 1,500 ms batch budget and was thrown
@@ -3555,7 +3770,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1 || (!person && (list?.length ?? 0) > 0), ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...ownerZoneInfo(cfg), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.door ? { door: true } : {}), ...(localOnly(cfg) && !exposed().length ? { localOnly: true } : {}), ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1 || (!person && (list?.length ?? 0) > 0), ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...ownerZoneInfo(cfg), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list
@@ -3696,7 +3911,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck() } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : pm[1] === "people" ? peopleCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck(), networkChats: () => (typeof net?.chats === "function" ? net.chats() : null) } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o), recoveryCheck,
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
@@ -3814,7 +4029,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
         // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
         if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
-          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
+          // Each app's own one line (its manifest's summary, as Core reads it), for Apps' "Ready to turn on" rows: text, at most 200 characters.
+          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true,
+            ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim().slice(0, 200) } : {}) })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
       if (p === "/api/studio/apps/turn-on" && req.method === "POST") {
@@ -3834,7 +4051,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const known = (registeredApps(cfg) ?? cfg.apps).some((x) => x.id === am[1]);
         if (!known) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
         const r = await archive.set(am[1], am[2] === "archive");
-        return r.ok ? json(res, 200, { ok: true, archived: r.archived }) : json(res, 409, { ok: false, why: r.why });
+        // Archived, the app has no agent (no agent, no skill): Core takes its skill away. Restored, a person picks again.
+        // The archive stands either way. A clear not confirmed (refused, or no answer, when Core may still have done it) is said as
+        // agentCleared: false, and the page says only that it wasn't confirmed. A Studio that makes no changes archives here and never asks
+        // Core to clear the agent (agentUnchanged: true): Archive is this Studio's own, and its agent is Core's.
+        if (r.ok && am[2] === "archive" && cfg.writes !== true) return json(res, 200, { ok: true, archived: r.archived, agentUnchanged: true });
+        const cleared = r.ok && am[2] === "archive" ? await daemonPost(`/api/studio/app-agents/${am[1]}`, { seat: null, by: (await personId(req)) ?? "" }).catch(() => null) : null;
+        const clearFailed = !!(r.ok && am[2] === "archive") && !(cleared?.status === 200 && cleared.body?.ok === true);
+        return r.ok ? json(res, 200, { ok: true, archived: r.archived, ...(clearFailed ? { agentCleared: false } : {}) }) : json(res, 409, { ok: false, why: r.why });
       }
       // About this app: its README's text (appReadme), for the Apps place's About drawer.
       const rm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9-]{0,63})\/readme$/);
@@ -3843,15 +4067,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // An app's agent (the app skills contract): { seat: <agent's session> | null }. Any admitted person may pick or change it; Core records
+      // who did (attribution only) and moves the app's skill from the old agent to the new one. The answer says what moved, for the line.
+      const agm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9._-]{0,63})\/agent$/i);
+      if (agm && req.method === "POST") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });
+        let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { b = null; }
+        if (!(b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["seat"]) && (b.seat === null || (typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat)))))
+          return json(res, 400, { ok: false, why: "Give one agent, or none." });
+        if (!(registeredApps(cfg) ?? cfg.apps).some((x) => x.id === agm[1])) return json(res, 404, { ok: false, why: "That app isn't registered on this machine." });
+        const r = await daemonPost(`/api/studio/app-agents/${agm[1]}`, { seat: b.seat, by: String((await personId(req)) ?? "").slice(0, 200) }, 30000);
+        if (r.status === 200 && r.body?.ok) return json(res, 200, { ok: true, seat: b.seat, removedFrom: r.body.removedFrom?.seat ?? null, givenTo: r.body.givenTo?.seat ?? null,
+          givenRuntime: r.body.givenTo?.runtime ?? null, givenLive: r.body.givenTo?.live === true,
+          // Whether each seat's skills folder was changed: the record can move while a folder couldn't be, and the line says only what happened.
+          removedDisk: r.body.removedFrom ? r.body.removedFrom.disk?.ok !== false : null, givenDisk: r.body.givenTo ? r.body.givenTo.disk?.ok !== false : null, skills: Array.isArray(r.body.skills) ? r.body.skills : [],
+          // Skills the agent didn't get that the person should hear about, for the pick's line: one it already has a skill named like
+          // (clash). Other refusals (a path that isn't a skill folder) are the app's to fix.
+          notGiven: Array.isArray(r.body.refused) ? r.body.refused.filter((x) => typeof x?.path === "string" && typeof x?.why === "string")
+            .map((x) => ({ skill: x.path.split("/").pop().slice(0, 64), kind: /already this agent's/.test(x.why) ? "clash" : "" }))
+            .filter((x) => x.kind).slice(0, 32) : [] });
+        return json(res, r.status >= 400 ? r.status : 502, { ok: false, why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The app's agent couldn't be changed just now." });
+      }
       if (p === "/api/studio/apps" && req.method === "GET") {
         // Registered apps keep same-origin frames. Only the project preview may frame its exact own https URL.
         const reg = registeredApps(cfg);
         const arch = archive.read();
-        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, archived: arch.ok ? arch.archived.has(x.id) : null }));
+        // Each app's agent is Core's record (the app skills contract); an unread record leaves by as the registry has it.
+        const agentsRead = await daemon("/api/studio/app-agents", 3000).catch(() => null);
+        const agentOf = new Map(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents)
+          ? agentsRead.body.agents.filter((g) => typeof g?.app === "string" && typeof g?.seat === "string").map((g) => [g.app, g.seat]) : []);
+        const agentsUnread = !(agentsRead?.status === 200 && Array.isArray(agentsRead.body?.agents));
+        const appsList = (reg ?? cfg.apps).map((x) => ({ ...x, ...(agentOf.has(x.id) ? { by: agentOf.get(x.id) } : {}), archived: arch.ok ? arch.archived.has(x.id) : null }));
         return json(res, 200, { apps: appsList.map((x) => {
           const own = x.id === "local-preview" && x.own === true && typeof x.url === "string" && x.frame === x.url && HTTPS_ORIGIN.test(originOf(x.url));
           const localFrame = typeof x.frame === "string" && x.frame.startsWith("/") && !x.frame.startsWith("//");
-          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, folder: x.folder ?? "", archived: x.archived,
+          return { id: x.id, name: x.name, sub: x.sub ?? "", by: x.by ?? null, ...(agentsUnread ? { agentUnread: true } : {}), folder: x.folder ?? "", archived: x.archived,
             url: webUrl(x.url), frame: own || localFrame ? x.frame : null, ...(own ? { own: true } : {}), ...appMark({ icon: x.icon, surface: { glyph: x.glyph } }),
             // The project app's id for the SDK project-app server's sign-in round trip: its --app, the local surface.
             ...(own && typeof x.surface === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x.surface) ? { surface: x.surface } : {}),
@@ -3861,6 +4111,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
             ...(x.readme === true ? { readme: true } : {}),
+            // It ships an agent skill: the pick step says so.
+            ...(x.skills === true ? { skills: true } : {}),
             // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
             ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),
@@ -3938,7 +4190,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const ids = list("ids").map((x) => { try { return decodeURIComponent(x).trim(); } catch { return ""; } }).filter((x) => /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(x));
         if (!ids.length) return json(res, 400, { ok: false, why: "No agents were asked for." });
         // The wall's reads are shared by every view; "You" and names are this viewer's labels, applied per request.
-        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req)));
+        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req), req));
         res.setHeader("server-timing", `latest;dur=${(performance.now() - t0).toFixed(1)};desc="${ids.length} agents"`);
         return json(res, 200, body);
       }
@@ -3961,7 +4213,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const r = await daemon("/api/terminal/mode");
         const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
         const by = typeof r.body?.by === "string" ? r.body.by : null;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+        // talk: false where this Core has no Talk to turn on (its terminals are all Full terminal): the page shows no switch.
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true, talk: r.body.talk !== false }
           : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
       }
       if (p === "/api/studio/terminal/mode" && req.method === "POST") {
@@ -3972,7 +4225,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const by = (await actorOf(req)).id;
         const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
         const ok = r.status === 200 && r.body?.ok === true;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true }
+        if (r.status === 409 && r.body?.code === "talk_unavailable") return json(res, 409, { ok: false, why: "Talk isn't available in this release. Terminals stay Full terminal." });
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true, talk: r.body.talk !== false }
           : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
@@ -4106,8 +4360,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // launch (stop first), previewed, with the predecessor's summary where Core's plan names recaps; it reads fresh, never resumed.
           if (rb?.fresh === true) {
             const s = encodeURIComponent(id), body = { fresh: true, stop: true };
-            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body);
-            if (plan.body?.launchable !== true) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
+            const plan = await nodeWrite("POST", `/api/seat/launch-plan/${s}`, body), allows = previewAllows(plan);
+            if (!allows.go) return json(res, 200, { ok: false, why: (plan.body?.launchable === false && plan.body.blockers?.[0]?.message) || "Core's preview didn't allow a new session, so nothing changed." });
             const recap = plan.body?.recap?.available === true ? { recap: true } : {};
             const go = await nodeWrite("POST", `/api/seat/launch/${s}`, { ...body, ...recap, reason: "Started a new session from Studio", ...(actor ? { operator: `${actor}@external` } : {}) }, 120000);
             nodesRecent = null; await rereadAgents(viewer);
@@ -4116,7 +4370,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (go.status === 503 && go.body === null) { holdOn(id); return json(res, 200, { ok: false, status: 504, why: "" }); }
             if (!(go.status >= 200 && go.status < 300 && go.body?.ok !== false)) return json(res, 200, { ok: false, stopped: true, why: why(go.body) || "Core didn't start a new session." });
             await freshenAgent(id, rigId, logical);
-            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh" });
+            return json(res, 200, { ok: true, at: new Date(now()).toISOString(), state: "fresh", ...(allows.warnings.length ? { warnings: allows.warnings } : {}) });
           }
           // Core's native conversation for this node before the stop (its resume token, compared here and never sent on), so a launch Core calls
           // "resumed" that came back in a different conversation (a superseded one, on 0.7.29 too) isn't said to be
@@ -4180,42 +4434,85 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // the steps can say which one waits. Names and milliseconds only; nothing about the agent or its words.
         const marks = [], t0 = performance.now(); let tl = t0;
         const mark = (/** @type {string} */ n) => { const t = performance.now(); marks.push(`${n};dur=${(t - tl).toFixed(1)}`); tl = t; res.setHeader("Server-Timing", [...marks, `total;dur=${(t - t0).toFixed(1)}`].join(", ")); };
-        const mp = await placeFor("machines"), get = (x) => daemon(x);
-        const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
-        mark("machines");
-        const mach = (list?.machines ?? []).find((x) => x.id === mid);
-        if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
-        const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
-        mark("agents");
-        if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
+        // A press (a page back, a search, a page forward) spends its time on the record: that the seat is on that machine, checked by an
+        // ordinary read within PAIRED_SESSIONS_STALE_MS, stands for it (a seat gone since is refused by its record read anyway).
+        const pressing = ["before", "find", "forward"].some((k) => url.searchParams.has(k)), seenKey = `${mid}|${seat}`, seen = pairedSeen.get(seenKey);
+        // One deadline for the whole answer (machines, agents, sessions and the record): a press's PAIRED_PRESS_MS, a first read's
+        // PAIRED_OPEN_MS (inside the page's own 15 s). A step that runs past it, or a list that can't be read, answers that the link is too
+        // slow, never that the agent isn't there: only a list read in full without the seat says that.
+        const budgetEnd = Date.now() + (pressing ? cfg.pairedPressMs ?? PAIRED_PRESS_MS : cfg.pairedOpenMs ?? PAIRED_OPEN_MS), LATE = Symbol("late");
+        const within = (/** @type {Promise<any>} */ step) => { const ms = budgetEnd - Date.now();
+          return ms <= 0 ? Promise.resolve(LATE) : Promise.race([step, new Promise((r) => { const t = setTimeout(() => r(LATE), ms); t.unref?.(); })]); };
+        const tooSlow = () => json(res, 200, ph[3] === "sessions" ? { ok: false, why: PAIRED_SLOW.sessions, error: "read_too_slow" }
+          : { ok: false, why: pressing ? PAIRED_SLOW.press : PAIRED_SLOW.open, error: pressing ? "read_too_slow" : "conversation_too_slow", ...(ph[3] === "current" ? { current: true } : {}) });
+        let mach;
+        if (pressing && seen && Date.now() - seen.at < PAIRED_SESSIONS_STALE_MS) { mach = seen.mach; mark("machines"); mark("agents"); }
+        else {
+          const mp = await placeFor("machines"), get = (x) => daemon(x);
+          const list = typeof mp?.machines === "function" ? await within(mp.machines(get).catch(() => null)) : null;
+          mark("machines");
+          if (list === LATE || !Array.isArray(list?.machines) || list.why) return tooSlow();   // a failed list (its why) is a slow link, never absence
+          mach = list.machines.find((x) => x.id === mid);
+          if (!mach) return json(res, 404, { ok: false, why: "That machine isn't connected to your Studio." });
+          const ag = typeof mp?.agents === "function" ? await within(mp.agents(get, mach.id).catch(() => null)) : null;
+          mark("agents");
+          if (ag === LATE || ag?.status !== 200 || !Array.isArray(ag?.body?.agents)) return tooSlow();
+          // Listed (a fresh read or a kept one): there. Not listed: gone only when the read was fresh and whole. The machines place answers a
+          // failed read as an empty list with a why, a kept one with readAt (or slow), a part-read or cut one with unreadRigs or truncated; none of those says gone.
+          const whole = !ag.body.why && !ag.body.readAt && !ag.body.slow && !ag.body.truncated && !(Array.isArray(ag.body.unreadRigs) && ag.body.unreadRigs.length);
+          if (!ag.body.agents.some((x) => x?.seat === seat)) {
+            if (!whole) return tooSlow();
+            pairedSeen.delete(seenKey); return json(res, 404, { ok: false, why: "That agent isn't on that machine now." });
+          }
+          if (pairedSeen.size > 500) pairedSeen.clear();
+          pairedSeen.set(seenKey, { at: Date.now(), mach });
+        }
         // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
         // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
-        const sessionsOf = async () => {
+        const sessionsOf = async (/** @type {boolean} */ stale = false) => {
           const key = `${mach.id}|${seat}`, hit = pairedSessions.get(key);
-          if (hit && Date.now() - hit.at < PAIRED_SESSIONS_MS) return hit.ss;
+          if (hit && Date.now() - hit.at < (stale ? PAIRED_SESSIONS_STALE_MS : PAIRED_SESSIONS_MS)) return hit.ss;
           const ss = sessionsAnswer(...await call(viewer, `remote/${mach.id}/${seat}/sessions`));
           if (ss.ok !== false && ss.supported === true) { if (pairedSessions.size > 500) pairedSessions.clear(); pairedSessions.set(key, { at: Date.now(), ss }); }
           return ss;
         };
-        if (ph[3] === "sessions") return json(res, 200, await sessionsOf());
+        if (ph[3] === "sessions") { const ss = await within(sessionsOf()); return ss === LATE ? tooSlow() : json(res, 200, ss); }
+        // A search, or a page forward from a hit: the same record reads with the provider's find / forward.
+        const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+        if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+        const shape = look ? searchAnswer : forwardAnswer;
+        const back = look || fwd || pageBack(url.searchParams);
+        if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
         if (ph[3] === "current") {
-          const ss = await sessionsOf();
+          // A press (page back, search, page forward) spends its time on the record, never on a fresh session list first.
+          const ss = await within(sessionsOf(!!(look || fwd || url.searchParams.has("before"))));
           mark("sessions");
+          if (ss === LATE) return tooSlow();
           if (ss.ok === false || ss.supported !== true) return json(res, 200, ss);
           const cid = ss.current?.id;
           if (typeof cid !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(cid)) return json(res, 200, { ok: true, supported: true, none: true,
             // Core marks a session current only while the seat runs: a stopped seat has none, and its last conversation is the newest earlier one.
             ...(Array.isArray(ss.earlier) && ss.earlier.length ? { earlier: true } : {}) });
-          const [code, c] = await call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`);
+          // The record gets what's left of the deadline (box-chat's own press deadline is never longer).
+          // Held to the same deadline here too: a provider that ignores pressMs (an older one) never keeps the press past its budget.
+          const got = await within(call(viewer, `remote/${mach.id}/${seat}/earlier/${cid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) }));
+          if (got === LATE) return tooSlow();
+          const [code, c] = got;
           mark("record");
-          const ea = earlierAnswer(code, c);
+          if (look) return json(res, 200, { ...shape(code, c), current: true });
+          if (fwd) return json(res, 200, { ...forwardAnswer(code, c, null, back), current: true });
+          const ea = earlierAnswer(code, c, back);
           // Its own words: box-chat's reason names an earlier session (a paired Core refusing the read: 401).
-          if (ea.ok === false && ea.why) ea.why = "This agent's conversation couldn't be read.";
+          // Except a read too slow for the link: box-chat's own words say that, and what fixes it.
+          if (ea.ok === false && ea.why && ea.error !== "older_core_too_slow" && ea.error !== "read_too_slow" && ea.error !== "conversation_too_slow") ea.why = "This agent's conversation couldn't be read.";
           return json(res, 200, { ...ea, current: true });
         }
         const sid = url.searchParams.get("session") ?? "";
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-        return json(res, 200, earlierAnswer(...await call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`)));
+        const egot = await within(call(viewer, `remote/${mach.id}/${seat}/earlier/${sid}`, { ...back, pressMs: Math.max(1, budgetEnd - Date.now()) }));
+        if (egot === LATE) return tooSlow();
+        const [ecode, ec] = egot;
+        return json(res, 200, look ? shape(ecode, ec) : fwd ? forwardAnswer(ecode, ec, null, back) : earlierAnswer(ecode, ec, back));
       }
       // A paired machine's agent's Terminal (Core's relay): the same answer as a local agent's, with that machine's socket. It
       // carries no screen text and no size: the screen comes only through the socket, and no pane size is read for a seat on another machine.
@@ -4345,8 +4642,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // The read is made as the same caller the send is (box-chat answers with the address this viewer's sends are marked with), so
           // the viewer's own Studio sends read "You" (asSender).
           await asSender(req, viewer);
-          let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) });
-          const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a) }); }
+          // A page back through the current conversation (?before, ?after, ?generation): the window ending at before, as the earlier routes.
+          const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+          if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          const back = look || fwd || pageBack(url.searchParams);
+          if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          let [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back });
+          const b = await fresher(code); if (b) { a = b; [code, c] = await call(viewer, a.key, { headers: { "x-openrig-conversation": a.conversation ?? "" }, ...named(a), ...back }); }
+          // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
+          // and it carries no Send facts (the thread's own read does).
+          if (look) return json(res, 200, searchAnswer(code, c));
+          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req), req), back));
+          if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
+            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req)))) : { ...UNCONFIRMED_PAGE })
+            : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.
           if (code !== 200) return json(res, code, { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...(c?.terminal === true ? { terminal: true } : {}) });
@@ -4355,7 +4664,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), ...windowFacts(c), messages: await markNotices(chatMessages(c.messages, await labelsFor(key, req))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -4365,7 +4674,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "earlier") {
           const sid = url.searchParams.get("session") ?? "";
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(sid)) return json(res, 404, { ok: false, why: "That earlier session isn't this agent's." });
-          return json(res, 200, earlierAnswer(...await call(viewer, `${a.key}/earlier/${sid}`, named(a))));
+          const look = searchAsk(url.searchParams), fwd = look === undefined ? forwardAsk(url.searchParams) : undefined;
+          if (look === null || fwd === null) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          const back = look || fwd || pageBack(url.searchParams);
+          if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
+          const [code, c] = await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back });
+          return json(res, 200, look ? searchAnswer(code, c) : fwd ? forwardAnswer(code, c, null, back) : earlierAnswer(code, c, back));
         }
         if (what === "send" && req.method === "POST") {
           // Attribution (asSender): this computer's owner on its own page (the configured customer caller), or behind a door the admitted

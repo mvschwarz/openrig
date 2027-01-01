@@ -320,7 +320,7 @@ function latestSeatNode(db: Database.Database, sessionName: string): { node_id: 
   `).get(sessionName) as { node_id: string; runtime: string | null; cwd: string | null } | undefined;
 }
 
-function resolveSeatNode(db: Database.Database, session: string) {
+export function resolveSeatNode(db: Database.Database, session: string) {
   const direct = latestSeatNode(db, session);
   if (direct) return { node: direct, sessionName: session };
   const sessionName = physicalSessionName(db, session);

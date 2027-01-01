@@ -52,8 +52,8 @@ describe("the stdio server's tool profile", () => {
     const full = (await connect({ toolProfile: "full", frontDoor: true })).tools;
     expect((await connect({ frontDoor: true })).tools).toEqual(full);
     expect((await connect({})).tools).toEqual(full);
-    expect(full).toHaveLength(39);
-    expect(full).toEqual(expect.arrayContaining(["rig_queue_wait", "rig_queue_handoff", "rig_queue_unclaim", "rig_context_get", "rig_up", "rig_bundle_inspect"]));
+    expect(full).toHaveLength(40);
+    expect(full).toEqual(expect.arrayContaining(["rig_queue_wait", "rig_queue_handoff", "rig_queue_unclaim", "rig_queue_tag", "rig_context_get", "rig_up", "rig_bundle_inspect"]));
   });
 
   it("keeps the instruction mode: lean front-door and lean member instructions name only tools they list, and say how to get every tool", async () => {

@@ -17,9 +17,153 @@ import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.
 import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
-import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import { lastClaudeSettingsEntry, transportClaudeSettings, withClaudeSeatFolder } from "../src/adapters/claude-settings-transport.js";
 import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import { compactionPacketRoot } from "../src/domain/managed-restore-read-access.js";
+import { prepareCodexSeatFolder } from "../src/domain/codex-team-workspace.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { shellWords } from "../src/adapters/shell-quote.js";
+
+const notesRoots: string[] = [];
+function blockedLaunchTelemetry(): import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry {
+  const configDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-block-policy-")); notesRoots.push(configDir);
+  fs.writeFileSync(nodePath.join(configDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
+  return async input => withClaudeSeatFolder(input.args, input.seatFolder, { session: input.session }, input.cwd,
+    input.warnings, { configDir, onSeatFolderAdded: input.onSeatFolderAdded });
+}
+function readLaunchSettings(args: string[]) {
+  const value = lastClaudeSettingsEntry(args)?.value ?? "{}";
+  return JSON.parse(value.startsWith("{") ? value : fs.readFileSync(value, "utf8"));
+}
+afterEach(() => { for (const root of notesRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+describe("Claude's own topology folder", () => {
+  const name = "dev-builder@lab";
+  const argvOf = (command: string) => execFileSync("/bin/sh", ["-c",
+    `claude() { printf '%s\\n' "$@"; }; ${command}`], { encoding: "utf8" }).trimEnd().split("\n");
+
+  it.each([false, true].flatMap(managed => ["fresh", "resume", "fork"].map(kind => ({ managed, kind }))))(
+    "$kind (managed: $managed) adds only the destination seat folder in launch settings", async ({ managed, kind }) => {
+      const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-seat's folder-"));
+      try {
+        const folder = nodePath.join(root, "rigs", "lab", "seats", "dev-builder");
+        const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+        let args: string[] = [];
+        const prepareSeatFolder = vi.fn((seat: string) => prepareCodexSeatFolder(seat, root));
+        const adapter = new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), tmux, fsOps: mockFs(), sleep: async () => {}, prepareSeatFolder,
+          ...(managed ? { claudeManagedLaunch: { prepare: async () => ({ command: (sent: readonly string[]) => {
+            args = [...sent]; return "managed-claude";
+          }, configDir: "/fixture" }) } as never } : {}) });
+        const result = await adapter.launchHarness({ ...makeBinding(), ...(managed ? { permissionMode: "plan" } : {}) }, {
+          name, ...(kind === "resume" ? { resumeToken: "old" } : {}),
+          ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}),
+        });
+        expect(result.ok).toBe(true);
+        if (!managed) args = argvOf(vi.mocked(tmux.sendText).mock.calls[0]![1]);
+        expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name, true);
+        expect(args).not.toContain("--add-dir");
+        const settings = readLaunchSettings(args);
+        expect(settings.permissions.additionalDirectories).toEqual([folder]);
+        expect(fs.statSync(folder).isDirectory()).toBe(true);
+        if (managed) expect(args.slice(0, 2)).toEqual(["--permission-mode", "plan"]);
+        if (kind === "fork") expect(args).toContain("--fork-session");
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+  it.each([[], ["--add-dir", "/authored", "--settings", JSON.stringify({ permissions: {
+    additionalDirectories: ["/kept"], deny: ["Write(/blocked/**)"] }, env: { EDITOR: "fixture" } })],
+    [`--settings=${JSON.stringify({ permissions: { additionalDirectories: ["/topology/own"] } })}`]].map(captured => ({ captured })))(
+    "a captured continuation preserves authored settings and adds its own folder only once: $captured", async ({ captured }) => {
+      const folder = "/topology/own";
+      const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+      let args: string[] = [];
+      const adapter = new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), tmux, fsOps: mockFs(), sleep: async () => {}, prepareSeatFolder: () => folder,
+        claudeManagedLaunch: { prepare: async () => ({ command: (sent: readonly string[]) => { args = [...sent]; return "managed"; }, configDir: "/fixture" }) } as never });
+      expect((await adapter.launchHarness({ ...makeBinding(), permissionMode: "plan", claudeLaunch: { args: captured, warnings: [] } },
+        { name, resumeToken: "same" })).ok).toBe(true);
+      const settings = readLaunchSettings(args);
+      expect(settings.permissions.additionalDirectories.filter((dir: string) => dir === folder)).toEqual([folder]);
+      expect(args.filter(arg => arg === "--settings" || arg.startsWith("--settings="))).toHaveLength(1);
+      if (captured.includes("/authored")) {
+        expect(args.slice(0, 2)).toEqual(["--add-dir", "/authored"]);
+        expect(settings).toMatchObject({ permissions: { additionalDirectories: ["/kept", folder], deny: ["Write(/blocked/**)"] }, env: { EDITOR: "fixture" } });
+      } else expect(args).not.toContain("--add-dir");
+      expect(args).toContain("same");
+    });
+
+  it("a linked seat folder adds no directory and leaves the link target untouched", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-seat-link-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const target = nodePath.join(root, "elsewhere"), seats = nodePath.join(root, "rigs/lab/seats");
+      fs.mkdirSync(target); fs.mkdirSync(seats, { recursive: true });
+      fs.symlinkSync(target, nodePath.join(seats, "dev-builder"));
+      const tmux = mockTmux();
+      const prepareSeatFolder = vi.fn((seat: string) => prepareCodexSeatFolder(seat, root));
+      const adapter = new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), tmux, fsOps: mockFs(), prepareSeatFolder });
+      expect((await adapter.launchHarness(makeBinding(), { name })).ok).toBe(true);
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name, true);
+      const args = argvOf(vi.mocked(tmux.sendText).mock.calls[0]![1]);
+      expect(args).not.toContain("--add-dir");
+      expect(readLaunchSettings(args).permissions?.additionalDirectories).toBeUndefined();
+      expect(fs.readdirSync(target)).toEqual([]);
+    } finally { warn.mockRestore(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("an in-place restart prepares its current folder while keeping captured directories", async () => {
+    const prepareSeatFolder = vi.fn(() => "/new-topology/own");
+    const adapter = new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), tmux: mockTmux(), fsOps: mockFs(), prepareSeatFolder });
+    const result = await adapter.buildRestartCommand(makeBinding(), { resumeToken: "same", executable: "claude", configDir: null,
+      args: ["--settings", JSON.stringify({ permissions: { additionalDirectories: ["/recorded/own"] } }), "--permission-mode", "plan"] });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      const settings = readLaunchSettings(shellWords(result.command)!);
+      expect(settings.permissions.additionalDirectories).toEqual(["/recorded/own", "/new-topology/own"]);
+    }
+    expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(makeBinding().tmuxSession, true);
+  });
+
+  it.each([false, true])("in-place restart (managed: %s) survives a malformed folder configuration", async managed => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-restart-config-"));
+    try {
+      const config = nodePath.join(root, "config.json"); fs.writeFileSync(config, "{broken");
+      const prepareSeatFolder = vi.fn(() => String(new SettingsStore(config).resolveOne("topology.root").value));
+      const adapter = new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), tmux: mockTmux(), fsOps: mockFs(), prepareSeatFolder, ...(managed ? {
+        claudeManagedLaunch: { prepare: async () => ({ warnings: [], command: () => "managed-claude" }) } as never,
+      } : {}) });
+      const result = await adapter.buildRestartCommand({ ...makeBinding(), ...(managed ? { permissionMode: "plan" } : {}) }, {
+        resumeToken: "same", executable: "claude", configDir: null, args: ["--model", "kept"] });
+      expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder")] });
+      expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(makeBinding().tmuxSession, true);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true].flatMap(managed => ["fresh", "resume", "fork"].map(kind => ({ managed, kind }))))(
+    "$kind (managed: $managed) still starts when the folder lookup fails", async ({ managed, kind }) => {
+      const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-folder-config-"));
+      try {
+        const config = nodePath.join(root, "config.json");
+        fs.writeFileSync(config, "{broken");
+        const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+        const deps = { tmux, fsOps: mockFs(), sleep: async () => {}, ...(managed ? {
+          claudeManagedLaunch: { prepare: async () => ({ command: () => "managed-claude", configDir: "/fixture" }) } as never,
+        } : {}) };
+        const binding = { ...makeBinding(), ...(managed ? { permissionMode: "plan" as const } : {}) };
+        const opts = { name, ...(kind === "resume" ? { resumeToken: "same" } : {}),
+          ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) };
+        const baseline = await new ClaudeCodeAdapter(deps).launchHarness(binding, opts);
+        expect(baseline.ok).toBe(true);
+        vi.mocked(tmux.sendText).mockClear(); vi.mocked(tmux.sendShellCommand).mockClear();
+        const prepareSeatFolder = vi.fn((seat: string) => prepareCodexSeatFolder(seat,
+          String(new SettingsStore(config).resolveOne("topology.root").value)));
+        const result = await new ClaudeCodeAdapter({ launchTelemetry: blockedLaunchTelemetry(), ...deps, prepareSeatFolder }).launchHarness(binding, opts);
+        expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("seat folder"),
+          ...(baseline.ok ? baseline.warnings ?? [] : [])] });
+        expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(name, true);
+        expect(managed ? tmux.sendShellCommand : tmux.sendText).toHaveBeenCalledOnce();
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+});
 
 // Exact command assertions describe default launches; managed-restore-read-access covers explicit daemon/seat roots.
 beforeEach(() => { vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", undefined); });
@@ -28,6 +172,31 @@ afterEach(() => { vi.unstubAllEnvs(); });
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
   capture: { lines: expect.any(Number), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/), columns: null, rows: null },
+});
+
+describe("Claude directory trust is never ready or auto-driven", () => {
+  const dialog = fs.readFileSync(new URL("./fixtures/claude-additional-directory-2.1.357.txt", import.meta.url), "utf8")
+    .split("\n").filter(row => !row.startsWith("# ")).join("\n");
+
+  it("checkReady reports the native dialog as attention, not a ready process", async () => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts: true });
+    expect(await adapter.checkReady(makeBinding())).toMatchObject({ ready: false, code: "claude_additional_directory_gate" });
+    expect(isAttentionRequiredReadinessCode("claude_additional_directory_gate")).toBe(true);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("resume reports attention without choosing an option (autoDrive: %s)", async autoDriveProviderPrompts => {
+    const tmux = mockTmux();
+    vi.mocked(tmux.capturePaneContent).mockResolvedValue(dialog);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), autoDriveProviderPrompts, sleep: async () => {} });
+    expect(await adapter.launchHarness(makeBinding(), { name: "dev-builder@demo", resumeToken: "same" }))
+      .toMatchObject({ ok: false, recovery: "attention_required" });
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(tmux.sendKeys).mock.calls.map(call => call[1])).toEqual([["Enter"]]);
+  });
 });
 
 // The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
@@ -1724,6 +1893,18 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude is waiting for project MCP server approval before the session can become interactive." });
     });
 
+    // A known gate waits on the person; it's attention, not a resume OpenRig couldn't prove.
+    it.each([
+      ["workspace trust", "Accessing workspace:\nYes, I trust this folder"],
+      ["a project MCP server's approval", "new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm"],
+    ])("isn't marked an unproven resume when Claude waits at %s", async (_gate, screen) => {
+      for (const paneCommand of [undefined, "node", "claude"]) {
+        const { result } = await run({ ...(paneCommand ? { paneCommand } : {}), screen: (read) => (read < 2 ? "" : screen) });
+        expect(result, String(paneCommand)).toMatchObject({ ok: false, recovery: "attention_required" });
+        expect(result, String(paneCommand)).not.toHaveProperty("resumeUnproven");
+      }
+    });
+
     it("marks the seat resumed when Claude draws its screen after the first window", async () => {
       const { result, reads } = await run({ screen: (read) => (read < 24 ? "" : tui) });
       expect(result).toMatchObject({ ok: true, resumeToken: "abc-123" });
@@ -1743,6 +1924,7 @@ describe("Claude Code runtime adapter", () => {
         probe: probeEvidence,
         error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
         recovery: "attention_required",
+        resumeUnproven: true,
         evidence: "something Claude draws that no probe knows",
         appliedLaunch: keptAppliedLaunch,
       });
@@ -1834,7 +2016,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       // An earlier launch's "No conversation found" can still be on screen in a reused pane. While the staged launch is
@@ -1844,7 +2026,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly, screen: () => earlierNotFound });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       it("resumes when the shell then reads the launch past an earlier launch's \"No conversation found\"", async () => {
@@ -1913,7 +2095,7 @@ describe("Claude Code runtime adapter", () => {
           const { result } = await run({ launchScript: { readAt: 0 }, rows: () => [{ ...pane, tpgid: 11 }, launchScript],
             screen: () => `${earlierNotFound}${typed}\n` });
           expect(result, JSON.stringify(result)).toMatchObject({ ok: false, recovery: "attention_required",
-            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
         });
 
         // The reviewer's cells (review50-r2, reviewer-count-edges.patch), with the typed line the pane shows once the
@@ -1991,6 +2173,7 @@ describe("Claude Code runtime adapter", () => {
             probe: probeEvidence,
             error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
             recovery: "attention_required",
+            resumeUnproven: true,
             evidence: "No conversation found with session ID: abc-123\n",
             appliedLaunch: keptAppliedLaunch,
           });
