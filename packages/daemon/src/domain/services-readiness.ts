@@ -46,11 +46,20 @@ export async function evaluateWaitTargets(
     } else if (target.condition === "healthy" && target.service) {
       // Every replica must be healthy. An unhealthy replica takes priority
       // over a starting replica, regardless of Compose's row order.
-      const replicas = composeStatuses?.filter((s) => s.name === target.service) ?? [];
-      const svc = replicas.find((s) => s.health !== "healthy" && s.health !== "starting")
-        ?? replicas.find((s) => s.health === "starting")
-        ?? replicas[0];
-      if (!svc) {
+      const rows = composeStatuses?.filter((s) => s.name === target.service) ?? [];
+      // Compose ps --all also includes past runs. Keep exits visible when
+      // nothing is running, without letting an old exit block a new run.
+      const replicas = rows.some((s) => s.state === "running")
+        ? rows.filter((s) => s.state !== "exited" && s.state !== "dead")
+        : rows;
+      const known = replicas.filter((s) => s.kind !== "unknown");
+      const svc = known.find((s) => s.health !== "healthy" && s.health !== "starting")
+        ?? known.find((s) => s.health === "starting")
+        ?? known[0];
+      if (known.length < replicas.length && (!svc || svc.health === "healthy")) {
+        // A container that may be a one-off of docker compose run neither satisfies the wait nor fails it.
+        results.push({ target, status: "pending", detail: `Service '${target.service}': docker inspect didn't say whether a container is a replica or a one-off of docker compose run` });
+      } else if (!svc) {
         results.push({ target, status: "unhealthy", detail: `Service '${target.service}' not found in compose status` });
       } else if (svc.health === "healthy") {
         results.push({ target, status: "healthy", detail: null });

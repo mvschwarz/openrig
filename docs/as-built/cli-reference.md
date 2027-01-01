@@ -166,7 +166,20 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon status` | — | — |
 | `rig daemon restart` | — | — |
 | `rig daemon startup` | `[on\|off]` | `--print` |
+| `rig daemon rig-links` | — | `--point-to <path>`<br>`--json` |
 | `rig daemon logs` | — | `--follow` |
+
+A seat launch puts a folder first on the seat's PATH, holding one `rig` link to the CLI that launched it
+(`$OPENRIG_HOME/run/seat-bin/<folder>/rig`). When the daemon starts, it points the links OpenRig made in its home at its
+own CLI, so a seat kept running across an upgrade to an install in another folder runs that CLI at its next `rig` call.
+A link counts as OpenRig's only when its folder is named for where it leads, or the home's record
+(`run/seat-bin-links.json`) says OpenRig pointed it there. A folder holding anything besides `rig`, a `rig` that isn't a
+link, or a link something else changed is left as it is and named in `daemon.log`. Windows folders hold scripts, not
+links, and are left alone. `rig daemon rig-links` lists where each link leads, with no daemon needed; `--point-to` points
+the links OpenRig made at another installed OpenRig CLI (its package folder or rig entry file) and exits 1 when one
+couldn't be pointed. Run it with the daemon stopped before starting a release that doesn't point the links itself
+(0.8.5 or earlier), so that release's launches find their own link, and before removing the current release, whose
+`rig` has this command.
 
 ### status
 
@@ -420,10 +433,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig host` | — | — |
-| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
+| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
+| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
 | `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--headers-file <path>`<br>`--json` |
 | `rig host dial-home [address]` | — | `--attempt <id>`<br>`--status`<br>`--remove`<br>`--headers-file <path>`<br>`--bearer <token>`<br>`--json` |
@@ -1226,6 +1239,10 @@ for input and receipt examples, rollback, and snapshot behavior.
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig restore-check` | — | `--json`<br>`--full`<br>`--ready`<br>`--rig <name>`<br>`--no-queue`<br>`--no-hooks` |
+
+For a stopped Pi seat that restore would stop for lack of a resume token, `rig restore-check` and the restore preview
+(`rig up <rig> --existing --plan`) end their text with `Conversation record: unused.`, `used.` or `unknown.` The line
+reports what the seat's runner recorded when it last stopped. It changes no verdict and nothing restore does.
 
 ### restore-packet
 

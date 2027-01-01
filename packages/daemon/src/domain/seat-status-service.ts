@@ -7,7 +7,7 @@ import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import { RigRepository } from "./rig-repository.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
-import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory, getNodeInventoryEntry } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory, getNodeInventoryEntry, providerFailureSinceLimit, retainedProviderFailure } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -59,6 +59,8 @@ export interface SeatStatus {
   session_status: string | null;
   /** The same capture-free activity projection served by rig ps --nodes. */
   activityState?: NodeInventoryEntry["activityState"];
+  /** Beside a held usage limit only: the current sign-in or billing failure (reason, Claude's value, when), as rig ps serves it. */
+  agentActivity?: NodeInventoryEntry["agentActivity"];
   /** A seat attached from an outside program (`rig attach`): its liveness is unknown to OpenRig, and its own newest queue
    *  action is the only evidence (node-inventory's externalAttachment). */
   external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
@@ -132,7 +134,7 @@ export class SeatStatusService {
   private env: NodeJS.ProcessEnv;
   private nativeHome: string | undefined;
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
-  private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
+  private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode"> & Partial<Pick<AgentActivityStore, "latestUnsupersededProviderFailure">>;
   private seatActivity?: SeatActivityService;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
@@ -275,6 +277,7 @@ export class SeatStatusService {
       ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
       ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
       ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
+      ...this.providerFailureUnderLimit(entry),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
       occupant_lifecycle: entry.occupantLifecycle,
@@ -289,6 +292,20 @@ export class SeatStatusService {
       permissions: this.permissionStatus(entry.nodeId, entry.runtime, entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? seatRef),
       terminalPolicy: this.terminalPolicyStatus(entry.nodeId, entry.runtime),
     };
+  }
+
+  /** #99: beside a held usage limit, the current sign-in or billing failure the rollup serves for it (servedUnderUsageLimit):
+   *  the occupant's last one no newer turn superseded, no older than the limit. Waiting for the reset won't fix it, so the
+   *  status carries it as the seat's activity. A question the oracle counts stays the activity, and a seat whose executor is
+   *  confirmed stopped has no activityState, so neither gets one. */
+  private providerFailureUnderLimit(entry: NodeInventoryEntry): { agentActivity?: NodeInventoryEntry["agentActivity"] } {
+    const state = entry.activityState;
+    if (!state?.usageLimit || state.needsInput.count > 0) return {};
+    try {
+      const failure = retainedProviderFailure(this.activityStore, { nodeId: entry.nodeId, sessionName: entry.canonicalSessionName,
+        runtime: entry.runtime, now: new Date() }, null);
+      return failure && providerFailureSinceLimit(failure, state.usageLimit, entry.runtime) ? { agentActivity: failure } : {};
+    } catch { return {}; }
   }
 
   private permissionStopStatus(entry: NodeInventoryEntry): PermissionStopStatus {

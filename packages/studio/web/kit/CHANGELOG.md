@@ -1,5 +1,13 @@
 # OpenRig UI kit: changelog
 
+## 1.40.2 (2026-12-31)
+
+- **A menu's typeahead finds an item named by a label (`menu.mjs` itemName):** an item's typeahead name is its `aria-label`, else the
+  words of what its `aria-labelledby` names, else its own words (without the note in its `<small>`), as before. A switch or other input
+  item whose words sit beside it (Core's tab-title and app-badge toggles) is found by typing its name.
+- **A person's row icon keeps its size (`.or-person-ic` `flex: none`):** beside a long computer or agent name on a phone, where a page lets
+  the chip's words wrap, the icon shrank (10 px wide at 390); it stays 13 px.
+
 ## 1.40.1 (2026-12-30)
 
 - **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override` tries `minimal-ui` before

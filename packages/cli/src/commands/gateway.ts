@@ -2,6 +2,7 @@ import { nobodyRegistered, REGISTRATION_OFFER } from "../person-registration-off
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
+import { textBridgeCommand } from "../text-bridge/command.js";
 // The human registry is home-state owned by the daemon; the verb LAZY-imports the narrow
 // @openrig/daemon/gateway-human-registry surface at invocation (the C3/crash-cart dep rail —
 // one source, no twin). Type-only import keeps the surface off the eager cli graph.
@@ -84,6 +85,9 @@ export interface HumanReadinessView {
   reason: string;
   nextAction: string | null;
   checkedAt?: string;
+  /** The person's urgent text route, reported beside the primary channel (never gating it). */
+  textRoute?: { state: string; problem?: string; joinedAt: string | null; verifiedAt: string | null; lastTextAt: string | null;
+    lastAcceptedAt: string | null; bridgeReachable: string; recordUnread?: string };
 }
 
 export type HumanReadinessLookup = (entityId: string) => Promise<HumanReadinessView>;
@@ -91,7 +95,7 @@ export type HumanReadinessLookup = (entityId: string) => Promise<HumanReadinessV
 export async function daemonHumanReadiness(entityId: string): Promise<HumanReadinessView> {
   try {
     const { DaemonClient } = await import("../client.js");
-    const response = await new DaemonClient().get<{ ok?: boolean; readiness?: HumanReadinessView; error?: unknown; message?: unknown }>(
+    const response = await new DaemonClient().get<{ ok?: boolean; readiness?: HumanReadinessView; textRoute?: HumanReadinessView["textRoute"]; error?: unknown; message?: unknown }>(
       `/api/gateway/human/${encodeURIComponent(entityId)}/readiness`,
     );
     if (response.status !== 200) {
@@ -109,7 +113,8 @@ export async function daemonHumanReadiness(entityId: string): Promise<HumanReadi
       || (readiness.checkedAt !== undefined && typeof readiness.checkedAt !== "string")) {
       throw new Error("HTTP 200: malformed delivery readiness response");
     }
-    return readiness;
+    const textRoute = response.data?.textRoute;
+    return textRoute && typeof textRoute === "object" && typeof textRoute.state === "string" ? { ...readiness, textRoute } : readiness;
   } catch (error) {
     return {
       state: "indeterminate",
@@ -654,9 +659,11 @@ Examples:
     .description("Show the effective record: fragment values + which defaults filled the rest, with provenance")
     .option("--json", "Complete record as JSON")
     .action(async (entityId: string, opts: { json?: boolean }) => {
-      const { showHuman, participantsView } = await import("@openrig/daemon/gateway-human-registry");
+      const { showHuman, participantsView, readTextRoutesFile } = await import("@openrig/daemon/gateway-human-registry");
       const res = showHuman(entityId);
       if (!res.ok) { console.error(`refused: ${res.error}`); process.exitCode = 1; return; }
+      const textRoutes = readTextRoutesFile();
+      const textRoute = textRoutes.ok ? textRoutes.file.routes[entityId] ?? null : undefined;
       // The person's organization, groups, policy and whether they're the default come from the participant side file.
       const view = participantsView();
       const placement = view.ok ? view.participants.find((p) => p.id === entityId) : undefined;
@@ -664,7 +671,8 @@ Examples:
         ? { organization: placement.organization, groups: placement.groups, default: placement.default, policy: placement.policy }
         : { unavailable: view.ok ? "not found" : view.error };
       const sideFileError = view.ok ? view.sideFile.error : undefined;
-      const r = { ...res.record, participant, ...(sideFileError ? { participantFileError: sideFileError } : {}), deliveryReadiness: await humanReadiness(entityId) };
+      const r = { ...res.record, participant, ...(sideFileError ? { participantFileError: sideFileError } : {}), deliveryReadiness: await humanReadiness(entityId),
+        textRoute: textRoute === undefined ? { unavailable: (textRoutes as { error: string }).error } : textRoute };
       if (opts.json) { console.log(JSON.stringify({ ok: true, record: r })); return; }
       console.log(`${r.entityId} (${r.address}) — "${r.displayName}"`);
       console.log(`  fragment: ${r.fragmentPath}`);
@@ -680,20 +688,41 @@ Examples:
       });
       console.log(`  delivery-readiness: ${r.deliveryReadiness.state} (${r.deliveryReadiness.reason})`);
       if (r.deliveryReadiness.nextAction) console.log(`  next: ${r.deliveryReadiness.nextAction}`);
+      if (textRoute) {
+        const tr = r.deliveryReadiness.textRoute;
+        console.log(`  text-route: ${textRoute.connectorRef} filter=${textRoute.filter} content=${textRoute.content}${textRoute.paused ? " paused" : ""}${tr ? ` state=${tr.state}${tr.problem ? ` (${tr.problem})` : ""}` : ""}`);
+        // A time the daemon couldn't read is unknown, never "not yet" or "none".
+        const unread = tr?.recordUnread !== undefined || tr?.state === "indeterminate";
+        const at = (value: string | null, none: string) => value ?? (unread ? "unknown" : none);
+        if (tr) console.log(`  text-route-history: joined ${at(tr.joinedAt, "not yet")}, verified ${at(tr.verifiedAt, "not yet")}, last text ${at(tr.lastTextAt, "none")}, last accepted by the bridge ${at(tr.lastAcceptedAt, "none")} (accepted is custody, not arrival); bridge reachable: ${tr.bridgeReachable}`);
+      }
+      else if (textRoute === null) console.log("  text-route: none state=not-configured");
+      else console.log(`  text-route: unavailable (${(textRoutes as { error: string }).error})`);
     });
 
   human
     .command("set <entityId> <field> <value>")
-    .description("Edit one field through the verb (same validation as add; re-projection immediate). Fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (the person's Slack subscription: every-ask, the default, posts every ask to Slack too; urgent-only posts only asks created with --alert, the rest wait on Steering and the TUI; or unset), permission-alert-delay (whole minutes, 1 or more: when a seat stops at a permission prompt, wait that long before OpenRig's alert posts to this person, and post nothing if the prompt is answered first; the alert still reaches agents at once; or unset to post at once, the default), binding.<n> (a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding); and, kept in the participant side file: organization (an id, or unset), groups (comma-separated ids, or unset), policy (text, @<path> to read a file, or unset)")
+    .description("Edit one field through the verb (same validation as add; re-projection immediate). Fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (the person's Slack subscription: every-ask, the default, posts every ask to Slack too; urgent-only posts only asks created with --alert, the rest wait on Steering and the TUI; or unset), permission-alert-delay (whole minutes, 1 or more: when a seat stops at a permission prompt, wait that long before OpenRig's alert posts to this person, and post nothing if the prompt is answered first; the alert still reaches agents at once; or unset to post at once, the default), binding.<n> (a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding); and, kept in the participant side file: organization (an id, or unset), groups (comma-separated ids, or unset), policy (text, @<path> to read a file, or unset); and, kept in the text route side file: text-route (the connectorRef of the person's relay binding with role secondary and a handle, which texts their phone through a text bridge; or none to remove it), text-route.filter (urgent-only, the default: asks marked --alert and escalations; or every-interrupt), text-route.content (summary, the default: asker, one line and the reply code; or full), text-route.paused (true or false)")
     .option("--reason <reason>", "Reason recorded with connector binding changes", "update human binding")
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .addHelpText("after", `
+Adding a connector binding: binding.<n> with n the number of bindings the person has now (the next free slot) adds one
+beside the others, such as a secondary relay for an urgent text route, and leaves their other settings as they are.
+A person with no binding yet gets their first through rig gateway human add <entityId> --replace.
+
 Removing a connector binding (binding.<n> unset):
   - The one-primary rule stays: no replacement primary is chosen silently. If removing a primary binding would leave other bindings, the command refuses. To replace the primary in place, set its slot to the new primary spec; to promote an existing secondary binding, first save that binding's full spec (kind:connectorRef:secretsRef:role[:handle=<id>]) from rig gateway human show <entityId> --json, then unset that secondary slot, then find the primary's current slot in remainingBindings (or rig gateway human show <entityId> --json, since the primary's slot shifts down when a lower-index secondary is removed) and set it to the saved spec with role primary (promotion replaces the former primary binding; its connector reference and inbound handle are not retained as a secondary); to remove every binding, unset the secondary bindings first using their current slot indexes from remainingBindings or rig gateway human show <entityId>, then finish at binding.0 (once all secondaries are gone, the primary is at binding.0).
   - Remaining bindings are printed with their shifted binding.<n> slot indexes (the primary's slot shifts down too when a lower-index secondary is removed). Because indexes shift after removal, do not blindly retry 'binding.0 unset'; check remainingBindings, the receipt, or 'rig gateway human show <entityId>' before retrying.
   - Removing a binding keeps the person, their preferences, their other bindings and their open questions. Removing the last binding makes the current delivery episode inactive, so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain); the current delivery-outcome display may disappear too, while historical receipt notes remain. It does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.`)
     .action(async (entityId: string, field: string, value: string, opts: { reason: string; actor?: string }) => {
       const registry = await import("@openrig/daemon/gateway-human-registry");
+      // An urgent text route, kept in its own side file (gateway/text-routes.yaml) that older daemons don't read.
+      if (field === "text-route" || field.startsWith("text-route.")) {
+        const res = registry.setTextRoute(entityId, field, value);
+        if (!res.ok) { console.error(`refused: ${res.error}`); process.exitCode = 1; return; }
+        console.log(JSON.stringify({ ok: true, entityId, field, path: res.path, textRoute: res.file.routes[entityId] ?? null }));
+        return;
+      }
       if (field === "organization" || field === "groups" || field === "policy") {
         const clear = value === "unset";
         let input: Record<string, unknown>;
@@ -915,6 +944,9 @@ Removing a connector binding (binding.<n> unset):
         ? { ok: true, default: chosen.person.entityId, address: chosen.person.address, source: chosen.source }
         : { ok: true, default: null, reason: chosen.source === "none" ? chosen.reason : null }));
     });
+
+  // The reference text bridge (urgent asks by SMS beside Slack): a local program between the relay and the phone hardware.
+  cmd.addCommand(textBridgeCommand());
 
   return cmd;
 }
