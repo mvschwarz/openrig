@@ -465,8 +465,8 @@ const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
  *  request makes: after a restart, the start's own list (resync) sends them again. */
 const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean }>();
 /** How long the account may go without hearing the listed seats' provider holds, changed or not: it treats a report older
- *  than a few minutes as unknown, so an unchanged hold is told again this often. A send that failed, or that the account
- *  didn't acknowledge, is tried again after the same time. */
+ *  than a few minutes as unknown, so an unchanged hold is told again this often. A send that failed, or whose answer reads holds
+ *  but didn't acknowledge it, is tried again after the same time; an account that can't acknowledge holds yet waits an hour. */
 const HOLDS_FRESH_MS = 60_000;
 /** Per enrollment here, the provider holds last sent from this process, for the account installation they went to
  *  (`seats`, as sent), and the newest send the account acknowledged (`ackedObservedAt`, `ackedAt`). `retryAt`: that send
@@ -1311,8 +1311,9 @@ export class NetworkInstallationStore {
    *    can't left out) go when they changed,
    *    and otherwise once a minute after the account last acknowledged them, each time read fresh, with `observedAt` the time of
    *    that read. The account acknowledges them by answering `providerHolds: { accepted: true, observedAt }` with the same
-   *    time. An answer without it (an account from before holds) isn't an acknowledgement, so they go again a minute later; an
-   *    acknowledgement of another time is never taken for this one. Holds that can't be read aren't sent.
+   *    time. An answer with no providerHolds at all (an account from before holds) isn't an acknowledgement, and the same holds wait
+   *    the runtimes' hour; one that acknowledges another time is never taken for this one, and they go again in a minute. Changed
+   *    holds go at once either way. Holds that can't be read aren't sent.
    *  The call carries no participant list, so the account changes no membership and no key for it; nothing here changes
    *  either. An enrollment whose list is changing now is left for the next call: that change carries the runtimes itself. An
    *  account is never answered by sending a list. */
@@ -1391,7 +1392,10 @@ export class NetworkInstallationStore {
           if (ack?.accepted === true && ack.observedAt === observedAt && newer) {
             holdsSent.set(current.id, { account: current.installationId, seats: holdsText, ackedObservedAt: observedAt, ackedAt: now.getTime() });
           } else {
-            holdsUnacknowledged(HOLDS_FRESH_MS);
+            // No providerHolds in the answer at all: an account that can't acknowledge holds yet, so the same holds wait the
+            // runtimes' hour. An answer that reads holds but doesn't acknowledge this send goes again in a minute.
+            const reads = !!answer.body && typeof answer.body === "object" && "providerHolds" in (answer.body as object);
+            holdsUnacknowledged(reads ? HOLDS_FRESH_MS : RUNTIMES_REFUSED_RETRY_MS);
           }
         }
         return "sent";

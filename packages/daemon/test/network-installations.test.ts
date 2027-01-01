@@ -1156,26 +1156,34 @@ describe("each listed seat's provider hold", () => {
     expect(account.holdsSeen.at(-1)).toEqual({ observedAt: "2027-01-01T10:01:00.000Z", seats: { "dev-a@lab": LIMIT, "dev-b@lab": null } });
   });
 
-  it("an account from before holds answers 200 with no acknowledgement: the runtimes are taken, and the holds go again a minute later, not every round", async () => {
-    const { bindings } = await twoSeats();
+  it("an account from before holds answers 200 with no providerHolds: the runtimes are taken, and the same holds wait the runtimes' hour; changed ones go at once", async () => {
+    const { a, bindings } = await twoSeats();
     account.holdsAck = "none";
     const s = await store();
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
     const calls = account.runtimeOnly.length;
-    later(15_000);
+    later(60_000);
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
-    later(30_000);
+    later(58 * 60_000);
+    // Red before: sent again each minute.
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
     expect(account.runtimeOnly.length).toBe(calls);
-    later(15_000);
+    later(60_000);
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
     expect(account.runtimeOnly.length).toBe(calls + 1);
+    // A changed map still goes at once, inside the hour.
+    later(15_000);
+    holds.delete(a);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
+    expect(account.holdsSeen.at(-1)).toMatchObject({ seats: { "dev-a@lab": null, "dev-b@lab": null } });
     // Once it acknowledges, it's told a minute after that.
     account.holdsAck = "echo";
-    later(60_000);
+    later(60 * 60_000);
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
     later(30_000);
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
+    later(30_000);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
   });
 
   it("a hold that clears goes at once, as null for that seat", async () => {
