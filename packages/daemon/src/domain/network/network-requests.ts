@@ -1739,7 +1739,7 @@ export function noteEndedBindingRequests(deps: Pick<NetworkRequestDeps, "db" | "
   }
 }
 
-export type MirrorAnsweredElsewhere = "answered-here" | "withdrawn-here" | "closed-on-network" | "not-on-network";
+export type MirrorAnsweredElsewhere = "answered-here" | "withdrawn-here" | "closed-on-network" | "not-on-network" | "network-open" | "network-unconfirmed";
 
 /** The current card must be terminal here, not merely terminal when a caller started an awaited hub call. */
 function closedMirrorHere(deps: NetworkRequestDeps, receipt: RequestRow) {
@@ -1753,7 +1753,7 @@ function closedMirrorHere(deps: NetworkRequestDeps, receipt: RequestRow) {
   return here;
 }
 
-type MirrorCloseResult = { ok: true; outcome: MirrorAnsweredElsewhere; already?: true };
+type MirrorCloseResult = { ok: true; outcome: MirrorAnsweredElsewhere; already?: true; message?: string };
 
 /** Shared by the explicit close and connector cleanup, including the fresh read after the awaited hub show. */
 async function closeMirrorOnHub(deps: NetworkRequestDeps, receipt: RequestRow, hub: HubSession, machine: string, now: () => Date, seen?: HubItem): Promise<MirrorCloseResult> {
@@ -1775,25 +1775,47 @@ async function closeMirrorOnHub(deps: NetworkRequestDeps, receipt: RequestRow, h
     noteError(deps, receipt, MIRROR_COPY_UNKNOWN);
     throw new HubError("unavailable", MIRROR_COPY_UNKNOWN);
   }
-  if (handedOn(shown)) {
-    const { end, stopped } = await requestEndOnHub(hub, shown);
-    if (!end || handedOn(end) || !HUB_FINAL.has(end.state)) {
-      const message = stopped?.message ?? "The network copy has a waiting or unreadable successor, so it isn't confirmed closed yet.";
-      noteError(deps, receipt, message);
-      if (stopped) throw stopped;
-      throw new NetworkBindingError("mirror_still_open", message, 409);
-    }
-    shown = end;
-  }
+  const unfinished = (end: HubItem | null): MirrorCloseResult => {
+    const open = !!end && !handedOn(end) && !HUB_FINAL.has(end.state);
+    const message = open ? "The question is still open on the network. Its local answer or withdrawal is unchanged."
+      : "The network copy isn't confirmed closed. Its local answer or withdrawal is unchanged.";
+    noteError(deps, receipt, message);
+    return { ok: true, outcome: open ? "network-open" : "network-unconfirmed", message };
+  };
+  const { end } = await requestEndOnHub(hub, shown);
+  if (!end || handedOn(end)) return unfinished(null);
+  shown = end;
   if (HUB_FINAL.has(shown.state)) {
     finish(shown.state, "Already closed on the network");
     return { ok: true, outcome: "closed-on-network", already: true };
   }
+  // No supported close of the predecessor proves that its open successor is closed.
+  if (shown.qitemId !== receipt.hub_qitem_id) return unfinished(shown);
+  const confirmed = async (outcome: "answered-here" | "withdrawn-here", words: string, already = false): Promise<MirrorCloseResult> => {
+    let latest: HubItem;
+    try { latest = await hub.show(receipt.hub_qitem_id); }
+    catch (error) {
+      if (!(error instanceof HubError) || error.kind === "revoked") throw error;
+      return unfinished(null);
+    }
+    const { end: final } = await requestEndOnHub(hub, latest);
+    if (!final || handedOn(final) || !HUB_FINAL.has(final.state)) return unfinished(final);
+    if (already || handedOn(latest) || final.qitemId !== receipt.hub_qitem_id) {
+      finish(final.state, "Already closed on the network");
+      return { ok: true, outcome: "closed-on-network", already: true };
+    }
+    finish(outcome === "answered-here" ? "answered_here" : "withdrawn_here", words);
+    return { ok: true, outcome };
+  };
   const here = closedMirrorHere(deps, receipt);
   if (here.kind === "withdrawn") {
-    await hub.close(receipt.hub_qitem_id, { state: "done", closureReason: "canceled", resolution: `Withdrawn on ${machine}`, note: `The card was closed on ${machine} without an answer.` });
-    finish("withdrawn_here", `Withdrawn on ${machine}`);
-    return { ok: true, outcome: "withdrawn-here" };
+    let already = false;
+    try { await hub.close(receipt.hub_qitem_id, { state: "done", closureReason: "canceled", resolution: `Withdrawn on ${machine}`, note: `The card was closed on ${machine} without an answer.` }); }
+    catch (error) {
+      if (!(error instanceof HubError) || error.code !== "qitem_closed") throw error;
+      already = true;
+    }
+    return confirmed("withdrawn-here", `Withdrawn on ${machine}`, already);
   }
   if (!hub.answeredElsewhere) throw new HubError("refused", "This network's hub can't close a question as answered elsewhere.", "answered_elsewhere_unsupported");
   const full = `Answered on ${machine}${here.answeredBy ? ` by ${here.answeredBy}` : ""}: ${here.resolution}`;
@@ -1803,9 +1825,7 @@ async function closeMirrorOnHub(deps: NetworkRequestDeps, receipt: RequestRow, h
   // An unnamed/unregistered answerer is credited to the relaying machine, never guessed to be this request's person.
   const answeredBy = here.answeredBy ? `person:${here.answeredBy}` : `the OpenRig machine ${machine}`;
   const closed = await hub.answeredElsewhere(receipt.hub_qitem_id, { resolution: line, answeredBy, note: `Answered on ${machine}.` });
-  if (closed.already) { finish("done", "Already closed on the network"); return { ok: true, outcome: "closed-on-network", already: true }; }
-  finish("answered_here", line);
-  return { ok: true, outcome: "answered-here" };
+  return confirmed("answered-here", line, closed.already === true);
 }
 
 /** Close a mirror from the card's recorded answer or withdrawal, never caller-supplied words or a guessed person.

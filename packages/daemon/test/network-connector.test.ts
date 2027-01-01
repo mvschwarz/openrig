@@ -237,7 +237,9 @@ class FakeHub {
       },
       answeredElsewhere: async (id, input) => {
         const item = get(id);
-        if (["done", "canceled", "denied", "failed"].includes(item.state)) return { already: true };
+        const theirs = this.raceClose.get(id);
+        if (theirs) Object.assign(item, theirs);
+        if (["done", "handed-off", "canceled", "denied", "failed"].includes(item.state)) return { already: true };
         this.elsewhere.push({ qitemId: id, ...input });
         Object.assign(item, { state: "done", closureReason: "superseded", resolution: input.resolution });
         return { already: false };
@@ -5137,7 +5139,7 @@ describe("network connector", () => {
         expect((await (await post("/requests/route-nothing/answered-elsewhere", {})).json()).error).toBe("request_not_found");
       });
 
-      it.each(["pending", "unreadable", "missing", "no successor"])("answered-elsewhere retains a handed-on copy with a %s successor", async (mode) => {
+      it.each(["pending", "unreadable", "missing", "no successor"].flatMap(mode => ["answer", "withdrawal"].map(local => [mode, local] as const)))("a local %s successor with a recorded %s stays usable without refusing the close", async (mode, local) => {
         const { post, card } = await setup();
         await card(CARD);
         const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
@@ -5147,10 +5149,15 @@ describe("network connector", () => {
         if (mode !== "missing") hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
           state: "pending", closureReason: null, successor: null });
         if (mode === "unreadable") hub.duringShow = (id) => { if (id === successor) throw new HubError("unavailable", "controlled successor read failure"); };
-        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The local answer." });
-        const response = await post(`/requests/${R1}/answered-elsewhere`, {});
-        expect(response.status).toBe(mode === "unreadable" ? 503 : 409);
-        expect((await response.json()).message).toMatch(/successor|controlled successor/);
+        repo.update({ qitemId: CARD, actorSession: local === "answer" ? MAYA : "advisor-lead@kernel", state: "done",
+          closureReason: local === "answer" ? "no-follow-on" : "canceled", resolution: local === "answer" ? "The local answer." : "Withdrawn locally." });
+        const recorded = repo.getById(CARD)!;
+        for (let retry = 0; retry < 3; retry++) {
+          const response = await post(`/requests/${R1}/answered-elsewhere`, {});
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({ ok: true, outcome: mode === "pending" ? "network-open" : "network-unconfirmed", message: expect.any(String) });
+          expect(repo.getById(CARD)).toEqual(recorded);
+        }
         expect(repo.getById(R1)?.state).toBe("blocked");
         expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: null });
         expect(hub.elsewhere).toHaveLength(0);
@@ -5165,6 +5172,28 @@ describe("network connector", () => {
         expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: expect.any(String) });
         expect(hub.elsewhere).toHaveLength(0);
         expect(hub.items.get(successor)?.resolution).toBe("The successor's answer.");
+      });
+
+      it.each(["answer", "withdrawal"].flatMap(local => ["pending", "final", "unreadable"].map(remote => [local, remote] as const)))("a %s racing a hub handoff preserves a %s successor and only settles a confirmed final answer", async (local, remote) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const successor = "hub-racing-successor";
+        hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: remote === "final" ? "done" : "pending", closureReason: remote === "final" ? "no-follow-on" : null,
+          resolution: remote === "final" ? "The network's final answer." : null, successor: null });
+        hub.raceClose.set(sent.hubQitemId, { state: "done", closureReason: "handed_off_to", successor });
+        if (remote === "unreadable") hub.duringShow = id => { if (id === successor) throw new HubError("unavailable", "controlled racing successor read failure"); };
+        repo.update({ qitemId: CARD, actorSession: local === "answer" ? MAYA : "advisor-lead@kernel", state: "done",
+          closureReason: local === "answer" ? "no-follow-on" : "canceled", resolution: local === "answer" ? "The local answer." : "Withdrawn locally." });
+        const recorded = repo.getById(CARD)!;
+        const response = await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ok: true,
+          outcome: remote === "final" ? "closed-on-network" : remote === "pending" ? "network-open" : "network-unconfirmed" });
+        expect(repo.getById(CARD)).toEqual(recorded);
+        expect(hub.items.get(successor)?.resolution).toBe(remote === "final" ? "The network's final answer." : null);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: remote === "final" ? expect.any(String) : null });
       });
 
       it("answered-elsewhere: a card closed here without an answer withdraws the copy", async () => {
