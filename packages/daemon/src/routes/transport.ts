@@ -228,8 +228,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
           error: "A send to another machine's seat can't take submitOnly or an activity condition: they apply to this machine's seats only. No text was sent." }, 400);
       }
-      // The optional write check (off unless queue.write_check is set): this daemon checks the message it forwards, before it
-      // goes; that machine checks its own final text if it is configured too.
+      // The optional write check (off unless queue.write_check is set): this daemon checks the bare message before it goes,
+      // before sendToRemoteSeat wraps it in the envelope (daemon-written: the sender, the target and a timestamp); that machine
+      // checks the wrapped text, with the bare message as exactText, if it is configured too.
       const hostCheck = await writeCheckGate(c, { op: "transport.send", route: "/api/transport/send",
         actor: { session: derivedActor, signed: !!derivedActor, provenance: derivedActor ? "transport:v1" : null },
         target: { session: body.session, host }, fields: { sender: derivedActor, session: body.session, host, text: body.text ?? "" } });
@@ -686,12 +687,10 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       fields: { sender: derivedActor, envelopeSender: envelopeSender ?? null, target, ...(host ? { host } : {}), text: body.text } });
     if (broadcastCheck.kind === "refused") return broadcastCheck.response;
     if (broadcastCheck.kind === "checked") {
+      // After the wait: custody again. The target is the request's own spec, resolved to seats only by the fan-out below,
+      // so there is nothing resolved before the check to compare.
       const held = runtimeSwitchCustodyRefusal(c.get("db" as never) as Database.Database, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
       if (held) return c.json(held.body, held.status);
-      if (JSON.stringify(broadcastTargetOf(body)) !== JSON.stringify(target)) {
-        return c.json({ ok: false, sent: false, error: "write_check_target_changed",
-          message: "The broadcast's target changed while the write check ran; nothing was sent." }, 409);
-      }
     }
     if (host) {
       const reply = await broadcastToRemoteHost({ host, target, text: body.text, sender: derivedActor, enveloped: envelopeSender !== undefined,

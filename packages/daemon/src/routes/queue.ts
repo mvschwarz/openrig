@@ -471,7 +471,7 @@ export function queueRoutes(opts: {
     identity: { session: string; provenance: string },
     body: { toSession?: string; body?: string; summary?: string | null; evidenceRef?: string | null; priority?: QueuePriority; tags?: string[]; hostId?: string },
     resolution: string | undefined) {
-    // Taken now: later steps (the network row) may rewrite the request's host, which isn't a change to the work.
+    // Taken when the check runs, after the network row has named the host the successor goes to: what the checker sees.
     const given = { to: body.toSession ?? null, host: body.hostId ?? null, body: body.body, summary: body.summary ?? null,
       evidenceRef: body.evidenceRef ?? null, priority: body.priority, tags: body.tags ?? null };
     const check = await rowWriteCheck(c, { op, route, qitemId, identity,
@@ -1864,17 +1864,6 @@ export function queueRoutes(opts: {
       return c.json({ error: "answer_conversation_refused", message: "An answer conversation needs an authenticated local caller." }, 400);
     }
 
-    // The optional write check (off unless queue.write_check is set): after the input and target-repo refusals above, before
-    // the network path, a cross-host stage or forward, and the local write. Custody is checked again after it.
-    const createCheck = await writeCheckGate(c, { op: "queue.create", route: "/api/queue/create", actor: writeCheckActor(identity),
-      target: { destinationSession: body.destinationSession ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null },
-      fields: { destination: body.destinationSession ?? null, summary: body.summary ?? null, body: body.body ?? null, priority: body.priority ?? null,
-        tags: body.tags ?? null, blockedOn: body.blockedOn ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null,
-        ...(createId !== undefined ? { qitemId: createId } : {}) }, outerRow: null });
-    if (createCheck.kind === "refused") return createCheck.response;
-    if (createCheck.kind === "checked") { const held = switchCustody(c, sourceSession); if (held) return held; }
-    const createForwardMarker = createCheck.forwardMarker;
-
     const parkRequested = body.blockedOn != null || body.wakeAfterSeconds != null;
 
     // OPR.0.4.6.MH3 FR-2 (C1): cross-host CREATE. A registered remote host id
@@ -1893,6 +1882,18 @@ export function queueRoutes(opts: {
     if (networkRow.kind === "refused") return networkRow.response;
     if (networkRow.kind === "pass" && networkRow.notice) c.set("queueRouteNotice" as never, networkRow.notice as never);
     if (networkRow.kind === "pass" && networkRow.hostId) body.hostId = networkRow.hostId;
+    // The optional write check (off unless queue.write_check is set): after the input and target-repo refusals and the network
+    // row above (a read that may name the host the create goes to), before the network path, a cross-host stage or forward,
+    // and the local write. Custody is checked again after it.
+    const createCheck = await writeCheckGate(c, { op: "queue.create", route: "/api/queue/create", actor: writeCheckActor(identity),
+      target: { destinationSession: body.destinationSession ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null },
+      fields: { destination: body.destinationSession ?? null, summary: body.summary ?? null, body: body.body ?? null, priority: body.priority ?? null,
+        tags: body.tags ?? null, blockedOn: body.blockedOn ?? null, targetHost: typeof body.hostId === "string" ? body.hostId : null,
+        ...(createId !== undefined ? { qitemId: createId } : {}) }, outerRow: null });
+    if (createCheck.kind === "refused") return createCheck.response;
+    if (createCheck.kind === "checked") { const held = switchCustody(c, sourceSession); if (held) return held; }
+    const createForwardMarker = createCheck.forwardMarker;
+
     if (networkRow.kind === "network") {
       // What only a local item can carry isn't sent: the network request has its body, summary and id.
       // A return route isn't one of them: it's not carried, and the answer says so, as a cross-host forward does.
@@ -3287,10 +3288,6 @@ export function queueRoutes(opts: {
       const validation = validateTargetRepo(c, fromSession, body.targetRepo);
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
     }
-    // The optional write check (off unless queue.write_check is set), before the network row, the cross-host path and the
-    // local write. Its comparison runs again, with nothing awaited, before each effect.
-    const handoffCheck = await handoffWriteCheck(c, "queue.handoff", "/api/queue/:qitemId/handoff", qitemId, identity, body, undefined);
-    if (handoffCheck.response) return handoffCheck.response;
 
     const identityProvenance = resolveRecordedProvenance(c, identity);
     const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
@@ -3320,6 +3317,12 @@ export function queueRoutes(opts: {
       notice = row.notice;
       if (row.hostId) body.hostId = row.hostId;
     }
+    // The optional write check (off unless queue.write_check is set), after the network row above (a read that may name the
+    // host the successor goes to, and refuses a network handoff) and before the cross-host path and the local write. Its
+    // comparison runs again, with nothing awaited, before each effect.
+    const handoffCheck = await handoffWriteCheck(c, "queue.handoff", "/api/queue/:qitemId/handoff", qitemId, identity, body, undefined);
+    if (handoffCheck.response) return handoffCheck.response;
+
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody, undefined, "forwarded", handoffCheck.crossHost), notice);
     }
@@ -3409,9 +3412,6 @@ export function queueRoutes(opts: {
     }
 
     const resolution = typeof body.resolution === "string" ? body.resolution : undefined;
-    // The optional write check, as for a handoff, with the resolution as the close will record it.
-    const handoffCheck = await handoffWriteCheck(c, "queue.handoff_and_complete", "/api/queue/:qitemId/handoff-and-complete", qitemId, identity, body, resolution);
-    if (handoffCheck.response) return handoffCheck.response;
     const identityProvenance = resolveRecordedProvenance(c, identity);
     const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
     const crossHostBody = {
@@ -3441,6 +3441,10 @@ export function queueRoutes(opts: {
       notice = row.notice;
       if (row.hostId) body.hostId = row.hostId;
     }
+    // The optional write check, as for a handoff (after the network row), with the resolution as the close will record it.
+    const handoffCheck = await handoffWriteCheck(c, "queue.handoff_and_complete", "/api/queue/:qitemId/handoff-and-complete", qitemId, identity, body, resolution);
+    if (handoffCheck.response) return handoffCheck.response;
+
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       return withNotice(await crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody, undefined, "forwarded", handoffCheck.crossHost), notice);
     }
