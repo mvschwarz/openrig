@@ -1,0 +1,96 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
+
+// The connector used to open a new MCP session for every pass and every look (initialize, initialized, a stream GET, then its
+// calls). keptHubConnect keeps one per hub address and credential. These fix its rules; the mocked SDK below shows one connect for many calls.
+const fixture = vi.hoisted(() => ({ connects: 0, closes: 0, calls: [] as Array<{ name: string; signal: AbortSignal | undefined }>, fail: null as Error | null }));
+vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
+  Client: class {
+    connect = async () => { fixture.connects++; };
+    close = async () => { fixture.closes++; };
+    listTools = async () => ({ tools: [] });
+    callTool = async (params: { name: string }, _schema: unknown, options?: { signal?: AbortSignal }) => {
+      fixture.calls.push({ name: params.name, signal: options?.signal });
+      if (fixture.fail) { const e = fixture.fail; fixture.fail = null; throw e; }
+      return { content: [{ type: "text", text: "[]" }] };
+    };
+  },
+}));
+beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; });
+afterEach(() => vi.restoreAllMocks());
+
+/** A fake kept-session opener: counts opens and closes, and lets a test make one call fail. */
+function fakes() {
+  const state = { opens: 0, closes: 0, next: null as Error | null };
+  const session = (): HubSession => ({ listOwned: async () => { if (state.next) { const e = state.next; state.next = null; throw e; } return []; }, end: async () => {} } as unknown as HubSession);
+  const open = async () => { state.opens++; return { lease: () => session(), close: async () => { state.closes++; } }; };
+  return { state, open };
+}
+
+it("one kept session per hub and credential: a view's end leaves it open; another credential is another session", async () => {
+  const { state, open } = fakes(), connect = keptHubConnect({ open });
+  for (let i = 0; i < 5; i++) { const hub = await connect("https://hub.example/n/a/mcp", "tok-1"); await hub.listOwned("pending", 5); await hub.end(); }
+  expect(state.opens).toBe(1); expect(state.closes).toBe(0);
+  await connect("https://hub.example/n/a/mcp", "tok-2");
+  expect(state.opens).toBe(2); expect(connect.size()).toBe(2);
+  await connect.closeAll();
+  expect(state.closes).toBe(2); expect(connect.size()).toBe(0);
+});
+
+it("a call that finds the hub unreachable or the credential refused drops the session; a refused call keeps it", async () => {
+  const { state, open } = fakes(), connect = keptHubConnect({ open });
+  const url = "https://hub.example/n/a/mcp";
+  state.next = new HubError("refused", "out of scope");
+  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "refused" });
+  await connect(url, "t");
+  expect(state.opens).toBe(1);
+  state.next = new HubError("unavailable", "The hub couldn't be reached");
+  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "unavailable" });
+  expect(state.closes).toBe(1);
+  await connect(url, "t");
+  expect(state.opens).toBe(2);
+  state.next = new HubError("revoked", "refused this credential");
+  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "revoked" });
+  await connect(url, "t");
+  expect(state.opens).toBe(3);
+});
+
+it("a call its own caller aborted (a deadline, a look a pass cut short) leaves the session kept", async () => {
+  const { state, open } = fakes(), connect = keptHubConnect({ open });
+  const ac = new AbortController();
+  const hub = await connect("https://hub.example/n/a/mcp", "t", ac.signal);
+  ac.abort();
+  state.next = new HubError("unavailable", "aborted");
+  await expect(hub.listOwned("pending", 5)).rejects.toMatchObject({ kind: "unavailable" });
+  await connect("https://hub.example/n/a/mcp", "t");
+  expect(state.opens).toBe(1); expect(state.closes).toBe(0);
+});
+
+it("a session older than its age is closed and a fresh one opened (the tool list is read again); a failed open isn't kept", async () => {
+  let t = 1_000_000;
+  const { state, open } = fakes(), connect = keptHubConnect({ open, now: () => t });
+  await connect("https://hub.example/n/a/mcp", "t");
+  t += KEPT_HUB_SESSION_MS - 1;
+  await connect("https://hub.example/n/a/mcp", "t");
+  expect(state.opens).toBe(1);
+  t += 1;
+  await connect("https://hub.example/n/a/mcp", "t");
+  expect(state.opens).toBe(2); expect(state.closes).toBe(1);
+  let opens = 0;
+  const flaky = keptHubConnect({ open: async () => { if (opens++ === 0) throw new HubError("unavailable", "down"); return { lease: () => ({ end: async () => {} } as unknown as HubSession), close: async () => {} }; } });
+  await expect(flaky("https://hub.example/n/b/mcp", "t")).rejects.toMatchObject({ kind: "unavailable" });
+  await flaky("https://hub.example/n/b/mcp", "t");
+  expect(opens).toBe(2);
+});
+
+it("through the real client: one MCP connect for many passes, each call carrying its own pass's signal, and closeAll closes it", async () => {
+  const connect = keptHubConnect();
+  const signals = [new AbortController().signal, new AbortController().signal, new AbortController().signal];
+  for (const signal of signals) { const hub = await connect("https://hub.example/n/a/mcp", "tok", signal); await hub.listOwned("pending", 5); await hub.end(); }
+  expect(fixture.connects).toBe(1);
+  expect(fixture.calls.map((c) => c.name)).toEqual(["rig_queue_list", "rig_queue_list", "rig_queue_list"]);
+  expect(fixture.calls.map((c) => c.signal)).toEqual(signals);
+  expect(fixture.closes).toBe(0);
+  await connect.closeAll();
+  expect(fixture.closes).toBe(1);
+});

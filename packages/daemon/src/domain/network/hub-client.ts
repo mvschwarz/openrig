@@ -464,7 +464,17 @@ const successorId = (value: unknown): string | null => {
 /** Connect to a hub as one participant. The bearer goes only in this transport's Authorization header. The SDK's
  *  same-origin policy, set explicitly, follows a redirect only within the hub's origin, or to its https form on the same
  *  host with default ports, so the bearer follows only those; any other redirect fails with its target named. */
-export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
+export const connectMcpHub: HubConnect = (hubUrl, token, signal) => openMcpHub(hubUrl, token, signal);
+
+/** A session a pool keeps (keptHubConnect): views that each carry their own signal, and the one close. */
+interface KeptHubSession { lease(signal?: AbortSignal): HubSession; close(): Promise<void> }
+
+/** Open one MCP session with a hub. Plain (connectMcpHub): `signal` ends the whole connection, and end() closes it. Kept: `signal`
+ *  bounds the connect alone, each view's calls carry that view's own signal (an abort cancels that call, never the session), and only
+ *  close() ends it. */
+async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession>;
+async function openMcpHub(hubUrl: string, token: string, signal: AbortSignal | undefined, kept: true): Promise<KeptHubSession>;
+async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, kept = false): Promise<HubSession | KeptHubSession> {
   const transport = new StreamableHTTPClientTransport(new URL(hubUrl), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     redirectPolicy: "same-origin",
@@ -486,9 +496,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     await client.close().catch(() => {});
     throw hubFailure(error, token, hubUrl);
   }
+  // A kept session outlives the pass that opened it: its connect signal no longer ends it.
+  if (kept) signal?.removeEventListener("abort", close);
+  const view = (callSignal?: AbortSignal): HubSession => {
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
-      return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
+      const params = { name, arguments: args };
+      return parseHubToolResult(await (callSignal ? client.callTool(params, undefined, { signal: callSignal }) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
       throw hubFailure(error, token, hubUrl);
     }
@@ -565,7 +579,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       try {
         let cursor: string | undefined;
         for (let index = 0; ; index++) {
-          pages[index] ??= client.listTools(cursor === undefined ? undefined : { cursor });
+          pages[index] ??= callSignal ? client.listTools(cursor === undefined ? undefined : { cursor }, { signal: callSignal })
+            : client.listTools(cursor === undefined ? undefined : { cursor });
           const page = await pages[index]!;
           // A list-changed notification during the read withdraws this catalog, including positive matches.
           if (catalog !== pages) return false;
@@ -579,6 +594,64 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
         throw hubFailure(error, token, hubUrl);
       }
     },
-    end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
+    // A kept session's view ends nothing: its pool closes the session.
+    end: async () => { if (kept) return; signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
   };
-};
+  };
+  return kept ? { lease: view, close: async () => { await client.close().catch(() => {}); } } : view(signal);
+}
+
+/** How long a kept hub session is reused before a new one is opened: the hub's tool list is read again then (its list-changed
+ *  notification needs a stream the hub doesn't offer), and a session nobody has used for this long is closed. */
+export const KEPT_HUB_SESSION_MS = 10 * 60_000;
+
+/** A HubConnect that keeps one MCP session per hub address and credential, instead of opening one for every pass and look: each
+ *  connect gets a view of the kept session whose calls carry that connect's own signal, and whose end() leaves the session open.
+ *  A new credential is a new session; the session is dropped (and closed) after any call that finds the hub unreachable or the
+ *  credential refused, and once it's older than maxAgeMs, so the next connect opens a fresh one. A hub refusing one call (a
+ *  "refused" HubError) keeps it. closeAll() closes every kept session (the connector's stop). */
+export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; open?: (hubUrl: string, token: string, signal?: AbortSignal) => Promise<KeptHubSession> } = {})
+  : HubConnect & { closeAll(): Promise<void>; size(): number } {
+  const maxAgeMs = opts.maxAgeMs ?? KEPT_HUB_SESSION_MS, now = opts.now ?? Date.now;
+  const open = opts.open ?? ((hubUrl: string, token: string, signal?: AbortSignal) => openMcpHub(hubUrl, token, signal, true));
+  type Entry = { session: Promise<KeptHubSession>; openedAt: number };
+  const kept = new Map<string, Entry>();
+  const keyOf = (hubUrl: string, token: string) => `${hubUrl}\n${token}`;
+  const drop = (key: string, entry: Entry) => {
+    if (kept.get(key) !== entry) return;
+    kept.delete(key);
+    void entry.session.then((s) => s.close()).catch(() => {});
+  };
+  const connect = (async (hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession> => {
+    const at = now();
+    for (const [key, entry] of kept) if (at - entry.openedAt >= maxAgeMs) drop(key, entry);
+    const key = keyOf(hubUrl, token);
+    let entry = kept.get(key);
+    if (!entry) {
+      entry = { session: open(hubUrl, token, signal), openedAt: at };
+      kept.set(key, entry);
+    }
+    const mine = entry;
+    let session: KeptHubSession;
+    try { session = await mine.session; } catch (error) { drop(key, mine); throw error; }
+    const view = session.lease(signal);
+    // Every call of the view: a failure that says the session or its credential is gone drops it, so the next connect opens anew.
+    const guard = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+      try { return await fn(...args); } catch (error) {
+        // A call its own caller ended (its pass's deadline, or a look a pass cut short) leaves the session as it was.
+        if (!signal?.aborted && (!(error instanceof HubError) || error.kind !== "refused")) drop(key, mine);
+        throw error;
+      }
+    };
+    const guarded = Object.fromEntries(Object.entries(view).map(([name, fn]) =>
+      [name, typeof fn === "function" && name !== "end" ? guard(fn as (...args: unknown[]) => Promise<unknown>) : fn])) as unknown as HubSession;
+    return guarded;
+  }) as HubConnect & { closeAll(): Promise<void>; size(): number };
+  connect.closeAll = async () => {
+    const all = [...kept.values()];
+    kept.clear();
+    await Promise.all(all.map((e) => e.session.then((s) => s.close()).catch(() => {})));
+  };
+  connect.size = () => kept.size;
+  return connect;
+}
