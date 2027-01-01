@@ -43,6 +43,9 @@ export async function api(path, init = {}) {
     ...(body?.unconfirmed === true ? { unconfirmed: true } : {}), ...(body?.stale === true ? { stale: true } : {}),
     // A retried Accept on a context repair: Core's outcome (Fixed, Not fixed yet, Not applied). Dropped here, the card read a plain "Answered".
     ...(isObj(body?.repair) ? { repair: body.repair } : {}),
+    // A preview's open that can't go ahead (not set up, not reachable from here, its worktree gone): the preview's own card, and whether it
+    // opens from where the page is (with the command that shares it, on the tailnet). Dropped here, the page only said "no such preview".
+    ...(isObj(body?.preview) ? { preview: body.preview } : {}), ...(isObj(body?.here) ? { here: body.here } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),
