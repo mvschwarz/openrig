@@ -1359,12 +1359,12 @@ test("send with a picture: one hub attachment beside the words; sent means it we
   assert.equal(r.ok, true); assert.equal(r.pictureNotSent, undefined);
   const [, , b] = withFiles.calls.find(([x]) => x === "POST");
   assert.deepEqual(b.attachments, [PIC], "one attachment, as given");
-  // Core's 201 never lists what went (network.ts: the result has no attachments), and it refuses the whole request when a picture can't go
-  // (network-requests.ts), so a request it says it sent with a picture went with it: never reported as sent without it (0.8.8 testing).
+  // Core's 201 never lists the files that went, so a sent request with a picture went with it unless the reply says the hub refused it
+  // (attachmentsRefused): never reported as sent without it for want of a list (0.8.8 testing).
   const core = fakeCore(), on = createCoreNetwork({}, core.deps);
   const went = await on.send((await on.agents()).agents[1].id, { text: "Hi", picture: PIC });
   assert.equal(went.ok, true); assert.equal(went.pictureNotSent, undefined, "sent with a picture: the picture went too");
-  // The one case the words are right: a reply that says the hub took the request but refused its attachment.
+  // The hub took the request and refused the picture: Core's reply names it (attachmentsRefused), and the person reads the words went alone.
   const refusedAtt = fakeCore({ post: (_p, b) => ({ status: 201, body: { localQitemId: b.requestId, state: "sent", attachmentsRefused: [{ name: "screen.png", message: "Too big." }] } }) });
   const rn = createCoreNetwork({}, refusedAtt.deps);
   assert.equal((await rn.send((await rn.agents()).agents[1].id, { text: "Hi", picture: PIC })).pictureNotSent, true, "the hub refused the picture: the words only");

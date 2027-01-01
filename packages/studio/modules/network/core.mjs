@@ -626,9 +626,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // returns where it stands and never sends twice). Refused: Core closed the local row failed and says why.
       let r = await post(path, payload);
       if (!(r?.status === 201 && r.body?.state === "sent") && !(r?.status === 201 && r.body?.state === "refused") && !(r?.status >= 400 && r?.status < 500)) r = await post(path, payload);
-      // Sent with a picture means it went: Core refuses the whole request when a picture can't go (invalid_file, file_not_sent below), and its
-      // reply never lists what went. Only a reply that says the hub took the request but refused its attachment (attachmentsRefused) says the
-      // words went alone; any other reply claims nothing about the picture (0.8.8 testing: every picture read as not sent).
+      // Sent with a picture: it went, unless the reply names it among the files the hub refused at the create (attachmentsRefused, which
+      // Core's reply carries from the hub's answer). A picture Core itself can't send stops the whole request (invalid_file, file_not_sent,
+      // below). Core's reply never lists the files that went, so their absence says nothing (0.8.8 testing: every picture read as not sent).
       if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId,
         ...(payload.attachments && Array.isArray(r.body?.attachmentsRefused) && r.body.attachmentsRefused.length ? { pictureNotSent: true } : {}) };
       // The picture couldn't go (Core: invalid_file, file_not_sent): nothing was sent.

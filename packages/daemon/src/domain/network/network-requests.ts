@@ -60,6 +60,9 @@ export interface NetworkRequestResult {
   message: string;
   /** The hub's own answer to a refused call, as it came, for diagnosis; `message` is the explanation to show. */
   hubDetail?: string;
+  /** Files the hub took the request without (its create's answer): each by name, with the hub's code and words. Present only when the hub
+   *  refused one, so a caller can say the request went without it (Studio's "sent without the picture"), never guess from `message`. */
+  attachmentsRefused?: Array<{ name: string; code: string; message: string }>;
 }
 
 interface RequestRow {
@@ -861,7 +864,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       + `Safe to retry with the same id (--id ${requestId}), caller, connection, peer or requester work, and unchanged body after the local database can read and write. Do not use a new id.`, 503) : error;
   };
   let notificationWarning = "";
-  const reply = (receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult => {
+  const reply = (receipt: RequestRow, state: NetworkRequestState, message: string, extra: Partial<NetworkRequestResult> = {}): NetworkRequestResult => {
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
     // A released wait a carry handed to the seat its binding moved to goes on there as its successor (network-connector.ts
@@ -876,7 +879,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         : ` Continuation ${wait.qitemId} was handed on to ${next.qitemId}, now ${next.state} for ${next.destinationSession}: resume from ${next.qitemId}.`)
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint),
+    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint), ...extra,
       localState: deps.queueRepo.getById(receipt.local_qitem_id)?.state ?? null,
       ...(wait ? { continuationQitemId: wait.qitemId } : {}), ...(next ? { continuationSuccessorQitemId: next.qitemId } : {}) };
   };
@@ -1202,8 +1205,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (isLegacy(receipt) && outcome.item.destinationConnection) {
     deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(outcome.item.destinationConnection, requestId);
   }
+  // A file the hub refused at the create goes back by name too, not only in the words, so a caller can say the request went without it.
+  const refusedFiles = outcome.kind === "created" ? (outcome.item.attachmentsRefused ?? []) : [];
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `${outcome.kind === "created" && outcome.fileWords ? `${outcome.fileWords} ` : ""}Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+    + `${outcome.kind === "created" && outcome.fileWords ? `${outcome.fileWords} ` : ""}Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`,
+    refusedFiles.length ? { attachmentsRefused: refusedFiles.map((r) => ({ name: String(r.name ?? ""), code: String(r.code ?? ""), message: String(r.message ?? "") })) } : {});
 }
 
 /** Whether `from` is the item `to`, or one `to` came from through local handoffs (its handed_off_from, followed up to 20 hops). */

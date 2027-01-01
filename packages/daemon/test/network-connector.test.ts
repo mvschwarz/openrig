@@ -142,6 +142,7 @@ class FakeHub {
   readonly closeFiles = new Map<string, Array<{ name: string; data: string }> | undefined>();
   /** A file this hub refuses whatever it is, with this code and these words. */
   refuseFile: { code: string; message: string } | null = null;
+  refuseCreateFile: { code: string; message: string } | null = null;
   /** A hub that hands out an item's files one by one (rig_queue_show offers fileId), as the network hub does since slice 04. */
   handsOutFiles = false;
   /** Each file read whole, by item and file id; and files whose bytes come back other than listed. */
@@ -350,6 +351,8 @@ class FakeHub {
         if (!input.attachments?.length) return { ...created };
         // A create keeps its file and says so as the hub's file outcome does: the kept one by its id (no sha256).
         this.createFiles.set(input.qitemId, input.attachments);
+        // refuseCreateFile: the hub takes the request and refuses its file, saying why (its create answer's attachmentsRefused).
+        if (this.refuseCreateFile) return { ...created, attachments: [], attachmentsRefused: input.attachments.map((f) => ({ name: f.name, ...this.refuseCreateFile! })) };
         const kept = input.attachments.map((f) => this.attach(input.qitemId, f.name, Buffer.from(f.data, "base64"), "application/pdf", "request"));
         return { ...created, attachments: kept.map((k) => ({ ...k, sha256: "" })), attachmentsRefused: [] };
       },
@@ -1982,6 +1985,21 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.closeFiles.get("hub-pdf")?.map((f) => f.name)).toEqual(["report.pdf"]);
       expect(Buffer.from(hub.closeFiles.get("hub-pdf")![0]!.data, "base64").equals(PDF)).toBe(true);
+    });
+
+    it("a file the hub refuses at the create: the request is sent, and the reply names the file it went without (attachmentsRefused)", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      hub.refuseCreateFile = { code: "file_too_large", message: "plan.pdf is too big." };
+      const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-refused", body: "Read the plan.", file: plan });
+      expect(sent.state).toBe("sent");
+      expect(sent.attachmentsRefused).toEqual([{ name: "plan.pdf", code: "file_too_large", message: "plan.pdf is too big." }]);
+      expect(sent.message).toContain("plan.pdf didn't go with the request: plan.pdf is too big. The request went without it.");
+      hub.refuseCreateFile = null;
+      // A file the hub keeps: no refusals in the reply.
+      const kept = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-kept", body: "Read the plan.", file: plan });
+      expect(kept.attachmentsRefused).toBeUndefined();
     });
 
     it("rig network request --file sends the file with the request, and the answer's files come back saved and named in the resolution", async () => {
