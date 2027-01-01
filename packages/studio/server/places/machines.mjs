@@ -544,7 +544,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Any rig's own read only slow (a timeout, by each read's own answer): the machine reads slow, and its last good agents stay whole and
     // dated, with its back-off. A part read on time never stands in for the whole, nor is a timed-out read taken as the machine recovered.
     // Only rigs that failed for another reason are named as unread, after a slow batch too (a refused rig read isn't a slow machine).
-    if (slowRigs) return { slow: true };
+    // It listed its rigs (ps answered) and only their reads timed out: slow, but heard from (answered: agents() notes it), so a machine
+    // that stays slow is never read as off. A machine whose list of rigs timed out too answered nothing (slowAnswer above).
+    if (slowRigs) return { slow: true, answered: true };
     // None of its listed rigs reached (each failed, none timed out): couldn't be reached, never a good read with no agents, so the dated
     // last agents stay under KEEP_MS and aren't overwritten. It did answer its list of rigs, so it's heard from (NONE_REACHED: agents()
     // notes the answer, so it isn't read as off). A machine that lists no rigs at all is a good empty read.
@@ -600,6 +602,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
           if ((linkGen.get(id) ?? 0) !== lgen) return null;
           // It listed its rigs but none of them could be read: heard from now, yet couldn't be reached (readAgents).
           if (r?.[NONE_REACHED]) { handle.noteAnswered([id], from); r = null; }
+          // Slow, but it listed its rigs: heard from too (readAgents).
+          if (r?.slow && r.answered === true) handle.noteAnswered([id], from);
           // A read that began while the machine was reachable and ended slow after Core's check turned it unreachable: the fresh reach
           // decides, so slow isn't put back (it reads as couldn't be reached).
           if (r?.slow && reachNow.get(id) === "unreachable") r = null;

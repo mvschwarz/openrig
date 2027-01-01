@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createMachines, AGENTS_MS } from "../server/places/machines.mjs";
+import { createMachines, AGENTS_MS, OFF_MS } from "../server/places/machines.mjs";
 import { machineRead } from "../server/places/recovery.mjs";
 
 const hosts = [{ id: "laptop", transport: "http", url: "http://laptop:7433", name: "laptop", status: "reachable" }];
@@ -88,4 +88,26 @@ test("a host list made old by Forget is read afresh for team recovery too: nothi
   assert.equal(m.listFailed(list), false, "the fresh read is a whole one: a sure answer");
   const host = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(host, /const listFailed = !Array\.isArray\(list\?\.machines\) \|\| machinesPlace\.listFailed\?\.\(list\) === true;/, "the recovery check it reaches");
+});
+
+test("a machine that stays slow but keeps listing its rigs is heard from: after a day it isn't 'not connected'; one that answers nothing is", async () => {
+  const timedOut = { status: 502, body: { error: "remote_read_failed", hostId: "laptop", failureClass: "unreachable", detail: "remote read timed out after 5000ms" } };
+  const run = async (/** @type {boolean} */ psAnswers) => {
+    let t = Date.parse("2027-01-01T00:00:00Z"), slow = false;
+    const daemon = async (/** @type {string} */ p) => {
+      if (p === "/api/hosts") return { status: 200, body: { hosts } };
+      if (p.startsWith("/api/rigs/nodes")) return slow ? timedOut : { status: 404, body: null };
+      if (p.startsWith("/api/ps?")) return slow && !psAnswers ? timedOut : { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }] };
+      if (p.startsWith("/api/rigs/r1/nodes")) return slow ? timedOut : { status: 200, body: nodeOf("lead@team") };
+      return { status: 404, body: null };
+    };
+    const m = createMachines({ now: () => t });
+    assert.equal((await m.agents(daemon, "laptop")).body.agents.length, 1, "answered whole at first");
+    slow = true; t += OFF_MS + 60_000;
+    const r = await m.agents(daemon, "laptop");
+    assert.equal(r.body.slow, true, "slow, a day later");
+    return m.notConnected(daemon).has("laptop");
+  };
+  assert.equal(await run(true), false, "it listed its rigs just now (their reads timed out): heard from, so its silence still counts");
+  assert.equal(await run(false), true, "its list of rigs timed out too: nothing answered, so after a day it's off");
 });
