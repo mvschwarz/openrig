@@ -81,6 +81,7 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  onDemand?: true;
   wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
   wakeReason?: string;
   wakeStartedAt?: string;
@@ -285,6 +286,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "onDemand",
   "wakeState",
   "wakeReason",
   "wakeStartedAt",
@@ -980,6 +982,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.onDemand) compact.onDemand = true;
     for (const key of ["wakeState", "wakeReason", "wakeStartedAt", "lastWokeAt"] as const) if (n[key]) compact[key] = n[key];
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
@@ -1120,6 +1123,13 @@ function abbrevRigLifecycle(state: PsEntry["lifecycleState"] | undefined): strin
   if (state === "attention_required") return "att";
   if (state === "not_answering") return "not answering";
   return "—";
+}
+
+/** A seat the daemon put to sleep (the idle reaper, or an on_demand seat after its work) reads asleep, not detached or
+ *  recoverable: new work wakes it into the same conversation. Anything else keeps its lifecycle code; unknown stays unknown. */
+function nodeLifecycleCell(n: NodeEntry): string {
+  if (n.standbyStopped && n.sessionStatus !== "running") return "asleep";
+  return abbrevNodeLifecycle(n.lifecycleState);
 }
 
 // Compact per-node lifecycle codes for the nodes table.
@@ -1804,7 +1814,7 @@ async function handleNodes(
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         // #99: a held limit's reset beside whatever reason the row gives (a provider failure, a question), or alone.
@@ -1830,7 +1840,7 @@ async function handleNodes(
         terminalNotAnswering(n) ? NOT_ANSWERING_CELL : n.sessionStatus ?? "—",
         n.startupStatus ?? "—",
         n.oriented ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatTerminalActive(n.terminalActive),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         formatActivity(n),
@@ -2291,8 +2301,9 @@ async function runFanOutPs(
         // --full (the invariant's last rung; validated as -A-only upstream).
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
+        const nodesQuery = opts.json && shaping.fields && !shaping.fields.includes("modelObservation") ? "?model=false" : "";
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, { headers, redirect });
           if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }

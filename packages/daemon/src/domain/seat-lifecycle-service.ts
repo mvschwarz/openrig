@@ -1,3 +1,4 @@
+import { isStandbyStopReason } from "./seat-standby.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
@@ -75,6 +76,7 @@ import {
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -552,7 +554,7 @@ export class SeatLifecycleService {
     }
   }
 
-  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown;
+  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown; ownTeamOnly?: unknown;
     reason: string; actor: string; rigDefault?: boolean }) {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -575,7 +577,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return { ok: true as const, seat, config,
         effect: input.rigDefault ? "Saved for newly added seats in this rig only; existing seats are unchanged."
-          : "Saved for managed compaction and future saved model/effort changes. No input, relaunch, native permission or interruption-level change.",
+          : "Saved for managed compaction, future saved model/effort changes and this caller's team start/stop scope. No input, relaunch, native permission or interruption-level change.",
         account: store.account(seat.nodeId, resolved.entry.runtime ?? null) };
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };
@@ -1386,7 +1388,7 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; denyInsteadOfPrompting?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
     | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
@@ -1398,12 +1400,13 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions or codex profile." };
+    const choices = [input.mode, input.rules, input.autoMode, input.denyInsteadOfPrompting, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, codex permissions or codex profile." };
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
       input.actor.trim(), input.reason.trim(), input.nodeId !== undefined);
+    if (input.denyInsteadOfPrompting !== undefined) return this.setClaudeDenyInsteadOfPrompting(seat, runtime, input.denyInsteadOfPrompting, input.actor.trim(), input.reason.trim());
     if (input.rules !== undefined) {
       if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_permissions is only supported for claude-code seats." };
       try {
@@ -1472,6 +1475,31 @@ export class SeatLifecycleService {
     } catch (error) {
       return { ok: false, code: "permission_selection_refused", message: (error as Error).message };
     }
+  }
+
+  private setClaudeDenyInsteadOfPrompting(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: boolean | null; changed: boolean; effect: string } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting is only supported for claude-code seats." };
+    if (value !== null && typeof value !== "boolean") return { ok: false, code: "permission_selection_refused", message: "denyInsteadOfPrompting: expected true, false or null (inherit)" };
+    try {
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        const row = this.db.prepare("SELECT claude_deny_instead_of_prompting FROM nodes WHERE id=? AND runtime='claude-code'").get(seat.nodeId) as { claude_deny_instead_of_prompting: number | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; prompt handling was not changed.");
+        const raw = row.claude_deny_instead_of_prompting;
+        const from = raw === null ? null : raw === 0 ? false : raw === 1 ? true : { state: "invalid", stored: raw };
+        const changed = from !== value;
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting=? WHERE id=?").run(value === null ? null : value ? 1 : 0, seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_prompt_handling_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to: value, actor, reason, effect: "future_launches_only" });
+        }
+        return { ok: true as const, seat, from, to: value, changed,
+          effect: "Saved for the next separately authorized managed launch; the running process, mode, rules and history are unchanged. Requires Claude 2.1.319+. False or inherit cannot cancel true in user, managed or authored --settings sources." };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
   }
 
   /** Replaces the seat's Claude autoMode block, or clears it when `value` is null. */
@@ -1678,7 +1706,9 @@ export class SeatLifecycleService {
    *  started: the seat is refused as before (`no_session`, or `session_not_live` for a session already gone), because a
    *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null; retryable?: boolean;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+    /** In-process only, with `expected`: the caller's awaited check before each effect (beside `recheck`). */
+    recheckBeforeEffect?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean;
     recordBeforeFirstStart?: boolean; stopScopes?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
@@ -1772,7 +1802,8 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null; retryable?: boolean;
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      recheckBeforeEffect?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean;
       recordBeforeFirstStart?: boolean; stopScopes?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
@@ -1826,7 +1857,9 @@ export class SeatLifecycleService {
         if (passed) return passed;
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async (phase?: StopEffectPhase) => recheck(phase) } : {}), ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
+          { selection, guard, ...(recheck || input.recheckBeforeEffect ? { prove: async (phase?: StopEffectPhase) => (await input.recheckBeforeEffect?.(phase)) ?? recheck?.(phase) ?? null } : {}),
+            ...(recheck ? { finalCheck: recheck } : {}), ...(input.recheckBeforeEffect ? { finalProof: input.recheckBeforeEffect } : {}),
+            ...(input.retryable ? { retryable: true } : {}) }, input.stopScopes);
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -2049,6 +2082,9 @@ export class SeatLifecycleService {
     const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
+      // #3245: the continuation delivers to the launch's running Claude, so it keeps the setting that launch read (an event
+      // from before it was recorded has none; it's read here then).
+      claudeSideload: pending.claudeSideload ?? claudeSideloadEnabled(),
       binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
@@ -2710,6 +2746,7 @@ export class SeatLifecycleService {
       rigId: seat.rigId,
       nodeId: node.id,
       sessionId: launch.session.id,
+      claudeSideload: launch.claudeSideload,
       binding: {
         ...launch.binding,
         cwd: node.cwd ?? ".",
@@ -3156,7 +3193,11 @@ export class SeatLifecycleService {
     recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
-      prove?: () => Promise<SeatRefusal | null>;
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
+      /** The caller's last check, synchronously at the adapter's final point before each standby signal. */
+      finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      /** The caller's awaited proof at that same point, just before finalCheck. */
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>;
       /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
       retryable?: boolean },
     stopScopes?: boolean,
@@ -3216,7 +3257,8 @@ export class SeatLifecycleService {
   private async stopManagedTmuxSeatSession(
     resolved: ResolvedSeat, session: LatestSessionRow, reason: string, operator: string | null | undefined, recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
-      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean },
+      prove?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null;
+      finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>; retryable?: boolean },
     beforeScopeEffect?: () => Promise<void>,
     onSessionStop?: (result: TmuxResult) => void,
     beforeStop?: () => SeatRefusal | null,
@@ -3234,7 +3276,7 @@ export class SeatLifecycleService {
       if (unavailable) refuse(unavailable);
     }) : undefined;
     // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
-    const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
+    const standby = checked && operator === "daemon:seat-reaper" && isStandbyStopReason(reason);
     const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
     const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
       ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
@@ -3272,7 +3314,7 @@ export class SeatLifecycleService {
       return { ...unavailable, message: `${unavailable.message}${kept ? keptNote : ""}`, partialEffect: false, stopPhase: "none" };
     }
     const kill = target && standbyPane
-      ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
+      ? await this.stopStandbyPane(target, standbyPane, beforeEffect, checked?.finalCheck, checked?.finalProof)
       : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
@@ -3379,7 +3421,8 @@ export class SeatLifecycleService {
   }
 
   private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
-    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
+    beforeEffect?: (phase?: StopEffectPhase) => Promise<void>, finalCheck?: (phase?: StopEffectPhase) => SeatRefusal | null,
+    finalProof?: (phase?: StopEffectPhase) => Promise<SeatRefusal | null>): Promise<import("../adapters/tmux.js").TmuxResult> {
     // Whether a signal was attempted (the adapter's onAttempt, past its own last check): only that makes this stop's effect
     // partial. Passing a check before it, a signal the adapter refused, or setting the pane's remain-on-exit isn't one.
     let signalled = false;
@@ -3424,7 +3467,17 @@ export class SeatLifecycleService {
       const accepted = [processes];
       const result = await terminatePaneInPlace(this.tmuxAdapter, target.pane,
         { pollMs: 100, timeoutMs: 3_000, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...this.inPlaceRestartTiming },
-        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted },
+        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted,
+          // The caller's last check at the adapter's final point before each signal, after its awaited reads.
+          ...(finalCheck ? { finalCheck: () => {
+            const refusal = finalCheck(signalled ? "signalled" : "before_signal");
+            if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+          } } : {}),
+          // The caller's awaited proof (the seat's input box read again) at that same point, after the adapter's own reads.
+          ...(finalProof ? { finalProof: async () => {
+            const refusal = await finalProof(signalled ? "signalled" : "before_signal");
+            if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+          } } : {}) },
           processesGone: async () => {
             for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
             return true;

@@ -153,6 +153,9 @@ test("a paired machine read that isn't whole: kept, then a slow refresh, the bad
     s.clock = T0 + 20_000;   // past its 15 s window, inside the 10 min it's kept: the refresh runs past the grace, the kept read answers
     const b = await s.badge();
     assert.deepEqual([b.count, b.partial === true], [0, partial], `box2 ${paired}: ${JSON.stringify(b)}`);
+    // This host's slow refresh (coreDelayMs) ends before the next host starts: the machines place is one per process, so a read still out
+    // would otherwise answer the next host's list (a Studio has one host; only this test makes several).
+    await new Promise((r) => setTimeout(r, 1500));
   }
 });
 

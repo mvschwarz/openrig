@@ -1984,6 +1984,8 @@ async function setLayer(c, body, { daemon, json, res }) {
   const { id, layer, reason } = body;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
   if (!["current", "later", "withdrawn"].includes(layer)) return json(res, 400, { ok: false, why: "Later, Bring back or Withdraw?" });
+  // An Undo names its save as the time it was made; anything else there is a malformed request, never an Undo without the check.
+  if (body.ifSavedAt !== undefined && typeof body.ifSavedAt !== "string") return json(res, 400, { ok: false, why: "Which save does this Undo name?" });
   if (!c.store.writable) return json(res, 503, { ok: false, why: c.readOnlyWhy });
   if (!c.layersKnown) return json(res, 503, { ok: false, why: "Later and Withdrawn aren't available right now." });
   const mm = machineIn(body); if (!mm.ok) return json(res, 400, { ok: false, why: "Which machine?" });
@@ -2001,7 +2003,13 @@ async function setLayer(c, body, { daemon, json, res }) {
   const key = itemKey(id, mm.machine);   // (machine, id): the same qitem id on another machine is another item
   const had = c.mine?.[key] ?? null;
   /** @type {any} */ let mine = null;
-  if (layer === "current") { if (!had) return json(res, 409, { ok: false, outcome: "changed", why: "That item isn't in your Later or Withdrawn list." }); }
+  if (layer === "current") {
+    if (!had) return json(res, 409, { ok: false, outcome: "changed", why: "That item isn't in your Later or Withdrawn list." });
+    // An Undo names the save it undoes (when that save was made): saved again since, or declined, it's another record, and this Undo leaves it.
+    // Bring back from Saved for later or Declined names none.
+    if (typeof body.ifSavedAt === "string" && (had.layer !== "later" || had.at !== body.ifSavedAt))
+      return json(res, 409, { ok: false, outcome: "changed", why: "It was saved again or moved since, so this Undo did nothing." });
+  }
   else {
     const w = await oneAsk(c, daemon, id, mm.machine, now);
     mine = w.item;
@@ -2045,8 +2053,11 @@ async function setLayer(c, body, { daemon, json, res }) {
   if (!vp) return json(res, 200, { ok: true, id, record: { layer, at }, ...(tell ? { tell } : {}) });   // declined in Core; nobody's view to list it in
   // Who moved a card in someone else's view: the visitor's email (actedBy), or a verified person who isn't the view's.
   const by = c.actedBy ?? (typeof c.actor === "string" && c.actor && c.actor !== personAddress(vp) ? c.actor : null);
+  const UNDONE_ELSEWHERE = {};
   const r = await c.store.update("attention", (d) => {
     const byPerson = { ...(d.byPerson ?? {}) }, mine = { ...(byPerson[vp.entityId] ?? {}) };
+    // The Undo's save is checked again here, in the store's own turn: one saved again while Core was read is another record, and stays.
+    if (layer === "current" && typeof body.ifSavedAt === "string" && (mine[key]?.layer !== "later" || mine[key]?.at !== body.ifSavedAt)) return { result: UNDONE_ELSEWHERE };
     // A Withdraw closes the ask in Core (an answer), so its record keeps what Withdrawn shows once the ask has left Core's open list: the
     // title, who asked and the machine (another machine's closed rows aren't readable from home).
     const it0 = now.item, asker0 = it0?.asker ?? it0?.from ?? null;
@@ -2059,6 +2070,7 @@ async function setLayer(c, body, { daemon, json, res }) {
     return { data: { ...d, byPerson, ...(layerLog ? { layerLog } : {}) }, result: mine[key] ?? { layer: "current", at } };
   });
   if (!r.ok) return json(res, 503, { ok: false, why: r.why });
+  if (r.result === UNDONE_ELSEWHERE) return json(res, 409, { ok: false, outcome: "changed", why: "It was saved again or moved since, so this Undo did nothing." });
   // Later and a Decline teach the person's notes (Bring back takes nothing back: it's no signal).
   if (layer !== "current") await recordSignal(c, daemon, { id, to: now.row?.destinationSession, machine: mm.machine, signal: layer === "later" ? "later" : "declined", words: layer === "withdrawn" ? reason : null, tags: now.row?.tags });
   return json(res, 200, { ok: true, id, record: r.result, ...(tell ? { tell } : {}) });

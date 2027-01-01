@@ -118,3 +118,16 @@ test("the stage shows only while an app with a frame is open, over the frame are
   assert.match(css, /#studio > openrig-shell:has\(\.ap-open\[data-staged\]\) > \.ap-stage\{display:flex\}/);
   assert.match(css, /\.ap-stage > iframe\[hidden\]\{display:none\}/);
 });
+
+test("a preview's own page hides the kept frames and keeps them, as the Apps page does", async (t) => {
+  const p = page([BOARD, NOTES]); t.after(() => p.done());
+  await p.open("board"); const board = p.frame("Board");
+  assert.equal(board.hidden, false);
+  // /apps/preview/<project>/<branch>: the place's preview route, drawn by the same place.
+  const { default: apps } = await import("../web/places/apps/index.mjs");
+  await apps.main(p.el, { preview: "shed-site/feature-quote" }, p.ctx, new AbortController().signal);
+  assert.equal(board.hidden, true, "no app's frame over a preview's page");
+  assert.equal(p.frames.length, 1, "kept, not dropped");
+  await p.open("board");
+  assert.equal(p.frames[0], board); assert.equal(board.hidden, false);
+});

@@ -238,10 +238,18 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     // marker can't be relied on (a TCP forward, a tailscaled before 1.72 or of unknown version).
     ...(served.funnel ? { funnel: served.funnel } : {}),
     // Studio UI's preview slots: each slot's loopback origin first, then the owner's Serve address for it (never a funneled one). `origin` stays for a Studio UI that reads only that one (before previews.slots[].origins).
-    previews: { slots: previewSlotPorts(options.uiPort).map((port) => {
-      const local = `http://127.0.0.1:${port}`;
-      return { port, origin: local, origins: [local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })] };
-    }) },
+    // An environment file's previews names the slot ports itself; without one, Core places them beside the UI port.
+    // A slot the environment file gives an https origin (a door's own name for it) opens there first.
+    previews: (() => {
+      const seeds = options.environmentFile?.previews ?? previewSlotPorts(options.uiPort).map((port) => ({ port }));
+      const face = ({ port, origin }: { port: number; origin?: string }) => {
+        const local = `http://127.0.0.1:${port}`;
+        const all = [...(origin ? [origin] : []), local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })];
+        return { port, origin: all[0]!, origins: [...new Set(all)].slice(0, 4) };
+      };
+      const routes = Object.keys(served.slots ?? {}).map(Number).filter(port => !seeds.some(s => s.port === port)).map(port => face({ port }));
+      return { slots: seeds.map(face), ...(routes.length ? { routes } : {}) };
+    })(),
     // An environment file's door (a server hooks module the UI loads, as the SDK does, for every request and upgrade) and the
     // settings that go with it, as the UI reads them. Only with a file: without one, the UI's config is the local Studio's, key for key.
     ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),

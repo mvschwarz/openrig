@@ -184,6 +184,8 @@ describe("the rigs skill installed globally", () => {
     writeFileSync(join(skillsSh, "SKILL.md"), "# rigs, installed by skills.sh\n");
     vi.stubEnv("OPENRIG_HOME", root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+    // The account home by the shared rule reads HOME, so the test's home is set there too, not only in os.homedir().
+    vi.stubEnv("HOME", root);
     vi.spyOn(os, "homedir").mockReturnValue(root);
 
     const { db } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxFactory: async () => { throw new Error("inert fixture"); } });

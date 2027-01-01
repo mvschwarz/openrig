@@ -40,6 +40,12 @@ export interface StandbySignalWitness {
   /** Every pre-signal observation this stop accepted, earliest first; the exit check reads all of them so a runner
    *  first seen in a later look is still required to be gone. */
   readonly observations?: StandbyProcesses[];
+  /** The caller's last check, run synchronously at the final point before the signal, after every awaited read: it
+   *  throws to refuse, and then nothing is signalled. */
+  readonly finalCheck?: () => void;
+  /** The caller's awaited proof at the same final point, before finalCheck (a positive-empty read of the seat's input
+   *  box, say): it rejects to refuse, and then nothing is signalled. */
+  readonly finalProof?: () => Promise<void>;
 }
 
 /** A non-tmux control operation may select a deadline of its own (systemd stop waits for scope termination). */
@@ -90,7 +96,8 @@ export type ArgvExecFn = ((argv: string[], options?: {
   env?: Readonly<Record<string,string|undefined>>;
   /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
   timeoutMs?: number;
-  /** Ends the call's client before its deadline (with the deadline's signal) when aborted. */
+  /** Ends the command when the signal fires (as at a timeout), so a caller's own deadline
+   *  can end an in-flight read without waiting out the exec's usual budget. */
   signal?: AbortSignal;
 }) => Promise<string>) & {
   supportsEnvironment?: true;
@@ -243,6 +250,24 @@ export interface TmuxClient {
   session: string;
 }
 
+/** A tmux client with its terminal size, for seat-pin drift reporting. `width`/`height` are the
+ *  client terminal's cells — the tile shell reads the same pair as `stty size` — and are null when
+ *  tmux reports no readable size. `flags` is tmux's own comma list (`client_flags`). */
+export interface TmuxClientSize {
+  name: string;
+  pid: number | null;
+  session: string;
+  /** The attached session's instance id: the pin report matches clients to windows by it, so a
+   *  session recreated under the same name between reads cannot cross instances. */
+  sessionId: string;
+  /** The tmux server's pid: with sessionId, the full instance identity (a restart reuses $N). */
+  serverPid: string;
+  width: number | null;
+  height: number | null;
+  readOnly: boolean;
+  flags: string;
+}
+
 /**
  * Result of a classified session probe (OPR.0.5.4.2). `absent` carries
  * positive tmux evidence; `transport_unavailable` means the tmux server could
@@ -303,6 +328,41 @@ const CLIENT_FORMAT = [
   "#{client_name}",
   "#{client_session}",
 ].join(TMUX_FIELD_SEPARATOR);
+/** The fields `parseClientSizeLine` reads, one `list-clients -F` line each. */
+export const CLIENT_SIZE_FORMAT = [
+  "#{client_name}",
+  "#{client_pid}",
+  "#{client_session}",
+  "#{session_id}",
+  "#{client_width}",
+  "#{client_height}",
+  "#{client_readonly}",
+  "#{client_flags}",
+  // The server's pid: with session_id, the full instance identity — a restarted server reuses
+  // $N session ids, so the pin report must not match a client snapshot to a new server's window.
+  "#{pid}",
+].join(TMUX_FIELD_SEPARATOR);
+
+export function parseClientSizeLine(line: string): TmuxClientSize | null {
+  const parts = line.split(TMUX_FIELD_SEPARATOR);
+  if (parts.length < 9) return null;
+  // The session runs to the six trailing fields, so a separator inside a session
+  // name stays part of it (the same assumption CLIENT_FORMAT makes the other way).
+  const session = parts.slice(2, -6).join(TMUX_FIELD_SEPARATOR);
+  if (session === "") return null;
+  const number = (value: string): number | null => (/^\d+$/.test(value) ? Number(value) : null);
+  return {
+    name: parts[0]!,
+    pid: number(parts[1]!),
+    session,
+    sessionId: parts.at(-6) ?? "",
+    serverPid: parts.at(-1) ?? "",
+    width: number(parts.at(-5)!),
+    height: number(parts.at(-4)!),
+    readOnly: parts.at(-3) === "1",
+    flags: parts.at(-2) ?? "",
+  };
+}
 const CURSOR_FORMAT = [
   "#{cursor_x}",
   "#{cursor_y}",
@@ -2507,7 +2567,8 @@ export class TmuxAdapter {
       "-s", escapeTmuxCommandSeparator(tmuxSessionNameFormat(name)), ...command.map(escapeTmuxCommandSeparator)]);
   }
 
-  async createSession(name: string, cwd?: string, env?: Record<string, string>, launchOpts?: { processLimitsMode?: ProcessLimitsMode }): Promise<TmuxResult> {
+  async createSession(name: string, cwd?: string, env?: Record<string, string>,
+    launchOpts?: { processLimitsMode?: ProcessLimitsMode; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     const launchEnv = env === undefined ? undefined : { ...env };
     const nodeId = readPlatformEnv(launchEnv ?? {}, "OPENRIG_NODE_ID", this.isNativeWindows ? "win32" : "linux");
     if (this.deliveryGuard && (!nodeId || !this.deliveryGuard.ownsLifecycle(nodeId))) {
@@ -2611,7 +2672,7 @@ export class TmuxAdapter {
   }
 
   private async createSessionUnchecked(name: string, cwd?: string, env?: Record<string, string>,
-    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }): Promise<TmuxResult> {
+    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     // These are the daemon's resolved capture settings, not seat overrides.
     // An empty per-session value prevents the tmux server's inherited values
     // from pinning an old policy over config.json inside a newly launched seat.
@@ -2682,7 +2743,8 @@ export class TmuxAdapter {
     // never stops for the limit: when systemd-run fails after the check passed, the pane's command exits before
     // entering the scope, and the seat starts again without the limit, with the warning (in the same pane when tmux
     // kept it, else in a new session of the same name); when the start can't be told, nothing is run again.
-    const startAgain = async (more: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }) => {
+    const startAgain = async (retry: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }) => {
+      const more = { ...retry, ...(launchOpts?.removeEnv ? { removeEnv: launchOpts.removeEnv } : {}) };
       const kept = await this.probeSession(name).catch(() => ({ state: "unknown" as const }));
       if (kept.state !== "present") return this.createSessionUnchecked(name, cwd, env, more);
       const replacement = notices.replacement;
@@ -2717,7 +2779,7 @@ export class TmuxAdapter {
     // and restart the fresh pane so its shell starts without it. The session
     // exists either way, so a failure here is a warning, never a failed launch.
     try {
-      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv), name) && !scopedCommand) {
+      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv), name, launchOpts?.removeEnv) && !scopedCommand) {
         if (!/^%\d+$/.test(created)) throw new Error(`new-session reported no pane id ("${created}"), so no pane was restarted`);
         const respawn = ["tmux", "respawn-pane", "-k", "-t", this.paneAddress(name, created)];
         if (cwd != null) respawn.push("-c", cwd);
@@ -2769,17 +2831,22 @@ export class TmuxAdapter {
    * values stay. Returns whether anything was marked. Throws when the global
    * environment can't be read: the caller can't tell whether the seat inherits
    * an identity, so it reports a warning (the launch still goes ahead). */
-  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = [], sessionName?: string): Promise<boolean> {
+  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = [], sessionName?: string, remove: readonly string[] = []): Promise<boolean> {
     const inherited = await this.globalEnvironment();
     const compare = (key: string) => process.platform === "win32" ? key.toUpperCase() : key;
     const kept = new Set(keep.map(compare));
     const keys = parentSessionEnvKeys(inherited).filter((key) => !kept.has(compare(key)));
-    for (const key of keys) {
+    // The caller's names (#3245: CLAUDE_CODE_PLUGIN_DIRS for a Claude seat with launch.claude_sideload off) are removed
+    // whether tmux holds them globally or only in this session (an earlier launch's -e, a client's update-environment).
+    const listed = new Set(keys.map(compare));
+    const named = remove.filter((key) => !kept.has(compare(key)) && !listed.has(compare(key)));
+    for (const key of [...keys, ...named]) {
       const argv = ["tmux", "set-environment", "-t", sessionTarget, "-r", key];
       if (sessionName !== undefined) await this.runNamedSession(argv, sessionName, posixJoinArgv(argv));
       else await this.run(argv, posixJoinArgv(argv));
     }
-    return keys.length > 0;
+    // A named removal restarts the fresh pane even when the global environment lacks it: the session may hold it.
+    return keys.length > 0 || named.length > 0;
   }
 
   /**
@@ -3387,6 +3454,8 @@ export class TmuxAdapter {
       launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
       seatEnvironment?: SeatEnvironmentReconciliation;
+      /** Names the successor must not get from the session's or tmux's environment (`tmux set-environment -r`). */
+      removeEnv?: readonly string[];
       /** #5222: `command` is the pane's default shell (getDefaultShell), started as a login shell (`<shell> -l`) as a
        *  fresh pane's is, so it reads the same startup files. A native Windows host keeps the explicit shell. */
       loginShell?: boolean },
@@ -3435,7 +3504,7 @@ export class TmuxAdapter {
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
       groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
-      retryLoginShell?: string }): Promise<TmuxResult> {
+      retryLoginShell?: string; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget);
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
@@ -3469,7 +3538,7 @@ export class TmuxAdapter {
     // parent-session identity there first (sessions made before this existed).
     // A failure here is a warning; the respawn goes ahead as it did before.
     try {
-      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}));
+      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}), undefined, opts?.removeEnv);
     } catch (err) {
       warnings.push(parentSessionEnvWarning(exact, err));
     }
@@ -3665,6 +3734,10 @@ export class TmuxAdapter {
     }
     // This observation was accepted by the checks above and is what the signal uses: keep it for the exit check too.
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
+    // The caller's awaited proof after this signal's own reads, then its last synchronous check, with no await between that
+    // and the signal: a refusal at either is before any attempt.
+    await standby?.finalProof?.();
+    standby?.finalCheck?.();
     try {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
@@ -4315,6 +4388,19 @@ export class TmuxAdapter {
       return n;
     } catch {
       return null;
+    }
+  }
+
+  /** The server's clients with their terminal sizes, for seat-pin drift reporting. VIEW-ONLY:
+   *  `list-clients` and nothing else. A server that is not running yields [] like `listClients`. */
+  async listClientSizes(): Promise<TmuxClientSize[]> {
+    try {
+      const output = await this.run(["tmux", "list-clients", "-F", CLIENT_SIZE_FORMAT],
+        `tmux list-clients -F "${CLIENT_SIZE_FORMAT}"`);
+      return parseLines(output, parseClientSizeLine);
+    } catch (err) {
+      if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
+      throw err;
     }
   }
 

@@ -114,7 +114,8 @@ describe("AppliedLaunchObservationStore", () => {
     const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
     const decision = { decision: "collector_added", collectorAdded: true } as const;
     const fallback = { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null };
-    expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(false);
+    expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(true);
+    expect(store.readCurrent("node-1")).toMatchObject({ value: "acceptEdits", claudeAutoMode: null });
     store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), statusLineDecision: decision });
     expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(true);
     expect(store.readCurrent("node-1")).toMatchObject({ value: "acceptEdits", claudeAutoMode: null, statusLineDecision: decision });

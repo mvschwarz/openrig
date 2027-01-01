@@ -608,7 +608,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return { unknown: true, id: requestId };
     },
     // The one send: to the agent an opaque id names (its page's composer).
-    async send(agentId, { text: body, about } = {}) {
+    async send(agentId, { text: body, about, picture } = {}) {
       const request = String(body ?? "").trim();
       if (!request) return { ok: false, why: "Write the request first." };
       if (request.length > TEXT_MAX) return { ok: false, why: `Keep the request under ${TEXT_MAX} characters.` };
@@ -618,13 +618,18 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // that connection, whatever its address is now, and refuses (peer_not_found) when none does, so a rename or a reused address
       // between this roster read and the send never reaches another agent.
       const payload = { peer: seat.session, ...(seat.connection ? { peerConnection: seat.connection } : {}), requestId,
-        body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request, summary: text(request.split("\n")[0], 120) };
+        body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request, summary: text(request.split("\n")[0], 120),
+        // One picture with it, as a hub attachment (Core keeps the bytes, so the one retry below sends the same picture).
+        ...(picture && typeof picture.data === "string" ? { attachments: [{ name: text(picture.name, 120) || "picture.png", ...(picture.mimeType ? { mimeType: String(picture.mimeType) } : {}), data: picture.data }] } : {}) };
       const path = `/api/network/bindings/${encodeURIComponent(seat.team.bindingId)}/requests`;
       // Core: 201 {state: sent|unknown|refused}. Sent: written. Unknown or no answer: retried ONCE with the same id (Core's same requestId
       // returns where it stands and never sends twice). Refused: Core closed the local row failed and says why.
       let r = await post(path, payload);
       if (!(r?.status === 201 && r.body?.state === "sent") && !(r?.status === 201 && r.body?.state === "refused") && !(r?.status >= 400 && r?.status < 500)) r = await post(path, payload);
-      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId };
+      // A Core that doesn't send attachments answers sent without them: the words went, the picture didn't, and the person is told.
+      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId, ...(payload.attachments && !(Array.isArray(r.body?.attachments) && r.body.attachments.length) ? { pictureNotSent: true } : {}) };
+      // The picture couldn't go (Core: invalid_file, file_not_sent): nothing was sent.
+      if (r?.status >= 400 && r?.status < 500 && (r.body?.error === "invalid_file" || r.body?.error === "file_not_sent")) return { ok: false, why: "The picture couldn't go to the network, so nothing was sent." };
       if (r?.status === 201 && r.body?.state === "refused") return { ok: false, why: "The network didn't accept this request." };
       if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
       // The agent chosen by its connection isn't on the network now (it left since this roster read): nothing was recorded.
