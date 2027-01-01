@@ -4101,13 +4101,16 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      seatState: (nodeId, sessionName) => {
+        const stopped = nodeExecutorConfirmedStopped(db, nodeId);
+        return { stopped, activity: stopped ? null : seatActivityService.getSeatStateBySession(sessionName) };
+      },
       // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
       // decision reads it. A seat whose occupant the ledger can't name reads unknown, and is left out of the map (never a clear).
       providerHold: providerHoldReader(providerHoldsStore, (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds
-      // when they changed and once a minute after the account last acknowledged them.
+      // One existing refresh for runtimes, provider wake holds and bounded observed execution facts, shared or not.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
