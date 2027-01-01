@@ -230,7 +230,7 @@ home, account name, profile path, the switch to activate it and, when one is kep
           if (r.withoutLock && r.attemptDir) {
             console.log(`note: This sign-in's login is kept as well; a later rig auth login here removes it once it can take the profile's lock and the profile holds it: ${r.attemptDir}`);
           } else if (r.attemptDir) {
-            console.log(`note: The sign-in's own folder couldn't be removed; a later rig auth login here removes it once it can take the profile's lock: ${r.attemptDir}`);
+            console.log(`note: The sign-in's own folder couldn't be removed; a later rig auth login here removes it once it can take the profile's lock and the profile holds its login: ${r.attemptDir}`);
           }
           return;
         }
