@@ -423,6 +423,10 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
       ? "unavailable" : "refused";
     throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
   }
+  // A result's own answer is its first text part. A hub may add parts after it (messages it carries to the caller, in their own part and
+  // in structuredContent), which are never part of the answer's JSON.
+  const own = content.find((part) => part.type === "text")?.text ?? "";
+  try { return JSON.parse(own); } catch { /* an answer split over parts reads whole, as before */ }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
