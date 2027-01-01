@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { pinOutboxSeatOwner } from "./seat-address-identity.js";
 import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
 import type { GuardTarget, WithheldPaste } from "./seat-delivery-guard.js";
 import type Database from "better-sqlite3";
@@ -616,6 +617,7 @@ export class OutboxHandler {
         );
     }
 
+    pinOutboxSeatOwner(this.db, id, input.destinationSession);
     return this.getByIdOrThrow(id);
   }
 
@@ -947,6 +949,18 @@ export class OutboxHandler {
       return entry;
     }
     return this.getByIdOrThrow(outboxId);
+  }
+
+  /** Move only an unstarted retry to its current recipient. Address and owner commit together, including when
+   * a caller wraps this in a larger delivery transaction. In-flight and uncertain custody is never redirected. */
+  retargetUnstarted(outboxId: string, destinationSession: string): boolean {
+    return this.db.transaction(() => {
+      const result = this.db.prepare(`UPDATE outbox_entries SET destination_session=?
+        WHERE outbox_id=? AND delivery_state IN ('pending','failed')`).run(destinationSession, outboxId);
+      if (result.changes !== 1) return false;
+      pinOutboxSeatOwner(this.db, outboxId, destinationSession);
+      return true;
+    })();
   }
 
   /**

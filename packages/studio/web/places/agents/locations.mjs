@@ -195,7 +195,7 @@ export function stateOf(s, now = Date.now()) {
  *   whatFor?: string, needsMe: boolean, stuck: boolean, gone?: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
- *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
+ *   rigLabel?: string, notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
@@ -361,6 +361,11 @@ const introOnly = (/** @type {string} */ s) => {
   return !!first && rest.join("").trim() === "";
 };
 
+/** A row's team as a person reads it: its spec's own name where Core reports one (rigLabel, "Build and check"), else its team's name
+ *  (LWORDS.team: the kernel's, Core's launch teams, or the rig as it is). The kernel always reads by its own name. @param {any} r */
+export const teamOf = (r) => (r?.rig !== KERNEL_RIG && typeof r?.rigLabel === "string" && r.rigLabel) || (r?.rig ? LWORDS.team(String(r.rig)) : "");
+/** The teams these rows are in, each once, as a location's line names them ("2 agents · Build and check"); the kernel has its own heading. */
+export const teamsOf = (/** @type {any[]} */ rows) => [...new Set(rows.filter((r) => r?.rig && r.rig !== KERNEL_RIG).map(teamOf))];
 /** A note under the locations: its words, or words with one step (a link). @typedef {string | { words: string, href: string, go: string }} Note */
 /**
  * The whole model.
@@ -385,6 +390,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
+      // Its team's own name where its rig's spec gives one (Core's node rigLabel, which the host passes on): Agents names the team by it.
+      ...(typeof a.rigLabel === "string" && a.rigLabel.trim() ? { rigLabel: a.rigLabel.trim() } : {}),
       cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false, ...(r.gone ? { gone: true } : {}),
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
@@ -587,7 +594,9 @@ export function search(model, q) {
   const out = [];
   for (const l of model.locations) {
     if (hit(`${l.name} ${l.sub}`)) out.push({ type: "loc", loc: l });
-    for (const g of rigsOf(l.rows)) if (g.rig && hit(g.rig)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
+    // A team by the name the tree shows (the kernel's "Kernel (Manager)", else its rows' rigLabel) or by its rig; the result keeps the
+    // rig for its key and link.
+    for (const g of rigsOf(l.rows)) if (g.rig && hit(`${g.rig} ${(g.rig !== KERNEL_RIG && g.rows.find((r) => r.rigLabel)?.rigLabel) || LWORDS.team(g.rig)}`)) out.push({ type: "rig", loc: l, rig: g.rig, rows: g.rows });
     for (const r of l.rows) if (hit(`${r.name} ${r.id}`)) out.push({ type: "seat", loc: l, row: r });
   }
   return out;

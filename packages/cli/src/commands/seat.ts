@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
+import { usageLimitResetWords, usageLimitWords, type UsageLimitFields } from "../lib/seat-activity.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -77,7 +78,7 @@ interface SeatStatusResponse {
   permissions?: {
     selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
-    lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
+    lastLaunchArguments: { value: string | null; approvalPolicy?: string; claudeNotesFolder?: string | null } | null;
     /** The mode Claude itself last reported from this occupant's hooks ("default" is Manual). */
     claudeModeNow?: { mode: string; observedAt: string | null };
     nativeEffect: "unverified";
@@ -103,7 +104,11 @@ interface SeatStatusResponse {
     };
   };
   session_status: string | null;
-  activityState?: { display: string; needsInput: { count: number; reason: string | null } } | null;
+  activityState?: { display: string; needsInput: { count: number; reason: string | null };
+    /** #99: the usage limit the activity oracle holds: when it was seen, its stated reset and where that reset stands. */
+    usageLimit?: (UsageLimitFields & { rung?: string }) | null } | null;
+  /** Beside a held usage limit only: the seat's current sign-in or billing failure, which the limit's reset won't fix. */
+  agentActivity?: { reason?: string | null; rawSubtype?: string | null; eventAt?: string | null; sampledAt?: string | null } | null;
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
@@ -409,7 +414,20 @@ function printHuman(status: SeatStatusResponse): void {
   }
   if (status.activityState) {
     const reason = status.activityState.needsInput.count > 0 ? status.activityState.needsInput.reason : null;
-    console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+    const limit = status.activityState.usageLimit;
+    // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is. A question the oracle
+    // counts is the activity; the limit it doesn't clear prints on its own line.
+    // A current sign-in or billing failure beside the limit is the activity: waiting for the reset won't fix it, so the
+    // reset prints on its own line under it.
+    const failure = limit && !reason ? providerFailureWords(status.agentActivity) : null;
+    if (failure) {
+      console.log(`Activity: ${failure}; waiting for the usage limit's reset won't fix it`);
+      console.log(`Usage limit: ${usageLimitResetWords(limit!)}; seen ${limit!.observedAt}`);
+    } else if (limit && !reason) console.log(`Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`);
+    else {
+      console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+      if (limit) console.log(`Usage limit: ${usageLimitResetWords(limit)}; seen ${limit.observedAt}`);
+    }
   }
   const stop = status.permission_stop;
   if (stop && stop.state !== "unavailable") {
@@ -451,6 +469,9 @@ function printHuman(status: SeatStatusResponse): void {
   }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
+  if (status.permissions?.lastLaunchArguments?.claudeNotesFolder) {
+    console.log(`Notes folder added at launch: ${terminalJson(status.permissions.lastLaunchArguments.claudeNotesFolder)}`);
+  }
   if (status.permissions?.account) {
     const p = status.permissions;
     const a = p.account!;
@@ -717,6 +738,33 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     console.log(JSON.stringify(result.data, null, json ? undefined : 2));
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
+  cmd.command("rename")
+    .argument("<seat>", "Canonical session, logical id or exact durable node id on this daemon")
+    .requiredOption("--to <pod.member>", "New logical name in the same rig; no alias remains")
+    .option("--dry-run", "List stopped-seat readiness, files, work, timers, bindings and omissions without changing anything")
+    .option("--rename-id <id>", "Retry this exact operation after a lost answer or an interrupted file move")
+    .option("--reason <text>", "Why the seat is renamed; required for apply")
+    .option("--operator <address>", "Operator when no managed sender identity is present")
+    .option("--json", "Print JSON for agents")
+    .description("Rename an intentionally stopped managed seat in place, preserving its identity and leaving its old name free")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; renameId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      if (!opts.dryRun && !opts.reason?.trim()) { console.error("Apply needs --reason <text>; use --dry-run to inspect first."); process.exitCode = 1; return; }
+      const deps = getDeps(), daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const renameId = opts.dryRun ? undefined : opts.renameId ?? `rename-${randomUUID()}`;
+      if (renameId) console.error(`Rename id: ${renameId}. If the answer is lost, repeat this command with --rename-id ${renameId}; its recorded node is used even if the old name is reused.`);
+      try {
+        const result = await deps.clientFactory(getDaemonUrl(daemon)).post<Record<string, unknown>>("/api/seat/rename", {
+          source, to: opts.to, dryRun: !!opts.dryRun,
+          ...(renameId ? { renameId } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+        console.log(JSON.stringify(result.data, null, opts.json ? undefined : 2));
+        if (result.status >= 400 || result.data.ok !== true) process.exitCode = 1;
+      } catch (error) {
+        console.error(`Rename outcome is unknown: ${error instanceof Error ? error.message : "daemon request failed"}. ${renameId ? `Retry the same command with --rename-id ${renameId}.` : "Preview again."}`);
+        process.exitCode = 1;
+      }
+    });
   cmd.command("history")
     .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
@@ -3149,4 +3197,14 @@ function printClaudeRestartVerify(data: Record<string, unknown>): void {
   }
   const versions = data["versions"] as { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
   console.log(`Target version: ${versions.target ?? "unknown"}; the replacement runs ${versions.observedAfter.executable ?? "an executable that couldn't be read"}${versions.observedAfter.sameAsTarget === true ? " (the target)" : versions.observedAfter.sameAsTarget === false ? " (not the target)" : ""}.`);
+}
+
+/** The seat's current sign-in or billing failure in words, with Claude's own value when it's a plain identifier and when it
+ *  was seen; null for anything else. */
+function providerFailureWords(activity: SeatStatusResponse["agentActivity"]): string | null {
+  const what = activity?.reason === "provider_auth_error" ? "sign-in failed" : activity?.reason === "provider_billing_error" ? "billing failed" : null;
+  if (!what) return null;
+  const raw = activity!.rawSubtype && /^[a-z0-9_]{1,64}$/.test(activity!.rawSubtype) ? `, ${activity!.rawSubtype}` : "";
+  const at = activity!.eventAt ?? activity!.sampledAt;
+  return `${what} (${activity!.reason}${raw})${at ? `; seen ${at}` : ""}`;
 }

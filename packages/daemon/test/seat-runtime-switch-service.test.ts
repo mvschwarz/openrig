@@ -188,6 +188,17 @@ describe("live seat runtime switch", () => {
   });
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
 
+  it("refuses a pending rename before runtime-switch staging", async () => {
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-switch',?,'dev.old','dev.impl','dev-old@seat-rig','dev-impl@seat-rig',?,'{"moves":[]}',1)`)
+      .run(nodeId, JSON.stringify({ reason: "new role", actor: "owner@seat-rig" }));
+    const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "switch runtime" });
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending", message: expect.stringMatching(/rename-switch.*rig seat rename/s) });
+    expect(sessionRegistry.getSessionsForRig(rigRepo.listRigs()[0]!.id)).toHaveLength(1);
+    expect(db.prepare("SELECT 1 FROM seat_runtime_switches").get()).toBeUndefined();
+    expect(typed).toEqual([]);
+  });
+
   // Only tmux and the external OMP process are simulated here. The adapter, launch state, switch journal,
   // projection and receipt verification all use their production code and actual files.
   it.each(["success", "missing-handover", "wrong-hash", "replaced-process", "missing-activation"])(
