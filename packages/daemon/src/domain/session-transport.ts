@@ -1517,8 +1517,18 @@ function draftJoinedAdvisory(sessionName: string): string {
  *  last touch it came after. */
 export interface PersonDraft { via: "terminal_client" | "openrig_terminal"; inputAt: string; since: string }
 
+/** A retry of a message or queue wake held for a person's draft (PERSON_DRAFT_HELD_TAG): the draft it was held for was
+ *  identified when it was held, at `since`. Until the seat's input box reads empty, that hold stands, whatever can be
+ *  observed of the person now (their terminal may have detached, or the daemon restarted and lost its marks). */
+export interface PersonDraftHold { since: string }
+
 /** Who wrote the text a send found in a seat's input box, as far as OpenRig can establish (SessionTransport.draftAuthor). */
 type DraftAuthor = { author: "person"; draft: PersonDraft } | { author: "unknown"; why: string };
+
+/** What a retry of a person-draft hold says when the seat's input box still doesn't read empty. */
+function personDraftStillThereNotice(sessionName: string, hold: PersonDraftHold): string {
+  return `'${sessionName}' still has text in its input box, where a person was writing a draft when this message was held (${hold.since}). It's typed only once the box reads empty, so nothing was typed into it.`;
+}
 
 /** What a send kept out of a person's draft says. */
 function personDraftNotice(sessionName: string, draft: PersonDraft): string {
@@ -2490,6 +2500,9 @@ export interface SendOpts {
   preserveInput?: true | "typed";
   /** A managed idle wait follows the ordinary draft-delivery setting; menus and running work still wait/refuse. */
   allowDraftWhileIdle?: true;
+  /** Internal: this send retries a message or queue wake held for a person's draft (the transport sets it from the held
+   *  entry's PERSON_DRAFT_HELD_TAG and receipt). It's typed only into an input box that reads empty. Never from HTTP. */
+  keepsPersonDraft?: PersonDraftHold;
   /** Internal owed-restore fallback after bounded unknown polls; running work and prompts still wait/refuse. */
   allowUnknownWhileIdle?: true;
   /** The caller's request. Aborted while the send still waits, before any input starts, the send ends with
@@ -2664,6 +2677,8 @@ export interface SendResult {
   /** This send met a draft OpenRig identified as a person's (PersonDraft) and kept out of it: nothing was typed into it
    *  (`sent: false`), or, when the person started typing during this send, its Enter was held back (`sent: true`). */
   personDraft?: PersonDraft;
+  /** A retry of a person-draft hold found the seat's input box still not empty, and kept the message held (sent: false). */
+  personDraftHold?: PersonDraftHold;
   /** #14, a typed message to a Claude seat: `reported` when Claude reported taking it (after one more Enter on OpenRig's
    *  own text, if its first was lost; `warning` says so), `unconfirmed` when that isn't established (`warning` says why,
    *  and whether the text is still in the input box). `reported` comes with `verified: true`, except on a `verify` send
@@ -3315,6 +3330,24 @@ export class SessionTransport {
     const target = guard?.maybeTarget(sessionName);
     if (!guard || !target || guard.holdsInput(target.nodeId, input) || guard.deliversDraftAware(target.nodeId, input)) return null;
     return this.draftDeliveryChoice() === "deliver" ? target : null;
+  }
+
+  /** The hold a retry carries (PersonDraftHold): when one of these committed entries is held for a person's draft, since
+   *  when (its receipt's personDraft or carried hold, else its dispatch time). Undefined for anything else. */
+  private personDraftHold(ids: readonly string[], outbox: OutboxHandler): PersonDraftHold | undefined {
+    for (const id of ids) {
+      const entry = outbox.getById(id);
+      if (entry?.deliveryState === "delivered" || !entry?.tags?.includes(PERSON_DRAFT_HELD_TAG)) continue;
+      let since = entry.tsDispatched;
+      try {
+        const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null } | undefined;
+        const result = row?.guard_delivery ? (JSON.parse(row.guard_delivery) as { result?: SendResult }).result : undefined;
+        const recorded = result?.personDraftHold?.since ?? result?.personDraft?.since;
+        if (typeof recorded === "string") since = recorded;
+      } catch { /* the dispatch time stands */ }
+      return { since };
+    }
+    return undefined;
   }
 
   /** A send typed into this seat's input, or read it clear, at `at`: OpenRig's last touch of it. `text`: what it pasted
@@ -4243,16 +4276,19 @@ export class SessionTransport {
         // The held-message pass trying again a plain message held for a person's draft: through the same guarded delivery
         // that held it, as at a draft-aware seat, so its record settles by this attempt's outcome (delivered once typed,
         // held again while a person's draft is still there). Ordinary delivery runs inside it, with the draft rule below.
-        if (this.guardedDelivery && memberOpts?.retryAdmission && !memberOpts.queueWake && memberOpts.committedOutboxIds?.length
-          && memberOpts.committedOutboxIds.some(id => outbox.getById(id)?.tags?.includes(PERSON_DRAFT_HELD_TAG)))
-          return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
-        const sent = await this.sendUnguarded(sessionName, memberText, memberOpts);
+        // Either retry carries its hold (keepsPersonDraft): it's typed only into an input box that reads empty, so losing
+        // sight of the person (their terminal detached, a daemon restart) never releases it into the same draft.
+        const hold = memberOpts?.committedOutboxIds?.length ? this.personDraftHold(memberOpts.committedOutboxIds, outbox) : undefined;
+        const heldOpts = hold ? { ...memberOpts, keepsPersonDraft: hold } : memberOpts;
+        if (this.guardedDelivery && memberOpts?.retryAdmission && !memberOpts.queueWake && hold)
+          return this.guardedDelivery.send(sessionName, memberText, heldOpts ?? {}, currentIds, false);
+        const sent = await this.sendUnguarded(sessionName, memberText, heldOpts);
         // A draft identified as a person's kept this message out of the input, with nothing typed (sendUnguarded). It's held
         // as a draft-aware seat holds a message for a draft, through the same guarded delivery's records and wording, and
         // the held-message passes try it again once the draft has ended. A send that must go now or not at all isn't held.
-        if (sent.personDraft && sent.sent === false && this.guardedDelivery && !memberOpts?.deliverNowOrNotAtAll) {
+        if ((sent.personDraft || sent.personDraftHold) && sent.sent === false && this.guardedDelivery && !memberOpts?.deliverNowOrNotAtAll) {
           if (callerSignal(memberOpts)?.aborted) return callerCancelled(sessionName);
-          return this.guardedDelivery.send(sessionName, memberText, memberOpts ?? {}, memberOpts?.committedOutboxIds
+          return this.guardedDelivery.send(sessionName, memberText, heldOpts ?? {}, memberOpts?.committedOutboxIds
             ?? [memberOpts?.expectedIdentity && memberOpts.deliveryId ? memberOpts.deliveryId : `guard-send-${randomUUID()}`], false, sent);
         }
         return sent;
@@ -5059,6 +5095,9 @@ export class SessionTransport {
     const checksAuthor = !opts?.allowDraftWhileIdle && !this.tmuxAdapter.deliveryGuard?.needsInputCheck(sessionName);
     const keptOutOfDraft = (draft: PersonDraft): SendResult => observe({ ok: false, sessionName, reason: "draft_input_busy", sent: false,
       inputPhase: "not_reached", ...(waitMode ? waitEvidence : {}), personDraft: draft, error: personDraftNotice(sessionName, draft) });
+    // A retry of a person-draft hold (keepsPersonDraft) whose input box doesn't read empty: still held, nothing typed.
+    const stillHeld = (hold: PersonDraftHold): SendResult => observe({ ok: false, sessionName, reason: "draft_input_busy", sent: false,
+      inputPhase: "not_reached", ...(waitMode ? waitEvidence : {}), personDraftHold: hold, error: personDraftStillThereNotice(sessionName, hold) });
     // Broadcast can carry wait + override: after waiting, it still uses the same deliberate-input boundary.
     const promptOverride = Boolean(opts?.dangerouslyInteract);
     // An OMP menu distinguishes a terminal arrow key from its escape bytes pasted into the editor.
@@ -5147,6 +5186,7 @@ export class SessionTransport {
         if (!promptOverride && !opts?.preserveInput && draft && (guardOwnLeftover || await submitOwnLeftover())) {
           // Our earlier message is either submitted (#14), or the guard will recheck and submit it before this paste (#4887).
         } else if (!promptOverride && this.deliversOverDraft(readiness, opts)) {
+          if (opts?.keepsPersonDraft) return stillHeld(opts.keepsPersonDraft);
           const author = checksAuthor ? await this.draftAuthor(sessionName, sessionMeta.nodeId, { target: readTarget, runtime: runtime === "claude-code" || runtime === "codex" ? runtime : null }) : null;
           if (author?.author === "person") return keptOutOfDraft(author.draft);
           sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined(),
@@ -5255,6 +5295,8 @@ export class SessionTransport {
       boxReadClear = box.status === "empty" || (box.status === "likely-suggestion" && box.confidence === "high");
       boxReadNotClear = !boxReadClear;
       if (boxReadClear) this.noteOwnInput(sessionMeta.nodeId, boxReadAt, null);
+      // A person-draft hold's retry goes only into a box that reads empty: text, or a reading that can't say, keeps it held.
+      if (opts?.keepsPersonDraft && !boxReadClear && draftChoice === "deliver") return stillHeld(opts.keepsPersonDraft);
       const holdsText = box.status === "typed" || box.status === "typed-with-suggestion";
       // Under deliver, a draft a person is writing keeps this message out of it (draftAuthor). Text the reader couldn't
       // classify (its cursor moved during the read, as when someone types right then) is checked the same way.
@@ -5596,25 +5638,6 @@ export class SessionTransport {
         }
       }
 
-      // A person who starts typing between this paste and its Enter would have their first words submitted with it. Once a
-      // person's input is seen at the seat since the paste, the box is read again, and when it holds more than this message
-      // the Enter is held back. Both stay in the box: nothing is submitted or removed, and the paste isn't recorded as
-      // OpenRig's own (it sits beside a person's words). Any other reading, an unreadable one included, sends as before.
-      if (personGuard) {
-        const seen = await personGuard.personInputSince(sessionName, pastedAt, { terminalClients: terminalAttached }).catch(() => null);
-        if (seen?.seen) {
-          const pane = await this.tmuxAdapter.capturePaneContent(readTarget, 30).catch(() => null);
-          if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
-          if (readInputBox(pane, boxRuntime!, text) === "other") {
-            const draft: PersonDraft = { via: seen.via, inputAt: seen.at, since: new Date(pastedAt).toISOString() };
-            const how = draft.via === "openrig_terminal" ? "someone typed into it through OpenRig's terminal" : "someone typed at a terminal attached to it";
-            return observe({ ok: false, sessionName, reason: "draft_input_changed", outcome: "failed", inputPhase: "written", sent: true,
-              ...(waitMode ? waitEvidence : {}), personDraft: draft,
-              error: `Text was pasted into '${sessionName}', but Enter was not sent: ${how} (${draft.inputAt}) after the paste, and its input box now holds more than this message. Nothing was submitted or removed: the person's words and this message are both in the input box.` });
-          }
-        }
-      }
-
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
       // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only once the box no
       // longer shows this message (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
@@ -5625,13 +5648,43 @@ export class SessionTransport {
         catch { /* sent as before */ }
       }
 
+      // A person who starts typing between this paste and its Enter would have their first words submitted with it. The
+      // check runs in the Enter's own last awaited step (the adapter's beforeKeys: after its pane lookup and this send's
+      // conversation check, and again before its read-only-client fallback). Once a person's input is seen at the seat
+      // since the paste, the box is read, and when it holds more than this message the Enter is held back. In the last
+      // synchronous step before the key, input through OpenRig's own terminal since that check holds it back too. Both
+      // texts stay in the box: nothing is submitted or removed, and the paste isn't recorded as OpenRig's own (it sits
+      // beside a person's words). Any other reading, an unreadable one included, sends as before.
+      // Assigned in the checks below (closures), so their types are stated rather than narrowed.
+      let enterHeldFor = undefined as PersonDraft | undefined;
+      let personCheckedAt = Number.POSITIVE_INFINITY;
+      const personHeldBack = (draft: PersonDraft): never => {
+        enterHeldFor = draft;
+        const how = draft.via === "openrig_terminal" ? "someone typed into it through OpenRig's terminal" : "someone typed at a terminal attached to it";
+        throw new DeliveryGuardError("draft_input_changed", `${how} (${draft.inputAt}) after the paste, and its input box may now hold more than this message. Nothing was submitted or removed: the person's words and this message are both in the input box.`);
+      };
+      const personBeforeEnter = personGuard ? async () => {
+        personCheckedAt = Date.now();
+        const seen = await personGuard.personInputSince(sessionName, pastedAt, { terminalClients: terminalAttached }).catch(() => null);
+        if (!seen?.seen) return;
+        const pane = await this.tmuxAdapter.capturePaneContent(readTarget, 30).catch(() => null);
+        if (readInputBox(pane, boxRuntime!, text) === "other") personHeldBack({ via: seen.via, inputAt: seen.at, since: new Date(pastedAt).toISOString() });
+      } : undefined;
+      const personAtKey = personGuard ? () => {
+        const at = Number.isFinite(personCheckedAt) ? personGuard.openRigInputSince(sessionName, personCheckedAt) : null;
+        if (at) personHeldBack({ via: "openrig_terminal", inputAt: at, since: new Date(pastedAt).toISOString() });
+      } : undefined;
       // 5. Submit (Enter)
       submitResult = await this.runStage(
         "session_transport.submit",
         () => {
-          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }),
-            { beforeKeys: async () => { try { await checkOriginal(); } catch (error) { enterStoppedByCheck = true; throw error; } } });
+          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => { beforeOriginalInput(); beforeEnter?.(); personAtKey?.(); enterIssued = true; }),
+            { beforeKeys: async () => { try { await checkOriginal(); } catch (error) { enterStoppedByCheck = true; throw error; } await personBeforeEnter?.(); } });
           checked(() => opts?.beforeWrite?.())(); enterIssued = true;
+          if (personBeforeEnter) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => {
+            opts?.beforeWrite?.();
+            try { beforeEnter?.(); personAtKey?.(); } catch (error) { enterIssued = false; throw error; }
+          }), { beforeKeys: async () => { try { await personBeforeEnter(); } catch (error) { enterIssued = false; throw error; } } });
           return opts?.beforeWrite || beforeEnter
             ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => {
               opts?.beforeWrite?.();
@@ -5640,6 +5693,14 @@ export class SessionTransport {
         },
         (result) => result.ok ? "ok" : "failed",
       );
+      // The person-input check held the Enter back: both texts are in the box, and the result says so (not recorded as
+      // OpenRig's own leftover).
+      if (!submitResult.ok && enterHeldFor && submitResult.code === "draft_input_changed") {
+        promptSubmit?.stop();
+        return observe({ ok: false, sessionName, reason: "draft_input_changed", outcome: "failed", inputPhase: "written", sent: true,
+          ...(waitMode ? waitEvidence : {}), personDraft: enterHeldFor,
+          error: `Text was pasted into '${sessionName}', but Enter was not sent: ${submitResult.message}` });
+      }
       if (!submitResult.ok) {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));

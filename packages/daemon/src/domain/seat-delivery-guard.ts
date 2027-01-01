@@ -458,6 +458,14 @@ export class SeatDeliveryGuard {
       : { seen: false, why: "no_input_since" };
   }
 
+  /** Input through OpenRig's own terminal at or after `since` (Date.now() ms), read synchronously: when it came, or null.
+   *  For the last step before a key, where nothing may be awaited. */
+  openRigInputSince(name: string, since: number): string | null {
+    const target = this.resolve(name);
+    const at = target ? this.humanInputAt.get(target.nodeId) : undefined;
+    return at !== undefined && at >= since ? new Date(at).toISOString() : null;
+  }
+
   async inputQuietUntil(name: string): Promise<number | null | undefined> {
     const target = this.resolve(name);
     if (!target || !this.inputActivity) return null;

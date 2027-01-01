@@ -166,6 +166,24 @@ it.each(["claude-code", "codex"] as const)("conditional %s send refuses A->B ins
   expect(result.ok).toBe(false); expect(result.reason).toBe("expected_identity_mismatch"); expect(result.sent).toBe(false);
   expect(f.commands.some(command => command.includes("paste-buffer") || command.includes("send-keys"))).toBe(false);
 });
+// Person-draft delivery (review F2): at a seat with typing protection off under transport.draft_delivery deliver, the
+// check for a person's typing after the paste runs in the Enter's own last step, after this send's final conversation
+// check. A person who types (through OpenRig's own terminal) while that check is pending gets no Enter, and both texts stay
+// in the box. Red before: the check ran before the conversation check, and the Enter submitted both.
+it("a person typing during the Enter's final conversation check gets no Enter (typing protection off)", async () => {
+  const f = fixture("claude-code", true, false, () => true);
+  let typed = false;
+  f.beforeKeys(() => {
+    if (typed) return;
+    typed = true;
+    void f.tmux.humanInput(f.expected.sessionName, async () => { f.setComposer("for A and more"); });
+  });
+  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
+  expect(typed).toBe(true);
+  expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "draft_input_changed", personDraft: { via: "openrig_terminal" } });
+  expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
+});
 it.each(["claude-code", "codex"] as const)("conditional %s send refuses replacement after paste before Enter", async runtime => {
   const f = fixture(runtime); f.beforeKeys(f.replace);
   const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);

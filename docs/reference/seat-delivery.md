@@ -462,11 +462,16 @@ Then nothing is typed: the draft and its cursor stay as they were.
   above; one that still meets the person's draft is held again. While one is held, the
   same sender's later messages wait behind it. A queue row's wake is held the same way, so
   the row stays waiting and isn't typed into the draft; the seat's idle report and the
-  periodic offer try it again, and the wake ladder takes over past its retry cap.
+  periodic offer try it again, and the wake ladder takes over past its retry cap. What's held
+  for a person's draft stays held until the box reads empty, even when OpenRig can no longer
+  see the person (their terminal detached, or the daemon restarted): a box with text in it, or
+  one it can't read, keeps it held.
 - A person who starts typing after OpenRig read the box, before the paste, keeps the
   message out the same way. One who starts between the paste and the Enter gets no Enter:
   both texts stay in the box, nothing is submitted or removed, and the result says so
-  (`reason: draft_input_changed`, `sent: true`).
+  (`reason: draft_input_changed`, `sent: true`). That check runs in the Enter's own last
+  step, after its other checks; input through OpenRig's own terminal is checked again right
+  before the key.
 - When OpenRig can't establish who wrote the text (no writable terminal attached, nobody
   typed since OpenRig last touched the box, the box may hold OpenRig's own message, or the
   daemon restarted since it last touched that seat), it delivers as before, joining the
@@ -479,7 +484,9 @@ Then nothing is typed: the draft and its cursor stay as they were.
   the draft rule above decides.
 - Limits: OpenRig's record of touching each seat's input is kept in memory, so after a
   daemon restart a draft at a seat it hasn't touched since reads as unknown and is joined.
-  A collapsed paste label in the box always reads as unknown. tmux counts any key, a click
+  While the text OpenRig last pasted at a seat may still be in its box (OpenRig hasn't read the
+  box empty since), a collapsed paste label there reads as unknown; after an empty reading, a
+  label counts like any other text. tmux counts any key, a click
   or an attach anywhere in the seat's session as input. A message held for a person's
   draft is typed once the box reads empty, however long that takes.
 

@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -33,9 +34,10 @@ function frame(body: string): ComposerSnapshot {
     cursor: { x: 2 + stringWidth(rows.at(-1)!), y: 1 + rows.length, width: 240, height: 60 }, inMode: false };
 }
 
-function fixture(opts: { draftDelivery?: "deliver" | "refuse"; freshIdleHook?: boolean } = {}) {
-  const db = cloneAllMigrationsTestDb();
-  db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
+/** `saved`: a daemon started again on this database (in memory, nothing carried over) with the seat's screen as it was. */
+function fixture(opts: { draftDelivery?: "deliver" | "refuse"; freshIdleHook?: boolean; saved?: { db: Buffer; body: string; history: string } } = {}) {
+  const db = opts.saved ? new Database(opts.saved.db) : cloneAllMigrationsTestDb();
+  if (!opts.saved) db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');
     INSERT INTO sessions(id,node_id,session_name,status) VALUES ('sa','a','worker@test','running');
@@ -46,7 +48,7 @@ function fixture(opts: { draftDelivery?: "deliver" | "refuse"; freshIdleHook?: b
   const hooks: { clients?: () => string; capture?: (styled: boolean) => void; sleep?: (ms: number) => void | Promise<void> } = {};
   const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name), async () => {});
   guard.recoverActivation();
-  const seat = { body: "", history: "" };
+  const seat = { body: opts.saved?.body ?? "", history: opts.saved?.history ?? "" };
   const writes: string[] = [], submissions: string[] = [];
   let staged = "";
   const tmux = new TmuxAdapter(async command => {
@@ -93,6 +95,8 @@ function fixture(opts: { draftDelivery?: "deliver" | "refuse"; freshIdleHook?: b
     c.set("sessionTransport" as never, transport); c.set("outboxHandler" as never, outbox); await next();
   });
   app.route("/api/seat", seatRoutes); app.route("/api/transport", transportRoutes());
+  // As at daemon start, before anything can take a claim.
+  if (opts.saved) transport.guardedDelivery?.recover();
   cleanup.push(async () => { await transport.guardedDelivery?.stop(); db.close(); });
   const f = {
     db, guard, tmux, transport, repo, outbox, app, seat, writes, submissions, hooks,
@@ -115,6 +119,8 @@ function fixture(opts: { draftDelivery?: "deliver" | "refuse"; freshIdleHook?: b
     },
     /** A person at the seat's terminal types `text` into its box after OpenRig's last touch. */
     personTypes(text: string) { f.advance(); seat.body += text; f.clientActiveAt(at); },
+    /** The daemon starts again: a new transport, guard and queue on this database, no in-memory marks, the same screen. */
+    restarted: (o: { draftDelivery?: "deliver" | "refuse" } = {}) => fixture({ ...o, saved: { db: db.serialize(), body: seat.body, history: seat.history } }),
   };
   return f;
 }
@@ -355,6 +361,80 @@ describe("a person's draft at a seat with typing protection off (transport.draft
     expect(notice[0]!.body).toContain(`Your queue row ${item.qitemId} to worker@test is still held after 45 min (0 retries): a person is writing a draft in worker@test's input`);
     expect(notice[0]!.body).not.toContain("draft-aware guard");
     expect(f.seat.body).toBe(DRAFT);
+  });
+
+  // Review F1: a message already held for a person's draft stays held while that draft is there, even once OpenRig can no
+  // longer see the person: their terminal detached, or the daemon started again and lost its in-memory marks. Each retry
+  // types nothing into the unchanged draft; once the box reads empty, the message goes, once. Red before: the retry read
+  // the draft as unknown authorship and joined and submitted it.
+  it.each(["detach", "restart"] as const)("a held message stays held through a %s while the draft is there, then goes once", async lost => {
+    const first = fixture();
+    await first.delivered();
+    first.personTypes(DRAFT);
+    const held = await first.send("review the queue item");
+    expect(held).toMatchObject({ outcome: "retained", sent: false, personDraft: { via: "terminal_client" } });
+    if (lost === "detach") first.clientActiveAt(null);
+    const f = lost === "restart" ? first.restarted() : first;
+    // After a restart the person's terminal is still attached and was just active: OpenRig only lost its own marks.
+    if (lost === "restart") f.clientActiveAt(f.now());
+    for (let i = 0; i < 2; i++) {
+      expect(await f.repo.deliverDraftHeldMessagesOnIdle(SEAT, "idle")).toBe("draft");
+      expect(f.seat.body).toBe(DRAFT);
+      expect(f.pasted().filter(p => p.includes("review the queue item"))).toEqual([]);
+    }
+    expect(f.held().map(h => h.body)).toEqual(["review the queue item"]);
+    // The person sends (or clears) their draft; the box reads empty.
+    f.seat.body = ""; f.advance();
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle(SEAT, "idle")).toBe("done");
+    await f.repo.deliverDraftHeldMessagesOnIdle(SEAT, "idle");
+    expect(f.submissions.filter(text => text.includes("review the queue item"))).toEqual(["review the queue item"]);
+    expect(f.held()).toEqual([]);
+  });
+
+  it.each(["detach", "restart"] as const)("a held queue wake stays held through a %s while the draft is there, then goes once", async lost => {
+    const first = fixture();
+    await first.delivered();
+    first.personTypes(DRAFT);
+    const item = await first.repo.create({ sourceSession: "sender@test", destinationSession: SEAT, body: "queued work", nudge: false });
+    first.repo.stageWakeIntent(item.qitemId, "sender@test", SEAT, null, true);
+    await first.repo.drainPendingWakeIntents();
+    expect(first.repo.getById(item.qitemId)).toMatchObject({ state: "pending", lastNudgeResult: "retained:draft_aware" });
+    if (lost === "detach") first.clientActiveAt(null);
+    const f = lost === "restart" ? first.restarted() : first;
+    // After a restart the person's terminal is still attached and was just active: OpenRig only lost its own marks.
+    if (lost === "restart") f.clientActiveAt(f.now());
+    expect(await f.repo.retryDraftHeldWakesOnIdle(SEAT, "idle")).toBe("draft");
+    expect(f.seat.body).toBe(DRAFT);
+    expect(f.submissions.filter(text => text.includes(item.qitemId))).toEqual([]);
+    expect(f.repo.getById(item.qitemId)).toMatchObject({ state: "pending", lastNudgeResult: "retained:draft_aware" });
+    f.seat.body = ""; f.advance(5_000);
+    expect(await f.repo.retryDraftHeldWakesOnIdle(SEAT, "idle")).toBe("done");
+    await f.repo.retryDraftHeldWakesOnIdle(SEAT, "idle");
+    expect(f.submissions.filter(text => text.includes(item.qitemId))).toHaveLength(1);
+    expect(f.outbox.getById(`wake-intent-${item.qitemId}`)!.deliveryState).toBe("delivered");
+  });
+
+  // Review F2: the person-input check before the Enter runs in the Enter's own last step, after the adapter's awaited pane
+  // lookup. A person who types (here through OpenRig's own terminal) while that lookup is pending gets no Enter; both
+  // texts stay in the box. Red before: the check ran before the lookup, and the Enter submitted both.
+  it("a person typing during the Enter's pane lookup gets no Enter: both texts stay", async () => {
+    const f = fixture();
+    await f.delivered();
+    f.clientActiveAt(f.now() - 60_000);
+    const listPanes = vi.mocked(f.tmux.listPanes);
+    const real = listPanes.getMockImplementation()!;
+    const pastes = f.pasted().length;
+    let typed = false;
+    listPanes.mockImplementation(async (...args) => {
+      if (!typed && f.pasted().length > pastes) { typed = true; await f.tmux.humanInput(SEAT, async () => { f.seat.body += " and also"; }); }
+      return real(...args);
+    });
+    const result = await f.send("review the queue item");
+    expect(typed).toBe(true);
+    expect(result).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "draft_input_changed", personDraft: { via: "openrig_terminal" } });
+    expect(result.error).toContain("Enter was not sent");
+    expect(f.seat.body).toBe("review the queue item and also");
+    expect(f.submissions).toEqual(["earlier work note"]);
   });
 
   // `rig send --wait-for-idle`: on a seat whose last hook reports idle, the wait ends at once whatever the box holds, so it

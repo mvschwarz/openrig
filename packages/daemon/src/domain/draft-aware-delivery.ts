@@ -348,7 +348,7 @@ export class DraftAwareDelivery {
     // Held for a person's draft at a seat without the draft-aware checks: the transport kept it out of that draft, or this
     // sender's earlier message is held for it. Marked (PERSON_DRAFT_HELD_TAG) so the held-message passes try it at that
     // seat, through ordinary delivery, once the draft has ended.
-    const personHold = noWrite && (!!result.personDraft
+    const personHold = noWrite && (!!result.personDraft || !!result.personDraftHold
       || (result.reason === DRAFT_HELD_BEHIND_EARLIER && !!target.nodeId && !draftAwareOn(this.guard, target.nodeId, opts)));
     if (noWrite) result = { ...result, ok: true, sent: false, verified: false, outcome: "retained",
       warning: ownPasteRefused
