@@ -17,6 +17,7 @@ import { getDaemonStatus, startDaemon, type LifecycleDeps } from "../src/daemon-
 import { daemonMayAnswer, shouldAutoStartDaemon } from "../src/daemon-reachability.js";
 import { SystemPreflight } from "../src/system-preflight.js";
 import { ConfigStore } from "../src/config-store.js";
+import { readHostedCheckIns } from "../src/commands/roster.js";
 
 const THIS_ID = "host-b0b0b0b0";
 const OTHER_ID = "host-a1a1a1a1";
@@ -246,6 +247,33 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
     await expect(startDaemon({ port: 7433 }, d)).rejects.toThrow(
       `Daemon already running on port 7433, but daemon state is missing: The daemon at 127.0.0.1:7433 (pid ${OTHER_PID}) belongs to another OpenRig home, ${OTHER_HOME}`);
     expect(d.spawn).not.toHaveBeenCalled();
+  });
+});
+
+describe("case 2: rig roster's check-ins are read from the daemon that answers, as the rest of roster reads it", () => {
+  /** A client for the check-in read, answering with `status` and `data`. */
+  function checkInClient(status: number, data: unknown) {
+    const asked: string[] = [];
+    return { asked, clientFor: (url: string) => ({ get: async (path: string) => { asked.push(`${url}${path}`); return { status, data }; } }) as never };
+  }
+
+  it("asks that daemon, keeps what it answers, and warns once", async () => {
+    const member = { seat: "dev@demo", status: "ok", lastCheckInAt: "2027-01-01T00:00:00Z" };
+    const { asked, clientFor } = checkInClient(200, { hostId: OTHER_ID, members: [member] });
+    const err: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { err.push(args.join(" ")); });
+    vi.resetModules();
+    const { readHostedCheckIns: fresh } = await import("../src/commands/roster.js");
+    expect(await fresh(deps(OTHER_ID, true), clientFor)).toEqual({ hostId: OTHER_ID, members: [member] });
+    expect(asked).toEqual(["http://127.0.0.1:7433/api/queue/hosted-members"]);
+    expect(err).toEqual([otherHomeWarning(true)]);
+  });
+
+  it("still reads unknown when that daemon's answer fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { asked, clientFor } = checkInClient(500, { error: "boom" });
+    expect(await readHostedCheckIns(deps(OTHER_ID, true), clientFor)).toBeNull();
+    expect(asked).toHaveLength(1);
   });
 });
 
