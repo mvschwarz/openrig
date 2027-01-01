@@ -770,7 +770,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   // its own words, on any other work.
   let questions: HumanQuestion[] | null = null;
   if (input.humanQuestions !== undefined && input.humanQuestions !== null) {
-    if (!askPerson && !requesterLocal) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to a person: with askPerson, your own; with requesterOf, the person a check's question goes to. They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
+    if (!askPerson && !requesterLocal) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to a person: with askPerson, your own; with requesterOf, your own too when the work is a check's (the hub refuses them on other work). They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
     const parsed = parseHumanQuestions(input.humanQuestions);
     if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", `${parsed.error} Nothing was recorded.`);
     questions = parsed.questions;
@@ -1109,13 +1109,12 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // the linked work, or an item that work was handed on from. Any other request compares its peer.
     const sameRecipient = existing.requester_local_qitem_id
       ? requesterLocal !== null && handedOnTo(deps.queueRepo, requesterLocal, existing.requester_local_qitem_id)
-        // and with the same questions, as it was recorded with them
-        && (existing.human_questions ?? null) === (questions ? JSON.stringify(questions) : null)
       : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
-    // A request to your person is the same one only with the same questions and tags.
-    const sameAsk = (existing.human_questions ?? null) === (askPerson && questions ? JSON.stringify(questions) : null)
+    // A request to your person, or a question to a requester, is the same one only with the same questions (as the receipt
+    // records them); a request to your person, with the same tags too.
+    const sameAsk = (existing.human_questions ?? null) === ((askPerson || requesterLocal) && questions ? JSON.stringify(questions) : null)
       && (existing.forward_tags ?? null) === (askPerson ? JSON.stringify(forwardTags) : null);
     // A mirror's retry is the same card; its words changed since the copy went out is said as such, never as a reused id.
     if (mirrorOf || existing.mirror_of) {

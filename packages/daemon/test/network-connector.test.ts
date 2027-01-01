@@ -4087,6 +4087,11 @@ describe("network connector", () => {
       // A retry with other options is another request under this id.
       await expect(originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "options-question", body: "Which audience?",
         humanQuestions: [{ ...OPTIONS[0]!, question: "Which readers?" }] })).rejects.toMatchObject({ code: "request_id_reused" });
+      // A retry with the same options is the same question: answered as already sent, and nothing new goes to the hub.
+      const creates = hub.creates;
+      const again = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "options-question", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(again).toMatchObject({ state: "sent", hubQitemId: sent.hubQitemId });
+      expect(hub.creates).toBe(creates);
       Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Which audience?: The team", humanAnswers: { audience: "team" } });
       await runNetworkBindingPass(deps, bindings.get(binding.id)!);
       // The person's choice comes back on the question, in the hub's answer.
@@ -4116,6 +4121,12 @@ describe("network connector", () => {
       expect(result.message).toContain("humanQuestions go with personOf");
       expect(repo.getById("not-a-check")!.state).toBe("failed");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null });
+      // The same question again gets the saved refusal, never a reused id, and isn't sent again.
+      const creates = hub.creates;
+      const again = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "not-a-check", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(again.state).toBe("refused");
+      expect(again.message).toContain("humanQuestions go with personOf");
+      expect(hub.creates).toBe(creates);
     });
 
     it.each([

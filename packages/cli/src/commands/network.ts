@@ -654,7 +654,7 @@ when the work is a check's, whose question goes to your own person, and
 refuses them on other work.`)
     .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; file?: string; requesterOf?: string; humanQuestionsFile?: string; json?: boolean }, command: Command) => {
       const requesterRoute = opts.requesterOf !== undefined;
-      if (!requesterRoute && opts.humanQuestionsFile !== undefined) return command.error("error: --human-questions-file goes only with --requester-of: its buttons are for the person a check's question goes to", { code: "commander.invalidArgument", exitCode: 1 });
+      if (!requesterRoute && opts.humanQuestionsFile !== undefined) return command.error("error: --human-questions-file goes only with --requester-of: when the work is a check's, its buttons go to your own person; the hub refuses them on other work", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && !opts.requesterOf?.trim()) return command.error("error: --requester-of needs a non-empty work id", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && second !== undefined) return command.error("error: --requester-of excludes a peer argument", { code: "commander.excessArguments", exitCode: 1 });
       if (!requesterRoute && first === undefined) return missingArgument(command, "peer");
