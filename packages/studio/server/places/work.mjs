@@ -1636,10 +1636,15 @@ export async function handle(req, res, args) {
   }
   // A link that names a project by its alias is that project's. Not one that names a paired machine's copy, and not a name a folder
   // here records: that folder's project is asked for, whatever this machine's Core calls an alias.
+  // Looking through the folders for that name is part of a bounded missions read, so it is done there, within that read's wait.
+  const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
+  const projectOf = async (/** @type {string} */ name) => {
+    const id = aliasMap(catalogEntries()).get(name);
+    return id && !(await anyFolderRecords(roots, name)) ? id : name;
+  };
   if (!onOneMachine && url.searchParams.get("project")) {
     await readCatalog(core);
-    const name = url.searchParams.get("project") ?? "", id = aliasMap(catalogEntries()).get(name);
-    if (id && !(await anyFolderRecords(roots, name))) url.searchParams.set("project", id);
+    if (!boundedMissions) url.searchParams.set("project", await projectOf(url.searchParams.get("project") ?? ""));
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
@@ -1809,7 +1814,12 @@ export async function handle(req, res, args) {
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
+      const keyOf = (/** @type {string} */ p) => JSON.stringify([p, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), key = keyOf(project);
+      // A bounded read asked by an alias shares the project's own read.
+      const read = async () => {
+        const name = boundedMissions && !onOneMachine ? await projectOf(project) : project;
+        return name === project ? projectMissions(c, daemon, roots, project) : servedMissions(keyOf(name), () => projectMissions(c, daemon, roots, name), Date.now(), { readNow: true });
+      };
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
       const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });
