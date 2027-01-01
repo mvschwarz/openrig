@@ -9,7 +9,12 @@ export interface ApiInit { method?: string; body?: unknown; signal?: AbortSignal
 export type ApiRead = (path: string, init?: ApiInit) => Promise<any>;
 
 /** A place's own view state, kept per tab (sessionStorage) under the place's namespace. */
-export interface PlaceStore { get(key: string, fallback?: any): any; set(key: string, value: unknown): void }
+export interface PlaceStore {
+  get(key: string, fallback?: any): any;
+  set(key: string, value: unknown): void;
+  /** Use the receiving place's same tab state for an explicit cross-place handoff. */
+  forPlace?(place: string): PlaceStore;
+}
 
 /** The ctx every place gets (the shell's ctxFor, web/shell/app.mjs). */
 export interface PlaceCtx {

@@ -337,6 +337,8 @@ export function rigGroups(agents, lead) {
 // Pins and unsent drafts are kept per workspace in THIS browser (localStorage), so they survive reload, new tabs and the
 // wall's drawer switches. The tab fallback is scoped too; older unscoped values are retained without guessing their workspace.
 export const kept = (ctx) => {
+  // Home and the Conversation use the receiving place's same tab store, even when durable storage is blocked.
+  const tab = ctx.store.forPlace?.("agents") ?? ctx.store;
   // A pending write belongs to the workspace that opened it, even if the shell's live getter changes meanwhile.
   const prefix = `studio:${(ctx.workspaceKey ?? ctx.workspace) || "-"}:agents:`;
   const k = (key) => prefix + key;
@@ -345,14 +347,14 @@ export const kept = (ctx) => {
       try {
         const v = localStorage.getItem(k(key)); if (v !== null) return JSON.parse(v);
         // An untouched recovered draft follows a durable clear, while a failed write still keeps this tab's words.
-        if (missingIsClear && ctx.store.get(k("write-failed:" + key), false) !== true) return d;
+        if (missingIsClear && tab.get(k("write-failed:" + key), false) !== true) return d;
       } catch { /* storage off: the workspace's tab store */ }
-      return ctx.store.get(k(key), d);
+      return tab.get(k(key), d);
     },
     set(key, v) {
       let saved = false;
       try { if (v === "" || v === null || v === undefined) localStorage.removeItem(k(key)); else localStorage.setItem(k(key), JSON.stringify(v)); saved = true; } catch { /* storage off */ }
-      ctx.store.set(k(key), v); ctx.store.set(k("write-failed:" + key), !saved); return saved;
+      tab.set(k(key), v); tab.set(k("write-failed:" + key), !saved); return saved;
     },
   };
 };
