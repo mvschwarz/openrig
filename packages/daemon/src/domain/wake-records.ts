@@ -57,9 +57,9 @@ const MAX_ENDS_PER_ENTRY = 8;
 /** A hook bridge's end of an outbox entry, with its place among this process's decisions and ends. */
 type BridgeEnd = { receipt: WakeReceipt; at: string; seq: number };
 /** An outbox entry's remembered ends, and the places of its deposits still waiting for one (by attempt id). */
-type BridgeEntry = { ends: BridgeEnd[]; deposits: Map<string, number> };
+type BridgeEntry = { ends: BridgeEnd[]; deposits: Map<string, number | null> };
 /** Deposits of one entry waiting for an end at once: a repeat that observed the same entry, or a reopened one. */
-const MAX_DEPOSITS_PER_ENTRY = 64;
+const MAX_DEPOSITS_PER_ENTRY = 8;
 
 /** Wake attempts. Recording never waits on the database writer in the path of a wake: `record` and `complete` keep the
  *  row in memory and write it after the wake's own turn of the event loop (one transaction for everything waiting), and
@@ -147,9 +147,10 @@ export class WakeAttemptsStore {
     if (entry.ends.length > MAX_ENDS_PER_ENTRY) entry.ends.shift();
     const deposit = (fact: DeliveryFact | null, route: string | null) => fact === "queued-not-started" && route === "hook-bridge";
     for (const row of this.unwritten.values()) {
-      if (row.outbox_id === outboxId && deposit(row.fact, row.route) && this.endsAfter(end, outboxId, row)) {
-        applyReceipt(row, { ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
-          transportAttemptId: receipt.transportAttemptId ?? row.transport_attempt_id }, iso);
+      const own = row.outbox_id === outboxId && deposit(row.fact, row.route) ? this.endFor(outboxId, row) : undefined;
+      if (own) {
+        applyReceipt(row, { ...own.receipt, outboxId, route: own.receipt.route ?? "hook-bridge",
+          transportAttemptId: own.receipt.transportAttemptId ?? row.transport_attempt_id }, own.at);
         entry.deposits.delete(row.attempt_id);
       }
     }
@@ -188,17 +189,21 @@ export class WakeAttemptsStore {
 
   /** The end that settles a deposit of this entry: the entry's first remembered end after its decision. An ended entry
    *  can be reopened and deposited again (a held message's retry), and that deposit is ended by its own later end, never
-   *  by the earlier one, even in the same millisecond. */
+   *  by the earlier one, even in the same millisecond.
+   *  - A deposit with a kept place takes the first end after it.
+   *  - A deposit with no place at all was decided before every end its entry remembers (before this process started, or
+   *    before its entry was forgotten whole, ends and places together, and begun again), so it takes the first one.
+   *  - A deposit whose decision's place was forgotten before its receipt landed can't be ordered against the ends its
+   *    entry already had: its first end settles it as `unknown`, never as that end's result by guess. */
   private endFor(outboxId: string, attempt: { attempt_id: string }): BridgeEnd | undefined {
-    return this.bridgeEntries.get(outboxId)?.ends.find((end) => this.endsAfter(end, outboxId, attempt));
-  }
-
-  /** Whether this end came after the attempt's decision, by their order in this process. A deposit whose place isn't
-   *  kept was decided before every end its entry remembers: before this process started, or before its entry was
-   *  forgotten whole (ends and places together) and begun again. */
-  private endsAfter(end: BridgeEnd, outboxId: string, attempt: { attempt_id: string }): boolean {
-    const decided = this.bridgeEntries.get(outboxId)?.deposits.get(attempt.attempt_id) ?? this.decisionSeq.get(attempt.attempt_id);
-    return decided === undefined || end.seq > decided;
+    const entry = this.bridgeEntries.get(outboxId);
+    if (!entry) return undefined;
+    const place = entry.deposits.has(attempt.attempt_id) ? entry.deposits.get(attempt.attempt_id)! : this.decisionSeq.get(attempt.attempt_id);
+    if (place === null) {
+      const first = entry.ends[0];
+      return first && { ...first, receipt: { fact: "unknown", reporter: "openrig-observed", route: first.receipt.route ?? "hook-bridge" } };
+    }
+    return entry.ends.find((end) => place === undefined || end.seq > place);
   }
 
   /** The entry, made the most recently touched; past MAX_UNWRITTEN entries the least recently touched is forgotten whole. */
@@ -210,10 +215,12 @@ export class WakeAttemptsStore {
     return entry;
   }
 
-  /** Keeps a deposit's place with its entry, so the two are forgotten together. An entry with more deposits waiting than
-   *  it keeps is begun again with this one: the ones forgotten were decided before every end it will then remember. */
+  /** Keeps a deposit's place with its entry, so the two are forgotten together; a decision whose place was already
+   *  forgotten is kept as unplaced (null), never given a new one. An entry with more deposits waiting than it keeps is
+   *  begun again with this one: the ones forgotten were decided before every end it will then remember. */
   private placeDeposit(outboxId: string, attemptId: string): void {
-    const place = this.decisionSeq.get(attemptId) ?? this.bridgeEntries.get(outboxId)?.deposits.get(attemptId) ?? ++this.sequence;
+    const kept = this.bridgeEntries.get(outboxId)?.deposits;
+    const place = this.decisionSeq.get(attemptId) ?? (kept?.has(attemptId) ? kept.get(attemptId)! : null);
     let entry = this.touchEntry(outboxId);
     if (!entry.deposits.has(attemptId) && entry.deposits.size >= MAX_DEPOSITS_PER_ENTRY) {
       this.bridgeEntries.delete(outboxId);

@@ -183,6 +183,31 @@ describe("wake records: inline review controls", () => {
       .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
   }, 60_000);
 
+  it("a deposit whose decision's place expired before its receipt reads unknown, never an end by guess (R3-C-F1)", async () => {
+    for (const deferWrites of [false, true]) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const attempt = gate.consider(ask).attemptId;
+      await eventTurn();
+      for (let i = 0; i < 10_001; i++) {
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+        if (i % 1000 === 999) await eventTurn();
+      }
+      await eventTurn();
+      // The bridge's end arrives before the send's own deposit receipt.
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      gate.complete(attempt, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+      expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(2) }, reader).attemptKey)?.fact, `deferWrites=${deferWrites}`).toBe("unknown");
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(attempt), `deferWrites=${deferWrites}`).toEqual({ fact: "unknown" });
+      db.close();
+    }
+  }, 120_000);
+
   it("an entry forgotten whole after 10,000 other entries leaves its reopened deposit for its own end, never the earlier one (R2-C-F1)", async () => {
     db = cloneAllMigrationsTestDb();
     let clock = 0;
