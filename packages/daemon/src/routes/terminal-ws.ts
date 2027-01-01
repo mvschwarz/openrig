@@ -313,7 +313,14 @@ export function registerTerminalWs(
       const seatDir = seatUploadsDir(cwd, { create: false });   // only one that resolves inside the working folder, never made here
       const dirs = [...(seatDir ? [seatDir] : []), uploadsDir(OPENRIG_HOME, sessionName)];
       let bytes: Buffer | null = null;
-      for (const d of dirs) { try { const f = path.join(d, name); if (fs.lstatSync(f).isFile()) { bytes = fs.readFileSync(f); break; } } catch { /* not here */ } }
+      for (const d of dirs) {
+        let fd: number | undefined;
+        try {
+          fd = fs.openSync(path.join(d, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+          if (fs.fstatSync(fd).isFile()) { bytes = fs.readFileSync(fd); break; }
+        } catch { /* not here */ }
+        finally { if (fd !== undefined) fs.closeSync(fd); }
+      }
       if (!bytes) return c.json({ error: "image_not_found" }, 404);
       const ext = name.split(".").pop() as string;
       const type = ({ png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" } as Record<string, string>)[ext] ?? "application/octet-stream";

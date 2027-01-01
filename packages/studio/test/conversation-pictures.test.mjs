@@ -49,7 +49,7 @@ test("the host saves a picture for the conversation through Core's image route (
   assert.equal((await fetch(`${base}/api/studio/agents/lead%40team/picture/..%2Fsecret.png`)).status, 404, "only a name Core's route makes");
 });
 
-test("Claude Code's copy of a message sent with a picture ('[Image #2] the words') is the same message: recorded words, and the echo arrives", async () => {
+test("recorded picture words are readable, but delivery confirmation needs its saved paths", async () => {
   const { recordedWords, imageTokens, withPictures } = await import("../web/places/agents/pictures.mjs");
   const { echoCount, echoArrived } = await import("../web/places/agents/index.mjs");
   const path = "/home/x/.openrig/uploads/lead@team/pasted-20260101T134522-qhvvjn.png";
@@ -59,7 +59,7 @@ test("Claude Code's copy of a message sent with a picture ('[Image #2] the words
   assert.equal(imageTokens("[Image #2] [Image #3] hi"), 2);
   assert.equal(imageTokens("no pictures"), 0);
   const before = echoCount([], sent);
-  assert.equal(echoArrived([{ from: "me", text: "[Image #2] What does this picture show? One line." }], { text: sent, before }), true, "Claude Code's copy counts");
+  assert.equal(echoArrived([{ from: "me", text: "[Image #2] What does this picture show? One line." }], { text: sent, before }), false, "token count cannot confirm which picture went");
   assert.equal(echoArrived([{ from: "me", text: `What does this picture show?\nOne line.\n\n${path}` }], { text: sent, before }), true, "a runtime that keeps the path counts");
   assert.equal(echoArrived([{ from: "me", text: "something else" }], { text: sent, before }), false);
 });
@@ -117,7 +117,7 @@ test("a paired agent's picture: accepted only when the save names that machine; 
   assert.equal(older.status, 404); assert.match(olderBody.why, /can't take a picture with a message yet/, olderBody.why);
 });
 
-//: a message of pictures alone matches by its pictures (or, in Claude Code's copy, by how many it carries), never by
+// A message of pictures alone matches by its full saved paths, never by
 // the empty words every message of the person's ends with.
 test("a picture-only message is matched by its pictures, never by its empty words", async () => {
   const { echoCount } = await import("../web/places/agents/index.mjs");
@@ -126,7 +126,7 @@ test("a picture-only message is matched by its pictures, never by its empty word
   assert.equal(echoCount([mine("Hello there"), mine("Another message")], sent), 0, "words-only messages never count");
   assert.equal(echoCount([mine(P1)], sent), 1, "its own path: arrived");
   assert.equal(echoCount([mine(P2)], sent), 0, "another picture's path: not this one");
-  assert.equal(echoCount([mine("[Image #1]")], sent), 1, "Claude Code's copy with one picture: arrived");
+  assert.equal(echoCount([mine("[Image #1]")], sent), 0, "a token alone cannot confirm which picture arrived");
   assert.equal(echoCount([mine("[Image #1] [Image #2]")], sent), 0, "a copy with two pictures isn't this one-picture message");
 });
 
@@ -233,4 +233,40 @@ test("an accepted send's delayed record never establishes ownership of an earlie
   const proven = bindPictureRecords([old, other, { ...later, text: own.text }], [own], scope, first);
   assert.deepEqual(proven, [{ scope, id: later.id, names: own.names, recordPath: true }], "its own path establishes A, never B");
   assert.deepEqual(bindPictureRecords([old, other, later], [own], scope, proven), proven, "the proven occurrence survives later token-only reading");
+});
+
+
+test("picture delivery confirmation requires its full paths, and cannot retire a refused send", async () => {
+  const { echoCount, echoArrived } = await import("../web/places/agents/index.mjs");
+  const sent = withPictures("Same caption", [P1]);
+  const other = withPictures("Same caption", [P2]);
+  const elsewhere = withPictures("Same caption", [P1.replace("/home/ana", "/home/other")]);
+  for (const text of [other, elsewhere, "[Image #1] Same caption"]) {
+    assert.equal(echoCount([{ from: "me", text }], sent), 0, text);
+    assert.equal(echoCount([{ from: "me", text: text.replace("Same caption", "") }], P1), 0);
+  }
+  const own = [{ from: "me", text: sent }];
+  assert.equal(echoArrived(own, { text: sent, before: 0, phase: "unconfirmed" }), true);
+  assert.equal(echoCount([{ from: "me", text: `<image name=[Image #1] path="${P1}"> </image> [Image #1] Same caption` }], sent), 1, "Codex's complete saved path confirms its own picture");
+  assert.equal(echoArrived(own, { text: sent, before: 0, phase: "failed" }), false);
+  assert.equal(echoArrived([{ from: "me", text: "About this item\nPlain words" }], { text: "Plain words", before: 0 }), true);
+});
+
+
+test("terminal image typing rechecks the no-shell policy before Core receives bytes", async (t) => {
+  let front = "claude", posted = 0, psKnown = true;
+  const agents = [{ key: "agent-aaa", seat: "lead@team", name: "Lead", runtime: "claude-code", available: true, state: "running" }];
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents }] }] : [403, {}] };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", terminalWs: true, noShell: true, paneCommand: async () => front, workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl: async (url, init = {}) => {
+    if (init.method === "POST" && String(url).endsWith("/image")) { posted++; return Response.json({ delivered: true, path: P1 }); }
+    if (String(url).endsWith("/api/ps")) return Response.json(psKnown ? [{ logicalId: "x.lead", canonicalSessionName: "lead@team", runtime: "claude-code", sessionStatus: "running", startupStatus: "ready" }] : []);
+    return Response.json({}, { status: 404 });
+  } });
+  const server = http.createServer(h); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const base = `http://127.0.0.1:${cfg.port}`;
+  const send = () => fetch(`${base}/api/studio/agents/lead%40team/terminal-image`, { method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify({ data: "iVBORw0KGgo=" }) });
+  assert.equal((await send()).status, 200); assert.equal(posted, 1);
+  front = "zsh"; assert.equal((await send()).status, 409); assert.equal(posted, 1, "fresh pane check, without waiting for cache expiry");
+  front = null; psKnown = false; assert.equal((await send()).status, 409); assert.equal(posted, 1, "unknown fails closed");
 });

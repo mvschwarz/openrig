@@ -7,6 +7,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Hono } from "hono";
+import { execFileSync } from "node:child_process";
+
+// A configurable module copy lets this route test replace a file precisely at the check/open boundary.
+vi.mock("node:fs", async (original) => ({ ...await original<typeof import("node:fs")>() }));
 
 const TOKEN = "test-image-route-token";
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "openrig image home "));   // a space in it, as some homes have
@@ -89,6 +93,39 @@ describe("the terminal image route", () => {
 });
 
 describe("the terminal image route: saved, not typed; and read back by name", () => {
+  it("does not serve a pre-existing final symlink", async () => {
+    const dir = path.join(HOME, "uploads", "linkfile@rig"); fs.mkdirSync(dir, { recursive: true });
+    const name = "pasted-20260101T120000-link.png", target = path.join(HOME, "link-target.png");
+    fs.writeFileSync(target, Buffer.from(PNG, "base64")); fs.symlinkSync(target, path.join(dir, name));
+    const r = await app.request(`/api/terminal/linkfile%40rig/image/${name}`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(r.status).toBe(404);
+  });
+  it.skipIf(process.platform === "win32")("rejects a named pipe without waiting for a writer", async () => {
+    const dir = path.join(HOME, "uploads", "pipe@rig"); fs.mkdirSync(dir, { recursive: true });
+    const name = "pasted-20260101T120000-pipe.png";
+    execFileSync("mkfifo", [path.join(dir, name)]);
+    const r = await app.request(`/api/terminal/pipe%40rig/image/${name}`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(r.status).toBe(404);
+  });
+  it("never reads through a final link swapped after checking a saved picture", async () => {
+    const dir = path.join(HOME, "uploads", "swap@rig"); fs.mkdirSync(dir, { recursive: true });
+    const name = "pasted-20260101T120000-swap.png", file = path.join(dir, name), outside = path.join(HOME, "outside.txt");
+    fs.writeFileSync(file, Buffer.from(PNG, "base64")); fs.writeFileSync(outside, "outside bytes");
+    const lstat = fs.lstatSync, open = fs.openSync;
+    const swap = () => { fs.rmSync(file, { force: true }); fs.symlinkSync(outside, file); };
+    // Exercise both implementations' check/open boundary. Reading a checked fd stays pinned even after its name changes.
+    const ls = vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+      const result = lstat(p, opts as never); if (p === file) swap(); return result;
+    }) as typeof fs.lstatSync);
+    const op = vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+      const fd = open(...args); if (args[0] === file) swap(); return fd;
+    });
+    try {
+      const r = await app.request(`/api/terminal/swap%40rig/image/${name}`, { headers: { authorization: `Bearer ${TOKEN}` } });
+      if (r.status === 200) expect(Buffer.from(await r.arrayBuffer())).toEqual(Buffer.from(PNG, "base64"));
+      else expect(r.status).toBe(404);
+    } finally { ls.mockRestore(); op.mockRestore(); fs.rmSync(file, { force: true }); }
+  });
   it("type: false saves the picture and answers its path, typing nothing (a Conversation send carries the path itself)", async () => {
     typed.length = 0; guarded.length = 0; refuse = false; alive = true;
     const r = await app.request(`/api/terminal/${encodeURIComponent("dev@rig")}/image`, {

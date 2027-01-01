@@ -28,7 +28,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
-import { base64Of, sendablePicture, picturesOf, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
+import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -686,18 +686,18 @@ export function workingSign({ messages, echoes, a, now = Date.now() }) {
 }
 /** How many of the person's own messages carry this text (a sent message may lead with an 'About …' line, so its end is matched).
  *  @param {any[]} messages @param {string} text */
-// Compared as recorded words (recordedWords): a message sent with pictures carries their paths, and Claude Code records it with "[Image #N]"
-// tokens in their place, so the raw texts never match.
-export const echoCount = (messages, text) => { const want = recordedWords(text);
-  // A message of pictures alone has no words to compare: matched by its pictures' names, or, in Claude Code's copy ("[Image #N]" only), by
-  // how many pictures it carries; never by an empty ending, which every message of the person's has.
-  if (!want) { const names = picturesOf(text).names; if (!names.length) return 0;
-    return (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string" && recordedWords(m.text) === ""
-      && (picturesOf(m.text).names.join("|") === names.join("|") || (imageTokens(m.text) === names.length && !picturesOf(m.text).names.length))).length; }
-  return (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string" && recordedWords(m.text).endsWith(want)).length; };
+// Words may carry an About prefix. A picture needs the same complete saved paths: equal captions, basenames or image tokens
+// cannot establish which send arrived.
+export const echoCount = (messages, text) => {
+  const want = recordedWords(text), paths = picturePaths(text);
+  if (!want && !paths.length) return 0;
+  return (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string"
+    && (paths.length ? JSON.stringify(picturePaths(m.text)) === JSON.stringify(paths) : true)
+    && (want ? recordedWords(m.text).endsWith(want) : recordedWords(m.text) === "")).length;
+};
 /** Does the record have the sent message yet? One more match than when it was sent (so an earlier identical message doesn't count).
- *  @param {any[]} messages @param {{ text: string, before: number }} echo */
-export const echoArrived = (messages, echo) => echoCount(messages, echo.text) > echo.before;
+ *  @param {any[]} messages @param {{ text: string, before: number, phase?: string }} echo */
+export const echoArrived = (messages, echo) => !(echo.phase === "failed" && picturePaths(echo.text).length) && echoCount(messages, echo.text) > echo.before;
 /** The record is a sliding window, so an old identical copy can slide out of it. When the count falls below a bubble's
  *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number }} echo */
 export const echoSlide = (messages, echo) => { const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
@@ -1098,7 +1098,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
   render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send">${api.picture ? html`<div data-pics-slot></div>` : nothing}<textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
-    v2 ? html`<div class="v2a-cbar">${api.picture ? html`<label class="or-btn ghost small v2a-picbtn" title=${PIC_WORDS.pickTitle}><input type="file" accept="image/*" multiple hidden data-pic-input>${PIC_WORDS.picture}</label>` : nothing}${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
+    v2 ? html`<div class="v2a-cbar">${api.picture ? html`<button type="button" class="or-btn ghost small v2a-picbtn" title=${PIC_WORDS.pickTitle} data-pic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" multiple hidden data-pic-input>` : nothing}${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
   if (v2 && globalThis.document) { const off = installCopy(root); signal.addEventListener("abort", off, { once: true }); }   // the ask cards' ref chips
   const cv = root.querySelector("#cv"), cmp = root.querySelector("#cmp");
@@ -2004,6 +2004,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     drawPics(); form.text.focus();
   };
   if (api.picture) {
+    form.querySelector("[data-pic-pick]")?.addEventListener("click", () => /** @type {HTMLInputElement | null} */ (form.querySelector("[data-pic-input]"))?.click(), { signal });
     form.querySelector("[data-pic-input]")?.addEventListener("change", (e) => { const t = /** @type {HTMLInputElement} */ (e.target); addPics(t.files ?? []); t.value = ""; }, { signal });
     form.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean); if (files.length) { e.preventDefault(); addPics(/** @type {File[]} */ (files)); insertPastedText(form.text, e.clipboardData?.getData("text/plain") ?? ""); } }, { signal });
     form.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); form.classList.add("dropping"); } }, { signal });
@@ -2019,17 +2020,19 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const taking = pics.slice();   // these go; a picture added while they save stays for the next message
     savingPics = true; controls(); sayPic(PIC_WORDS.saving(taking.length));
     const paths = [];
-    for (const p of taking) {
-      const ready = await sendablePicture(/** @type {File} */ (p.file)).catch(() => null);
-      const r = ready ? await Promise.resolve(api.picture?.(await base64Of(ready))).catch(() => null) : null;
-      if (signal.aborted) return;
-      if (!r?.ok || typeof r.path !== "string") { savingPics = false; sayPic((typeof r?.why === "string" && r.why) || PIC_WORDS.notPicture); controls(); return; }
-      paths.push(r.path);
-    }
-    savingPics = false;
-    // Sent only if the box can still send now; otherwise everything stays (the words and the pictures) and it says why.
+    try {
+      for (const p of taking) {
+        const ready = await sendablePicture(p.file);
+        const r = ready ? await api.picture?.(await base64Of(ready)) : null;
+        if (signal.aborted) return;
+        if (!r?.ok || typeof r.path !== "string") { sayPic((typeof r?.why === "string" && r.why) || PIC_WORDS.notPicture); return; }
+        paths.push(r.path);
+      }
+    } catch { sayPic(PIC_WORDS.notPicture); return; }
+    finally { savingPics = false; controls(); }
     if (!canSend || state.pending) { sayPic(PIC_WORDS.notNow); controls(); return; }
     const sent = withPictures(t, paths);
+    if (sent.length > max) { sayPic(PIC_WORDS.tooLong(max)); controls(); return; }
     sayPic(""); void send(sent, true, null, boxWas);
     for (const p of taking) URL.revokeObjectURL(p.url);
     pics = pics.filter((p) => !taking.includes(p)); drawPics();
@@ -2850,7 +2853,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Re-read before clearing: an older tab may have replaced the legacy words since this page recovered them.
   const saveDraft = (value) => { draftEdited = true; const saved = ndrafts.set(draftKey, value); if (legacyDraftKey && recoveredDraft && !earlierDraft && (value === "" || saved) && ndrafts.get(legacyDraftKey, "") === recoveredDraft) ndrafts.set(legacyDraftKey, ""); };
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><div data-npic-slot></div><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><label class="btn ghost sm" title=${PIC_WORDS.pickTitle}><input type="file" accept="image/*" hidden data-npic-input>${PIC_WORDS.picture}</label><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><div data-npic-slot></div><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button type="button" class="btn ghost sm" title=${PIC_WORDS.pickTitle} data-npic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" hidden data-npic-input><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
   // unsent: the messages that didn't go (refused) or may have (unconfirmed), each its own bubble, oldest first; echo is only the one on its way.
@@ -3117,6 +3120,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   f.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.files ?? [])]; if (files.length && takeNpic(files)) { e.preventDefault(); insertPastedText(f.text, e.clipboardData?.getData("text/plain") ?? ""); } });
   f.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.types ?? [])].includes("Files")) e.preventDefault(); });
   f.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; if (files.length) { e.preventDefault(); takeNpic(files); } });
+  f.querySelector("[data-npic-pick]")?.addEventListener("click", () => /** @type {HTMLInputElement | null} */ (f.querySelector("[data-npic-input]"))?.click());
   /** @type {HTMLInputElement} */ (f.querySelector("[data-npic-input]")).onchange = (e) => { const i = /** @type {HTMLInputElement} */ (e.target); takeNpic([...(i.files ?? [])]); i.value = ""; };
   f.onsubmit = async (e) => {
     e.preventDefault(); const sentDraft = f.text.value, typed = sentDraft.trim();

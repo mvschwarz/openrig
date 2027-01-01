@@ -28,6 +28,9 @@ export const PATH_ROOM = 200;
  *  <working folder>/.openrig/uploads/pasted-<UTC stamp>-<random>.<ext>, or the state folder's …/uploads/<seat>/pasted-…, its name last. */
 const PATH_RE = /^[ \t]*((?:[A-Za-z]:)?[\\/][^\n]*?[\\/]uploads[\\/](?:[^\\/\n]+[\\/])?(pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(?:png|jpg|gif|webp)))[ \t]*$/gm;
 
+/** Full saved paths, used only when confirming which picture a record contains. @param {string} text */
+export const picturePaths = (text) => [...String(text ?? "").replace(CODEX_ANY_RE, (tag) => `\n${tag.match(/path="([^"]*)"/)?.[1] ?? ""}\n`).matchAll(PATH_RE)].map((m) => m[1]);
+
 /**
  * A message's own words and the pictures it carries (the paths Core's image route made, by name), so the thread draws each as the picture.
  * @param {string} text @returns {{ words: string, names: string[] }}
@@ -72,7 +75,7 @@ export const recordedWords = (text) => picturesOf(String(text ?? "")).words.repl
  * @returns {any[]} */
 export function bindPictureRecords(messages, sends, scope, bindings) {
   let known = bindings.filter((b) => b.recordPath === true);
-  const ownPaths = (/** @type {string} */ text) => [...String(text ?? "").matchAll(PATH_RE)].map((m) => m[1]);
+  const ownPaths = picturePaths;
   const offeredPaths = new Set(sends.filter((s) => s.scope === scope && (s.phase === "sent" || s.phase === "unconfirmed"))
     .map((s) => JSON.stringify(ownPaths(s.text))));
   for (const m of messages) {

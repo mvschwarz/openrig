@@ -10,6 +10,21 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 2)]);
 
 describe("image paste", () => {
+  it("keeps the new picture and evicts the oldest write when names share a second", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-paste-same-second-"));
+    try {
+      const at = new Date("2026-12-24T22:00:00Z");
+      for (let i = 0; i < 50; i++) {
+        const file = writeImage(dir, PNG, "png", at, `z${i}`);
+        fs.utimesSync(file, new Date(1000 + i * 1000), new Date(1000 + i * 1000));
+      }
+      const newest = writeImage(dir, JPEG, "jpg", at, "aaaaaa");
+      expect(fs.existsSync(newest)).toBe(true);
+      expect(fs.readdirSync(dir)).toHaveLength(50);
+      expect(fs.existsSync(path.join(dir, "pasted-20261224T220000-z0.png"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, "pasted-20261224T220000-z49.png"))).toBe(true);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it("reads PNG and JPEG by their bytes (a data: URL header is ignored) and refuses anything else", () => {
     expect(decodeImage(PNG.toString("base64"))).toMatchObject({ ext: "png", type: "image/png" });
     expect(decodeImage(`data:image/jpeg;base64,${JPEG.toString("base64")}`)).toMatchObject({ ext: "jpg" });

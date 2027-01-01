@@ -93,7 +93,9 @@ export function writeImage(dir: string, bytes: Buffer, ext: string, now = new Da
     throw error;
   }
   // Prune only after a successful new write: a failed paste must leave accepted pictures intact.
-  const ours = fs.readdirSync(dir).filter((f) => PASTED_NAME.test(f)).sort();
-  for (const old of ours.slice(0, Math.max(0, ours.length - IMAGE_KEEP))) fs.rmSync(path.join(dir, old), { force: true });
+  const ours = fs.readdirSync(dir).filter((f) => PASTED_NAME.test(f) && path.join(dir, f) !== file)
+    .map((name) => ({ name, at: fs.statSync(path.join(dir, name), { bigint: true }).mtimeNs }))
+    .sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : a.name.localeCompare(b.name));
+  for (const old of ours.slice(0, Math.max(0, ours.length + 1 - IMAGE_KEEP))) fs.rmSync(path.join(dir, old.name), { force: true });
   return file;
 }

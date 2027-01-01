@@ -1591,8 +1591,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // A notice to a person: the hub's reserved person:owner, or person:<their shown name> (needs-notify.mjs's named notices, as core.mjs
   // notifyOwner cleans it: up to 120 characters, no control character, no space at either end).
   const personNotice = (peer) => typeof peer === "string" && /^person:[^\u0000-\u001f\u007f]{1,120}$/.test(peer) && peer.slice(7).trim() === peer.slice(7);
+  const networkPicture = (a) => Array.isArray(a) && a.length === 1 && a.every((f) => f && typeof f === "object"
+    && JSON.stringify(Object.keys(f).sort()) === JSON.stringify(["data", "mimeType", "name"])
+    && typeof f.name === "string" && /^[\w.-]{1,120}$/.test(f.name) && /^image\/(png|jpeg|gif|webp)$/.test(f.mimeType)
+    && typeof f.data === "string" && f.data.length > 0 && f.data.length <= Math.ceil(2 * 1024 * 1024 / 3) * 4
+    && /^[A-Za-z0-9+/]+={0,2}$/.test(f.data) && Buffer.from(f.data, "base64").length <= 2 * 1024 * 1024);
   const networkRequest = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests$/.test(p) && !!b && typeof b === "object"
-    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
+    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection" && k !== "attachments").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
     // An agent's address, <pod-seat>@<rig>@<location> (or with the network's id as a fourth part, or <pod-seat>@<rig> for an agent the
     // network places on no computer yet), the one roster rule (NETWORK_ADDRESS: a
     // computer's seat and a chat agent alike; a narrower gate here refused every send to a chat agent as "not a write this machine makes");
@@ -1603,6 +1608,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // The agent's join-issued connection, which Core pins the request to (opaque, as modules/network/server.mjs memberConnection bounds
     // it): only beside an agent's address, never a person notice.
     && (!("peerConnection" in b) || (typeof b.peerConnection === "string" && /^[!-~]{1,256}$/.test(b.peerConnection) && NETWORK_ADDRESS.test(b.peer)))
+    && (!("attachments" in b) || (NETWORK_ADDRESS.test(b.peer) && networkPicture(b.attachments)))
     && typeof b.requestId === "string" && /^qitem-[0-9]{14}-[0-9a-f]{16}$/.test(b.requestId)
     && typeof b.body === "string" && b.body.trim().length >= 1 && b.body.length <= 4400 && typeof b.summary === "string"
     // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
@@ -4673,6 +4679,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         if (what === "terminal-image" && req.method === "POST") {
           if (cfg.terminalWs !== true) return json(res, 409, { ok: false, why: "This Studio can't type into this agent's terminal." });
           if (!a.available) return json(res, 409, { ok: false, why: "This agent isn't running." });
+          if (await typingOf(a.seat, { fresh: true }) !== "on") return json(res, 409, { ok: false, why: "This terminal can't take typing right now." });
           let raw; try { raw = await readBody(req, 15 * 1024 * 1024); } catch { return json(res, 413, { ok: false, why: "That picture is too big. The limit is 10 MB." }); }
           let b; try { b = JSON.parse(raw || "{}"); } catch { return json(res, 400, { ok: false, why: "That isn't a picture this can send." }); }
           // The host's own fetch, bounded: a typing guard that never answers must not hold this request open.
