@@ -5,7 +5,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createHost, PERSON_HEADER } from "../server/host.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHost, attachHost, PERSON_HEADER, PERSON_ID_MAX } from "../server/host.mjs";
 
 let peopleReads = 0;
 const people = (list) => async (u) => {
@@ -65,12 +68,50 @@ test("an app's request never waits on Core's people read: a hung read sends it o
   const t0 = Date.now();
   assert.deepEqual(await hung.get("/api/context"), { url: "/api/context", person: null });
   assert.ok(Date.now() - t0 < 1000, `waited ${Date.now() - t0} ms on the people read`);
-  peopleReads = 0;
+  // A configured person stands while Core's list can't be read (unknown, not gone), within the same bound.
   const configured = await host(t, "hang", { person: "sam" });
   const t1 = Date.now();
   assert.equal((await configured.get("/api/context")).person, "sam");
   assert.ok(Date.now() - t1 < 1000, `waited ${Date.now() - t1} ms`);
-  assert.equal(peopleReads, 0, "a configured person needs no people read");
+});
+
+test("a configured person Core no longer lists is no one, as actorOf decides (configGone); one it lists is named", async (t) => {
+  assert.equal((await (await host(t, [{ entityId: "rosa", displayName: "Rosa" }], { person: "sam" })).get("/api/context")).person, null);
+  assert.equal((await (await host(t, [{ entityId: "rosa", displayName: "Rosa" }, { entityId: "sam", displayName: "Sam" }], { person: "sam" })).get("/api/context")).person, "sam");
+});
+
+test("an id longer than the one bound for a Core person id is never sent: it names no one; one at the bound is named", async (t) => {
+  assert.equal(PERSON_ID_MAX, 160);
+  const at = "a".repeat(PERSON_ID_MAX), over = "a".repeat(PERSON_ID_MAX + 1);
+  assert.equal((await (await host(t, [{ entityId: at, displayName: "At the bound" }])).get("/api/context")).person, at);
+  assert.equal((await (await host(t, [{ entityId: over, displayName: "Over it" }])).get("/api/context")).person, null);
+});
+
+// Behind a door the app is shown to the person the door admitted, as actorOf acts: its registered person, never the configured one;
+// an admitted principal who isn't a registered person names no one.
+async function doorHost(t, principal, humans, extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-viewer-door-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = [];
+  const sdk = http.createServer((req, res) => { seen.push(req.headers[PERSON_HEADER] ?? null); res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => { sdk.closeAllConnections?.(); sdk.close(); });
+  const door = path.join(dir, "door.mjs");
+  fs.writeFileSync(door, `export default () => ({ admission: { http(req, res, next) { if (req.headers.cookie === "s=in") return next(${JSON.stringify(principal)}); res.writeHead(403).end(); },
+    upgrade(req, socket, head, next) { socket.destroy(); } } });\n`);
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", owner: { name: "Owner" }, writes: false, roots: {}, apps: [], origins: [],
+    sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, door, ...extra };
+  const h = await createHost(cfg, { fetchImpl: people(humans) }); t.after(() => h.close?.());
+  const local = (fn) => (req, ...args) => { req.openrigLocal = true; return fn(req, ...args); };
+  const s = attachHost(http.createServer(), Object.assign(local(h), { upgrade: local(h.upgrade), door: h.door }));
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { s.closeAllConnections?.(); s.close(); }); cfg.port = s.address().port;
+  return async () => { const r = await fetch(`http://127.0.0.1:${s.address().port}/api/context`, { headers: { cookie: "s=in" }, redirect: "manual" }); return [r.status, seen.at(-1)]; };
+}
+
+test("behind a door: the admitted registered person, never the configured one; an admitted principal who isn't a person here names no one", async (t) => {
+  const listed = [{ entityId: "ada", displayName: "Ada" }, { entityId: "owner", displayName: "Owner" }];
+  assert.deepEqual(await (await doorHost(t, { person: "ada" }, listed, { person: "owner" }))(), [200, "ada"]);
+  assert.deepEqual(await (await doorHost(t, { person: "unregistered" }, listed, { person: "owner" }))(), [200, null]);
+  // By email, when the principal gives no person: the registered person whose email it is.
+  assert.deepEqual(await (await doorHost(t, { email: "Ada@Example.test" }, [{ entityId: "ada", displayName: "Ada", email: "ada@example.test" }], { person: "owner" }))(), [200, "ada"]);
 });
 
 test("once the people read has answered, later requests use what it said without asking again", async (t) => {

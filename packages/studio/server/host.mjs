@@ -486,7 +486,9 @@ export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
 export const isPrincipal = (p) => p !== null && typeof p === "object";
 /** The registered Core person a principal names, for acting as them: its `person` (a Core person id, the people list's entityId shape;
  *  optional), or null. The door maps its own sign-in to a person; this host only checks the id is registered. */
-export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= 160 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
+export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= PERSON_ID_MAX && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
+/** The longest person id this host names anywhere: a door's `person`, and who an app is shown to (the SDK reads the same bound). */
+export const PERSON_ID_MAX = 160;
 /** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
 export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
 const DOOR_WORDS = { 403: "This machine isn't open to you.", 503: "This machine's sign-in isn't answering just now. Try again in a moment." };
@@ -2295,16 +2297,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Whom this Studio removed (its history, and each removal since): one of them stays gone even when Core lists no one now.
   const removedHere = removedIds(cfg.dataDir);
   let doorMissAt = 0;
+  // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
+  // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
+  // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
+  // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
+  const doorLookup = (req) => {
+    const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
+    const given = principal?.person != null && principal.person !== "";
+    const find = (/** @type {any[] | null | undefined} */ list) => (person ? list?.find((x) => x.id === person)
+      : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+    return { person, email, find };
+  };
   const actorOf = async (req) => {
-    // Behind a door, the acting person is the one it admitted, never the configured one: the registered person the principal names
-    // (`person`, checked against Core's people list); with no `person` given, the registered person whose email is the principal's
-    // (door.md); else no one (the request is still admitted; its writes name no person). A `person` given never falls back to the email:
-    // not one that isn't listed yet, and not one in a shape that isn't an id (an address, mixed case).
     if (theDoor) {
-      const principal = req?.openrigPrincipal, person = principalPerson(principal), email = principalEmail(principal);
-      const given = principal?.person != null && principal.person !== "";
-      const find = (list) => (person ? list?.find((x) => x.id === person)
-        : !given && email ? list?.find((x) => typeof x.email === "string" && x.email.trim().toLowerCase() === email) : null);
+      const { person, email, find } = doorLookup(req);
       let h = person || email ? find(await humans()) : null;
       // A person the door just registered isn't in the kept list yet: read Core's list again (at most every 5 s), so they act as
       // themselves within moments rather than after the list's 30 s.
@@ -2317,17 +2323,25 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
   };
-  // The person an app's API read is shown to, as actorOf decides it, without making app requests wait on Core's people read: the configured
-  // person at once (no read); otherwise the last list Core gave, refreshed in the background. Until Core's people list has been read once, an
-  // app's API request waits for it at most ACTOR_WAIT_MS (each such request, while Core can't be read), and names no one if the read hasn't
-  // come back by then: the app reads null.
+  // The person an app's API read is shown to, by actorOf's rules, without making app requests wait on Core's people read: behind a door the
+  // person it admitted (doorLookup; an admitted principal who isn't a registered person names no one); else the configured person, unless
+  // Core's list shows them gone (configGone, as actorOf); else Core's only person. It reads the last list Core gave, refreshed in the
+  // background. Until Core's people list has been read once, an app's API request waits for it at most ACTOR_WAIT_MS (each such request,
+  // while Core can't be read); a configured person then stands (a list that couldn't be read is unknown, not gone), and anyone else is no
+  // one: the app reads null. An id longer than PERSON_ID_MAX is never sent; it names no one.
   const ACTOR_WAIT_MS = 250;
   let peopleKnown = /** @type {any[] | null} */ (null), peopleFlight = /** @type {Promise<void> | null} */ (null);
-  const appViewer = async () => {
-    if (cfg.person) return String(cfg.person);
+  const knownPeople = async () => {
     peopleFlight ??= Promise.resolve().then(() => humans()).then((l) => { if (Array.isArray(l)) peopleKnown = l; }, () => {}).finally(() => { peopleFlight = null; });
     if (!peopleKnown) await Promise.race([peopleFlight, new Promise((ok) => setTimeout(ok, ACTOR_WAIT_MS))]);
-    return peopleKnown && peopleKnown.length === 1 && typeof peopleKnown[0]?.id === "string" ? peopleKnown[0].id : null;
+    return peopleKnown;
+  };
+  const appViewer = async (/** @type {any} */ req) => {
+    const list = await knownPeople();
+    const id = theDoor ? doorLookup(req).find(list)?.id
+      : cfg.person ? (configGone(list, cfg.person, removedHere) ? null : String(cfg.person))
+      : list && list.length === 1 ? list[0]?.id : null;
+    return typeof id === "string" && id && id.length <= PERSON_ID_MAX ? id : null;
   };
   // A person's name as Core knows them (People), for a line that says who did something; null when unknown or not a person here.
   // The computer's own account (Core's person at the terminal is named after it) isn't a person's name: said as no one in particular.
@@ -3707,8 +3721,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // Herdr in the browser (the SDK's /team/): only where this host can also carry its socket (herdrForwarded).
       if (p.startsWith("/team/") && !herdrForwarded(cfg)) return json(res, 404, { ok: false, why: "Side-by-side terminals aren't available on this machine yet." });
       // Every app API request names who it's shown to (appViewer); a page's marks save, merged here in its board's turn, too.
-      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url, await appViewer());
-      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), ...(p.startsWith("/api/") ? { person: await appViewer() } : {}) });
+      if (p === "/api/annotations" && req.method === "POST") return pageBoardSave(req, res, url, await appViewer(req));
+      return sdkProxy(req, res, cfg, url, { ...viewerOf(req, cfg), ...(p.startsWith("/api/") ? { person: await appViewer(req) } : {}) });
     }
     if (!p.startsWith("/api/")) {
       const bad = requestGuard(req, cfg);
