@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { TmuxAdapter } from "./tmux.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import type { ResumeResult } from "./claude-resume.js";
+import type { RoleMcpReader } from "../domain/role-mcp.js";
 import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg } from "../domain/native-resume-probe.js";
 import { verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
@@ -32,6 +33,7 @@ import {
   inspectCodexThreadSavedRoots,
   type CodexThreadSavedRoots,
 } from "../domain/codex-thread-roots.js";
+import { resolveCodexPrereviewWindowSeconds } from "../domain/readiness-timeout.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -39,6 +41,7 @@ const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
 export { type ResumeResult };
 
 interface CodexResumeOptions {
+  roleMcp?: RoleMcpReader;
   prepareTeamWorkspace?: PrepareCodexTeamWorkspace;
   /** The seat's own topology folder, ready to write (its LEARNED.md and recap). Absent: no seat folder is added. */
   prepareSeatFolder?: PrepareCodexSeatFolder;
@@ -246,6 +249,7 @@ export class CodexResumeAdapter {
     const plainFloor = !codexConfigProfile?.trim() && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
+    const roleMcp = this.options.roleMcp?.(nodeId, "codex") ?? { args: [], warnings: [] };
     const expectedAddDirs = [...teamWorkspaceRoots, ...ownRoots].filter((root): root is string => !!root);
     const threadId = resumeType === "codex_id" ? resumeToken?.trim() || undefined : undefined;
     const prerelease = expectedAddDirs.length > 0 ? codexPrereleaseNote("resume", codexVersionResult.value) : undefined;
@@ -283,13 +287,14 @@ export class CodexResumeAdapter {
       `${postureArg}${networkArg}${this.options.codexLoginShell?.() ? "" : codexNonLoginShellArg}`,
       daemonSupport?.kind === "supported",
       effort,
-    ) + ` -C ${shellQuote(cwd)}` + (omitResumeAddDirs ? "" : ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join(""));
+    ) + ` -C ${shellQuote(cwd)}` + (omitResumeAddDirs ? "" : ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join(""))
+      + roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
 
     const launchEnv = [this.options.launchPath !== undefined ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     let correctionWarning: string | undefined;
     const staged = this.options.seatLaunchEnvironment
       // #3703 (Root, 12-08): a failed correction for a selected account home or a wrapper starts with a warning, not a refusal.
-      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", ...(nodeId ? { nodeId } : {}), ...(accountHome !== undefined ? { accountHome } : {}), ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}),
+      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", prereviewWindowSeconds: resolveCodexPrereviewWindowSeconds(), ...(nodeId ? { nodeId } : {}), ...(accountHome !== undefined ? { accountHome } : {}), ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}),
           startOnFailedCorrection: (warning: string) => { correctionWarning = warning; } })
       : launchEnv.length ? `env ${launchEnv.join(" ")} ${cmd}` : cmd;
     if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false, code: "attention_required", message: "Selected history changed during Codex resume preparation; no native command was sent." };
@@ -308,7 +313,7 @@ export class CodexResumeAdapter {
     const launchFacts: AppliedLaunchObservation = { ...appliedLaunch,
       ...(daemonSupport ? { daemonOptOut: daemonSupport.kind === "supported" } : {}),
       ...(networkDecided ? { networkOverride: networkArg !== "" } : {}), ...codexLaunchVersionFact(codexVersionResult) };
-    const notes = [...(policyWarning ? [policyWarning] : []), ...(correctionWarning ? [correctionWarning] : []), ...conversationPlugin.notes, ...resumeWarnings];
+    const notes = [...(policyWarning ? [policyWarning] : []), ...(correctionWarning ? [correctionWarning] : []), ...conversationPlugin.notes, ...resumeWarnings, ...roleMcp.warnings];
     if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
     // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
     return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;

@@ -7,10 +7,11 @@
 // zero-regression negative: absent/local host param reaches the existing
 // handler with no forward attempted.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { Hono } from "hono";
 import {
   READ_THROUGH_ALLOWLIST,
+  READ_THROUGH_RECORD_TIMEOUT_MS,
   READ_THROUGH_TIMEOUT_MS,
   hostReadThrough,
   isReadThroughPath,
@@ -318,6 +319,15 @@ describe("hostReadThrough — a paired seat's earlier conversations", () => {
         method: "GET", authorization: "Bearer test-token" }]);
     }));
 
+  it("forwards a bounded record read's sinceBytes, untilBytes and omit unchanged", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const res = await app.request(`${record}&sinceBytes=1048576&untilBytes=2097152&omit=file-history-snapshot,attachment&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
+      expect(res.status).toBe(200);
+      expect(fetchCalls.map((call) => call.url)).toEqual([
+        "http://vps-a:7433/api/sessions/orch-lead@factory-fleet/generation-record-session?nodeId=n1&session=s1&sinceBytes=1048576&untilBytes=2097152&omit=file-history-snapshot%2Cattachment"]);
+    }));
+
   it("passes the paired machine's own refusal through as it answered", () =>
     withBearerEnv(async () => {
       const refusal = { error: "unauthorized", context: "terminal" };
@@ -366,6 +376,46 @@ describe("hostReadThrough — a paired seat's current conversation", () => {
       const res = await app.request(`${expected}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
       expect(res.status).toBe(409);
       expect(await res.json()).toEqual(refusal);
+    }));
+});
+
+// A record read ships up to 8 MiB, so on a slow link between machines it gets a longer deadline than a JSON read; the deadline
+// covers the body as well as the headers.
+describe("hostReadThrough — a record read's deadline", () => {
+  const slowAnswer = (gate: Promise<void>) => () => new Response(new ReadableStream({
+    async start(ctl) { await gate; ctl.enqueue(new TextEncoder().encode('{"ok":true}')); ctl.close(); },
+  }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  it("a record answer still arriving after the JSON read class's deadline comes back", () =>
+    withBearerEnv(async () => {
+      vi.useFakeTimers();
+      try {
+        let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+        const { app } = makeApp({ terminalToken: "terminal-secret", fetchResponse: slowAnswer(gate) });
+        const pending = app.request("/api/sessions/lead-a@factory-fleet/generation-record?sinceBytes=0&host=vps-a",
+          { headers: { Authorization: "Bearer terminal-secret" } });
+        await vi.advanceTimersByTimeAsync(READ_THROUGH_TIMEOUT_MS + 1_000);
+        release();
+        const res = await pending;
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ ok: true });
+      } finally { vi.useRealTimers(); }
+    }));
+
+  it("a JSON read answering that late is refused, and a record answer past the record deadline is too", () =>
+    withBearerEnv(async () => {
+      vi.useFakeTimers();
+      try {
+        const never = new Promise<void>(() => {});
+        const { app } = makeApp({ terminalToken: "terminal-secret", fetchResponse: slowAnswer(never) });
+        const json = app.request("/api/rigs/summary?host=vps-a");
+        await vi.advanceTimersByTimeAsync(READ_THROUGH_TIMEOUT_MS + 1_000);
+        expect((await json).status).not.toBe(200);
+        const record = app.request("/api/sessions/lead-a@factory-fleet/generation-record?sinceBytes=0&host=vps-a",
+          { headers: { Authorization: "Bearer terminal-secret" } });
+        await vi.advanceTimersByTimeAsync(READ_THROUGH_RECORD_TIMEOUT_MS + 1_000);
+        expect((await record).status).not.toBe(200);
+      } finally { vi.useRealTimers(); }
     }));
 });
 

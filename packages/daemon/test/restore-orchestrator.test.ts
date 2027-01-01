@@ -2370,6 +2370,166 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.rigResult).toBe("partially_restored");
   });
 
+  // An audited token repair (rig seat set-resume-token, provenance operator) made after a snapshot wins
+  // over that snapshot's token on an ordinary relaunch (the snapshot chosen automatically). A snapshot a person names keeps
+  // its own token, and a repair made before the snapshot changes nothing.
+  describe("a resume token repaired after the snapshot", () => {
+    const repaired = "conv-repaired", saved = "conv-saved";
+    const seat = (name: string, repairAge: "after" | "before") => {
+      const rig = rigRepo.createRig(name);
+      const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+      const session = sessionRegistry.registerSession(node.id, `dev-impl@${name}`);
+      sessionRegistry.updateStatus(session.id, "running");
+      db.prepare("UPDATE sessions SET resume_type = 'claude_name', resume_token = ?, restore_policy = 'resume_if_possible' WHERE id = ?").run(saved, session.id);
+      const snap = snapshotCapture.captureSnapshot(rig.id, "auto-periodic");
+      db.prepare("UPDATE snapshots SET created_at = datetime('now', ?) WHERE id = ?").run(repairAge === "after" ? "-1 hour" : "+1 hour", snap.id);
+      sessionRegistry.updateResumeToken(session.id, "claude_name", repaired, "operator");
+      db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'session.resume_token_set', ?)")
+        .run(rig.id, node.id, JSON.stringify({ type: "session.resume_token_set", sessionId: session.id, newProvenance: "operator", redacted: true }));
+      const tmux = { ...mockTmux(), hasSession: vi.fn(async () => false) } as unknown as TmuxAdapter;
+      return { rig, node, snap, tmux };
+    };
+    const said = "the conversation an operator recorded for it after this snapshot was taken";
+
+    it("an ordinary relaunch resumes the repaired token, and says so", async () => {
+      const f = seat("repair-auto", "after");
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux: f.tmux, listProcesses: nativeLineage("claude-code", repaired) })
+        .restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.status).toBe("resumed");
+      expect(result.result.warnings.join("\n")).toContain(said);
+    });
+
+    it("a snapshot a person names keeps its own token", async () => {
+      const f = seat("repair-named", "after");
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id, f.snap.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux: f.tmux, listProcesses: nativeLineage("claude-code", saved) })
+        .restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "explicit" } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.status).toBe("resumed");
+      expect(result.result.warnings.join("\n")).not.toContain(said);
+    });
+
+    // The same rule at every automatic selection. keep-alive and an ordinary single-seat launch go through
+    // launchSingleNode, not restore().
+    it("an automatic single-seat launch (keep-alive's path) resumes the repaired token, and says so", async () => {
+      const f = seat("repair-single", "after");
+      db.prepare("UPDATE sessions SET status = 'exited'").run();
+      const result = await createOrchestrator({ tmux: f.tmux, claude: mockClaudeResume(), listProcesses: nativeLineage("claude-code", repaired) })
+        .launchSingleNode(f.rig.id, "dev.impl");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(JSON.stringify(result.warnings ?? [])).toContain(said);
+    });
+
+    // Unreadable repair evidence keeps the snapshot's token, says so for that seat, and refuses nothing.
+    it("repair evidence that can't be read keeps the snapshot's token and says so", async () => {
+      const f = seat("repair-unread", "after");
+      db.prepare("DELETE FROM events WHERE type = 'session.resume_token_set'").run();
+      db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'session.resume_token_set', 'not json')").run(f.rig.id, f.node.id);
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux: f.tmux, listProcesses: nativeLineage("claude-code", saved) })
+        .restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.status).toBe("resumed");
+      const warnings = result.result.warnings.join("\n");
+      expect(warnings).toContain("couldn't read whether an operator set a newer resume token for dev.impl after this snapshot");
+      expect(warnings).not.toContain(said);
+    });
+
+    // The notice only where the repair is used. A seat started fresh doesn't use it.
+    it("a seat started fresh gets no repair notice", async () => {
+      const f = seat("repair-fresh", "after");
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux: f.tmux })
+        .restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" }, freshLogicalIds: ["dev.impl"] });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.warnings.join("\n")).not.toContain(said);
+    });
+
+    // The notice is said only once the launch is made on that conversation. A keep-alive relaunch that stops
+    // before dispatch (the daemon shutting down) launches nothing, so it says nothing about a repair.
+    it("a launch that stops before dispatch says nothing about the repair", async () => {
+      // Driven through the per-seat step every launch path shares, with keep-alive's dispatch check answering no.
+      const f = seat("repair-nodispatch", "after");
+      db.prepare("UPDATE sessions SET status = 'exited'").run();
+      const data = snapshotRepo.getSnapshot(f.snap.id)!.data;
+      const warnings: string[] = [];
+      const result = await (createOrchestrator({ tmux: f.tmux, claude: mockClaudeResume(), listProcesses: nativeLineage("claude-code", repaired) }) as any)
+        .restoreNodeWithCompensation({ node: data.nodes[0] }, f.rig.id, f.snap.id, data,
+          { automaticSnapshot: true, beforeDispatch: () => false }, warnings);
+      expect(result).toMatchObject({ status: "failed", notStarted: true });
+      expect(warnings.join("\n")).not.toContain(said);
+    });
+
+    // The shared-conversation report compares the tokens the restore launches on, not the stored ones.
+    const pair = (name: string, tokens: [string, string]) => {
+      const rig = rigRepo.createRig(name);
+      const ids = (["a", "b"] as const).map((seatName, i) => {
+        const node = rigRepo.addNode(rig.id, `dev.${seatName}`, { role: "worker", runtime: "claude-code" });
+        const session = sessionRegistry.registerSession(node.id, `dev-${seatName}@${name}`);
+        sessionRegistry.updateStatus(session.id, "running");
+        db.prepare("UPDATE sessions SET resume_type = 'claude_name', resume_token = ?, restore_policy = 'resume_if_possible' WHERE id = ?").run(tokens[i], session.id);
+        return { node, session };
+      });
+      const snap = snapshotCapture.captureSnapshot(rig.id, "auto-periodic");
+      db.prepare("UPDATE snapshots SET created_at = datetime('now', '-1 hour') WHERE id = ?").run(snap.id);
+      const [a] = ids;
+      sessionRegistry.updateResumeToken(a!.session.id, "claude_name", "conv-y", "operator");
+      db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'session.resume_token_set', ?)")
+        .run(rig.id, a!.node.id, JSON.stringify({ type: "session.resume_token_set", sessionId: a!.session.id, newProvenance: "operator", redacted: true }));
+      return { rig, snap };
+    };
+    const shared = "have the same recorded";
+    it.each([
+      [["conv-x", "conv-x"], false, "saved together, the repair parts them"],
+      [["conv-x", "conv-y"], true, "saved apart, the repair joins them"],
+    ] as const)("the shared-conversation report uses the selected tokens: %s", async (tokens, expectShared) => {
+      const f = pair(`repair-pair-${expectShared}`, [...tokens]);
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const tmux = { ...mockTmux(), hasSession: vi.fn(async () => false) } as unknown as TmuxAdapter;
+      const result = await createOrchestrator({ tmux }).restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" } });
+      const text = JSON.stringify(result);
+      if (expectShared) expect(text).toContain(shared); else expect(text).not.toContain(shared);
+    });
+
+    // The notice names the selection, never a launch. Here the terminal is never made, the seat fails,
+    // and the restore's warnings still carry the notice, which doesn't claim the seat was launched on that conversation.
+    it("a seat whose terminal can't be created gets a selection notice, not a launched claim", async () => {
+      const f = seat("repair-noterminal", "after");
+      const tmux = { ...mockTmux(), hasSession: vi.fn(async () => false),
+        createSession: vi.fn(async () => ({ ok: false as const, code: "tmux_failed", message: "tmux could not create the session" })) } as unknown as TmuxAdapter;
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux }).restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" } });
+      const text = JSON.stringify(result);
+      expect(text).toContain('"status":"failed"');
+      expect(text).toContain(said);
+      expect(text).not.toContain("is launched on the conversation");
+      expect(text).toContain("its result says whether it resumed");
+    });
+
+    it("a repair made before the snapshot changes nothing", async () => {
+      const f = seat("repair-older", "before");
+      const selection = snapshotRepo.selectRestoreUsable(f.rig.id);
+      if (!selection.ok) throw new Error("no usable snapshot");
+      const result = await createOrchestrator({ tmux: f.tmux, listProcesses: nativeLineage("claude-code", saved) })
+        .restore(f.snap.id, { snapshotSelection: { ...selection.selection, mode: "automatic" } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.warnings.join("\n")).not.toContain(said);
+    });
+  });
+
   it("still blocks restore when tmux sessions are genuinely alive (inverse invariant)", async () => {
     const rig = rigRepo.createRig("live-rig");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
@@ -2925,6 +3085,36 @@ describe("RestoreOrchestrator", () => {
     const result = await createOrchestrator({ tmux }).restore(snap.id);
     expect(result.ok && result.result.warnings.some(w => w.includes("continuity state is 'restoring', skipping"))).toBe(true);
     expect(tmux.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("saved skill rehydration follows the launch storage root (different %s)", async different => {
+    const seeded = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [],
+      resumeType: "claude_id", resumeToken: "conv-1", restorePolicy: "resume_if_possible" });
+    const snap = updateSnapshotData(seeded, data => { data.nodes[0].seatStorageKey = "saved-storage"; });
+    const paths = seatSkillPaths({ rigId: snap.rigId, logicalId: "worker", storageKey: "saved-storage", runtime: "claude-code" });
+    const source = path.join(paths.root, "source", "SKILL.md");
+    const target = path.join(paths.skillsRoot, "saved-skill", "SKILL.md");
+    const bytes = "---\nname: saved-skill\ndescription: a saved skill\n---\nSaved body\n";
+    for (const file of [source, target]) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); }
+    recordSeatSkillWrite(paths.skillsRoot, target, source, bytes);
+    fs.rmSync(target);
+    const { live } = recreate(snap, "claude-code");
+    const liveKey = different ? "current-storage" : "saved-storage";
+    db.prepare("UPDATE nodes SET seat_storage_key=? WHERE id=?").run(liveKey, live.id);
+    const result = await createOrchestrator({ claude: mockClaudeResume() }).restore(snap.id);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("restore did not run");
+    expect(result.result.nodes[0]).toMatchObject({ nodeId: live.id });
+    if (different) {
+      expect(result.result.warnings).toContainEqual(expect.stringContaining("saved skills for worker were left out"));
+      expect(result.result.warnings.join("\n")).not.toContain("put back 1 skill file");
+      expect(fs.existsSync(target)).toBe(false);
+      const current = seatSkillPaths({ rigId: snap.rigId, logicalId: "worker", storageKey: liveKey, runtime: "claude-code" });
+      expect(fs.existsSync(path.join(current.skillsRoot, "saved-skill", "SKILL.md"))).toBe(false);
+    } else {
+      expect(fs.readFileSync(target, "utf8")).toBe(bytes);
+      expect(result.result.warnings).toContainEqual(expect.stringContaining("put back 1 skill file"));
+    }
   });
 
   // The sessions a restore reports as it registers them name the seat's live node, where they were registered: daemon
@@ -8002,7 +8192,7 @@ describe("RestoreOrchestrator", () => {
         agentActivityStore: new AgentActivityStore({ db, eventBus }),
         reconcileRestoreOutcome: (rigId, nodeId) => restore.reconcileNodeRuntimeTruth(rigId, nodeId),
       });
-      const result = await reconciler.clearAttention(seeded.sessionName, { reason: "operator explanation" });
+      const result = await reconciler.clearAttention(seeded.sessionName);
       expect(result).toMatchObject({ ok: false, code: "not_demonstrably_responsive",
         detail: expect.stringContaining("pane_not_usable: Pane state is failed (login_required)") });
       const events = db.prepare("SELECT payload FROM events WHERE type = 'seat.attention_clear_refused'").all() as { payload: string }[];
@@ -8017,6 +8207,15 @@ describe("RestoreOrchestrator", () => {
       });
       expect(events[0]!.payload).not.toContain("fixture-private");
       expect(db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").get()).toEqual(before);
+      expect(db.prepare("SELECT * FROM events WHERE type IN ('restore.outcome_reconciled', 'seat.attention_cleared')").all()).toHaveLength(0);
+      // With the person's reason the attention is acknowledged, and the same native screen evidence is kept on it.
+      captured = false;
+      const acknowledged = await reconciler.clearAttention(seeded.sessionName, { reason: "operator explanation" });
+      expect(acknowledged).toMatchObject({ ok: true, acknowledgment: { attemptId: attempt.seq, from: "attention_required",
+        unproven: { code: "pane_not_usable", probe: JSON.parse(events[0]!.payload).probe } } });
+      const acks = db.prepare("SELECT payload FROM events WHERE type = 'restore.outcome_acknowledged'").all() as { payload: string }[];
+      expect(acks.map((row) => JSON.parse(row.payload).unproven.probe)).toEqual([JSON.parse(events[0]!.payload).probe]);
+      expect(acks[0]!.payload).not.toContain("fixture-private");
       expect(db.prepare("SELECT * FROM events WHERE type IN ('restore.outcome_reconciled', 'seat.attention_cleared')").all()).toHaveLength(0);
       expect(tmux.sendText).not.toHaveBeenCalled();
       expect(tmux.sendKeys).not.toHaveBeenCalled();
@@ -9349,10 +9548,9 @@ describe("RestoreOrchestrator", () => {
       expect(projected.find((e) => e.effectiveId === "shared:openrig-core")?.absolutePath).toBe("/home/u/.openrig/plugins/openrig-core");
       if (result.ok) {
         const drift = (result.result.warnings ?? []).filter((w) => w.includes("projection_drift"));
-        // The re-anchored resource raises no drift; the deliberately untouched plugin entry keeps its honest
-        // "source root missing" warning for the old shipped sourcePath while its own file still projects.
-        expect(drift.some((w) => w.includes("claude-mcp.fragment.json"))).toBe(false);
-        expect(drift.every((w) => w.includes("source root missing") && w.includes("/old-openrig/lib/node_modules/@openrig/cli/daemon/specs/agents/shared"))).toBe(true);
+        // The re-anchored resource raises no drift, and neither does the untouched plugin entry: its own file
+        // still projects, so its old shipped sourcePath skips nothing (#5272).
+        expect(drift).toEqual([]);
       }
     });
 

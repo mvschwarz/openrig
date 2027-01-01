@@ -1,3 +1,5 @@
+import { reserveSeatStorage } from "./seat-storage-key.js";
+import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths, pendingSeatRenameError } from "./seat-rename-pending.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -9,7 +11,7 @@ import { parseStoredPoolBlock, storedPoolText, type SeatPoolNodeBlock, type Stor
 import { validateCodexMemberPermissions } from "./codex-member-permissions.js";
 import type Database from "better-sqlite3";
 import { resolveActiveOccupantRow } from "./active-occupant.js";
-import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-repository.js";
+import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-data.js";
 import { posix, resolve } from "node:path";
 import { ulid } from "ulid";
 import { deriveComposeProjectName } from "./compose-project-name.js";
@@ -400,6 +402,8 @@ export class RigRepository {
   onRigDeleted?: (rig: { id: string; name: string }) => void;
   /** #4398: runs in the node delete's transaction, so a hook that throws keeps the node. */
   onNodeDeleted?: (node: { rigId: string; rigName: string; logicalId: string }) => void;
+  /** Native rename recovery; the caller must hold each seat's lifecycle lease. */
+  recoverSeatRename?: (nodeId: string) => void;
   constructor(db: Database.Database) {
     this.db = db;
   }
@@ -749,6 +753,7 @@ export class RigRepository {
   }
 
   addNode(rigId: string, logicalId: string, opts?: NodeOptions): Node {
+    assertNoPendingSeatPathReuse(this.db, rigId, logicalId);
     if (opts?.claudeMcp !== undefined) {
       if (opts.runtime !== "claude-code") throw new Error("claude_mcp requires a claude-code seat");
       validateClaudeMcp(opts.claudeMcp);
@@ -901,6 +906,8 @@ export class RigRepository {
         );
     }
 
+    reserveSeatStorage(this.db, id, true);
+
     if (opts?.claudeTokenRef !== undefined && !this.setNodeClaudeTokenRef(id, opts.claudeTokenRef)) {
       throw new Error("claude_token needs the current database schema; the seat wasn't created");
     }
@@ -1013,8 +1020,9 @@ export class RigRepository {
 
   /** S5 (OPR.0.5.4.7) — the first supported nodes.model write (the inventory was insert-only;
    *  KI-5.3-9). Every managed resume/successor launch reads node.model at call time, so this
-   *  UPDATE is the complete persistence half of set-model. Returns whether a row changed. */
-  setNodeModel(nodeId: string, model: string): boolean {
+   *  UPDATE is the complete persistence half of set-model. Null clears it (set-model --clear). Returns whether a row
+   *  changed. */
+  setNodeModel(nodeId: string, model: string | null): boolean {
     const result = this.db
       .prepare("UPDATE nodes SET model = ? WHERE id = ?")
       .run(model, nodeId);
@@ -1386,6 +1394,7 @@ export class RigRepository {
   }
 
   deleteRig(rigId: string): void {
+    this.prepareNodeRemoval((this.db.prepare("SELECT id FROM nodes WHERE rig_id=?").all(rigId) as Array<{ id: string }>).map(node => node.id));
     const rig = this.onRigDeleted
       ? this.db.prepare("SELECT id, name FROM rigs WHERE id = ?").get(rigId) as { id: string; name: string } | undefined
       : undefined;
@@ -1400,6 +1409,7 @@ export class RigRepository {
   }
 
   deleteNode(nodeId: string): void {
+    this.prepareNodeRemoval([nodeId]);
     this.db.transaction(() => {
       const node = this.onNodeDeleted
         ? this.db.prepare("SELECT n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
@@ -1408,6 +1418,20 @@ export class RigRepository {
       const result = this.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
       if (node && result.changes > 0) this.onNodeDeleted?.(node);
     })();
+  }
+
+  /** Do not delete the only recovery target or clear its files while a recorded rename is unfinished. */
+  prepareNodeRemoval(nodeIds: readonly string[]): void {
+    for (const nodeId of nodeIds) {
+      const pending = pendingSeatRenameError(this.db, nodeId);
+      if (!pending) continue;
+      try {
+        this.recoverSeatRename?.(nodeId);
+        if (hasPendingSeatRenamePaths(this.db, nodeId)) throw new Error("Native rename recovery is unavailable");
+      } catch (error) {
+        throw new Error(`Seat path move is unfinished for ${nodeId}; retry ${pending.retryCommand}, or start this node, before removal: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   setServicesRecord(rigId: string, record: RigServicesRecordInput): RigServicesRecord {
@@ -1510,6 +1534,7 @@ export class RigRepository {
       id: row.id,
       rigId: row.rig_id,
       logicalId: row.logical_id,
+      ...(row.seat_storage_key && row.seat_storage_key !== row.logical_id ? { seatStorageKey: row.seat_storage_key } : {}),
       role: row.role,
       runtime: row.runtime,
       model: row.model,
@@ -1642,6 +1667,7 @@ interface NodeRow {
   label: string | null;
   session_source_json?: string | null;
   launch_recipe_json?: string | null;
+  seat_storage_key?: string | null;
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;

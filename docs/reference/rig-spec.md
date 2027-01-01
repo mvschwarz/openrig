@@ -1157,6 +1157,12 @@ to set or clear) and what is `unknown`.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
 
+**The model.** The restart keeps the running launch's own `--model`, and a model saved since with `rig seat set-model`
+is listed as not applied. A running launch with no `--model` gets the seat's saved model, so a shared default can't
+pick another one; with no saved model either, it sends none and Claude's own resume choice applies. The plan's
+`launch.modelSource` (`captured`, `saved` or `none`) and `launch.modelNote` say which. Carrying the saved model isn't a
+reason to restart on its own.
+
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
 applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
 arguments, even with `--restart-anyway`: permission flags apply again; with none, Claude’s own resume decides the mode. For a stopped seat, `rig launch <rig> <node> --plan` previews
@@ -1395,6 +1401,13 @@ the last saved setting and the launch reports a warning. A Claude seat launched
 before the setting changed keeps its file when its conversation is continued or
 resumed, including a restore from a snapshot taken after the change. A restore
 from a snapshot taken before the change uses the rig's current file.
+
+This setting decides only which file a fresh Claude Code launch writes OpenRig's
+blocks to. What those blocks hold is decided apart, from their current sources:
+wherever OpenRig writes its blocks, it refreshes the ones nobody edited and keeps
+a block someone edited. A resume, a restore that keeps the conversation and a
+managed compaction refresh the blocks in the file the seat already uses; only a
+fresh launch picks the file again.
 
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
@@ -1731,7 +1744,8 @@ members:
 - **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
   doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
   `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
-  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
+  launches without `process_limits` or `seat_slice` stays with the terminal server (except a newly created built-in
+  kernel's seats on Linux, which are grouped; see [Seat grouping by rig](#seat-grouping-by-rig-seat_slice-linuxsystemd)): in `openrig-tmux-<id>.scope` when
   the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
   `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in

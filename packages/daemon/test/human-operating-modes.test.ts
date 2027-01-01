@@ -589,7 +589,11 @@ describe("what a mode never touches", () => {
     const own = new Set(["human_saved_modes", "human_mode_applications", "human_mode_effects", "human_quiet_windows"]);
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>)
       .map((t) => t.name).filter((t) => !own.has(t));
-    return Object.fromEntries(tables.map((t) => [t, db.prepare(t === "watchdog_jobs" ? `SELECT * FROM "${t}" WHERE policy != 'mode-scheduled-end'` : `SELECT * FROM "${t}"`).all()]));
+    return Object.fromEntries(tables.map((t) => [t, db.prepare(t === "watchdog_jobs"
+      ? `SELECT * FROM "${t}" WHERE policy != 'mode-scheduled-end'`
+      : t === "watchdog_seat_owners"
+        ? `SELECT * FROM "${t}" WHERE job_id NOT IN (SELECT job_id FROM watchdog_jobs WHERE policy = 'mode-scheduled-end')`
+        : `SELECT * FROM "${t}"`).all()]));
   };
 
   it("applying and ending a mode leaves the legacy bindings, posture and every other table as they were", async () => {

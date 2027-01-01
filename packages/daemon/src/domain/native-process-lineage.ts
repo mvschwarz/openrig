@@ -461,7 +461,8 @@ const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
 ]);
 
-function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
   const arg = args[index]!, flag = arg.split("=", 1)[0]!;
   if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
   const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
@@ -1179,13 +1180,13 @@ async function observeNativePaneProcess(input: {
   /** The recorded rotation into `expectedToken` (`claudeResumeRotation`, `codexResumeRotation`). Its process
    *  may name the rotation's token instead of `expectedToken`. */
   rotation?: ClaudeResumeRotation | null;
-}, runtime: NativeRuntime): Promise<NativeProcessObservation | null> {
+}, runtime: NativeRuntime, select = (rows: NativeProcessRow[], pid: number) => selectNativeProcess(rows, pid, input.expectedToken,
+  input.requireResume, runtime, input.selectedExecutable, input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript)): Promise<NativeProcessObservation | null> {
   try {
     const pid = await input.tmux.getPanePid(input.target);
     if (!pid) return null;
     const rows = await (input.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: input.scriptLaunch === true, frozenExecutable: input.selectedExecutable })))();
-    const selected = selectNativeProcess(rows, pid, input.expectedToken, input.requireResume, runtime, input.selectedExecutable,
-      input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript);
+    const selected = select(rows, pid);
     if (rows.find(row => row.pid === pid)?.platform === "win32") {
       if (runtime === "claude-code") {
         const label = windowsClaudePaneLabel(await input.tmux.getPaneCommand?.(input.target));
@@ -1210,6 +1211,30 @@ async function observeNativePaneProcess(input: {
 
 export async function observeCodexPaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<CodexProcessObservation | null> {
   return observeNativePaneProcess(input, "codex");
+}
+
+/** Windows: the Codex that reads a pane's console. It is the outermost link of the one Codex chain
+ *  `observeCodexPaneProcess` selects, with no conversation proof: a Codex the reader runs as a tool is below it. */
+export async function observeCodexConsoleReader(input: Pick<Parameters<typeof observeNativePaneProcess>[0],
+  "target" | "tmux" | "listProcesses" | "consoleProcesses">): Promise<CodexProcessObservation | null> {
+  return observeNativePaneProcess(input, "codex", (rows, pid) => {
+    const chain = launcherChain(nativeProcessCandidates(rows, pid, "codex"), rows) ?? [];
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const links = new Set(chain.map(link => link.process.pid));
+    // The link with no other link above it, up to the pane. launcherChain's order also counts the processes above the
+    // pane, so a pane's own Codex would sort below its tool.
+    return chain.find(link => {
+      const seen = new Set([link.process.pid]);
+      for (let current = link.process; current.pid !== pid;) {
+        const parent = byPid.get(current.ppid);
+        if (!parent || seen.has(parent.pid)) return true;
+        if (links.has(parent.pid)) return false;
+        seen.add(parent.pid);
+        current = parent;
+      }
+      return true;
+    }) ?? null;
+  });
 }
 
 /** A single foreground Codex chain that explicitly forks the requested parent.
@@ -1277,7 +1302,7 @@ export async function claudeHookFromLaunchedProcess(input: {
         return current.startedAt && current.startedAt === launched.process.startedAt
           ? { pid: current.pid, startedAt: current.startedAt } : null;
       }
-      if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) return null;
+      if (isClaudeRow(current)) return null;
     }
     return null;
   } catch { return null; }
@@ -1335,11 +1360,39 @@ export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLa
     const parent = byPid.get(current.ppid);
     if (!parent) return undefined;
     current = parent;
-    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+    if (isClaudeRow(current)) {
       return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
     }
   }
   return undefined;
+}
+
+/** Whether a process table row is a Claude: its command's executable is Claude's, or its executable name says claude. One
+ *  rule for every walk that looks for the Claude above a hook. */
+export function isClaudeRow(row: Pick<NativeProcessRow, "command" | "executableName">): boolean {
+  return claudeExecutable(tokens(row.command)[0] ?? "") || /claude/i.test(row.executableName ?? "");
+}
+
+/** Whether a hook's process ran outside the seat's terminal: its parents, walked from the hook's own process, pass the
+ *  Claude that ran it and then end at init without passing the seat's pane process. True only when all of that is read
+ *  positively; false when the pane process is among them; null when it can't be told. A row the table holds under the
+ *  hook's pid isn't proof it's the hook: a launch wrapper that starts Claude in its own PID namespace reports a pid that,
+ *  on the host, names an unrelated process (often a kernel thread). So a chain with no Claude in it is unknown, as are a
+ *  missing pid or parent and a walk that runs long. */
+export function hookOutsidePane(rows: NativeProcessRow[], hookPid: number, panePid: number): boolean | null {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(hookPid);
+  if (!current) return null;
+  let claude = false;
+  for (let hop = 0; hop < 64; hop++) {
+    if (current.pid === panePid) return false;
+    claude ||= isClaudeRow(current);
+    if (current.ppid <= 1) return claude ? true : null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return null;
+    current = parent;
+  }
+  return null;
 }
 
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one
@@ -1552,7 +1605,14 @@ export async function verifyPaneEmptyShell(input: {
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
+  /** The first sample as a caller's batch already read it (its pane pid and process listing), so a pane that isn't an
+   *  empty shell costs no read of its own. The second sample is always read anew. */
+  first?: { pid: number; rows: readonly NativeProcessRow[] | (() => readonly NativeProcessRow[] | Promise<readonly NativeProcessRow[]>) };
 }): Promise<boolean> {
+  const fingerprint = async (pid: number, rows: readonly NativeProcessRow[]): Promise<string | null> => {
+    const root = await observedIdleShellRoot(rows as NativeProcessRow[], pid, input.consoleProcesses);
+    return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+  };
   const sample = async (): Promise<string | null> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
@@ -1567,11 +1627,12 @@ export async function verifyPaneEmptyShell(input: {
           if (children && children.length > 0) throw new Error("the shell has a child process");
           return census.rows;
         });
-      const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
-      return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+      return await fingerprint(pid, rows);
     } catch { return null; }
   };
-  const first = await sample();
+  const given = input.first;
+  const first = given ? await Promise.resolve(typeof given.rows === "function" ? given.rows() : given.rows)
+    .then((rows) => fingerprint(given.pid, rows)).catch(() => null) : await sample();
   return first !== null && await sample() === first;
 }
 

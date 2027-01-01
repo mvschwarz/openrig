@@ -418,6 +418,15 @@ export class SeatDeliveryGuard {
 
   maybeTarget(name: string): GuardTarget | null { return this.resolve(name); }
 
+  /** Whether the seat's input box reads positively empty, whatever its typing-protection mode: the guard's own composer
+   *  reading (state "empty", as its leftover and draft checks test it). Unknown (no pane, no reader, a read that fails or
+   *  can't tell) is false, so a caller that needs empty waits. */
+  async inputPositivelyEmpty(name: string): Promise<boolean> {
+    const target = this.resolve(name);
+    if (!target?.pane || !this.inspectInput) return false;
+    try { return (await this.inspectInput(target))?.state === "empty"; } catch { return false; }
+  }
+
   /** When the seat's recent-client-activity hold ends (epoch ms): the same quiet window the paste checks
    *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
    *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no

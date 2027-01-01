@@ -366,6 +366,38 @@ export function otherHomeSessionNotice(other: { sessionName: string; home: strin
       : "Give this home its own tmux server: rig config set terminal.tmux_server isolated, then restart the daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
 }
 
+/** What `rig status` says under its Kernel line when this start's reconcile found this home's seats aren't on the daemon's
+ *  tmux server (`unseen`: their recorded processes still run, so they're on another server) or found another home's session
+ *  under a seat's name (`otherHome`). Until then the kernel read "ready" while capture and input by those names reached the
+ *  other home's sessions. `socket` is the daemon's server. Undefined when every seat was where the daemon looked. */
+export function startupServerMismatchNote(found: {
+  unseen: ReadonlyArray<{ sessionName: string }>;
+  otherHome: ReadonlyArray<{ sessionName: string; home: string }>;
+}, socket?: string): string | undefined {
+  const list = (names: readonly string[]) => names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+  const parts: string[] = [];
+  const unseen = [...new Set(found.unseen.map((u) => u.sessionName))];
+  if (unseen.length) {
+    const one = unseen.length === 1;
+    parts.push(`At this daemon's start, ${one ? `this home's seat ${unseen[0]} wasn't` : `${unseen.length} of this home's seats (${list(unseen)}) weren't`} `
+      + `on its tmux server${socket ? ` (${socket})` : ""}, though ${one ? "its process" : "their processes"} still ran: `
+      + `${one ? "it's" : "they're"} probably on another tmux server, which this daemon doesn't reach. Restart the daemon from `
+      + "inside that tmux server, or with TMUX set to it; while any of this home's seats still run on this daemon's tmux server, "
+      + "a restart keeps it, so stop those seats first. A home on a tmux server of its own (terminal.tmux_server isolated) keeps "
+      + "it whatever TMUX says: run rig config set terminal.tmux_server inherit first. If OPENRIG_TMUX_SERVER sets isolation where "
+      + "the daemon starts, change it to inherit there instead.");
+  }
+  const other = [...new Map(found.otherHome.map((o) => [o.sessionName, o])).values()];
+  if (other.length) {
+    const one = other.length === 1;
+    parts.push(`The ${one ? "session" : "sessions"} ${list(other.map((o) => o.sessionName))} on this daemon's tmux server `
+      + `${one ? "was" : "were"} started by another OpenRig home (${[...new Set(other.map((o) => o.home))].join(", ")}): `
+      + `rig capture and input by ${one ? "that name reach the other home's seat" : "those names reach the other home's seats"}, `
+      + `not this home's, and this home's transcripts leave ${one ? "it" : "them"} out.`);
+  }
+  return parts.length ? parts.join(" ") : undefined;
+}
+
 /** #2940: positive proof that the seat's process recorded for this very session is gone: the evidence names the session,
  *  was observed since the session began (to the second, the precision of its creation time), has pids, the process
  *  table can be read, and none of those pids is held by the observed process: a pid not listed, or held by a process

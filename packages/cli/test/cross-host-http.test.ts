@@ -256,6 +256,17 @@ describe("send --host (http branch)", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it("http host: a send the remote daemon kept as a queue row says so, not that it was sent (#5108)", async () => {
+    const warning = "'dev-impl@my-rig' is at an interactive prompt (input box busy), so nothing was typed and the prompt was not answered. The message is kept as queue row qitem-kept-1, which the queue delivers at the seat's next turn; kept is not read.";
+    const h = mockClient(() => ({ status: 200, data: { ok: true, sessionName: "dev-impl@my-rig", outcome: "queued", sent: false, verified: false,
+      qitemId: "qitem-kept-1", reason: "target_needs_input", warning } }));
+    await sendCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "dev-impl@my-rig", "one-way notice"], { from: "user" });
+    expect(h.calls).toHaveLength(1);
+    expect(captured.stdoutLines).toEqual(["[via host=vps-b (http://vps-b:7433)]", `Kept as queue row qitem-kept-1 for dev-impl@my-rig; not typed. ${warning}`]);
+    expect(captured.stdoutLines.join("\n")).not.toContain("Sent to");
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("http host: tells the remote daemon the send came from another host, and prints its advisory as given", async () => {
     const advisory = "This message carries no sender identity, so dev-impl@my-rig has no way of knowing who sent it, and it created no queue task and no return route. It came from another host.";
     const h = mockClient(() => ({ status: 200, data: { ok: true, submission: "unconfirmed", warning: advisory } }));
@@ -543,6 +554,23 @@ describe("send --host (http branch)", () => {
     const err = captured.stderrLines.join("\n");
     expect(err).toContain("host=ghost");
     expect(err).toContain("no registered host 'nope'");
+    expect(process.exitCode).toBe(1);
+  });
+
+  // The remote found no seat by that name: the message reached no one. Red before: exit 0 without --verify, and the target's
+  // unknown-location hint wasn't printed (capture printed it for the same address).
+  it("a recorded send to a location the host doesn't know: Recorded, not delivered, the location hint, exit 1", async () => {
+    const h = mockClient(() => ({ status: 200, data: { ok: true, outcome: "recorded", sent: false, persisted: true, outboxIds: ["outbox-fixture"],
+      warning: "Message recorded in the sender outbox, not delivered. No forwarding or automatic reassignment was performed.",
+      destinationStatus: { status: "missing", message: "No local rig my-rig@nope; no live seat by this name on this daemon. The row keeps the exact destination." } } }));
+    const cmd = sendCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig@nope", "hello"], { from: "user" });
+    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /api/transport/send"]);
+    expect(captured.stdoutLines.join("\n")).toContain("Recorded, not delivered to dev-impl@my-rig@nope.");
+    expect(captured.stdoutLines.join("\n")).not.toContain("Sent to");
+    const err = captured.stderrLines.join("\n");
+    expect(err).toContain("Destination status: No local rig my-rig@nope");
+    expect(err).toContain("hint: no registered host 'nope'");
     expect(process.exitCode).toBe(1);
   });
 

@@ -26,8 +26,10 @@ export function queueWaitsEnded(): boolean {
 
 /** A read waits only while its own item remains actionable; a claim or progress note is not an answer. */
 export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: string, seconds: number,
-  signal: AbortSignal): Promise<{ item: QueueItem | null; parked: boolean; waited?: { outcome: "timeout"; seconds: number } }> {
-  if (seconds === 0 || queueWaitsEnded()) return Promise.resolve({ item: repo.getById(qitemId), parked: false });
+  signal: AbortSignal): Promise<{ item: QueueItem | null; filingTransitionId: number | null; parked: boolean; waited?: { outcome: "timeout"; seconds: number } }> {
+  // The item's filing version is read beside the item, in the same step, so the two always describe one moment: a write that lands
+  // before the caller resumes can't pair these tags with a later version.
+  if (seconds === 0 || queueWaitsEnded()) return Promise.resolve({ item: repo.getById(qitemId), filingTransitionId: repo.filingTransitionId(qitemId), parked: false });
   return new Promise((resolve, reject) => {
     let parked = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -43,13 +45,14 @@ export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: 
     const read = (timedOut = false) => {
       try {
         const item = repo.getById(qitemId);
+        const filingTransitionId = repo.filingTransitionId(qitemId);
         const active = item?.state === "pending" || item?.state === "in-progress";
         if (active && !timedOut) {
           parked = true;
           return;
         }
         cleanup();
-        resolve({ item, parked, ...(active && timedOut ? { waited: { outcome: "timeout" as const, seconds } } : {}) });
+        resolve({ item, filingTransitionId, parked, ...(active && timedOut ? { waited: { outcome: "timeout" as const, seconds } } : {}) });
       } catch (error) { cleanup(); reject(error); }
     };
     // Subscribe before the first read: completion between the two cannot be lost.
