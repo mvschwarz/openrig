@@ -340,4 +340,20 @@ describe("the link token stays out of shareable bundles", () => {
     expect(isSensitivePath(carried)).toBe(true);
     expect(isSensitivePath("docs/Link-Token")).toBe(false);
   });
+
+  it("a staging file a crashed first link left beside the token holds a whole token, and is refused too; look-alikes aren't", () => {
+    const staging = tempDir("link-token-bundle-staging-");
+    // make() writes the token to secrets/link-token.<16 hex>.staging and links it into place; a crash between the two leaves it.
+    const carried = "agents/office/secrets/link-token.0123456789abcdef.staging";
+    mkdirSync(join(staging, "agents", "office", "secrets"), { recursive: true });
+    writeFileSync(join(staging, "agents", "office", "agent.yaml"), "name: office\n");
+    writeFileSync(join(staging, ...carried.split("/")), "a-carried-link-token\n", { mode: 0o600 });
+    expect(() => computeIntegrity(staging, fsOps)).toThrow(/Sensitive paths detected in bundle: agents\/office\/secrets\/link-token\.0123456789abcdef\.staging/);
+    expect(isSensitivePath(carried)).toBe(true);
+    expect(isSensitivePath("agents/office/Secrets/link-token.0123456789ABCDEF.staging")).toBe(true);
+    // Outside a secrets folder, or not the staging shape, a file is a project's own.
+    expect(isSensitivePath("docs/link-token.0123456789abcdef.staging")).toBe(false);
+    expect(isSensitivePath("agents/office/secrets/link-token.md")).toBe(false);
+    expect(isSensitivePath("agents/office/secrets/link-token.staging")).toBe(false);
+  });
 });
