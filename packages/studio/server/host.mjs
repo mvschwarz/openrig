@@ -4323,6 +4323,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const intended = ["resume-original", "fresh-primed", "awaiting-decision", "leave-attached", "kept-down"].includes(node?.intendedAction) ? node.intendedAction : null;
         return json(res, 200, plan.status >= 200 && plan.status < 300 ? { ok: true, intended } : { ok: false, why: "This agent's plan couldn't be read." });
       }
+      // Before a Remove: whether this agent is Core's receiving agent (the answers and work nothing else is set to receive), read from
+      // Core's own receiver resolution (the settings browser's agents.default_receiver). The page's confirm says so; removal still goes on
+      // as asked and chooses no other receiver. receives: null when Core couldn't say.
+      const rmp = p.match(/^\/api\/studio\/agents\/([^/]+)\/remove-plan$/);
+      if (rmp && req.method === "GET") {
+        if (cfg.writes !== true) return json(res, 200, { ok: false, why: "This Studio doesn't make changes." });
+        let id = ""; try { id = decodeURIComponent(rmp[1]); } catch { id = ""; }
+        const c = await daemon("/api/config?view=browser", 1500).catch(() => null);
+        const row = Array.isArray(c?.body?.entries) ? c.body.entries.find((/** @type {any} */ e) => e?.key === "agents.default_receiver") : null;
+        const receives = row?.visibility === "shown" && typeof row.value === "string" ? row.value !== "" && row.value === id : null;
+        return json(res, 200, { ok: true, receives });
+      }
       const aw = p.match(/^\/api\/studio\/agents\/([^/]+)\/(restart|remove|notes)$/);
       if (aw && req.method === "POST") {
         if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes." });

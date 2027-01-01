@@ -499,6 +499,9 @@ export const RWORDS = {
   cancel: "Cancel",
   removeTitle: (/** @type {string} */ a, /** @type {string} */ rig) => `Remove ${a} from ${rig}?`,
   removeBody: "It stops and leaves the rig. Its conversations, its work and what it learned stay in the record.",
+  // Core's receiving agent (the answers and work nothing else is set to receive): removing it chooses no other one. The
+  // remedy is Core's own: the setting, or the Operator back.
+  removeReceiver: (/** @type {string} */ a) => `${a} receives the answers and work nothing else is set to receive. Removing it chooses no other agent for that: choose one with rig config set agents.operator_session <agent>, or start the kernel's Operator again.`,
   keep: "Keep it",
   hasWork: (/** @type {string} */ a, /** @type {string} */ lead) => `${a} has open work. Remove it and give its work to ${lead}?`,
   giveWork: (/** @type {string} */ lead) => `Give its work to ${lead} and remove`,   // what happens first
@@ -622,7 +625,12 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
   const rig = rigOf(a) || "its rig";
   // This Studio's own lead isn't removed from here (the host refuses it too); Restart stays.
   const isLead = !!ctx.lead && a?.id === ctx.lead, leadName = ctx.lead ? String(ctx.lead).split("@")[0] : "";
-  let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "";
+  let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "", receives = false;
+  /** Whether Core's receiving agent is this one, read before the Remove confirm; unknown reads as not (the confirm as before). */
+  const receiverOf = async () => {
+    const p = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/remove-plan`, { signal }).catch(() => null);
+    return p?.ok === true && p.receives === true;
+  };
   /** Core's forecast for a Restart, read before the confirm (its rig launch plan): only awaiting-decision or fresh-primed say it won't resume.
    *  The plan and Restart's own node launch read the same latest restore snapshot, so this forecasts what a plain Restart would do (a plain
    *  Restart wouldn't resume either); a snapshot taken between this read and the launch is covered by the after-stop offer below. */
@@ -659,9 +667,10 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
   const drawRow = () => { const running = !!kept()?.running; render(ask === null
     ? html`<button class="or-btn small" type="button" data-restart ?disabled=${running} aria-busy=${running ? "true" : "false"} @click=${async () => { said = ""; forget(); ask = (await forecast()) ? "fresh" : "restart"; draw(); }}>${running ? RWORDS.restarting : RWORDS.restart}</button>${
       !running && kept()?.offerFresh ? html`<button class="or-btn small" type="button" data-start-new @click=${() => act("fresh")}>${RWORDS.startNew}</button>` : nothing}${restartOnly ? nothing : folder}${
-      isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${() => { ask = "remove"; said = ""; forget(); draw(); }}>${RWORDS.remove}</button>`}`
+      isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${async () => { said = ""; forget(); receives = await receiverOf(); ask = "remove"; draw(); }}>${RWORDS.remove}</button>`}`
     : html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="awq" data-confirm=${ask}><b id="awq">${ask === "restart" || ask === "fresh" ? RWORDS.restartTitle(a.name) : ask === "remove" ? RWORDS.removeTitle(a.name, rig) : RWORDS.hasWork(a.name, lead)}</b>${
-      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}<div class="v2a-row">${
+      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}${
+      (ask === "remove" || ask === "work") && receives ? html`<p data-remove-receiver>${RWORDS.removeReceiver(a.name)}</p>` : nothing}<div class="v2a-row">${
       ask === "restart" ? html`${btn("", RWORDS.restart, () => act("restart"), "go")}${btn("", RWORDS.cancel, () => { ask = null; draw(); })}`
       : ask === "fresh" ? html`${btn("", OFFLINE.has(a?.state) ? RWORDS.cancel : RWORDS.keepRunning, () => { ask = null; draw(); })}${btn("", RWORDS.startNew, () => act("fresh"), "go")}`
       : ask === "remove" ? html`${btn("danger", RWORDS.remove, () => act("remove"), "go")}${btn("", RWORDS.keep, () => { ask = null; draw(); })}`
