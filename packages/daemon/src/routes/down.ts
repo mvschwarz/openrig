@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { RigTeardownOrchestrator, TeardownResult } from "../domain/rig-teardown.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { RigNotFoundError } from "../domain/errors.js";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 
 export const downRoutes = new Hono();
 
@@ -33,6 +34,8 @@ downRoutes.post("/", async (c) => {
   }
 
   let stopped: TeardownResult | undefined;
+  const policy = teamLifecyclePolicyResponse(c, "stop", rigId);
+  if (policy) return policy;
   try {
     const result = await teardownOrchestrator.teardown(rigId, {
       delete: deleteRig,

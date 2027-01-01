@@ -53,6 +53,8 @@ interface ClaudeResumeOptions {
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
+  /** #3245: what a seat reads by path when its restore has launch.claude_sideload off, granted with the restore reads. */
+  sideloadOffReads?: (nodeId: string) => { files: string[]; trees: string[] };
   prepareSeatFolder?: PrepareCodexSeatFolder;
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
@@ -114,6 +116,8 @@ export class ClaudeResumeAdapter {
     /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
     claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
+    /** #3245: launch.claude_sideload as the restore read it; off, the seat's skill list and skills are readable. */
+    claudeSideload = true,
     claudeDeniedMcpServers?: ClaudeDeniedMcpServersChoice,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
@@ -142,7 +146,7 @@ export class ClaudeResumeAdapter {
         if (!nodeId || !this.options.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.options.claudeManagedLaunch!.prepare({ nodeId: nodeId!, cwd, session: tmuxSessionName,
           ...(executable ? { executable } : {}), ...(script ? { script } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
-          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
+          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true, ...(claudeSideload ? {} : { claudeSideload }),
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
       } catch (error) {
         const warning = automaticPermissionFallbackWarning(error, selectedPermissionMode, automaticPermissionFallback);
@@ -179,6 +183,7 @@ export class ClaudeResumeAdapter {
     const restoreContext = {
       openrigHome: this.options.openrigHome, session: tmuxSessionName, cwd, nativeSessionId: resumeToken!,
       ...restorePolicy, userHome,
+      ...(nodeId && !claudeSideload && this.options.sideloadOffReads ? { skillReads: this.options.sideloadOffReads(nodeId) } : {}),
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
@@ -231,7 +236,7 @@ export class ClaudeResumeAdapter {
         args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName, seatFolder,
         onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
         configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-        executable: managed?.executable ?? executable, warnings: tokenWarnings,
+        executable: managed?.executable ?? executable, warnings: tokenWarnings, ...(claudeSideload === false ? { claudeSideload: false } : {}),
         ...(denied ? { denied } : {}),
       }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
     };
