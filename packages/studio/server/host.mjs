@@ -3960,6 +3960,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
             obj = { ...obj, ...networkRelationships(addresses) };
           }
+          // The person THIS request resolved to, in /api/studio/info's own person.id space (null for nobody chosen) - never
+          // the view-only UNATTRIBUTED_VIEW sentinel. A browser's own cookie is shared by every tab of that browser, but each
+          // tab's in-memory copy of who it's viewing updates only on its own click; naming the resolved person on every items
+          // read lets a tab key and save under who the read was actually for, not its own possibly-stale copy.
+          if (pm[1] === "needs" && pm[2] === "/items" && obj && typeof obj === "object" && !("resolvedPersonId" in obj)) obj = { ...obj, resolvedPersonId: entityId ?? null };
           return json(res, code, obj);
         }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
