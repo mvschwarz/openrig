@@ -33,6 +33,18 @@ describe("#275 decideCodexNetworkDefault", () => {
     expect(decideCodexNetworkDefault(configRead(), NO_REQUIREMENTS)).toEqual({ apply: true });
   });
 
+  it("applies when allowLocal true is the only managed requirement", () => {
+    expect(decideCodexNetworkDefault(configRead(), { requirements: { allowLocal: true } })).toEqual({ apply: true });
+  });
+
+  it.each([
+    { allowLocal: true, network: { allowed: false } },
+    { network: { allowed: false }, allowLocal: true },
+  ])("allowLocal true does not hide a real managed network restriction: %j", requirements => {
+    expect(decideCodexNetworkDefault(configRead(), { requirements }))
+      .toEqual({ apply: false, reason: "a managed requirement (network) may restrict network access" });
+  });
+
   it("applies when only another sandbox_workspace_write field is set and network_access is Codex's default", () => {
     const read = configRead({
       config: { sandbox_workspace_write: { ...DEFAULT_FALSE, writable_roots: ["/data"] } },
@@ -99,6 +111,8 @@ describe("#275 decideCodexNetworkDefault", () => {
     ["a default permission profile", { defaultPermissions: "locked" }],
     ["feature requirements", { featureRequirements: { anything: false } }],
     ["a requirement this version does not know", { somethingNew: true }],
+    ["local execution refused", { allowLocal: false }],
+    ["an unknown allowLocal value", { allowLocal: "true" }],
   ])("adds nothing under managed %s", (_label, requirements) => {
     expect(decideCodexNetworkDefault(configRead(), { requirements })).toMatchObject({ apply: false });
   });
