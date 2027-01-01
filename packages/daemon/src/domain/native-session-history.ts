@@ -136,8 +136,10 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
         continuity: r.continuity ?? null, recap: recaps.get(r.id)! })),
       ...(restarts.get(i) ?? []),
     ].sort((a, b) => launchAt(a).localeCompare(launchAt(b)));
-    const record = last.resume_token?.trim() && (runtime === "claude-code" || runtime === "codex")
-      ? recordOf(runtime, last.resume_token, first.created_at) : null;
+    const record = !last.resume_token?.trim() ? null
+      : runtime === "pi" ? piNativeRecord(last.resume_token)
+      : runtime === "claude-code" || runtime === "codex" ? recordOf(runtime, last.resume_token, first.created_at)
+      : null;
     return {
       id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
       runtime, continuity: first.continuity ?? null, recap: recaps.get(first.id)!, launches,
@@ -261,6 +263,14 @@ export function seatNativeRecord(db: Database.Database, nodeId: string, runtime:
     opts.startedAt ? { startedAt: opts.startedAt } : {});
 }
 
+/** A pi record is the transcript file itself: Core records its absolute path as the session's token (resume-token-validation.ts)
+ *  and Pi appends to it in place, so there is no home to search. "absent" only when the filesystem says so; "unknown" when the
+ *  path couldn't be read. */
+export function piNativeRecord(file: string): string | "absent" | "unknown" {
+  try { const st = fs.statSync(file); return st.isFile() ? file : "unknown"; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown"; }
+}
+
 /** Whether Claude has never saved the conversation `nativeId` names in a seat's records: its projects folder is there and
  *  readable, and holds no file for that id. A missing projects folder (records kept somewhere OpenRig doesn't know) or an
  *  unreadable one is never read as "never saved". Claude saves a conversation once it takes a prompt. */
@@ -341,7 +351,9 @@ export function nativeSessionRecord(db: Database.Database, nodeId: string, entry
   if (!group) return null;
   const last = group.rows[group.rows.length - 1]!;
   const runtime = runtimeOfRow(last.resume_type, last.agent_app);
-  if (!last.resume_token?.trim() || (runtime !== "claude-code" && runtime !== "codex")) return { nativeId: last.resume_token?.trim() || null, runtime, record: null };
+  if (!last.resume_token?.trim()) return { nativeId: null, runtime, record: null };
+  if (runtime === "pi") return { nativeId: last.resume_token, runtime, record: piNativeRecord(last.resume_token) };
+  if (runtime !== "claude-code" && runtime !== "codex") return { nativeId: last.resume_token, runtime, record: null };
   // byStartDate: a Codex record is looked up in the folders its start date puts it in, as the native-sessions list does, never by
   // walking the whole home (a polling reader asks this every few seconds).
   return { nativeId: last.resume_token, runtime, record: seatNativeRecord(db, nodeId, runtime, last.resume_token,

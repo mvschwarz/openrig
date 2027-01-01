@@ -220,9 +220,12 @@ describe("native session history", () => {
     start("node-1", { token: "conv-a", status: "superseded" });
     start("node-1", { token: "conv-gone", status: "superseded" });
     start("node-1", { token: null, status: "superseded" });
-    start("node-1", { token: "pi-file", type: "pi_session_file", status: "running" });
+    start("node-1", { token: "pi-file", type: "pi_session_file", status: "superseded" });
+    // A pi record is the transcript file itself, so its presence is read from the recorded path.
+    fs.writeFileSync(path.join(home, "pi-live.jsonl"), "{}\n");
+    start("node-1", { token: path.join(home, "pi-live.jsonl"), type: "pi_session_file", status: "running" });
     expect(page().sessions.map((e) => [e.runtime, e.readable]))
-      .toEqual([["pi", null], [null, null], ["claude-code", false], ["claude-code", true]]);
+      .toEqual([["pi", true], ["pi", false], [null, null], ["claude-code", false], ["claude-code", true]]);
   });
 
   it("reads a whitespace-only token as no native id: whether its record is there can't be told, never gone", () => {
