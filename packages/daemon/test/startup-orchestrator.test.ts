@@ -2646,6 +2646,91 @@ describe("StartupOrchestrator", () => {
     } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  describe("#5975 rig culture in a community first input", () => {
+    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean } = {}) {
+      const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "culture-first-input-"));
+      try {
+        nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"), `format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nresume: true\n${opts.firstInput === false ? "" : "first_input: true\n"}startup_assisted: false\n`);
+        const seed = seedSession();
+        db.prepare("UPDATE nodes SET runtime='synth' WHERE id=?").run(seed.nodeId);
+        rigRepo.setRigStartupLayers(seed.rigId, { root: "/", cultureFile: "culture.md" });
+        let content: string | undefined;
+        const adapter = new CommunityHarnessRuntimeAdapter("synth", { presetsDir: () => dir,
+          launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
+          tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: async (_session, command, beforeInput) => {
+            beforeInput?.();
+            const path = /OPENRIG_FIRST_INPUT='([^']+)'/.exec(command)?.[1];
+            if (path) content = nodeFs.readFileSync(path, "utf8");
+            return { ok: true as const };
+          } } });
+        const delivery = vi.spyOn(adapter, "deliverStartup");
+        const texts = { "/culture.md": "CULTURE_SENTINEL", "/agent.md": "AGENT_SENTINEL", "/profile.md": "PROFILE_SENTINEL",
+          "/rig.md": "RIG_SENTINEL", "/pod.md": "POD_SENTINEL", "/member.md": "MEMBER_SENTINEL", "/repeat.md": "REPEAT_SENTINEL", ...opts.contents };
+        const names = opts.names ?? ["culture.md"];
+        const files: ResolvedStartupFile[] = names.map((name, index) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+          deliveryHint: name === "culture.md" && index === names.indexOf("culture.md") ? "guidance_merge" : "send_text", required: true, appliesOn: ["fresh_start", "restore"] }));
+        const orchestrator = createOrchestrator({ readFile: path => {
+          const text = texts[path as keyof typeof texts];
+          if (text === undefined) throw new Error("fixture unreadable");
+          return text;
+        } });
+        const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
+          startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()],
+          ...(opts.resume ? { resumeToken: "native-one", resumeType: "community:synth" } : {}),
+          ...(opts.restore || opts.resume ? { isRestore: true } : {}),
+          ...(opts.rebuild ? { rebuildArtifacts: [{ ...files[0]!, path: "handover.md", absolutePath: "/member.md", deliveryHint: "send_text" }] } : {}) }));
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        return { content, warnings: (result.warnings ?? []).join(" "), remaining: delivery.mock.calls.flatMap(([left]) => left.map(file => file.path)) };
+      } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+    }
+
+    it("includes a culture-only fresh start and no longer reports that file skipped", async () => {
+      const r = await launchCulture();
+      expect(r.content).toContain("CULTURE_SENTINEL");
+      expect(r.remaining).not.toContain("culture.md");
+      expect(r.warnings).not.toContain("culture.md");
+    });
+
+    it("keeps culture after agent/profile and before overlays, obligations and challenge", async () => {
+      const r = await launchCulture({ names: ["agent.md", "profile.md", "culture.md", "rig.md", "pod.md", "member.md"] });
+      const tokens = ["OpenRig-generated identity", "AGENT_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL", "RIG_SENTINEL", "POD_SENTINEL", "MEMBER_SENTINEL", "read durable obligations", "startup orientation challenge"];
+      for (let i = 1; i < tokens.length; i++) {
+        expect(r.content).toContain(tokens[i]);
+        expect(r.content!.indexOf(tokens[i - 1]!)).toBeLessThan(r.content!.indexOf(tokens[i]!));
+      }
+    });
+
+    it("deduplicates only the same culture workaround, leaving other repeated files in place", async () => {
+      const r = await launchCulture({ names: ["culture.md", "repeat.md", "repeat.md", "culture.md"] });
+      expect(r.content?.split("CULTURE_SENTINEL")).toHaveLength(2);
+      expect(r.content?.split("REPEAT_SENTINEL")).toHaveLength(3);
+      expect(r.remaining).not.toContain("culture.md");
+    });
+
+    it("omits an over-budget culture whole together with later files without refusing launch", async () => {
+      const r = await launchCulture({ names: ["agent.md", "culture.md", "member.md"], contents: { "/culture.md": "Z".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES) } });
+      expect(r.content).toContain("AGENT_SENTINEL");
+      expect(r.content).not.toContain("ZZZZ");
+      expect(r.content).not.toContain("MEMBER_SENTINEL");
+      expect(r.remaining).toEqual(["culture.md", "member.md"]);
+      expect(r.warnings).toContain("culture.md, member.md didn't fit");
+      expect(Buffer.byteLength(r.content!)).toBeLessThanOrEqual(COMMUNITY_FIRST_INPUT_BUDGET_BYTES);
+    });
+
+    it.each(["", undefined])("reports empty or unreadable culture as not delivered (%s)", async text => {
+      const r = await launchCulture({ contents: { "/culture.md": text } });
+      expect(r.content).not.toContain("CULTURE_SENTINEL");
+      expect(r.remaining).toEqual(["culture.md"]);
+      expect(r.warnings).toContain("not delivered: culture.md");
+    });
+
+    it.each([{ firstInput: false }, { resume: true }, { restore: true }, { rebuild: true }])("leaves other startup paths unchanged: %j", async opts => {
+      const r = await launchCulture(opts);
+      expect(r.content ?? "").not.toContain("CULTURE_SENTINEL");
+      expect(r.remaining).toContain("culture.md");
+    });
+  });
+
   // #3562: the launch-time first input folds every send_text file, so it stops at a size budget an argument-based launcher
   // can take (Linux refuses one exec argument of 128 KiB). A file that doesn't fit is left out whole, with the files after it.
   describe("a community harness's launch-time first input stays within its size budget", () => {

@@ -44,7 +44,7 @@ import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLau
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSkipReason, type FootprintAnswer, type RouterLineWriteResult } from "./footprint-choice.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { claudeSideloadOffNotes, persistedActivityHooksSelected, pluginPathsOf, seatCorePluginSelection } from "./claude-core-plugin-env.js";
@@ -797,6 +797,16 @@ export class StartupOrchestrator {
       && isSeatSkillsBootstrapLine(f));
     const applicableFiles = sourceFiles.filter((f) => f.appliesOn.includes(context) && !input.replaySkip?.files.has(f.absolutePath)
       && !isSeatSkillsBootstrapLine(f));
+    // The rig's declared culture joins a community harness's fresh launch-time input at its existing position.
+    // Read the saved layer selection rather than guessing a filename, including for seats saved before this change.
+    // Other startup routes retain their existing file delivery, including restore and rebuild inputs.
+    const cultureLayers = !input.isRestore && !input.skipHarnessLaunch && continuityOutcome === "fresh"
+      && !input.adapter.environment && input.adapter instanceof CommunityHarnessRuntimeAdapter && input.adapter.firstInput()
+      && this.extractSessionIdentityAction(input.startupActions, context)
+      ? rigRepo.getRigStartupLayers(input.rigId) : null;
+    const culturePath = typeof cultureLayers?.cultureFile === "string" && cultureLayers.cultureFile
+      ? resolve(cultureLayers.root, cultureLayers.cultureFile) : null;
+    let cultureQueued = false;
     if (input.adapter.environment) {
       try {
         if (!input.adapter.prepareEnvironmentStartup) throw new Error("Selected environment does not support required startup projection");
@@ -807,7 +817,11 @@ export class StartupOrchestrator {
     const preLaunchFiles: ResolvedStartupFile[] = [];
     let postLaunchFiles: ResolvedStartupFile[] = [];
     for (const f of applicableFiles) {
-      const hint = f.deliveryHint === "auto"
+      const rigCulture = culturePath !== null && resolve(f.absolutePath) === culturePath;
+      // Only the same declared culture is deduplicated (the old member-level send_text workaround).
+      if (rigCulture && cultureQueued) continue;
+      if (rigCulture) cultureQueued = true;
+      const hint = rigCulture ? "send_text" : f.deliveryHint === "auto"
         ? resolveConcreteHint(f.path, this.safeReadFile(f.absolutePath), f.orientation)
         : f.deliveryHint;
       if (hint === "send_text") {
