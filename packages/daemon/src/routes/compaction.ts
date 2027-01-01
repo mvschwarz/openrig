@@ -293,7 +293,10 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
     const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
+    // #4909: what holds the threshold latch, and the usage that clears it.
+    const automaticThresholdLatch = enforcer.getAutomaticThresholdLatchState(physical);
     return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(physical), preparation,
+      ...(automaticThresholdLatch ? { automaticThresholdLatch } : {}),
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),

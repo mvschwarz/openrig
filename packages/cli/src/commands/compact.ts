@@ -52,7 +52,11 @@ neither, the attempt ends unconfirmed with no restore sent, and --state shows
 unconfirmedCompaction (with mapPath and what to do). Ordinary approvals during preparation can be answered within that same deadline;
 OpenRig does not answer them. Automatic /compact, like manual, is sent only to an idle seat.
 --cancel disarms preparation and pending restore/audit prompts without sending input.
---state reports automaticThresholdLatched when threshold deduplication holds a seat.
+--state reports automaticThresholdLatched when threshold deduplication holds a seat, and
+automaticThresholdLatch says why. A seat whose restore ended at or above the threshold
+re-arms by itself once the same conversation grows from baselineUsedPercentage to
+rearmAtUsedPercentage. After --cancel the latch stays until --rearm or a reading below
+the threshold.
 After an attempt and its restore finish, --rearm clears that latch without sending input;
 the automatic policy, cooldown, deduplication window and idle checks still apply.
 An already submitted /compact stays unconfirmed: cancellation cannot undo it or prove

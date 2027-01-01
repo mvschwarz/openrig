@@ -290,6 +290,10 @@ Code. Its implementation requires Claude Code, observed usage and a valid intege
 (default 80). Above-threshold automatic work additionally checks enablement, the
 post-restore cooldown (10 minutes), the deduplication window (60 seconds) and the
 already-triggered latch; an active manual attempt also blocks it.
+After an attempt whose restore finished with usage still at or above the threshold, that
+latch clears itself once usage in the same conversation grows past the first reading taken
+after the restore by a quarter of the remaining context (2 to 10 points); the other gates
+still apply. `rig compact <session> --state` shows the latch and the usage that clears it.
 
 While the policy is enabled with a valid threshold (`managedCompactionActive` in
 `packages/daemon/src/adapters/kernel-authority.ts`, using the enforcer's exported `isValidThresholdPercent`),

@@ -1,6 +1,6 @@
 // A daemon restart in the middle of a managed compaction: the restarted daemon (a second enforcer over the same instance
 // home and seat) picks the attempt up from the record beside its map, as the context monitor reaches it.
-import {afterEach, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
@@ -383,6 +383,83 @@ it('#4909: an operator can re-arm a high audit without bypassing the cooldown',a
  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
  expect(await e.maybeAutoCompact(high)).toEqual({triggered:true});
  expect(prepPrompts(f)).toHaveLength(2);
+});
+
+// #4909: a restore that ends at or above the threshold leaves the seat latched, and a seat that never dips below it again
+// used to stay latched for good.
+describe('#4909: a seat latched by a restore above its threshold re-arms once its conversation has grown',()=>{
+ const sample=(f:F,usedPercentage:number,over:{sampledAt?:string|null;sessionId?:string|null}={})=>({...high,usedPercentage,sessionId:'native-one',sampledAt:new Date(f.now()).toISOString(),...over});
+ /** Compacted and restored at `after`%, the audit sent, and the cooldown over. The baseline is the first reading after the audit. */
+ async function restoredAt(after:number,threshold=38){
+  const f=fixture();f.policy.thresholdPercent=threshold;
+  const e=f.daemon();await e.maybeAutoCompact(sample(f,95));completeMap(e);await e.maybeAutoCompact(sample(f,95));
+  expect(compacts(f)).toHaveLength(1);
+  // The audit goes in on a sample from before the compaction: never the baseline.
+  const old=sample(f,95);
+  for(let i=0;i<3;i++)await e.maybeAutoCompact(old);
+  expect(audits(f)).toHaveLength(1);
+  expect((await stateOf(e)).automaticThresholdLatch).toMatchObject({reason:'waiting_for_reading'});
+  f.advance(1000);
+  expect(await e.maybeAutoCompact(sample(f,after))).toEqual({triggered:false,reason:'post_restore_cooldown'});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
+  return{f,e};
+ }
+ const latched={triggered:false,reason:'already_triggered_above_threshold'};
+
+ it.each([[38,48,58],[38,56,66],[80,80,85],[80,90,93],[80,96,98],[80,99,100]])('threshold %i, restored at %i: eligible at %i, not a point before',async(threshold,after,rearmAt)=>{
+  const{f,e}=await restoredAt(after,threshold);
+  expect(await e.maybeAutoCompact(sample(f,rearmAt-1))).toEqual(latched);
+  expect(await stateOf(e)).toMatchObject({automaticThresholdLatched:true,automaticThresholdLatch:{reason:'waiting_for_growth',baselineUsedPercentage:after,rearmAtUsedPercentage:rearmAt}});
+  f.advance(1000);
+  expect(await e.maybeAutoCompact(sample(f,rearmAt))).toEqual({triggered:true});
+  expect(prepPrompts(f)).toHaveLength(2);
+  const state=await stateOf(e);
+  expect(state.automaticThresholdLatched).toBe(false);
+  expect(state.automaticThresholdLatch).toBeUndefined();
+ });
+
+ it('a sample from before the audit, one with no time, and one from another or an unknown conversation never count',async()=>{
+  const{f,e}=await restoredAt(56);
+  for(const over of [{sampledAt:new Date(0).toISOString()},{sampledAt:null},{sampledAt:'not a time'},{sessionId:null},{sessionId:'native-two'}]){
+   expect(await e.maybeAutoCompact(sample(f,90,over))).toEqual(latched);
+  }
+  expect((await stateOf(e)).automaticThresholdLatch).toMatchObject({reason:'other_conversation',baselineUsedPercentage:56});
+  expect(prepPrompts(f)).toHaveLength(1);
+ });
+
+ it('growth during the cooldown makes the seat eligible, and the cooldown still holds it',async()=>{
+  const f=fixture();const e=await compactedBy(f);
+  for(let i=0;i<3;i++)await e.maybeAutoCompact(sample(f,90));
+  f.advance(1000);await e.maybeAutoCompact(sample(f,82));
+  f.advance(1000);
+  expect(await e.maybeAutoCompact(sample(f,95))).toEqual({triggered:false,reason:'post_restore_cooldown'});
+  expect((await stateOf(e)).automaticThresholdLatched).toBe(false);
+  expect(prepPrompts(f)).toHaveLength(1);
+ });
+
+ it('with the policy off, growth starts nothing',async()=>{
+  const{f,e}=await restoredAt(56);f.policy.enabled=false;
+  expect(await e.maybeAutoCompact(sample(f,90))).toEqual({triggered:false,reason:'disabled'});
+  expect(prepPrompts(f)).toHaveLength(1);
+ });
+
+ it('a seat whose compaction an operator cancelled stays stopped however far it grows',async()=>{
+  const f=fixture();const e=await compactedBy(f);
+  expect((await stateOf(e)).automaticThresholdLatch).toMatchObject({reason:'restore_owed'});
+  e.cancelPreparation(seat);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT+AUTO_RETRY_AFTER_STOP_MS_DEFAULT);
+  for(const used of [82,90,100]){f.advance(1000);expect((await e.maybeAutoCompact(sample(f,used))).triggered).toBe(false);}
+  expect((await stateOf(e)).automaticThresholdLatch).toEqual({reason:'cancelled'});
+  expect(prepPrompts(f)).toHaveLength(1);
+ });
+
+ it('a cancel after the restore finished also keeps the seat stopped, until --rearm',async()=>{
+  const{f,e}=await restoredAt(56);e.cancelPreparation(seat);
+  f.advance(1000);expect(await e.maybeAutoCompact(sample(f,90))).toEqual(latched);
+  expect((await stateOf(e)).automaticThresholdLatch).toEqual({reason:'cancelled'});
+  expect(e.rearmAutomaticThreshold(seat)).toBe(true);
+  f.advance(1000);expect(await e.maybeAutoCompact(sample(f,90))).toEqual({triggered:true});
+ });
 });
 
 it('#4839: a restart after the restore audit keeps the post-restore cooldown: a high sample prepares no new compaction until it has run',async()=>{

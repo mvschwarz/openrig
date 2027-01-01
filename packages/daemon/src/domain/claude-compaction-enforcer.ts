@@ -98,6 +98,35 @@ export const AUTO_PREP_WAIT_MS_DEFAULT = 25 * 60_000;
 // How long a stopped attempt holds automatic compaction off for its seat before a fresh attempt may begin. Without it one
 // failed preparation turned automatic compaction off for the seat until someone noticed. Operational, not measured.
 export const AUTO_RETRY_AFTER_STOP_MS_DEFAULT = 10 * 60_000;
+/** #4909: growth past the post-restore reading that re-arms automatic compaction: a quarter of the room that was left, held
+ *  between these points. Enough to outlast jitter, and still reachable for a seat restored near its limit. Operational, not measured. */
+export const REARM_MIN_GROWTH_PERCENT = 2;
+export const REARM_MAX_GROWTH_PERCENT = 10;
+
+/** The usage that re-arms a seat restored at `baseline`; null for a seat restored at its limit, which can't grow. */
+export function rearmUsedPercentage(baseline: number): number | null {
+  if (baseline >= 100) return null;
+  const growth = Math.min(REARM_MAX_GROWTH_PERCENT, Math.max(REARM_MIN_GROWTH_PERCENT, Math.ceil((100 - baseline) / 4)));
+  return Math.min(100, baseline + growth);
+}
+
+interface ThresholdLatch {
+  /** When the restore steps finished with the seat still at or above the threshold; unset until then. */
+  restoredAt?: number;
+  baseline?: { usedPercentage: number; sampledAtMs: number; sessionId: string };
+  /** The newest counted reading came from another conversation than the baseline's. */
+  otherConversation?: boolean;
+  /** An operator cancelled on this seat: growth never clears the latch. */
+  cancelled?: boolean;
+}
+
+export interface AutomaticThresholdLatchState {
+  reason: "restore_owed" | "cancelled" | "no_finished_restore" | "waiting_for_reading" | "waiting_for_growth" | "other_conversation";
+  baselineUsedPercentage?: number;
+  baselineSampledAt?: string;
+  rearmAtUsedPercentage?: number | null;
+}
+
 /** A held map retires once usage has risen this many points since its request (#2682). Operational, not measured: with the
  *  default 80% threshold, 95% is still reachable. */
 export const PREPARED_MAP_MAX_GROWTH_PERCENT = 15;
@@ -1291,7 +1320,9 @@ export class ClaudeCompactionEnforcer {
   private readonly restoreCarry = new Map<string, RestoreCarry>();
   private readonly lastAutoCompactAt = new Map<string, number>();
   private readonly postCompactRestoreCooldownUntil = new Map<string, number>();
-  private readonly triggeredAboveThreshold = new Set<string>();
+  /** Seats where automatic compaction already ran above the threshold. Cleared by a reading below the threshold or a re-arm;
+   *  one a finished restore left behind also clears once its conversation has grown (#4909). */
+  private readonly triggeredAboveThreshold = new Map<string, ThresholdLatch>();
   private readonly pendingPreCompactPrep = new Map<string, PreparationAttempt>();
   /** The seat's last attempt that ended with its request delivered (or possibly delivered) and no /compact (#2682): a fresh
    *  automatic preparation for the same occupant and conversation waits for an idle seat. Kept across a restart by the record. */
@@ -2297,9 +2328,12 @@ export class ClaudeCompactionEnforcer {
         input.sessionName,
         doneAt + this.postCompactRestoreCooldownMs,
       );
-      // A high sample may now finish the audit, but must not re-arm automatic compaction.
+      // A high sample may now finish the audit, but must not re-arm automatic compaction by itself: readings taken after
+      // this point set what the seat must grow past (#4909).
       if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
         this.triggeredAboveThreshold.delete(input.sessionName);
+      } else {
+        this.triggeredAboveThreshold.set(input.sessionName, { restoredAt: doneAt });
       }
       // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
       this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
@@ -2428,6 +2462,7 @@ export class ClaudeCompactionEnforcer {
     const deferredCancel = this.deferredUnconfirmed.get(input.sessionName);
     if (deferredCancel && cancelledAfterCompact(deferredCancel.record)) return { triggered: false, reason: "preparation_stopped" };
 
+    this.rearmOnGrowth(input);
     const now = this.now();
     const postRestoreCooldownUntil = this.postCompactRestoreCooldownUntil.get(input.sessionName);
     if (postRestoreCooldownUntil !== undefined) {
@@ -3368,7 +3403,7 @@ export class ClaudeCompactionEnforcer {
     if (watch.record) this.records.set(session, watch.record);
     const pendingSince = this.now();
     this.lastAutoCompactAt.set(session, pendingSince);
-    this.triggeredAboveThreshold.add(session);
+    this.triggeredAboveThreshold.set(session, {});
     this.pendingPostCompactRestore.set(session, "turn_boundary");
     this.pendingStageSince.set(session, pendingSince);
     this.pendingStageGeneration.set(session, watch.generation);
@@ -3562,7 +3597,7 @@ export class ClaudeCompactionEnforcer {
     if (carry) this.restoreCarry.set(sessionName, carry);
     else this.restoreCarry.delete(sessionName);
     this.lastAutoCompactAt.set(sessionName, this.now());
-    this.triggeredAboveThreshold.add(sessionName);
+    this.triggeredAboveThreshold.set(sessionName, {});
     this.endLiveConversationEpisode(sessionName);
     this.lastEnded.delete(sessionName);
     this.pendingPostCompactRestore.set(sessionName, "turn_boundary");
@@ -4055,7 +4090,7 @@ export class ClaudeCompactionEnforcer {
     }
     // As after a /compact this daemon sent: no new automatic compaction until the owed stages finish.
     this.lastAutoCompactAt.set(session, this.now());
-    this.triggeredAboveThreshold.add(session);
+    this.triggeredAboveThreshold.set(session, {});
     if (record.mode === "manual") {
       this.setManualStage(session, phase === "compliance_prompt" ? "restore-sent" : "compact-sent", undefined, record.operatorInitiated);
     }
@@ -4175,6 +4210,10 @@ export class ClaudeCompactionEnforcer {
 
   cancelPreparation(session: string, noticeReason: "compaction_cancelled" | "conversation_changed" = "compaction_cancelled"): PreparationState | null {
     const uptakeEnded = this.cancelRestoreUptake(session);
+    // #4909: an operator's cancel keeps a latched seat stopped until --rearm or a reading below the threshold.
+    if (noticeReason === "compaction_cancelled" && this.triggeredAboveThreshold.has(session)) {
+      this.triggeredAboveThreshold.set(session, { cancelled: true });
+    }
     const attempt = this.pendingPreCompactPrep.get(session);
     // #3688: the attempt whose remaining steps or uptake check this cancel ends; a cancel that ends none settles nothing.
     const ended = attempt?.attemptId
@@ -4228,6 +4267,41 @@ export class ClaudeCompactionEnforcer {
   /** This latch only describes threshold deduplication, not whether all other gates permit a run. */
   getAutomaticThresholdLatch(session: string): boolean {
     return this.triggeredAboveThreshold.has(session);
+  }
+
+  /** Why the threshold latch still holds the seat, and the usage that clears it; null when it isn't latched. */
+  getAutomaticThresholdLatchState(session: string): AutomaticThresholdLatchState | null {
+    const latch = this.triggeredAboveThreshold.get(session);
+    if (!latch) return null;
+    if (this.pendingPostCompactRestore.has(session)) return { reason: "restore_owed" };
+    if (latch.cancelled) return { reason: "cancelled" };
+    if (latch.restoredAt === undefined) return { reason: "no_finished_restore" };
+    if (!latch.baseline) return { reason: "waiting_for_reading" };
+    return {
+      reason: latch.otherConversation ? "other_conversation" : "waiting_for_growth",
+      baselineUsedPercentage: latch.baseline.usedPercentage,
+      baselineSampledAt: new Date(latch.baseline.sampledAtMs).toISOString(),
+      rearmAtUsedPercentage: rearmUsedPercentage(latch.baseline.usedPercentage),
+    };
+  }
+
+  /** #4909: a seat restored at or above its threshold may never read below it again. Its first reading after the restore is
+   *  the baseline, and a later one from the same conversation that has grown enough clears the latch. That only makes the
+   *  seat eligible: every other gate still decides. A latch an operator cancelled, or one with no finished restore, never clears here. */
+  private rearmOnGrowth(input: EnforcerInput): void {
+    const latch = this.triggeredAboveThreshold.get(input.sessionName);
+    if (latch?.restoredAt === undefined || input.usedPercentage == null || !input.sessionId) return;
+    const sampledAtMs = Date.parse(input.sampledAt ?? "");
+    // Also refuses a time that doesn't parse (NaN).
+    if (!(sampledAtMs > (latch.baseline?.sampledAtMs ?? latch.restoredAt))) return;
+    if (!latch.baseline) {
+      latch.baseline = { usedPercentage: input.usedPercentage, sampledAtMs, sessionId: input.sessionId };
+      return;
+    }
+    latch.otherConversation = input.sessionId !== latch.baseline.sessionId;
+    if (latch.otherConversation) return;
+    const rearmAt = rearmUsedPercentage(latch.baseline.usedPercentage);
+    if (rearmAt !== null && input.usedPercentage >= rearmAt) this.triggeredAboveThreshold.delete(input.sessionName);
   }
 
   /** Re-arm threshold deduplication without bypassing cooldowns or an owed restore. */
