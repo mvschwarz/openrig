@@ -228,14 +228,14 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
     // A seat whose own attached tmux session keeps its address at that machine's location. The routes read that name as seat
     // status does, so they're handed the seat's address, and each must still reach the seat by it.
     describe("for a seat whose own attached tmux name is its address at that machine's location", () => {
-      const OWN = "lead-desk@hq@box-self";
-      let hq: { id: string };
+      const OWN = "lead-desk@team2@box-self";
+      let team2: { id: string };
       let deskId: string;
       beforeEach(async () => {
-        hq = rigs.createRig("hq");
-        const desk = rigs.addNode(hq.id, "lead.desk", { runtime: "claude-code" });
+        team2 = rigs.createRig("team2");
+        const desk = rigs.addNode(team2.id, "lead.desk", { runtime: "claude-code" });
         deskId = desk.id;
-        expect(await attach.attachToNode({ rigId: hq.id, logicalId: desk.logicalId, context: context(OWN) })).toMatchObject({ ok: true });
+        expect(await attach.attachToNode({ rigId: team2.id, logicalId: desk.logicalId, context: context(OWN) })).toMatchObject({ ok: true });
         serveSeatVerbs();
       });
 
@@ -251,9 +251,9 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         };
         expect((await read(`/api/provider/precheck?seat=${encodeURIComponent(OWN)}&toAccount=work`)).status).toBe(200);
         expect((await post("/api/provider/switch", { seat: OWN, toAccount: "work", forceUnsafe: false })).status).toBe(200);
-        expect((await read("/api/provider/precheck?seat=lead-desk%40hq&toAccount=work")).status).toBe(200);
-        const claudeSeat = expect.objectContaining({ nodeId: deskId, rigId: hq.id, rigName: "hq", logicalId: "lead.desk", pane: "%1" });
-        expect(seen).toEqual([{ seat: "lead-desk@hq", claude: claudeSeat }, { seat: "lead-desk@hq", claude: claudeSeat }, { seat: "lead-desk@hq", claude: claudeSeat }]);
+        expect((await read("/api/provider/precheck?seat=lead-desk%40team2&toAccount=work")).status).toBe(200);
+        const claudeSeat = expect.objectContaining({ nodeId: deskId, rigId: team2.id, rigName: "team2", logicalId: "lead.desk", pane: "%1" });
+        expect(seen).toEqual([{ seat: "lead-desk@team2", claude: claudeSeat }, { seat: "lead-desk@team2", claude: claudeSeat }, { seat: "lead-desk@team2", claude: claudeSeat }]);
         expect(seen.every(({ claude }) => !(claude as { pristine?: true }).pristine)).toBe(true);
       });
 
@@ -264,8 +264,8 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         const move = { source: OWN, destination: "worker-a@team", moveId: "move-own-1", operator: "operator@team" };
         expect(await post("/api/seat/move-work", move)).toMatchObject({ status: 200, body: { ok: true, dryRun: false, retry: false, moveId: "move-own-1",
           source: { session: OWN }, destination: { session: "worker@nowhere" } } });
-        expect(rigs.archiveRig(hq.id)).toBe(true);
-        expect(await statusOf("lead-desk@hq")).toMatchObject({ code: "seat_not_found" });
+        expect(rigs.archiveRig(team2.id)).toBe(true);
+        expect(await statusOf("lead-desk@team2")).toMatchObject({ code: "seat_not_found" });
         expect(await post("/api/seat/move-work", move)).toMatchObject({ status: 200, body: { ok: true, dryRun: false, retry: true, moveId: "move-own-1",
           source: { session: OWN } } });
       });
