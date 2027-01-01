@@ -139,14 +139,22 @@ describe("#1524 (a): the occupant generation on a Codex SessionStart", () => {
     expect(s.identityEvents()).toBe(before);
   });
 
-  it.each([
-    ["absent", ""],
-    ["unregistered for this node", "never-registered-generation"],
-  ])("a generation that is %s still writes, as today", async (_label, generation) => {
+  it("an absent generation still writes, as today", async () => {
     const s = seat();
-    const r = await s.sessionStart({ transcript_path: "/r.jsonl" }, { OPENRIG_OCCUPANT_GENERATION: generation });
+    const r = await s.sessionStart({ transcript_path: "/r.jsonl" }, { OPENRIG_OCCUPANT_GENERATION: "" });
     expect(r.body).toMatchObject({ tokenPersisted: true });
     expect(s.token()).toBe(incoming);
+  });
+
+  // A generation is registered when its launch or handover commits. One never registered for this node is held as
+  // uncommitted, as a Claude one is: the saved pointer stays and nothing is published.
+  it("a generation never registered for this node keeps the saved pointer and publishes nothing", async () => {
+    const s = seat();
+    const before = s.identityEvents();
+    const r = await s.sessionStart({ transcript_path: "/r.jsonl" }, { OPENRIG_OCCUPANT_GENERATION: "never-registered-generation" });
+    expect(r.body).toMatchObject({ ok: true, tokenPersisted: false, code: "generation_uncommitted" });
+    expect(s.token()).toBe(saved);
+    expect(s.identityEvents()).toBe(before);
   });
 
   it("a node with no current tenure still writes, as today", async () => {
