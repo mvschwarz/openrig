@@ -651,8 +651,8 @@ export function filedAs(t, { rig, teams = null, records = null, pressDir = null 
   const bare = slugOf(t.pod), named = namedId(rig, t.pod);
   const local = (teams ?? []).filter((x) => !x.host).map((x) => ({ pod: x.pod, rig: x.rig ?? x.readRig }));
   const shared = local.some((x) => x.pod === t.pod && x.rig && x.rig !== rig);
-  // With no data folder there are no daily records: a post already filed under the rig-named id says the same.
-  const kept = records ? fs.existsSync(path.join(records, `${named}.json`)) : hasPost(pressDir, named);
+  // A post already filed under the rig-named id says the same as a daily record: it may predate the data folder.
+  const kept = (records && fs.existsSync(path.join(records, `${named}.json`))) || hasPost(pressDir, named);
   // A pod of this rig literally named <rig>-<pod> owns that id: its posts are never this team's.
   const also = t.rig && !local.some((x) => x.rig === rig && slugOf(x.pod) === id) ? id : null;
   const own = { slug: bare, rig, also, shared: shared || kept };

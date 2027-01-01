@@ -306,6 +306,15 @@ test("with no data folder, a team that filed under its rig keeps that name after
   assert.equal((await w.draft("starter", `${D1}T06:00:00Z`)).id, "starter--dev");
 });
 
+test("a team that filed under its rig with no data folder keeps that name once one is set", { skip }, async (t) => {
+  const w = world(t, { noData: true });
+  await w.post("starter", `${D0}T05:00:00Z`);
+  await w.post("build", `${D0}T05:01:00Z`);
+  w.fx.jobs = [reminder("starter")]; w.save();
+  fs.writeFileSync(path.join(w.dir, "studio.json"), JSON.stringify({ roots: { work: w.dir }, dataDir: path.join(w.dir, "data"), pressDuties: false }));
+  assert.equal((await w.draft("starter", `${D1}T06:00:00Z`)).id, "starter--dev");
+});
+
 test("another rig's reminder for a same-named team doesn't hide that this rig's stopped", { skip }, async (t) => {
   const other = { ...reminder("build"), specYaml: reminder("build").specYaml.replace("--pod dev", "--pod dev --rig build") };
   const w = world(t, { jobs: [other] });
