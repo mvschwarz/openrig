@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { getDaemonStatus, startDaemon, statusGuardMessage, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { getDaemonStatus, ownerUnreadWords, startDaemon, statusGuardMessage, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { daemonMayAnswer, shouldAutoStartDaemon } from "../src/daemon-reachability.js";
 import { SystemPreflight } from "../src/system-preflight.js";
 import { ConfigStore } from "../src/config-store.js";
@@ -60,9 +60,9 @@ afterEach(() => {
 });
 
 /** No daemon.json in this home. The daemon at the configured address (127.0.0.1:7433) answers /healthz with `selfHostId`
- *  (none when undefined). With `sibling`, that daemon's home sits beside this one: its database holds that id, and its
- *  daemon.json records the daemon's PID. */
-function deps(selfHostId: string | undefined, sibling = false): LifecycleDeps {
+ *  (none when undefined), plus `health` when given. With `sibling`, that daemon's home sits beside this one: its database
+ *  holds that id, and its daemon.json records the daemon's PID. */
+function deps(selfHostId: string | undefined, sibling = false, health: object = {}): LifecycleDeps {
   const siblingState = join(OTHER_HOME, "daemon.json");
   if (sibling) seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
   return {
@@ -70,7 +70,7 @@ function deps(selfHostId: string | undefined, sibling = false): LifecycleDeps {
     spawn: vi.fn(() => { throw new Error("no daemon is started here"); }) as unknown as LifecycleDeps["spawn"],
     fetch: vi.fn(async (url: string) => {
       expect(url).toBe("http://127.0.0.1:7433/healthz");
-      return { ok: true, json: async () => ({ status: "ok", pid: OTHER_PID, ...(selfHostId ? { selfHostId } : {}) }) };
+      return { ok: true, json: async () => ({ status: "ok", pid: OTHER_PID, ...(selfHostId ? { selfHostId } : {}), ...health }) };
     }),
     isPortOccupied: vi.fn(async () => true),
     kill: vi.fn(() => true),
@@ -163,7 +163,7 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
   it("is said to be another home's, and still answers: commands may use it, but nothing starts a daemon over it", async () => {
     const status = await getDaemonStatus(deps(OTHER_ID, true));
     expect(status).toEqual({
-      state: "unverified", host: "127.0.0.1", port: 7433,
+      state: "unverified", host: "127.0.0.1", port: 7433, healthy: true,
       otherHome: { resolvedHome: THIS_HOME, hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID, home: OTHER_HOME },
     });
     expect(daemonMayAnswer(status)).toBe(true);
@@ -270,6 +270,38 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
     await expect(startDaemon({ port: 7433 }, d)).rejects.toThrow(
       `Daemon already running on port 7433, but daemon state is missing: The daemon at 127.0.0.1:7433 (pid ${OTHER_PID}) belongs to another OpenRig home, ${OTHER_HOME}`);
     expect(d.spawn).not.toHaveBeenCalled();
+  });
+
+  it("keeps what that daemon reported about itself, since commands use it: rig ps still says a terminal server it can't reach", async () => {
+    const terminals = { state: "degraded", servers: [{ socket: "/tmp/tmux-1000/default", state: "unreachable", since: "2027-01-01T00:00:00.000Z", cause: "no answer" }] };
+    const backgroundWork = [{ nodeId: "n1", rigId: "demo", sessionName: "dev@demo", state: "unknown", reason: "its pane is gone",
+      observedAt: "2027-01-01T00:00:00.000Z", processes: [{ pid: 777, startedAt: "2027-01-01T00:00:00.000Z", command: "node" }] }];
+    const d = deps(OTHER_ID, true, { terminals, backgroundWork });
+    expect(await getDaemonStatus(d)).toMatchObject({ state: "unverified", otherHome: { home: OTHER_HOME }, healthy: true, terminals, backgroundWork });
+    const { factory } = clients();
+    const ps = await rig(["ps"], d, factory);
+    expect(ps.warnings).toEqual([otherHomeWarning(true)]);
+    expect(ps.err).toContain("Terminals: the tmux server on /tmp/tmux-1000/default has not answered since 2027-01-01T00:00:00.000Z (no answer).");
+    expect(ps.exitCode).toBe(0);
+  });
+
+  it.each(["OPENRIG_PORT", "RIGGED_PORT"])("with %s setting this home's port, the way to run its own daemon beside it changes that variable, which wins over daemon.port", async (variable) => {
+    vi.stubEnv("OPENRIG_PORT", "");
+    vi.stubEnv("RIGGED_PORT", "");
+    vi.stubEnv(variable, "7433");
+    const { action } = statusGuardMessage(await getDaemonStatus(deps(OTHER_ID, true)));
+    expect(action).toContain(`To run this home's own daemon beside it on another port: change ${variable} to 7434 (it overrides daemon.port), then rig daemon start.`);
+    expect(action).not.toContain("rig config set daemon.port");
+  });
+
+  it("at the top port, the way to run this home's own daemon beside it names the port below, one that exists", () => {
+    vi.stubEnv("OPENRIG_PORT", "");
+    vi.stubEnv("RIGGED_PORT", "");
+    const otherHome = { resolvedHome: THIS_HOME, hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID, home: OTHER_HOME };
+    expect(statusGuardMessage({ state: "unverified", host: "127.0.0.1", port: 65535, otherHome }).action)
+      .toContain("another port: rig config set daemon.port 65534, then rig daemon start.");
+    expect(ownerUnreadWords({ state: "running", host: "127.0.0.1", port: 65535, ownerUnread: "daemon" }))
+      .toContain("another port: rig config set daemon.port 65534, then rig daemon start.");
   });
 });
 
