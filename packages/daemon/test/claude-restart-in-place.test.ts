@@ -605,6 +605,33 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
   });
 
+  it.each([true, false])("records a known prompt choice without a prior observation and avoids another restart (%s)", async value => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: value });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(Number(value), w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const recorded = store.readCurrent(w.node.id);
+    expect(recorded).toMatchObject({ generationUuid: w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      runtime: "claude-code", axis: "permission", state: "unknown", value: null, claudeDenyInsteadOfPrompting: value });
+    expect(recorded).not.toHaveProperty("claudeAutoMode");
+    expect(recorded).not.toHaveProperty("approvalPolicy");
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, unknown: [], reasons: [] } });
+  });
+
+  it("does not recreate an invalidated observation after a successful restart with a known prompt choice", async () => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: true });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 1 WHERE id = ?").run(w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    expect(store.invalidateGeneration(generation)).toBe(true);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ change: { applies: true,
+      unknown: [expect.stringContaining("last launch's denyInsteadOfPrompting")] } });
+  });
+
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
     const w = world();
     const before = w.db.prepare("SELECT * FROM sessions").all();

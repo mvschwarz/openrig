@@ -110,12 +110,15 @@ export class AppliedLaunchObservationStore {
     }
   }
 
-  /** A fallback restart changed its permission arguments. Update only the retained current observation. */
+  /** A dispatched restart can recover a missing current observation, but never a successor or an invalidated one. */
   updateCurrentPermissionObservation(nodeId: string, generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {
       return this.db.transaction(() => {
+        const current = this.db.prepare(`
+          SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1
+        `).get(nodeId) as { generation_uuid: string } | undefined;
+        if (current?.generation_uuid !== generationUuid) return false;
         const prior = this.readCurrent(nodeId);
-        if (!prior || prior.generationUuid !== generationUuid) return false;
         return this.recordGeneration(generationUuid, { ...prior, ...observation });
       })();
     } catch { return false; }

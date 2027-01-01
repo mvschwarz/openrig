@@ -504,8 +504,11 @@ export class ClaudeInPlaceRestart {
     if (generation && (built.appliedLaunch || built.claudeDenyInsteadOfPrompting !== undefined) && (launched.ok || launched.recovery === "attention_required")) {
       const observations = new AppliedLaunchObservationStore(this.deps.db);
       const prior = observations.readCurrent(target.seat.nodeId);
-      const applied = built.appliedLaunch ?? (prior?.generationUuid === generation ? prior : undefined);
-      if (applied) observations.updateCurrentPermissionObservation(target.seat.nodeId, generation, { ...applied,
+      const applied = built.appliedLaunch ?? (prior?.generationUuid === generation ? prior : {
+        runtime: "claude-code", axis: "permission" as const, state: "unknown" as const, value: null,
+        reason: "restart_permission_not_observed",
+      });
+      observations.updateCurrentPermissionObservation(target.seat.nodeId, generation, { ...applied,
         ...(built.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: built.claudeDenyInsteadOfPrompting }) });
     }
     if (!launched.ok) {
