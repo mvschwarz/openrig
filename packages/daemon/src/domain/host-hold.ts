@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import { sessionRigOf } from "./session-name.js";
 
 /**
@@ -19,10 +20,12 @@ import { sessionRigOf } from "./session-name.js";
  * exactly that, and how to lift it.
  *
  * Every read has a time bound (READ_TIMEOUT_MS): a stat or read that doesn't answer in time (a stalled network mount,
- * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. The
- * next read is a fresh call, so a mount that recovers or a removed file is seen at the next pass, whatever became of
- * the old one; at most MAX_STALLED calls may be out past their bound (more would take the I/O threads), and beyond
- * that a read answers "timeout" at once. A late answer is dropped.
+ * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. A late
+ * answer is dropped. While such a call is still out, no second one is made in the daemon (each would pin one of its
+ * few I/O threads): the file is read instead by a short-lived child process, killed at the same bound, so a removed or
+ * readable file is seen at the next pass whatever became of the stuck call. Probes that keep failing are spaced further
+ * apart (doubling from the read interval to MAX_PROBE_DELAY_MS), so a file system that never answers costs at most one
+ * killed child per spacing. Once the stuck call settles, reads are made in the daemon again.
  * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
  * its stat is never read whole.
  */
@@ -37,7 +40,12 @@ const DEFAULT_MESSAGE = "This machine is nearly out of room, so new agents and n
   + "The Advisor and Needs you still work.";
 const READ_EVERY_MS = 10_000;
 export const READ_TIMEOUT_MS = 2_000;
-export const MAX_STALLED = 2;
+export const MAX_PROBE_DELAY_MS = 5 * 60_000;
+
+/** What one look at the file found: absent, an error, or what exists (its words only from a small regular file). */
+export type HoldFacts = { missing: true } | { error: string } | { file: boolean; mtimeMs: number; text: string | null };
+/** A look made outside the daemon, answered within its bound. */
+export type HoldProbe = (path: string, timeoutMs: number) => Promise<{ hold: HostHold | null; timedOut: boolean }>;
 export const MAX_CONTENT_BYTES = 4096;
 
 /** Where the hold comes from and how to lift it, said after every hold's words. */
@@ -47,11 +55,16 @@ export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
   private pending: Promise<HostHold | null> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  /** File system calls still out after their time bound: a new one starts only while fewer than MAX_STALLED are. */
-  private stalled = 0;
+  /** The daemon's own file system call still out after its bound, if any (at most one: no second is made meanwhile). */
+  private stalled = false;
+  private probeDelay: number;
+  private nextProbeAt = 0;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
     private readonly readEveryMs = READ_EVERY_MS, private readonly readTimeoutMs = READ_TIMEOUT_MS,
-    private readonly readFile: (path: string) => Promise<HostHold | null> = readHold) {}
+    private readonly readFile: (path: string) => Promise<HostHold | null> = readHold,
+    private readonly probe: HoldProbe = childProbe) {
+    this.probeDelay = readEveryMs;
+  }
 
   /** Keeps the answer fresh in the background: a read every interval, on a timer that never keeps the process alive, so
    *  `current()` is at most one interval old. The daemon starts it after its first read. */
@@ -91,23 +104,30 @@ export class HostHoldFile {
     return this.pending;
   }
 
-  /** One read, answered within readTimeoutMs: "can't tell (timeout)" when the file system doesn't answer in time, or
-   *  at once while MAX_STALLED calls are still out. A late answer never reaches the cache. Never rejects. */
-  private boundedRead(path: string): Promise<HostHold | null> {
-    if (this.stalled >= MAX_STALLED) return Promise.resolve(cannotTell(path, "timeout"));
+  /** One read, answered within readTimeoutMs: "can't tell (timeout)" when it doesn't answer in time. In the daemon while
+   *  none of its own calls is stuck; otherwise by a child process (probe), spaced out while those keep failing. A late
+   *  answer never reaches the cache. Never rejects. */
+  private async boundedRead(path: string): Promise<HostHold | null> {
+    if (this.stalled) {
+      if (this.now() < this.nextProbeAt) return cannotTell(path, "timeout");
+      const { hold, timedOut } = await this.probe(path, this.readTimeoutMs)
+        .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false }));
+      this.probeDelay = timedOut ? Math.min(this.probeDelay * 2, MAX_PROBE_DELAY_MS) : this.readEveryMs;
+      this.nextProbeAt = timedOut ? this.now() + this.probeDelay : 0;
+      return hold;
+    }
     const io = this.readFile(path).catch((): HostHold => cannotTell(path, "unknown"));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), this.readTimeoutMs);
       timer.unref?.();
     });
-    return Promise.race([io, timeout]).then((answer) => {
-      clearTimeout(timer);
-      if (answer !== "timeout") return answer;
-      this.stalled++;
-      void io.finally(() => { this.stalled--; });
-      return cannotTell(path, "timeout");
-    });
+    const answer = await Promise.race([io, timeout]);
+    clearTimeout(timer);
+    if (answer !== "timeout") return answer;
+    this.stalled = true;
+    void io.finally(() => { this.stalled = false; this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; });
+    return cannotTell(path, "timeout");
   }
 
   /** Whether automatic delivery to this session waits. The kernel's seats, and addresses that aren't a rig's seat
@@ -124,29 +144,87 @@ function cannotTell(path: string, code: string): HostHold {
       + `new work wait. Let the daemon read that folder, or remove the setting and restart the daemon, to lift it.` };
 }
 
-async function readHold(path: string): Promise<HostHold | null> {
+/** The hold that facts describe: none when the file is absent; "can't tell" on an error; else its words, or the default. */
+export function holdOf(path: string, facts: HoldFacts): HostHold | null {
+  if ("missing" in facts) return null;
+  if ("error" in facts) return cannotTell(path, facts.error);
+  let reason = "host";
+  let message = DEFAULT_MESSAGE;
+  if (facts.file && facts.text !== null) {
+    try {
+      const parsed = JSON.parse(facts.text) as { reason?: unknown; message?: unknown };
+      if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
+      if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
+    } catch { /* an empty or partial file keeps the default words; it existed, so the machine asked */ }
+  }
+  const since = Number.isFinite(facts.mtimeMs) ? new Date(facts.mtimeMs).toISOString() : null;
+  return { reason, message: `${message} ${liftWords(path)}`, since };
+}
+
+async function readFacts(path: string): Promise<HoldFacts> {
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "unknown";
-    if (code === "ENOENT") return null;
-    return cannotTell(path, code);
+    return code === "ENOENT" ? { missing: true } : { error: code };
   }
-  const since = stat.mtime.toISOString();
-  let reason = "host";
-  let message = DEFAULT_MESSAGE;
+  let text: string | null = null;
   if (stat.isFile() && stat.size <= MAX_CONTENT_BYTES) {
-    try {
-      const text = await readAtMost(path, MAX_CONTENT_BYTES);
-      if (text !== null) {
-        const parsed = JSON.parse(text) as { reason?: unknown; message?: unknown };
-        if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
-        if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
-      }
-    } catch { /* an empty, partial or vanished file keeps the default words; it existed, so the machine asked */ }
+    try { text = await readAtMost(path, MAX_CONTENT_BYTES); } catch { /* vanished or unreadable since its stat: the default words */ }
   }
-  return { reason, message: `${message} ${liftWords(path)}`, since };
+  return { file: stat.isFile(), mtimeMs: stat.mtimeMs, text };
+}
+
+async function readHold(path: string): Promise<HostHold | null> {
+  return holdOf(path, await readFacts(path));
+}
+
+/** The same look as readFacts, synchronously, in a child process: it prints the facts as JSON. Its file system calls are
+ *  the child's own, so a stuck one never pins the daemon's threads, and the child is killed at its bound. */
+const PROBE_SCRIPT = `(() => {
+  const fs = require("fs"), p = process.argv[process.argv.length - 1], max = ${MAX_CONTENT_BYTES};
+  const out = (o) => process.stdout.write(JSON.stringify(o));
+  let st;
+  try { st = fs.statSync(p); } catch (e) { return out(e.code === "ENOENT" ? { missing: true } : { error: String(e.code || "unknown") }); }
+  let text = null;
+  if (st.isFile() && st.size <= max) {
+    try {
+      const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+      try {
+        if (fs.fstatSync(fd).isFile()) {
+          const b = Buffer.alloc(max + 1); let n = 0, r = 0;
+          while (n < b.length && (r = fs.readSync(fd, b, n, b.length - n, n)) > 0) n += r;
+          if (n <= max) text = b.subarray(0, n).toString("utf8");
+        }
+      } finally { fs.closeSync(fd); }
+    } catch {}
+  }
+  out({ file: st.isFile(), mtimeMs: st.mtimeMs, text });
+})();`;
+
+/** Looks at the file from a child process, killed (SIGKILL) if it hasn't answered within timeoutMs. `command` is for tests. */
+export function childProbe(path: string, timeoutMs: number,
+  command: string[] = [process.execPath, "-e", PROBE_SCRIPT, "--", path]): Promise<{ hold: HostHold | null; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let done = false, out = "";
+    const finish = (r: { hold: HostHold | null; timedOut: boolean }) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "ignore"], env: {} });
+    } catch {
+      return resolve({ hold: cannotTell(path, "unknown"), timedOut: false });
+    }
+    const timer = setTimeout(() => { child.kill("SIGKILL"); finish({ hold: cannotTell(path, "timeout"), timedOut: true }); }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk: Buffer) => { if (out.length < 64 * 1024) out += chunk.toString("utf8"); });
+    child.on("error", () => finish({ hold: cannotTell(path, "unknown"), timedOut: false }));
+    child.on("close", () => {
+      let facts: HoldFacts | null = null;
+      try { facts = JSON.parse(out) as HoldFacts; } catch { facts = null; }
+      finish({ hold: facts && typeof facts === "object" ? holdOf(path, facts) : cannotTell(path, "unknown"), timedOut: false });
+    });
+  });
 }
 
 /** The open file's text when it is still a regular file of at most `max` bytes, else null. Opened without blocking (a

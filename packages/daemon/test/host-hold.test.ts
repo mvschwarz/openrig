@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { HostHoldFile, hostHoldFromEnv, MAX_CONTENT_BYTES, MAX_STALLED, type HostHold } from "../src/domain/host-hold.js";
+import { HostHoldFile, hostHoldFromEnv, childProbe, MAX_CONTENT_BYTES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -97,36 +97,57 @@ describe("the machine's own hold file", () => {
     expect(hold.current()).toMatchObject({ reason: "unknown" });
   });
 
-  it("a call that never settles doesn't keep the hold once its file is removed: the next pass is a fresh call", async () => {
-    fs.writeFileSync(file, "");
-    let first = true;
-    const reader = (p: string) => {
-      if (first) { first = false; return new Promise<HostHold | null>(() => {}); }   // never settles, as a stalled mount
-      return new HostHoldFile(p, () => 0, 60_000).refresh();
-    };
-    const hold = new HostHoldFile(file, () => Date.now(), 60_000, 10, reader);
+  it("the daemon's own reads never settle, then the file is removed; a child process sees it, with no restart and no second call in the daemon", async () => {
+    fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "Full." }));
+    let inDaemon = 0;
+    const hung = () => { inDaemon++; return new Promise<HostHold | null>(() => {}); };
+    const hold = new HostHoldFile(file, () => Date.now(), 60_000, 1_500, hung);   // the real child probe
     expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
-    fs.rmSync(file);   // the machine removes the hold; the stuck call is still out
+    expect(await hold.refresh()).toMatchObject({ reason: "disk", message: `Full. (Held by OPENRIG_HOST_HOLD_FILE at ${file}; removing that file lifts it.)` });
+    fs.rmSync(file);
     expect(await hold.refresh()).toBeNull();
+    expect(await hold.refresh()).toBeNull();
+    expect(inDaemon).toBe(1);
   });
 
-  it("calls stuck past their bound never exceed the cap; past it a read answers 'can't tell' at once, and a stuck call that settles frees its place", async () => {
-    let out = 0, most = 0;
-    const settles: Array<() => void> = [];
-    const reader = () => { out++; most = Math.max(most, out); return new Promise<HostHold | null>((resolve) => { settles.push(() => { out--; resolve(null); }); }); };
-    const hold = new HostHoldFile(file, () => Date.now(), 60_000, 10, reader);
-    for (let i = 0; i < 5; i++) expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
-    expect(most).toBe(MAX_STALLED);
-    settles.shift()?.();   // a recovering mount answers the old call
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  it("probes that keep timing out are spaced out, doubling to a ceiling; a probe that answers resets the spacing; a settled call brings reads back into the daemon", async () => {
+    let now = 0, probes = 0, probeTimesOut = true;
+    let settle: () => void = () => {};
+    const inDaemon = () => new Promise<HostHold | null>((resolve) => { settle = () => resolve(null); });
+    const probe = async () => { probes++; return probeTimesOut ? { hold: null, timedOut: true } : { hold: null, timedOut: false }; };
+    const hold = new HostHoldFile(file, () => now, 10_000, 5, inDaemon, probe);
     await hold.refresh();
-    expect(most).toBe(MAX_STALLED);
-    expect(settles.length).toBe(MAX_STALLED);   // exactly one new call was made in the freed place
+    await hold.refresh(); expect(probes).toBe(1);
+    now = 19_999; await hold.refresh(); expect(probes).toBe(1);
+    now = 20_000; await hold.refresh(); expect(probes).toBe(2);
+    now = 59_999; await hold.refresh(); expect(probes).toBe(2);
+    now = 60_000; await hold.refresh(); expect(probes).toBe(3);
+    for (let i = 0; i < 20; i++) { now += MAX_PROBE_DELAY_MS; await hold.refresh(); }
+    const at = probes; now += MAX_PROBE_DELAY_MS - 1; await hold.refresh(); expect(probes).toBe(at);
+    probeTimesOut = false; now += 1; await hold.refresh(); expect(probes).toBe(at + 1);
+    await hold.refresh(); expect(probes).toBe(at + 2);
+    settle(); await new Promise((r) => setTimeout(r, 0));
+    await hold.refresh(); expect(probes).toBe(at + 2);
+  });
+
+  it("the child probe reads what the daemon would, and is killed at its bound", async () => {
+    fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "Full." }));
+    expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: false, hold: { reason: "disk" } });
+    fs.writeFileSync(file, "x".repeat(MAX_CONTENT_BYTES + 1));
+    expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: false, hold: { reason: "host" } });
+    fs.rmSync(file);
+    expect(await childProbe(file, 5_000)).toEqual({ hold: null, timedOut: false });
+    const started = Date.now();
+    const stuck = await childProbe(file, 200, [process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
+    expect(stuck.timedOut).toBe(true);
+    expect(stuck.hold?.message).toContain(": timeout)");
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   it("in the background, a read that starts hanging replaces a clear answer with 'can't tell' instead of leaving it stale", async () => {
     let hang = false;
-    const hold = new HostHoldFile(file, () => Date.now(), 15, 10, () => hang ? new Promise<HostHold | null>(() => {}) : Promise.resolve(null));
+    const hold = new HostHoldFile(file, () => Date.now(), 15, 10, () => hang ? new Promise<HostHold | null>(() => {}) : Promise.resolve(null),
+      async (p) => ({ hold: { reason: "unknown", message: `${p}: timeout`, since: null }, timedOut: true }));   // the file system stays stuck for the child too
     expect(await hold.refresh()).toBeNull();
     hang = true;
     hold.start();
