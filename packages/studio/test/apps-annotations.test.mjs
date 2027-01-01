@@ -743,8 +743,9 @@ test("a new document loaded while the person is drawing tells the layer only onc
 
 // A store whose board reads wait until the test answers them (each read is a deferred, answered in order), and whose saves answer as `saves`
 // says. For the load/save races: a read begun before a save, answered after it.
-function heldApi({ boards = {}, saveOk = true } = {}) {
+function heldApi({ boards = {}, saveOk = true, holdWrites = false } = {}) {
   const held = new Map(Object.entries(boards)), pending = [], writes = [];
+  let release = () => {}, gate = holdWrites ? new Promise((r) => { release = r; }) : null;
   const copy = (v) => JSON.parse(JSON.stringify(v));
   const fn = async (p, init = {}) => {
     if (p.startsWith("/api/annotations?scope=")) {
@@ -755,6 +756,7 @@ function heldApi({ boards = {}, saveOk = true } = {}) {
     }
     if (p === "/api/annotations") {
       writes.push(copy(init.body));
+      if (gate) await gate;
       if (!saveOk) return { ok: false, status: 502, why: "The apps runtime isn't answering." };
       const { mergeBoard } = await host();
       held.set(init.body.scope, copy(mergeBoard(held.get(init.body.scope) ?? [], init.body.base, init.body.records)));
@@ -762,7 +764,7 @@ function heldApi({ boards = {}, saveOk = true } = {}) {
     }
     return { ok: false, status: 404 };
   };
-  return { fn, pending, writes, board: (scope) => held.get(scope), next: () => pending.shift(), setSaveOk: (v) => { saveOk = v; } };
+  return { fn, pending, writes, board: (scope) => held.get(scope), next: () => pending.shift(), setSaveOk: (v) => { saveOk = v; }, release: () => release() };
 }
 
 // KpHtY: a load begun before the person drew, answered after that mark's save failed, must not hand back the older board: the layer would
@@ -786,6 +788,30 @@ test("a load begun before a failed save, answered after it, keeps the page's new
   a.next().answer([old]);
   assert.deepEqual(await again, [old, drawn], "the saved list, newer than the read");
   assert.equal(store.unsaved("board"), false);
+});
+
+// The desk's F1 on KpHtY: the older read answers while the save is still on its way (its POST not yet back). The page's list is the one
+// being saved, not the board as read: handing back the older board drops the new mark, and the next save would then remove it from the
+// board too (the base would carry it). Whether that save then works or fails, the mark stays.
+for (const outcome of ["works", "fails"]) test(`an older load answered while a save is still on its way keeps the mark being saved (the save ${outcome})`, async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "kept" }, drawn = { id: "new", note: "drawn meanwhile" };
+  const a = heldApi({ boards: { board: [old] }, holdWrites: true, saveOk: outcome === "works" }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  const first = store.load("board"); await flush(); a.next().answer(); assert.deepEqual(await first, [old]);
+  const reload = store.load("board"); await flush();                       // a poll's reload, still being read
+  const saving = store.save("board", [old, drawn]); await flush();            // the person draws; the save's POST is on its way
+  a.next().answer();                                                           // the older read answers first
+  assert.deepEqual(await reload, [old, drawn], "the list being saved, not the older board");
+  a.release();
+  if (outcome === "works") {
+    await saving;
+    assert.deepEqual(a.board("board"), [old, drawn]);
+    assert.deepEqual(store.held("board"), [old, drawn], "the saved list is the base now");
+  } else {
+    await assert.rejects(saving);
+    assert.equal(store.unsaved("board"), true, "the board doesn't have the mark, and the page still shows it");
+    assert.deepEqual(store.held("board"), [old], "the board as read stays the base");
+  }
 });
 
 // KpHtb (Major): while the layer moves to another board (a new context), its list is still the old board's. A save in that moment would

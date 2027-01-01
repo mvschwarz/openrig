@@ -138,6 +138,10 @@ describe("rig studio drive|focus|annotate", () => {
     process.exitCode = undefined;
     await run(f.client, "annotate", "files", "--scope", "files", "--context", "plan.md");
     expect([err.at(-1), process.exitCode, f.calls.length]).toEqual(["Give --scope or --context, not both: --context reads this app's board for that context.", 1, 1]);
+    // An empty context is no context (the app's own board), as the shell's scopeKey reads it: never a key it would never build.
+    process.exitCode = undefined;
+    await run(f.client, "annotate", "files", "--context", "");
+    expect(f.calls.at(-1)).toEqual({ method: "GET", path: "/api/studio/apps/files/annotations" });
   });
 
   it("says a refusal in Studio's words and fails", async () => {

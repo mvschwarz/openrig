@@ -127,6 +127,9 @@ export function annotationStore(ctx, signal) {
   // the list of the latest save that failed, the page's own marks the board doesn't have yet.
   /** @type {Map<string, number>} */ const edits = new Map();
   /** @type {Map<string, unknown[]>} */ const mineUnsaved = new Map();
+  // The list of the latest save this page began on each board, from the moment it begins: until its answer comes back, held is still the
+  // board as last read, so a load answering meanwhile must hand back this list (the desk's F1 on KpHtY).
+  /** @type {Map<string, unknown[]>} */ const latest = new Map();
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
     const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
@@ -142,7 +145,7 @@ export function annotationStore(ctx, signal) {
       // The newest load started is the one the layer's list becomes (an older one answering late doesn't move it back).
       if (mine === loads) current = scope;
       // What the page holds that this read can't know: the list of a save that failed (only the page has it), else the last one it saved.
-      const newer = () => copy((unsaved.has(scope) ? mineUnsaved.get(scope) : null) ?? held.get(scope) ?? []);
+      const newer = () => copy((unsaved.has(scope) ? mineUnsaved.get(scope) : null) ?? latest.get(scope) ?? held.get(scope) ?? []);
       if (!records) return unsaved.has(scope) ? newer() : copy(held.get(scope) ?? []);
       // A save was made since this read began: the board as read is still the base, but the page's newer list stands, and so does its
       // unsaved state (KpHtY: returning the older board made the layer drop a mark whose save had just failed).
@@ -150,7 +153,7 @@ export function annotationStore(ctx, signal) {
         if (unsaved.has(scope)) { held.set(scope, copy(records)); return newer(); }
         return newer();
       }
-      unsaved.delete(scope); mineUnsaved.delete(scope);
+      unsaved.delete(scope); mineUnsaved.delete(scope); latest.delete(scope);
       held.set(scope, copy(records));
       return records;
     },
@@ -160,7 +163,7 @@ export function annotationStore(ctx, signal) {
       // Not the board the layer's list is (another board's load answered last, and this one's is still on its way): refused, never written,
       // and not an unsaved save either, since the list it carries is another board's. A page that has loaded nothing holds no other board.
       if (current !== null && scope !== current) return Promise.reject(new Error("This board is still loading: draw again once its marks show."));
-      edits.set(scope, (edits.get(scope) ?? 0) + 1);
+      edits.set(scope, (edits.get(scope) ?? 0) + 1); latest.set(scope, copy(records));
       saving++;
       const run = (saves.get(scope) ?? Promise.resolve()).then(async () => {
         const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, base: held.get(scope) ?? [], records } });

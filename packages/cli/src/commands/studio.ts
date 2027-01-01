@@ -93,7 +93,9 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     .option("--scope <scope>", "With no body: the board to read (the app contract's scope); without it, the app's own board")
     .option("--context <context>", "With no body: read this app's board for the context it declared (a contextual board, whose key holds a character no argument can carry)")
     .addHelpText("after", ANNOTATE_EXAMPLE)
-    .action((app: string, body: string | undefined, opts: { scope?: string; context?: string }) => {
+    .action((app: string, body: string | undefined, given: { scope?: string; context?: string }) => {
+      // An empty context is no context: the app's own board, as the shell's scopeKey reads it (never `app` and a NUL, a key it never builds).
+      const opts = { ...given, context: given.context === "" ? undefined : given.context };
       if (body !== undefined && opts.scope !== undefined) { console.error("--scope is for a read; a write names its scope in its body."); process.exitCode = 1; return; }
       if (body !== undefined && opts.context !== undefined) { console.error("--context is for a read; a write names its scope in its body."); process.exitCode = 1; return; }
       if (opts.scope !== undefined && opts.context !== undefined) { console.error("Give --scope or --context, not both: --context reads this app's board for that context."); process.exitCode = 1; return; }
