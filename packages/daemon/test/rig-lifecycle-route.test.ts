@@ -7,6 +7,11 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { previewSeatRenamePaths } from "../src/domain/seat-rename-paths.js";
 
 describe("Rig lifecycle routes", () => {
   let db: Database.Database;
@@ -19,6 +24,55 @@ describe("Rig lifecycle routes", () => {
 
   afterEach(() => {
     db.close();
+  });
+
+  it("whole-rig DELETE keeps completed move acknowledgements when a later member conflicts", async () => {
+    migrate(db, ALL_MIGRATIONS);
+    const root = mkdtempSync(join(tmpdir(), "delete-rename-"));
+    try {
+      const rig = setup.rigRepo.createRig("delete-rename");
+      const nodes = ["first", "second"].map(member => {
+        const node = setup.rigRepo.addNode(rig.id, `build.${member}`, { runtime: "codex" });
+        const session = setup.sessionRegistry.registerSession(node.id, `build-${member}@delete-rename`);
+        setup.sessionRegistry.markIntentionallyStopped(session.id);
+        const from = join(root, `old-${member}`), to = join(root, `build-${member}`);
+        mkdirSync(from); writeFileSync(join(from, "RECAP.md"), member);
+        const moves = previewSeatRenamePaths([{ from, to, kind: "directory", root }]);
+        db.prepare(`INSERT INTO seat_renames (rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+          VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 1)`).run(member, node.id, `old.${member}`, node.logicalId,
+          `old-${member}@delete-rename`, session.sessionName, JSON.stringify({ plan: { moves } }));
+        return { node, from, to };
+      });
+      mkdirSync(nodes[1]!.to); writeFileSync(join(nodes[1]!.to, "RECAP.md"), "conflict");
+      const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+      setup.tmuxAdapter.deliveryGuard = guard;
+      setup.rigRepo.recoverSeatRename = id => setup.nodeLauncher.finishPendingSeatRename(id);
+      const response = await setup.app.request(`/api/rigs/${rig.id}`, { method: "DELETE" });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: "seat_path_move_pending", error: expect.stringContaining("--rename-id") });
+      expect(setup.rigRepo.getRig(rig.id)?.nodes).toHaveLength(2);
+      expect(db.prepare("SELECT rename_id,path_moves_pending FROM seat_renames ORDER BY seq").all()).toEqual([
+        { rename_id: "first", path_moves_pending: 0 }, { rename_id: "second", path_moves_pending: 1 }]);
+      expect(existsSync(nodes[0]!.from)).toBe(false);
+      expect(existsSync(nodes[0]!.to)).toBe(true);
+      expect(existsSync(nodes[1]!.from)).toBe(true);
+      expect(db.prepare("SELECT 1 FROM events WHERE type='rig.deleted' AND rig_id=?").get(rig.id)).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["nodes/dev.worker", "pods/dev", "release"])("%s returns a conflict and preserves the seat when rename recovery is unavailable", async target => {
+    migrate(db, ALL_MIGRATIONS);
+    const rig = setup.rigRepo.createRig("pending-removal");
+    const pod = new PodRepository(db).createPod(rig.id, "dev", "Development");
+    const node = setup.rigRepo.addNode(rig.id, "dev.worker", { podId: pod.id, runtime: "codex" });
+    db.prepare(`INSERT INTO seat_renames (rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('pending',?,'old.worker','dev.worker','old-worker@pending-removal','dev-worker@pending-removal','{}','{}',1)`).run(node.id);
+    const response = await setup.app.request(`/api/rigs/${rig.id}/${target}`, target === "release"
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: true }) }
+      : { method: "DELETE" });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, code: "seat_path_move_pending", error: expect.stringContaining("--rename-id") });
+    expect(setup.rigRepo.getRig(rig.id)?.nodes.map(node => node.id)).toContain(node.id);
   });
 
   it.each(["nodes/infra.server", "pods/infra"])("%s removal ignores its roster notice but still protects ordinary work", async target => {

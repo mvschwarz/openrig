@@ -455,7 +455,8 @@ can still race a capture and paste; the check is not atomic.
 
 Exit status:
   0  The message was typed into the seat, including "Typed into <seat>,
-     unconfirmed".
+     unconfirmed". Or it was kept as a queue row, not typed: exit 0,
+     including with --verify, which has nothing typed to check.
   1  It was refused. Or it reached no seat's terminal and was kept only in
      the outbox ("Recorded, not delivered"; the Destination status line says
      why: no seat or rig by that name, an archived rig, a hosted member, a
@@ -474,6 +475,7 @@ Exit status:
   2  This machine's daemon answered with a server error (HTTP 5xx). A
      native receipt's server error, a --json fan-out's and a --host send's
      exit 1.
+An exit status never means the agent read the message.
 Exit 0 alone doesn't prove the agent took the message: it doesn't tell "Sent
 to <seat>" from "Typed into <seat>, unconfirmed". Read the printed result, or
 the JSON outcome.

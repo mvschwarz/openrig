@@ -23,7 +23,7 @@ import type { Node, RigWithRelations, Snapshot, SnapshotData } from "../domain/t
 import { defaultProbeRuntimes, prepareNewKernelCwd } from "../domain/kernel-boot.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
-import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
+import { piRestoreForecast } from "../domain/pi-conversation-record.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { assessCurrentStateRehydrateEligibility } from "../domain/rehydrate-eligibility.js";
 import { currentRestoreSnapshot } from "../domain/current-restore-snapshot.js";
@@ -317,7 +317,7 @@ startupRoutes.get("/:rigId", async (c) => {
   if (!rig) return c.json({ ok: false, message: "Rig is no longer available." }, 404);
   const snapshot = currentSnapshot(c, rig);
   const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo(c).db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo(c).db, rig.rig.id), undefined, undefined, readRestorePoolState(repo(c).db, rig.nodes), seatsStoppedBeforeStart(repo(c).db, rig.nodes.map((node) => node.id)),
-    piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters")));
+    piRestoreForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters")));
   const observations = new Array<Awaited<ReturnType<typeof observeSeat>>>(rig.nodes.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(STARTUP_OBSERVE_CONCURRENCY, rig.nodes.length) }, async () => {
@@ -470,7 +470,7 @@ async function reviewSelectedHistory(c: Context, retained = false) {
   const forecast = buildRestorePlanPreview({ ...facts.rig, nodes: [facts.node] }, facts.snapshot,
     collectPreviewSessionRows(repo(c).db, { ...facts.rig, nodes: [facts.node] }, facts.snapshot), undefined, Date.now(), {},
     { nodeId, historySessionId: refs.historySessionId }, undefined, undefined, undefined,
-    piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
+    piRestoreForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
   const observed = await observeSeat(c, facts.rig, facts.node);
   // Only positive evidence of another conversation refuses; an unknown one is reported beside the saved forecast.
   const current = retained ? await currentConversation(c, facts.rig.rig.name, facts.node, refs, facts.snapshot, observed) : undefined;
@@ -807,7 +807,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
       snapshot = dep<SnapshotCapture>(c, "snapshotCapture").captureSnapshot(rig.rig.id, "auto-rehydrate");
     }
     const forecast = buildRestorePlanPreview(selectedRig, snapshot, collectPreviewSessionRows(repo(c).db, selectedRig, snapshot), undefined, Date.now(),
-      {}, undefined, undefined, undefined, undefined, piWrittenConversationForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
+      {}, undefined, undefined, undefined, undefined, piRestoreForecast(repo(c).db, dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"))).nodes[0]!;
     if (history.length > 0 && forecast.intendedAction !== "resume-original") return c.json({ ok: false, code: "resume_unavailable", freshAllowed: forecast.freshRequired,
       message: forecast.reason ?? "The prior conversation cannot be resumed under this seat's configured policy. A fresh conversation needs a separate decision." }, 409);
     const result = await dep<RestoreOrchestrator>(c, "restoreOrchestrator").launchSingleNode(rig.rig.id, node.logicalId, {

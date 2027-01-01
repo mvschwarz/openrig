@@ -27,6 +27,17 @@ async function world(t, daemon, extra = {}) {
 }
 const SHIPPED = [{ id: 'files', name: 'Files', on: true }, { id: 'observatory', name: 'Observatory', on: false }];
 
+test('the apps this Studio ships carry each app\'s own one line from Core (its manifest\'s summary), as text, bounded', async (t) => {
+  // Core's answer, as studio-enable-app.ts shippedStudioApps writes it: a summary only where the manifest has one.
+  const apps = [{ id: 'herdr', name: 'Herdr', on: false, summary: "Every agent's terminal on one screen." }, { id: 'notes', name: 'Notes', on: false },
+    { id: 'observatory', name: 'Observatory', on: false, summary: 'x'.repeat(400) }, { id: 'odd', name: 'Odd', on: false, summary: 7 }];
+  const c = await core(t, { '/api/studio/apps/shipped': { status: 200, body: { apps } } });
+  const w = await world(t, c.url);
+  const got = (await (await w.get('/api/studio/apps/shipped')).json()).apps;
+  // 'herdr' is never offered (main's rule); the others carry their summary.
+  assert.deepEqual(got.map((a) => [a.id, a.summary ?? null]), [['notes', null], ['observatory', 'x'.repeat(200)], ['odd', null]]);
+});
+
 test('the apps this Studio ships: Core\'s list, read with the owner\'s token', async (t) => {
   const c = await core(t, { '/api/studio/apps/shipped': { status: 200, body: { apps: SHIPPED } } });
   const w = await world(t, c.url);

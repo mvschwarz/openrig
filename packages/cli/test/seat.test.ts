@@ -1994,6 +1994,27 @@ describe("seat request deadlines (#260)", () => {
 });
 
 
+describe("stopped-seat rename", () => {
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it("previews without an apply id and sends a stable id and reason only on apply", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, dryRun: true, willMutate: false } }, paths, bodies);
+    const preview = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--dry-run", "--json"]).then(() => undefined));
+    expect(preview.errors).toEqual([]);
+    expect(bodies).toEqual([{ source: "dev-impl@seat-rig", to: "build.impl", dryRun: true }]);
+    const applied = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--reason", "new role", "--rename-id", "rename-one", "--operator", "owner@seat-rig", "--json"]).then(() => undefined));
+    expect(paths).toEqual(["/api/seat/rename", "/api/seat/rename"]);
+    expect(bodies[1]).toEqual({ source: "dev-impl@seat-rig", to: "build.impl", dryRun: false, renameId: "rename-one", reason: "new role", operator: "owner@seat-rig" });
+    expect(applied.errors.join(" ")).toContain("--rename-id rename-one");
+    expect(JSON.parse(applied.logs.join("\n"))).toMatchObject({ ok: true });
+  });
+  it("refuses apply without a reason before sending anything", async () => {
+    const paths: string[] = [];
+    const output = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, paths)).parseAsync(["node", "rig", "seat", "rename", "dev-impl@seat-rig", "--to", "build.impl", "--json"]).then(() => undefined));
+    expect(paths).toEqual([]); expect(output.exitCode).toBe(1); expect(output.errors.join(" ")).toContain("--reason");
+  });
+});
+
 describe("#4265 checked handover", () => {
   const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";
   afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });

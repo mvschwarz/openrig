@@ -1721,6 +1721,17 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     expect((await asExternal("rig_queue_list", { all: true })).text).not.toContain("SECRET");
   });
 
+  it("keeps a not-taken network wait's kind and state for an assistant: it names no other item", async () => {
+    const { asExternal, mine } = await externalAndLead();
+    const id = await mine("Network work to a gone agent");
+    db.prepare("UPDATE queue_items SET destination_session = 'daemon@kernel' WHERE qitem_id = ?").run(id);
+    const wait = { kind: "not-taken", hubQitemId: null, localQitemId: null, blockerState: "woken-not-taken", observedAt: "2026-01-01T00:00:00.000Z", since: "2025-12-31T23:50:00.000Z" };
+    db.prepare(`INSERT INTO network_requests (local_qitem_id,binding_id,node_id,hub_url,hub_seat,peer,hub_qitem_id,body_sha256,created_at,remote_wait)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.example/mcp', 'member@hub', 'peer@hub', 'qitem-remote', 'hash', '2026-01-01', ?)`).run(id, JSON.stringify(wait));
+    const shown = await asExternal("rig_queue_show", { qitemId: id });
+    expect(shown.structured.item).toMatchObject({ networkWait: wait });
+  });
+
   it("projects an outside contact's wait as that wait, without the contact or the hub's words", async () => {
     const { asExternal, mine } = await externalAndLead();
     const id = await mine("Network work");

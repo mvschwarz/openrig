@@ -220,8 +220,8 @@ const W = Object.freeze({
     approve: "Approve this machine in Tailscale to finish.", admin: "Waiting for your Tailscale admin to approve this machine.",
     connected: (net, machine, ip, n) => `On ${net} as ${machine}${ip ? ` (${ip})` : ""}. ${n} device${n === 1 ? "" : "s"} online.`,
     off: "Tailscale is turned off on this machine.",
-    // A machine the person runs, where Tailscale exists but its owner hasn't switched it on (the provider's off: true).
-    offHere: "Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.", operator: "Run this once on the machine, then come back:",
+    // Joining from Studio isn't switched on here (the provider's off: true). It didn't run Tailscale, so it can't say whether it's running.
+    offHere: "Joining a Tailscale network from Studio isn't switched on for this machine, so Studio hasn't checked whether Tailscale is running. To join from here, ask your operator agent to switch it on.", operator: "Run this once on the machine, then come back:",
     askAdmin: "Tailscale changes need permission on this machine first. Ask your operator agent to allow them, then connect it here.",
     warn: (port) => `Every device on your Tailscale network can use this machine's agents. To limit that, edit your Tailscale access rules: remove or narrow the default rule that allows everything, then add this rule so only your devices can reach this machine on port ${port}.`,
     // One link beside the access-rule notice, to openrig.ai's own Tailscale help.
@@ -1005,8 +1005,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r?.state === "needs_operator" ? ((st.tsOperator = r.command || ""), null) : (st.tsOperator = null, r?.state === "bad_key") ? { text: "That doesn't look like a Tailscale auth key.", bad: true } : r?.state === "key_refused" ? { text: "Tailscale didn't accept that key. Check that it hasn't expired, or make a new one.", bad: true } : null });
       let chip = status("off", "Not connected"), body, acts = /** @type {any} */ (nothing);
       switch (t.ok === false ? "error" : t.state) {
-        // 'Coming soon' only where this machine's version really doesn't offer it; switched off on a self-hosted machine reads 'Off'.
-        case "not_set_up": if (t.off === true) { chip = status("off", "Off"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
+        // 'Coming soon' only where this machine's version really doesn't offer it; not switched on on a self-hosted machine reads 'Not set up'.
+        case "not_set_up": if (t.off === true) { chip = status("off", "Not set up"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
         case "not_installed": body = html`<p>${P.notInstalled}</p>`; break;
         case "not_running": body = html`<p>${P.notRunning}</p>`; break;
         case "off": body = html`<p>${P.off}</p>`; break;

@@ -29,6 +29,8 @@ export interface ContinuityState {
 }
 
 export interface Node {
+  /** Immutable seat-owned file placement when its current logical name differs from the storage key. */
+  seatStorageKey?: string;
   inputRoute?: "typed" | "native";
   id: string;
   rigId: string;
@@ -475,6 +477,8 @@ export type RigEvent =
   // settings.changed: an HTTP caller set or reset a setting that defines what this daemon may reach.
   // Stored, so a person asking later why the file surface changed has something to find.
   | { type: "settings.changed"; key: string; action: "set" | "reset" }
+  // A turn-on is about to restart Studio to add this app (studio-enable-app.ts announceTurningOn); open Studio pages say so.
+  | { type: "studio.app_turning_on"; id: string; name: string }
   // PL-004 Phase C: daemon-native Watchdog supervision tree events.
   // Three policies in scope (periodic-reminder, artifact-pool-ready,
   // edge-artifact-required); workflow-keepalive deferred to Phase D.

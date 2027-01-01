@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { workingSign, WORKING_SIGN_MS, ECHO_WORDS } from "../web/places/agents/index.mjs";
+import { workingSign, WORKING_SIGN_MS, ECHO_WORDS, readLine } from "../web/places/agents/index.mjs";
 
 const now = Date.parse("2026-12-10T01:00:00Z"), at = (ms) => new Date(now - ms).toISOString();
 const a = (o = {}) => ({ id: "lead@team", name: "lead", state: "running", ...o });
@@ -50,4 +50,17 @@ test("a refused message is kept across a reload, Not sent with its reason; never
   assert.match(src, /phase === "failed" \? \{ text, at, before, phase, why: why \?\? "", about: ab \?\? null, \.\.\.\(heldId \? \{ heldId, line: line \?\? "" \} : \{\}\) \}\s+: phase === "held" \? \{ text, at, before, phase, heldId: heldId \?\? null, line: line \?\? "", code: code \?\? null, heldLine: heldLine \?\? null, about: ab \?\? null \} : phase === "queueUnknown" \? \{ text, at, before, phase, queueUnknownAt: Number\.isFinite\(queueUnknownAt\) \? queueUnknownAt : at \} : \{ text, at, before \}\)/, "a refused one keeps its phase, reason, what it was about and the held message its Retry files again; a held one its phase, held id, line, reason code, machine line and what it was about; a maybe-filed request its phase");
   assert.match(src, /e\.phase === "failed" \? \{ id: \+\+echoIds, text: e\.text, at: e\.at, before: e\.before, phase: "failed", why:/, "restored as Not sent, with Retry");
   assert.match(src, /const wasFailed = again\?\.phase === "failed";\n\s+Object\.assign\(echo, \{ at: Date\.now\(\), phase: "sending" \}\);[^\n]*\n[^\n]*\n\s+if \(wasFailed\) keepUnconfirmed\(\);/, "while its Retry is on its way it isn't kept");
+});
+
+// While a turn-on restarts Studio, the Advisor's conversation said "The conversation couldn't be read: This
+// machine isn't answering." under the band. A read that never reached Studio says nothing here: the shell's one band says what's happening,
+// and the thread stays as it was until Studio answers.
+test("the read's line: nothing for a read that never reached Studio (the band speaks); Core's reason for any read it refused", () => {
+  assert.equal(readLine({ ok: false, status: 0, why: "This machine isn't answering." }), "");
+  assert.equal(readLine({ ok: false, status: 502, unreached: true, why: "This couldn't be loaded right now." }), "");
+  assert.equal(readLine({ ok: false, status: 503, why: "Its session record is busy." }), "The conversation couldn't be read: Its session record is busy.");
+  assert.equal(readLine({ messages: [], why: "Sending to agents isn't turned on for this machine." }), "Sending to agents isn't turned on for this machine.");
+  assert.equal(readLine({ messages: [] }), "");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /: readLine\(r, api\.machineName, slowSince, Date\.now\(\)\), readStatus\);/);
 });
