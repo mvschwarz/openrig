@@ -29,7 +29,7 @@ it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "ses
     const send = vi.fn(async()=>({ok:true,verified:true}));
     const queue = new QueueRepository(db,new EventBus(db),{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[]}),transport:{send}});
     const failure: RestoreDeliveryFailure = {sessionName:"writer@completion-notice",attemptId:"waiting",mapPath:"/maps/waiting/RESTORE-MAP.md",postRestoreAuditMode:"with_restore",
-      lastDelivery:{stage:"compliance_prompt",at:"2026-12-30T18:00:00Z",ok:false,reason,failures:2},
+      lastDelivery:{stage:"compliance_prompt",at:"2026-12-30T18:00:00Z",ok:false,reason,failures:2,...(reason==='restore_submission_unconfirmed'?{submissionStaged:true}:{})},
       pendingOverThreshold:{stage:"compliance_prompt",pendingSince:"2026-12-30T17:59:00Z",pendingMs:60_000,usedPercentage:92,thresholdPercent:80,sampledAt:"2026-12-30T18:00:00Z"}};
     await reportRestoreDeliveryFailure(db,queue,failure);
     const row = queue.getById("qitem-compaction-restore-waiting")!;
@@ -53,6 +53,30 @@ it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "ses
     expect(row.summary).not.toContain("compliance_prompt undeliverable");
     expect(row.body).toContain("No separate audit or repeated restore request is sent");
     expect(row.body).not.toContain("after repeated delivery failures");
+  } finally {db.close();}
+});
+
+it.each([false,undefined])("completion with unconfirmed unstaged submission settles notices without claiming delivery (staged=%s)", async submissionStaged => {
+  const db=createAllMigrationsTestDb();
+  try {
+    const rigs=new RigRepository(db),sessions=new SessionRegistry(db),rig=rigs.createRig("uncertain-completion");
+    const owner=rigs.addNode(rig.id,"owner",{runtime:"claude-code"}),seat=rigs.addNode(rig.id,"writer",{runtime:"claude-code"});
+    sessions.registerSession(owner.id,"owner@uncertain-completion");sessions.updateBinding(owner.id,{tmuxSession:"owner@uncertain-completion"});
+    sessions.registerSession(seat.id,"writer@uncertain-completion");rigs.addEdge(rig.id,owner.id,seat.id,"delegates_to");
+    const send=vi.fn(async()=>({ok:true,verified:true}));
+    const queue=new QueueRepository(db,new EventBus(db),{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[]}),transport:{send}});
+    const failure:RestoreDeliveryFailure={sessionName:"writer@uncertain-completion",attemptId:"uncertain",mapPath:"/maps/restore.md",postRestoreAuditMode:"with_restore",
+      lastDelivery:{stage:"compliance_prompt",at:"2027-01-01T00:00:00Z",ok:false,reason:"restore_submission_unconfirmed",submissionStaged,failures:2}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    const id="qitem-compaction-restore-uncertain";
+    expect(queue.getById(id)?.body).not.toContain("to release its hold");
+    failure.lastDelivery={...failure.lastDelivery,stage:"restore_prompt",failures:0};
+    await reportRestoreDeliveryFailure(db,queue,failure,{completed:true});
+    const row=queue.getById(id)!;
+    expect(row.state).toBe("done");expect(row.summary).toContain("submission remains unconfirmed");
+    expect(row.summary).not.toContain("delivered");expect(row.resolution).toContain("not confirmed delivery");
+    await reportRestoreDeliveryFailure(db,queue,failure,{completed:true});
+    expect(send).toHaveBeenCalledTimes(1);
   } finally {db.close();}
 });
 

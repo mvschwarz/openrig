@@ -33,15 +33,16 @@ function fixture(observeSubmissions=false){
  const writes:string[]=[];
  // onWrite sees each text as it is written; busy holds the seat non-idle; failCompact loses a /compact's result; box is
  // what the seat's input box reads.
- const hooks:{onWrite?:(text:string)=>void;busy?:boolean;unreadable?:boolean;needsInput?:boolean;draft?:boolean;runtimeState?:'idle_shell'|'conflict';failCompact?:boolean;box?:string}={};
+ const hooks:{onWrite?:(text:string)=>void;busy?:boolean;unreadable?:boolean;needsInput?:boolean;draft?:boolean;runtimeState?:'idle_shell'|'conflict';failCompact?:boolean;box?:string;otherHook?:boolean}={};
+ const eventBus=observeSubmissions?new EventBus(db):undefined;
  const policy:ClaudeCompactionPolicy={preparationRoot:'',enabled:true,thresholdPercent:80,preCompactInstruction:'Write a restore map.',compactInstruction:'',messageInline:'',messageFilePath:'',postRestoreAuditInstruction:''};
- const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter'))body='';return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
+ const tmux={probeSession:vi.fn(async()=>({state:'present'})),sendKeys:vi.fn(async(_:string,keys:string[])=>{if(keys.includes('Enter')){body='';if(hooks.otherHook)eventBus?.emit({type:'agent.activity',rigId:'fixture',nodeId:'node-one',sessionName:seat,runtime:'claude-code',activity:{state:'running',reason:'Notification',evidenceSource:'runtime_hook',sampledAt:new Date(clock).toISOString(),eventAt:new Date(clock).toISOString(),rawEvent:'Notification'}} as never);}return{ok:true};}),sendText:vi.fn(async(_:string,text:string)=>{
   writes.push(text);body+=text;hooks.onWrite?.(text);
   return hooks.failCompact&&text.startsWith('/compact')?{ok:false,code:'tmux_error',message:'the result was lost'}:{ok:true};
  })};
  const guard=new SeatDeliveryGuard(db,()=>({nodeId:'node-one',session:seat,pane:'%1',occupant:generation}));
  Object.assign(tmux,{deliveryGuard:guard});
- const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:new SessionRegistry(db),...(observeSubmissions?{eventBus:new EventBus(db)}:{}),tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
+ const transport=new SessionTransport({db,rigRepo:{} as any,sessionRegistry:new SessionRegistry(db),...(eventBus?{eventBus}:{}),tmuxAdapter:tmux as any,sleep:async(ms)=>{clock+=ms;},now:()=>new Date(clock),monotonicNow:()=>clock,waitForIdlePollMs:5});
  (transport as any).getSessionMeta=()=>({runtime:'claude-code',attachmentType:'tmux',nodeId:'node-one',pane:'%1',occupant:generation,resumeToken:'native-one'});
  (transport as any).claudeDeliveryObservation=async()=>({state:hooks.runtimeState??'unknown',detail:'injected process observation'});
  (transport as any).classifySendReadiness=async()=>({state:hooks.unreadable?'unknown':hooks.needsInput||hooks.draft?'needs_input':hooks.busy?'running':'idle',reason:hooks.draft?'prompt_draft':'fixture',evidenceSource:hooks.draft?'pane_heuristic':'fixture'});
@@ -263,6 +264,35 @@ it.each([false,true])('a combined restore left unconfirmed stays held across rea
  if(manual)expect((await stateOf(restarted)).state).toMatchObject({stage:'compact-sent',operatorInitiated:true});
  restarted.cancelPreparation(seat);expect(restarted.getOwedRestore(seat)).toBeNull();
  expect(completed).not.toHaveBeenCalled();expect(enter).toHaveBeenCalledTimes(3);expect(f.body()).toBe(staged);
+});
+
+it.each([false,true])('an empty-box unconfirmed combined restore finishes uncertainly after readiness and restart (manual=%s)',async manual=>{
+ const f=fixture(true);f.policy.postRestoreAuditMode='with_restore';const completed=vi.fn(async()=>{});
+ const e=manual?f.daemon():await compactedBy(f);
+ if(manual){
+  f.policy.enabled=false;f.hooks.onWrite=text=>{if(text.includes('Write a restore map.'))completeMap(e);};
+  expect(await e.triggerManualCompact({...high,cwd:null},{operatorInitiated:true})).toMatchObject({triggered:true});
+  f.hooks.onWrite=undefined;
+ }
+ await staleTick(e);
+ const record=recordFile(e),send=vi.spyOn(f.transport,'send');
+ f.hooks.otherHook=true;
+ Object.assign(f.tmux,{capturePaneContent:async()=>`● Previous turn\n${'─'.repeat(40)}\n❯ ${f.body()}\n${'─'.repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`,lastClientActivity:async()=>null});
+ await staleTick(e);
+ expect(await send.mock.results[0]!.value).toMatchObject({ok:true,submission:'unconfirmed',verified:false,outcome:'rendered-unconfirmed'});
+ expect(f.body()).toBe('');expect(restores(f)).toHaveLength(1);
+ const enters=f.tmux.sendKeys.mock.calls.length;
+ const ready=vi.spyOn(f.transport,'waitForRestoreReadiness').mockResolvedValue({ok:true,sessionName:seat,sent:false,inputPhase:'not_reached',activity:{state:'idle',reason:'fixture',evidenceSource:'pane_heuristic'}});
+ const restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
+ await staleTick(restarted);
+ expect(ready).toHaveBeenCalled();expect(restarted.getOwedRestore(seat)).toBeNull();
+ expect(restarted.hasPendingPostCompactStage(seat)).toBe(false);
+ expect(completed).toHaveBeenCalledTimes(1);
+ expect(completed).toHaveBeenCalledWith(expect.objectContaining({lastDelivery:expect.objectContaining({ok:false,reason:'restore_submission_unconfirmed',outcome:'rendered-unconfirmed',submissionStaged:false})}));
+ expect(JSON.parse(readFileSync(record,'utf8'))).toMatchObject({phase:'done',lastDelivery:{ok:false,reason:'restore_submission_unconfirmed',submissionStaged:false}});
+ for(let i=0;i<3;i++)await staleTick(restarted);
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(f.tmux.sendKeys.mock.calls).toHaveLength(enters);
+ expect(completed).toHaveBeenCalledTimes(1);
 });
 
 it('a delivered manual combined restore recovers restore-sent and can complete with automatic compaction off',async()=>{

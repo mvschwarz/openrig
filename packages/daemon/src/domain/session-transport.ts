@@ -2709,6 +2709,8 @@ export interface SendResult {
    *  under transport.verify_input_box, whose own rule decides. Absent where the seat's hooks aren't known to report,
    *  unless OpenRig's own text was still in the input box after the retries (then `unconfirmed`). */
   submission?: "reported" | "unconfirmed";
+  /** For an unconfirmed submission, whether OpenRig's text is known to remain in the input box. */
+  submissionStaged?: boolean;
   checkedIdentity?: ExpectedConversation;
   identityContract?: 1;
   existingInput?: ExistingInput;
@@ -5542,7 +5544,7 @@ export class SessionTransport {
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
     const reported = submission?.state === "reported";
     const submissionResult: Partial<SendResult> = {
-      ...(submission?.state === "reported" ? { submission: "reported" as const } : submission?.state === "unconfirmed" ? { submission: "unconfirmed" as const } : {}),
+      ...(submission?.state === "reported" ? { submission: "reported" as const } : submission?.state === "unconfirmed" ? { submission: "unconfirmed" as const, submissionStaged: submission.staged } : {}),
       ...(ownLeftoverSubmitted ? { ownPasteSubmitted: true as const } : {}),
     };
 

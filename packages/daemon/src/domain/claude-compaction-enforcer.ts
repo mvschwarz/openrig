@@ -619,6 +619,7 @@ export interface RestoreDeliveryAttempt {
   /** Retain a partial input effect until this stage advances, including across retries and restart. */
   sent?: boolean;
   inputPhase?: SendResult["inputPhase"];
+  submissionStaged?: SendResult["submissionStaged"];
   activity?: Pick<NonNullable<SendResult["activity"]>, "state" | "reason" | "evidenceSource">;
   errorClass?: string;
   failures: number;
@@ -1729,7 +1730,8 @@ export class ClaudeCompactionEnforcer {
       ? ` Pending for ${formatPendingDuration(pendingMs)} (since ${pendingSince}).` : "";
     if (this.isCombinedCompletionWait(sessionName)) {
       if (record?.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
-        return { stage, held: true, ...last, ...pending, detail: `The restore request was rendered, but its submission is unconfirmed; it may still be staged in the input box. Readiness cannot confirm delivery. OpenRig keeps this attempt held and sends neither a second restore nor a separate audit. Inspect the pane before deciding whether to submit it; cancel the managed attempt to release its hold.${pendingDetail}` };
+        if (lastDelivery?.submissionStaged === true) return { stage, held: true, ...last, ...pending, detail: `The restore request was rendered, but its submission is unconfirmed; it is still staged in the input box. Readiness cannot confirm delivery. OpenRig keeps this attempt held and sends neither a second restore nor a separate audit. Inspect the pane before deciding whether to submit it; cancel the managed attempt to release its hold.${pendingDetail}` };
+        return { stage, held: failed && lastDelivery?.stage === "compliance_prompt", ...last, ...pending, detail: `The restore request's submission is unconfirmed, with no text known to remain staged. Completion follows normal audit readiness without confirming delivery; no second restore or separate audit is sent.${pendingDetail}` };
       }
       return { stage, held: failed, ...last, ...pending, detail: `The restore request was delivered. Completion follows the normal audit readiness, including its bounded unknown-activity fallback; no separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held until that check ends.${pendingDetail}${lastDelivery?.stage === "compliance_prompt" ? ` Last readiness result: ${lastDelivery.reason}.` : ""}` };
     }
@@ -2066,7 +2068,7 @@ export class ClaudeCompactionEnforcer {
       : result.inputPhase === "attempted" || previousEffect?.inputPhase === "attempted" ? "attempted" : result.inputPhase;
     const inputSent = result.sent === true || previousEffect?.sent === true ? true : result.sent;
     // Active work is the expected wait between restore steps, not an undeliverable stage.
-    const waiting = !unconfirmed && result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
+    const waiting = !(unconfirmed && prior?.submissionStaged === true) && result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
     const unknownReadinessPolls = !result.ok && result.reason === "target_activity_unknown"
       ? (prior?.stage === stage ? prior.unknownReadinessPolls ?? 0 : 0) + 1 : 0;
     // Retain the earlier input-box diagnostic separately from unknown pane readiness.
@@ -2077,6 +2079,7 @@ export class ClaudeCompactionEnforcer {
       stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: unconfirmed ? "restore_submission_unconfirmed" : result.reason ?? "send_failed",
       ...(result.outcome ? { outcome: result.outcome } : {}),
       ...(inputPhase ? { inputPhase } : {}), ...(inputSent !== undefined ? { sent: inputSent } : {}),
+      ...(unconfirmed && typeof prior?.submissionStaged === "boolean" ? { submissionStaged: prior.submissionStaged } : {}),
       ...(result.inputReadFailure ? { inputReadFailure: result.inputReadFailure } : {}),
       ...(result.activity ? { activity: { state: result.activity.state, reason: result.activity.reason, evidenceSource: result.activity.evidenceSource } } : {}),
       ...(errorClass ? { errorClass } : {}), failures: waiting ? 0 : (prior?.failures ?? 0) + 1,
@@ -2281,7 +2284,7 @@ export class ClaudeCompactionEnforcer {
       const unconfirmed: RestoreDeliveryAttempt | undefined = withRestore && restore.submission === "unconfirmed"
         ? { stage: "restore_prompt", at: new Date(this.now()).toISOString(), ok: false,
           reason: "restore_submission_unconfirmed", outcome: restore.outcome, sent: restore.sent,
-          inputPhase: restore.inputPhase, failures: 1 }
+          inputPhase: restore.inputPhase, submissionStaged: restore.submissionStaged, failures: 1 }
         : undefined;
       if (!unconfirmed) {
         this.reportIdentityFreeDelivery(input, "restore_prompt");
@@ -2309,7 +2312,7 @@ export class ClaudeCompactionEnforcer {
         const ready = await this.sessionTransport.waitForRestoreReadiness(input.sessionName, { ...sendOpts, readinessFromPaneOnly: true });
         if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
         if (input.isObservationCurrent && !input.isObservationCurrent()) return { triggered: false, reason: "stale_observation" };
-        if (holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
+        if (holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed" && holder.record.lastDelivery?.submissionStaged === true) {
           const prior = holder.record.lastDelivery;
           this.recordRestoreFailure(input.sessionName, pendingStage, holder, {
             ok: false, reason: "restore_submission_unconfirmed", outcome: "rendered-unconfirmed",
@@ -2327,8 +2330,11 @@ export class ClaudeCompactionEnforcer {
         const unknown = ready.activity?.state === "unknown";
         const usage = !unknown && requestedAt !== undefined && Number.isFinite(sampledAt) && sampledAt > requestedAt ? input.usedPercentage : null;
         if (unknown) console.warn("[compaction] restore completion readiness remained unknown; no extra input sent", { sessionName: input.sessionName, attemptId });
-        const delivered: RestoreDeliveryAttempt = { stage: "restore_prompt", ok: true,
+        const unconfirmed = holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed";
+        const prior = holder?.record.lastDelivery;
+        const delivered: RestoreDeliveryAttempt = { stage: "restore_prompt", ok: !unconfirmed,
           at: new Date(requestedAt ?? this.now()).toISOString(), reason: holder?.record.restoreDeliveryCaveat ?? "delivered", failures: 0,
+          ...(unconfirmed ? { outcome: "rendered-unconfirmed", submissionStaged: prior?.submissionStaged, sent: prior?.sent, inputPhase: prior?.inputPhase } : {}),
           ...(unknown ? { unknownAllowed: true } : {}) };
         return this.finishPostCompactRestore(input, policy, delivered, isCurrentAfterSend, usage);
       }
