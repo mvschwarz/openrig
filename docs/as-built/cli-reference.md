@@ -166,7 +166,20 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon status` | — | — |
 | `rig daemon restart` | — | — |
 | `rig daemon startup` | `[on\|off]` | `--print` |
+| `rig daemon rig-links` | — | `--point-to <path>`<br>`--json` |
 | `rig daemon logs` | — | `--follow` |
+
+A seat launch puts a folder first on the seat's PATH, holding one `rig` link to the CLI that launched it
+(`$OPENRIG_HOME/run/seat-bin/<folder>/rig`). When the daemon starts, it points the links OpenRig made in its home at its
+own CLI, so a seat kept running across an upgrade to an install in another folder runs that CLI at its next `rig` call.
+A link counts as OpenRig's only when its folder is named for where it leads, or the home's record
+(`run/seat-bin-links.json`) says OpenRig pointed it there. A folder holding anything besides `rig`, a `rig` that isn't a
+link, or a link something else changed is left as it is and named in `daemon.log`. Windows folders hold scripts, not
+links, and are left alone. `rig daemon rig-links` lists where each link leads, with no daemon needed; `--point-to` points
+the links OpenRig made at another installed OpenRig CLI (its package folder or rig entry file) and exits 1 when one
+couldn't be pointed. Run it with the daemon stopped before starting a release that doesn't point the links itself
+(0.8.5 or earlier), so that release's launches find their own link, and before removing the current release, whose
+`rig` has this command.
 
 ### status
 
@@ -276,6 +289,7 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
   `groups`, `warnings` and `participantFile`. `default` with no argument prints the current default and its source
   (`chosen` or `only-person`), or `null` with the reason. See `docs/reference/gateway-participants.md`.
 - `human set <entityId> slack-subscription <value>` — sets the person's Slack subscription: `every-ask` (the default) posts every ask to them to Slack; `urgent-only` posts only asks created with `--alert`, and other asks wait on Steering and the TUI; `unset` removes the authored subscription so the default applies. `human show` prints the value with its origin, `authored` or `default` (`slack-subscription: every-ask (default)`); `--json` carries it as `record.slackSubscription` `{ value, source }`.
+- `human set <entityId> permission-alert-delay <minutes|unset>` — when a seat stops at a permission prompt, adds a minimum wait of that many minutes (a whole number, 1 or more) before OpenRig's alert posts to this person, and posts nothing if the prompt is answered first. The longer of this setting and any existing delivery deferral applies: an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10. The alert still reaches agents at once. `unset` (the default) removes only this extra minimum; existing deferrals still apply. `human show` prints `permission-alert-delay: 10 minute(s) (authored)` or `none, posts at once (default)`; `--json` carries it as `record.prefs.permissionAlertDelayMinutes` `{ value, source }` (`value` is null when unset). See `docs/reference/slack-app-setup.md`.
 - `human set <entityId> binding.<n> <spec|unset>` — replaces `binding.<n>` with a full `kind:connectorRef:secretsRef:role[:handle=<id>]` spec, or removes that slot when `<value>` is `unset`. Removing a binding keeps the person, their preferences, their other bindings and their open questions, and prints `remainingBindings` (with their shifted `binding.<n>` slot indexes; the primary's slot shifts down too when a lower-index secondary is removed) plus `note`. No replacement `primary` is chosen silently: unsetting a `primary` while secondary bindings remain is refused, teaching how to replace the primary slot in place, promote an existing secondary binding (first save that binding's full spec from `rig gateway human show <entityId> --json`, then unset that secondary slot, then find the primary's current slot in `remainingBindings` or `rig gateway human show <entityId> --json` and set it to the saved spec with role `primary` — promotion replaces the former primary binding, and its connector reference and inbound handle are not retained as a secondary), or unset the secondary slots first using their current slot indexes from `remainingBindings` or `rig gateway human show <entityId>` and finish at `binding.0` when removing every binding. Removing the last binding makes the current delivery episode inactive so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain, and the current delivery-outcome display may disappear while historical receipt notes remain); it does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.
 
 ### parked

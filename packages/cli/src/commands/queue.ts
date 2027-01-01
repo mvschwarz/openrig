@@ -2604,19 +2604,50 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("tag <qitemId>")
-    .description("Add tags to a qitem in any state, changing nothing else: its existing tags stay, a tag it already has adds nothing, and a closed row stays closed. The tags added are recorded on the row's history with who added them. Tags are never removed or rewritten.")
-    .requiredOption("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .description("Add tags to a qitem in any state, and correct where it's filed, changing nothing else: its other tags stay, a tag it already has adds nothing, and a closed row stays closed. --remove takes away a project:, mission: or slice: tag in the same write as --add (no other tag can be removed), so a misfiled row moves on that same row. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and you're told its tags now. A correction (with --remove) that also passes --expect-filing (the filingTransitionId from your read) is refused the same way after any filing change since that read, one back to the same tags included; an addition alone isn't checked. The change is recorded on the row's history with who made it.")
+    .option("--add <tag>", "A tag to add, exact and case-sensitive; repeat for several (commas are literal)", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--remove <tag>", "A project:, mission: or slice: tag to take away in the same write; repeat for several", (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .option("--expect-filing <id>", "With --remove: the filingTransitionId from the rig queue show you decided on (none for a row with no correction yet). Then any change to the row's filing since that read, even one back to the same tags, means nothing is written; without it, only a removed tag that's already gone is caught. An addition alone isn't checked")
     .option("--json", "JSON output for agents")
-    .action(async (qitemId: string, opts: { add: string[]; json?: boolean }) => {
+    .action(async (qitemId: string, opts: { add: string[]; remove: string[]; expectFiling?: string; json?: boolean }) => {
       // The actor is the seat itself (X-OpenRig-Session, stamped by DaemonClient), as for update.
       if (!requireSeatSession("actor")) return;
+      if (opts.add.length + opts.remove.length === 0) {
+        console.error("Give --add <tag>, --remove <tag>, or both.");
+        process.exitCode = 1;
+        return;
+      }
+      const expectFiling = opts.expectFiling === undefined ? undefined : opts.expectFiling === "none" ? null
+        : /^[1-9]\d*$/.test(opts.expectFiling) && Number.isSafeInteger(Number(opts.expectFiling)) ? Number(opts.expectFiling) : NaN;
+      if (Number.isNaN(expectFiling)) {
+        console.error("--expect-filing takes the filingTransitionId you read (a positive whole number), or none.");
+        process.exitCode = 1;
+        return;
+      }
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.post<{ added?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: opts.add });
+        const res = await client.post<{ added?: unknown; removed?: unknown; changed?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}/tags`,
+          { add: opts.add, ...(opts.remove.length ? { remove: opts.remove } : {}), ...(expectFiling !== undefined ? { expectFilingTransitionId: expectFiling } : {}) });
         const added = res.status < 400 && Array.isArray(res.data?.added) ? res.data.added as string[] : undefined;
         if (!added) return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
-        if (opts.json) console.log(JSON.stringify(res.data));
-        else console.log(added.length > 0
+        // A daemon from before --remove adds the tags and answers without `removed`: the removal didn't happen, so say so, never "Changed".
+        if (opts.remove.length && !Array.isArray(res.data?.removed)) {
+          const notRemoved = `Not removed from ${qitemId}: ${[...new Set(opts.remove)].join(", ")}. This daemon doesn't take --remove (it's older than this CLI), so nothing was removed.`;
+          if (opts.json) console.log(JSON.stringify(res.data));
+          else console.log(added.length > 0 ? `Added to ${qitemId}: ${added.join(", ")}` : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
+          console.error(notRemoved);
+          process.exitCode = 1;
+          return;
+        }
+        if (opts.json) { console.log(JSON.stringify(res.data)); return; }
+        if (opts.remove.length) {
+          const removed = Array.isArray(res.data?.removed) ? res.data.removed as string[] : [];
+          console.log(res.data?.changed === false
+            ? `Already so: ${qitemId} has ${opts.add.length ? [...new Set(opts.add)].join(", ") : "none of the removed tags"}${opts.add.length ? ` and none of ${[...new Set(opts.remove)].join(", ")}` : ""}`
+            : `Changed ${qitemId}: removed ${removed.join(", ") || "nothing"}; added ${added.join(", ") || "nothing"}`);
+          return;
+        }
+        console.log(added.length > 0
           ? `Added to ${qitemId}: ${added.join(", ")}`
           : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
       });
@@ -2815,7 +2846,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem. Replaces the source row's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; a named project replaces both)")
     .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")
@@ -2932,7 +2963,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem. Replaces the source row's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; a named project replaces both)")
     .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")

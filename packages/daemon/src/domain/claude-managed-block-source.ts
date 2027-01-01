@@ -11,7 +11,12 @@ export interface ClaudeManagedBlockRefresh {
   warning?: string;
 }
 
-/** #4547: the Claude managed-block destination for a fresh Claude launch, re-read from the rig spec the rig was brought up
+/** How this relates to the refresh of OpenRig's blocks (restore-guidance, seat-freshness): this picks which file a fresh
+ *  Claude launch writes OpenRig's blocks to; that refresh decides what OpenRig's blocks hold, from their current sources,
+ *  in the file the seat already uses at a resume or a managed compaction. A resume never picks the file again, and this
+ *  never changes what a block says.
+ *
+ *  #4547: the Claude managed-block destination for a fresh Claude launch, re-read from the rig spec the rig was brought up
  *  from, so an edit to `managed_blocks.claude-code` reaches the next fresh launch. A rig whose spec path wasn't recorded
  *  as absolute, or whose spec is gone, keeps its saved destination; one whose spec can't be read or applied keeps it too,
  *  with a warning. Before the shared rig setting changes, every Claude seat whose saved startup context still follows it

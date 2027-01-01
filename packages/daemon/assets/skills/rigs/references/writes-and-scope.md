@@ -26,15 +26,32 @@ person's machine; it gives you, the agent reading this, no permission, and nothi
 on it. Tell the person in plain words, in setup's one message
 ("OpenRig's own helper agents work without asking you each time"), before you start OpenRig, and point them to the
 exact settings in [OpenRig's setup reference](https://openrig.dev/docs/setup-reference#before-you-start), so
-they can choose stricter approvals first. If they'd rather approve more themselves, a per-seat choice selects different native permission
+they can choose stricter approvals first. A rule about particular actions, such as "ask me before deletes, pushes, publishing, files outside
+~/project or the network", is an approval rule ("Asked first, or kept inside", below), not a choice to approve every
+step: keep OpenRig's helpers on this default, and carry the rule to the operator as it is, not as a Manual choice. If they
+want a Claude Code seat to stop at those actions itself, `rig seat set-permissions <seat> --rules <file> --reason "<why>"`
+with an ask list, such as `{"ask": ["Bash(rm *)", "Bash(git push *)", "Bash(npm publish *)"]}`, has Claude Code ask
+before each of those commands (one written another way, such as `git -C <dir> push`,
+doesn't match, and the network needs more rules, such as for `WebFetch`, `WebSearch`, `curl` and MCP tools); the file replaces the seat's recorded rules, so include any it already has.
+Saving rules can also change how a new team's Claude Code seat starts: when its mode is the Auto OpenRig chose for it,
+the rules take that Auto's place, so the seat starts in Claude Code's own default mode from its settings, which can be
+Manual and ask before most steps; a mode chosen for the seat, or a permission policy, keeps deciding. Say so before you save them, and keep their rules as they are rather than forcing Auto. If they'd rather approve each step
+themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
-The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
+Say what that costs before you set it: under a chosen mode the default's allowances don't apply, so in Manual a seat
+asks before most commands and edits, OpenRig's own housekeeping included, which can mean dozens of prompts before the
+team's first result. Recommend the default unless they ask for Manual, or to be asked before every step (a general "ask me
+first", which is a Manual choice); if they do, set it. The kernel's seats start once
+with the default, so start OpenRig the usual way and set the choice once they exist (for a new team, the operator sets it before
+the team first starts), not by skipping the kernel (`--no-kernel`) or by starting it or a team from copied specs. A
+choice applies from that seat's next launch, or at once, on their yes, with
+`rig seat launch <seat> --fresh --stop --reason "<why>"`, which starts the seat again in a new conversation. For a Claude Code seat,
 `rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
 modes the installed Claude Code offers when it's set); the seat's existing allow rules, and the read grants OpenRig adds so
 the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <seat> --codex-permissions <file> --reason
 "<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
 asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
-`--operator <address>` to either command, or have OpenRig's operator run it.
+`--operator <address>` to any of these commands, or have OpenRig's operator run it.
 
 **Say what the stock agents' online tools are before the first start, in the message that says what you'll run:**
 setup's message, or, when setup has already run, the one before `rig daemon start` or a team start. Use these words or the

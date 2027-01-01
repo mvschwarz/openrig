@@ -8,6 +8,7 @@ import type { RigRepository } from "./rig-repository.js";
 import type { SnapshotRepository } from "./snapshot-repository.js";
 import type { RestoreOrchestrator } from "./restore-orchestrator.js";
 import { validateSessionFileFormat } from "./resume-token-validation.js";
+import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
 
 export const HISTORY_REF_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -76,9 +77,10 @@ export function listSharedHistories(
   const archived = deps.rigRepo.db.prepare("SELECT archived_at FROM rigs WHERE id=?").get(rigId) as { archived_at: string | null } | undefined;
   if (archived?.archived_at) return seatUnavailable();
   const retained = selection?.retained ? deps.snapshotRepo.selectRestoreUsable(rigId, selection.snapshotId) : null;
-  const snapshot = selection?.retained ? (retained?.ok ? retained.snapshot : null)
+  let snapshot = selection?.retained ? (retained?.ok ? retained.snapshot : null)
     : currentRestoreSnapshot(deps.rigRepo.db, deps.snapshotRepo, rig, node.id);
   if (!snapshot || !HISTORY_REF_RE.test(snapshot.id) || snapshot.data.rig.id !== rigId) return sourceUnavailable(rig.rig.name);
+  snapshot = { ...snapshot, data: snapshotWithCurrentSeatNames(deps.rigRepo.db, snapshot.data) };
   // A same-name replacement, omitted roster member, or runtime switch is not
   // the same saved seat. Never borrow a captured row from another node.
   const savedNode = snapshot.data.nodes.find((entry) => entry.id === node.id && entry.logicalId === node.logicalId);

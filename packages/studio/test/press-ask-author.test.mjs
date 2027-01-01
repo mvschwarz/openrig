@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import home, { barTpl, PWORDS } from "../web/places/home/index.mjs";
-import agentsPlace, { setConversationDraft, takeArrival } from "../web/places/agents/index.mjs";
+import agentsPlace, { kept as browserStore, setConversationDraft, takeArrival } from "../web/places/agents/index.mjs";
 import { agentsOf } from "../web/places/work/list.mjs";
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
@@ -55,14 +55,14 @@ test("pressing Ask puts the piece in the author's Conversation box (the Welcome 
   const about = PWORDS.aboutPiece("post", "Checkout", "2026-12-03/posts/checkout.md");
   const attrs = /** @type {Record<string, string>} */ ({ "data-ask-author": AUTHOR, "data-ask-about": about });
   el.onclick({ target: { closest: (/** @type {string} */ s) => (s === "[data-ask-author]" ? { getAttribute: (/** @type {string} */ k) => attrs[k] ?? null } : null) } });
-  assert.equal(kept.get(`draft:${JSON.stringify([AUTHOR, ""])}`), about, "the box holds the piece, the person's to send or change");
-  assert.ok(kept.get(`arrive:${AUTHOR}`), "the Conversation takes the box's focus when it opens");
+  assert.equal(browserStore(c).get(`draft:${JSON.stringify([AUTHOR, ""])}`), about, "the box holds the piece, the person's to send or change");
+  assert.ok(browserStore(c).get(`arrive:${AUTHOR}`), "the Conversation takes the box's focus when it opens");
 });
 
 test("a second Ask replaces an earlier Ask's unsent words, but never words the person typed or changed", () => {
   const kept = new Map();
   const c = { ...ctx, workspace: "W", store: { get: (/** @type {string} */ k, /** @type {any} */ d) => (kept.has(k) ? kept.get(k) : d), set: (/** @type {string} */ k, /** @type {any} */ v) => kept.set(k, v) } };
-  const box = () => kept.get(`draft:${JSON.stringify([AUTHOR, ""])}`);
+  const box = () => browserStore(c).get(`draft:${JSON.stringify([AUTHOR, ""])}`);
   const A = PWORDS.aboutPiece("post", "Checkout", "2026-12-03/posts/checkout.md"), B = PWORDS.aboutPiece("journal", "Booking", "2026-12-03/journals/booking.html");
   assert.equal(setConversationDraft(c, AUTHOR, A), true);
   // Back without sending, then Ask on another piece by the same author: the box names the new piece, and no "already had words" notice.
@@ -70,7 +70,7 @@ test("a second Ask replaces an earlier Ask's unsent words, but never words the p
   assert.equal(box(), B);
   assert.deepEqual(takeArrival(c, AUTHOR), { kept: false, send: false });
   // The person adds their question to it and leaves without sending: a later Ask keeps their words and says so.
-  kept.set(`draft:${JSON.stringify([AUTHOR, ""])}`, `${B}is it done?`);
+  browserStore(c).set(`draft:${JSON.stringify([AUTHOR, ""])}`, `${B}is it done?`);
   assert.equal(setConversationDraft(c, AUTHOR, A), false, "the person's own words are kept");
   assert.equal(box(), `${B}is it done?`);
   assert.deepEqual(takeArrival(c, AUTHOR), { kept: true, send: false });
