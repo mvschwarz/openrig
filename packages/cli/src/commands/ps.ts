@@ -2291,8 +2291,9 @@ async function runFanOutPs(
         // --full (the invariant's last rung; validated as -A-only upstream).
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
+        const nodesQuery = opts.json && shaping.fields && !shaping.fields.includes("modelObservation") ? "?model=false" : "";
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, { headers, redirect });
           if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
