@@ -3,6 +3,7 @@ import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObser
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasReleased, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
@@ -165,6 +166,14 @@ const CONTINUITY_ARMED_STATUSES: ReadonlySet<RestoreNodeResult["status"]> = new 
 
 /** A seat restored although its tmux liveness probe failed: a failed probe isn't proof of a live seat, so the restore goes on
  *  and says so (subset launch and whole-rig restore alike; the whole-rig restore names the seat's own result). */
+/** How many times a whole-rig restore chooses its seat leases before it reports what its re-check found (LeaseChoiceChanged). */
+const LEASE_CHOICE_TRIES = 3;
+
+/** Thrown inside the leases, before any change, when the re-check disagrees with the lease choice: restore chooses again. */
+class LeaseChoiceChanged extends Error {
+  constructor() { super("The seats' state changed between the lease choice and the re-check; choosing the leases again."); }
+}
+
 function probeUnknownWarning(logicalId: string, outcome?: string): string {
   // A whole-rig restore reports it after the seat's restore, with what that restore did (a launch, or no session started).
   if (outcome !== undefined) return `liveness_probe_unknown: restore went ahead for '${logicalId}' despite a failed tmux liveness probe; its result: ${outcome}. Verify no live seat was squatted.`;
@@ -515,6 +524,8 @@ export class RestoreOrchestrator {
     automatic?: boolean;
     /** Internal: this call runs inside the seat leases restore itself chose (below), so it doesn't choose them again. */
     leasesTaken?: boolean;
+    /** Internal: a later lease choice is still possible, so a re-check that disagrees with this one asks for it (LeaseChoiceChanged). */
+    leaseChoiceRetry?: boolean;
     /** Exact automatic attempt selected after startup reconciliation. */
     interruptedKernelRestore?: InterruptedKernelRestore;
     /** Internal exact occupants selected after the unattended attempt has settled. */
@@ -583,9 +594,22 @@ export class RestoreOrchestrator {
       // place, below), so it gets a custody lease, which never types: a draft-aware or paused live seat doesn't refuse the
       // whole restore. The classification runs again under the leases, and a seat that changed meanwhile is handled as that
       // re-check finds it. An explicit replacement keeps its writing leases on every selected seat.
-      const liveNow = replacements.length ? new Set<string>() : await this.liveNodeIds(rigId);
-      return guard.lifecycle(guardedIds.filter(id => !liveNow.has(id)), () => this.restore(snapshotId, { ...opts, leasesTaken: true }),
-        guardedIds.filter(id => liveNow.has(id)));
+      // When the re-check disagrees with this choice before any change (a custody seat no longer live), or the guard refuses a
+      // writing lease (a draft-aware seat that came up since the look), the leases are given back and chosen again, up to
+      // LEASE_CHOICE_TRIES times. After the last, the re-check's findings are reported as they are.
+      for (let attempt = 1; ; attempt++) {
+        const last = attempt >= LEASE_CHOICE_TRIES;
+        const liveNow = replacements.length ? new Set<string>() : await this.liveNodeIds(rigId);
+        try {
+          return await guard.lifecycle(guardedIds.filter(id => !liveNow.has(id)),
+            () => this.restore(snapshotId, { ...opts, leasesTaken: true, ...(last || replacements.length ? {} : { leaseChoiceRetry: true }) }),
+            guardedIds.filter(id => liveNow.has(id)));
+        } catch (error) {
+          const changed = error instanceof LeaseChoiceChanged
+            || (!replacements.length && error instanceof DeliveryGuardError && error.code === "draft_aware_lifecycle");
+          if (!changed || last) throw error;
+        }
+      }
     }
     const selectionOutcome = opts?.snapshotSelection ? null : this.snapshotRepo.selectRestoreUsable(rigId, snapshotId);
     if (selectionOutcome && !selectionOutcome.ok) return selectionOutcome;
@@ -616,10 +640,14 @@ export class RestoreOrchestrator {
     }
     const leftInPlaceIds = new Set(leftInPlace.map(seat => seat.nodeId));
     // A seat that was live when the leases were chosen holds only a custody lease. If the re-check no longer finds it live,
-    // restore doesn't launch it or mark its session on that lease: it's named, and the next restore brings it back.
+    // restore asks for a new lease choice before any change while one is left (above). After the last, it doesn't launch the
+    // seat on that lease: a confirmed-absent session is marked detached, as a subset launch marks a dead non-target, and a
+    // failed probe leaves it as it is. Either way the seat is named, and the rig isn't read as fully restored.
     const endedBeforeLease = guard && !replacements.length
       ? rig.nodes.filter(node => !guard.ownsLifecycle(node.id) && guard.ownsCustody(node.id) && !leftInPlaceIds.has(node.id)) : [];
+    if (endedBeforeLease.length && opts?.leaseChoiceRetry) throw new LeaseChoiceChanged();
     const endedBeforeLeaseIds = new Set(endedBeforeLease.map(node => node.id));
+    const unknownNodeIds = new Set(classification.unknown.flatMap(sessionId => rigSessions.get(sessionId)?.nodeId ?? []));
     // Restore plans from the snapshot's node ids and launches by logical id, so the seats it leaves alone are matched by logical
     // id too: a seat recreated after the snapshot, under a new node id, is still the same seat.
     const untouchedLogicalIds = new Set([...leftInPlace.map(seat => seat.logicalId), ...endedBeforeLease.map(node => node.logicalId)]);
@@ -793,8 +821,6 @@ export class RestoreOrchestrator {
       // 2b. NOW mark stale sessions as detached (safe: we've captured the
       // pre-restore snapshot; live sessions are left in place, and unknown ones aren't stale)
       for (const sessionId of classification.stale) {
-        // A seat on a custody lease only is never marked (endedBeforeLease).
-        if (endedBeforeLeaseIds.has(rigSessions.get(sessionId)?.nodeId ?? "")) continue;
         this.sessionRegistry.markDetached(sessionId);
       }
       if (opts?.automatic) kernelRecovery ??= captureKernelRestoreWitness(this.db, this.sessionRegistry, rig);
@@ -863,7 +889,9 @@ export class RestoreOrchestrator {
           + "A live session doesn't show its agent is running: check it with rig ps.");
       }
       for (const node of endedBeforeLease) {
-        restoreWarnings.push(`Restore: ${node.logicalId}'s session ended while this restore was starting, so restore didn't start it. Restore the rig again to bring it back.`);
+        restoreWarnings.push(unknownNodeIds.has(node.id)
+          ? `Restore: ${node.logicalId}'s liveness probe failed while this restore was starting (its session was live a moment before), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.`
+          : `Restore: ${node.logicalId}'s session ended while this restore was starting, so restore didn't start it. Restore the rig again to bring it back.`);
       }
       if (this.rigRepo.getRigNonInterruptive(rigId)) restoreWarnings.push(nonInterruptiveSummary(true));
       else if (opts?.nonInterruptive === false) restoreWarnings.push(nonInterruptiveSummary(false));
@@ -912,12 +940,13 @@ export class RestoreOrchestrator {
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
           + `${drainedKept.length === 1 ? "it" : "them"} back.`);
       }
-      if (nothingToLaunch && keptDown.length === 0) restoreWarnings.push("Restore: nothing needed restoring: every seat has a live session, left as it is.");
+      if (nothingToLaunch && keptDown.length === 0 && endedBeforeLease.length === 0) restoreWarnings.push("Restore: nothing needed restoring: every seat has a live session, left as it is.");
       const rolledUp = nothingToLaunch ? "fully_restored" : rollupRestoreRigResult(nodeResults);
       const restoreResult: RestoreResult = {
         snapshotId,
         preRestoreSnapshotId: preRestoreSnapshot.id,
-        rigResult: rolledUp === "fully_restored" && skippedSeats.length > 0 ? "partially_restored" : rolledUp,
+        // A seat this restore didn't start (skipped, or one that changed under its lease) keeps the rig from reading whole.
+        rigResult: rolledUp === "fully_restored" && (skippedSeats.length > 0 || endedBeforeLease.length > 0) ? "partially_restored" : rolledUp,
         nodes: nodeResults,
         warnings: restoreWarnings,
         snapshotSelection,
