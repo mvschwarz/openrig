@@ -56,3 +56,11 @@ The Linux baselines also depend on the machine's installed fonts, not just the O
 are DejaVu (`fc-match sans-serif` gives DejaVu Sans, `fc-match monospace` DejaVu Sans Mono). On a machine with more fonts (Noto
 Sans, for example) the page draws other glyphs and the screenshots fail, and the long kit reference screenshot can time out while
 fonts load. Run the Linux gate, and regenerate its baselines, on a DejaVu-only machine. Check with `fc-list | wc -l` and `fc-match sans-serif`.
+
+Check `fc-match Arial` and `fc-match serif` too: they must resolve to DejaVu Sans and DejaVu Serif. The kit asks for Arial before
+generic sans-serif, so an installed Liberation Sans can change wrapping even when the generic font is right. Do not accept a
+mixed-font screenshot as a new baseline. The Linux reference baseline covers kit 1.40.2, including its line-chart example and API
+entry; the original 1.32.0 image predates that content. A taller page can be correct, but compare the changed sections before updating it.
+
+The static server returns an empty 204 for the browser's automatic `/favicon.ico` request. All other missing files still return 404;
+the browser checks keep reporting console and page errors.

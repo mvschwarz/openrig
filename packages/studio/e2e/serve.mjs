@@ -11,6 +11,8 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; c
 const port = Number(process.env.PORT) || 8791;
 
 createServer(async (req, res) => {
+  // Chrome asks for this even on a fixture with no icon. It has none; other missing files still fail loudly.
+  if (new URL(req.url, "http://x").pathname === "/favicon.ico") { res.writeHead(204).end(); return; }
   // /shell/... is web/shell/..., as the Studio UI host serves web/ at its root (the Terminal tab loads /shell/vendor/xterm/xterm.js).
   const raw = decodeURIComponent(new URL(req.url, "http://x").pathname), path = raw.startsWith("/shell/") ? "/web" + raw : raw;
   const file = normalize(join(root, path));
