@@ -19,7 +19,11 @@ export function resolveLocalDbOverride(): string | undefined {
 /** This home's database, opened read-only without requiring the local daemon. better-sqlite3 loads only when this is
  *  called, so importing this module costs a command nothing. Throws when there's no database. */
 export function openLocalDbReadonly(): Database.Database {
-  const dbPath = resolveLocalDbOverride() ?? join(getOpenRigHome(), "openrig.sqlite");
+  return openDbReadonlyAt(resolveLocalDbOverride() ?? join(getOpenRigHome(), "openrig.sqlite"));
+}
+
+/** The database at `dbPath`, opened the same way: read-only, never created. Throws when there's none. */
+export function openDbReadonlyAt(dbPath: string): Database.Database {
   const Sqlite = createRequire(import.meta.url)("better-sqlite3") as typeof Database;
   return new Sqlite(dbPath, { readonly: true, fileMustExist: true, timeout: 100 });
 }

@@ -9,34 +9,44 @@
 // 3. It can't be told (no id from the daemon, or none readable here): used as before, with a warning that says so.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getDaemonStatus, startDaemon, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { daemonMayAnswer, shouldAutoStartDaemon } from "../src/daemon-reachability.js";
 import { SystemPreflight } from "../src/system-preflight.js";
 import { ConfigStore } from "../src/config-store.js";
 
-const HOMES = "/fake/homes";
-const THIS_HOME = `${HOMES}/.openrig`;
-const OTHER_HOME = `${HOMES}/.openrig-a`;
 const THIS_ID = "host-b0b0b0b0";
 const OTHER_ID = "host-a1a1a1a1";
 const OTHER_PID = 4242;
 
 let scratch: string;
 let dbPath: string;
+// Homes side by side in a real folder, since each home's own database is read to tell whose daemon answered.
+let HOMES: string;
+let THIS_HOME: string;
+let OTHER_HOME: string;
+
+/** A database at `file` whose minted identity is `id`, as a daemon leaves it. */
+function seed(file: string, id: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const db = new Database(file);
+  db.exec("CREATE TABLE self_host_identity (singleton INTEGER PRIMARY KEY, host_id TEXT)");
+  db.prepare("INSERT INTO self_host_identity VALUES (1, ?)").run(id);
+  db.close();
+}
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), "openrig-another-home-"));
+  HOMES = join(scratch, "homes");
+  THIS_HOME = join(HOMES, ".openrig");
+  OTHER_HOME = join(HOMES, ".openrig-a");
   dbPath = join(scratch, "openrig.sqlite");
   // This home's database, the one readLocalOrigin reads: seeded with this home's own id.
   vi.stubEnv("OPENRIG_DB", dbPath);
-  const db = new Database(dbPath);
-  db.exec("CREATE TABLE self_host_identity (singleton INTEGER PRIMARY KEY, host_id TEXT)");
-  db.prepare("INSERT INTO self_host_identity VALUES (1, ?)").run(THIS_ID);
-  db.close();
+  seed(dbPath, THIS_ID);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -45,9 +55,11 @@ afterEach(() => {
 });
 
 /** No daemon.json in this home. The daemon at the configured address (127.0.0.1:7433) answers /healthz with `selfHostId`
- *  (none when undefined). With `sibling`, a home beside this one records that daemon's PID in its own daemon.json. */
+ *  (none when undefined). With `sibling`, that daemon's home sits beside this one: its database holds that id, and its
+ *  daemon.json records the daemon's PID. */
 function deps(selfHostId: string | undefined, sibling = false): LifecycleDeps {
-  const siblingState = `${OTHER_HOME}/daemon.json`;
+  const siblingState = join(OTHER_HOME, "daemon.json");
+  if (sibling) seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
   return {
     acquireStartLock: () => ({ recordChild: vi.fn(), release: vi.fn() }),
     spawn: vi.fn(() => { throw new Error("no daemon is started here"); }) as unknown as LifecycleDeps["spawn"],
@@ -234,6 +246,41 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
     await expect(startDaemon({ port: 7433 }, d)).rejects.toThrow(
       `Daemon already running on port 7433, but daemon state is missing: The daemon at 127.0.0.1:7433 (pid ${OTHER_PID}) belongs to another OpenRig home, ${OTHER_HOME}`);
     expect(d.spawn).not.toHaveBeenCalled();
+  });
+});
+
+describe("case 2: the other home is named only when its own database holds the id that daemon reported", () => {
+  /** Homes beside this one, listed in this order, each with the daemon.json text given (none when null). */
+  function beside(homes: Array<[name: string, record: object | null]>): Partial<LifecycleDeps> {
+    const records = new Map(homes.filter(([, r]) => r).map(([name, r]) => [join(HOMES, name, "daemon.json"), JSON.stringify(r)]));
+    return {
+      listDir: vi.fn((p: string) => (p === HOMES ? [".openrig", ...homes.map(([name]) => name)] : [])),
+      readFile: vi.fn((p: string) => records.get(p) ?? null),
+      exists: vi.fn((p: string) => records.has(p)),
+    };
+  }
+
+  it("a stale daemon.json that still names the answering PID doesn't name its home; the home whose database holds the id does", async () => {
+    // Home c's daemon stopped long ago, and its record kept pid 4242; home a's daemon, started later, was given 4242.
+    seed(join(HOMES, ".openrig-c", "openrig.sqlite"), "host-c3c3c3c3");
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { pid: OTHER_PID, port: 7433 }], [".openrig-a", null]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
+  it("a home whose daemon.json names its database elsewhere is read there", async () => {
+    const elsewhere = join(scratch, "elsewhere", "a.sqlite");
+    seed(elsewhere, OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", { pid: OTHER_PID, port: 7433, db: elsewhere }]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
+  it("two homes holding the same id (a copied home) name neither, and the warning says to find that home's folder", async () => {
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    seed(join(HOMES, ".openrig-copy", "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", null], [".openrig-copy", null]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID });
+    expect(status.otherHome?.home).toBeUndefined();
   });
 });
 

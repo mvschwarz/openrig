@@ -209,8 +209,8 @@ export interface DaemonStatus {
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
   /** This home has no daemon record, and the daemon answering at its configured address is another home's: its /healthz
    *  host id differs from this home's own (the comparison DaemonClient.localInstanceId makes). Commands still use it, and
-   *  the first to do so says whose it is. `home` is a home beside this one whose daemon.json names the PID that answered,
-   *  when there is one. */
+   *  the first that checks the daemon through its status says whose it is. `home` is the one home beside this one whose
+   *  own database holds the id that daemon reported, when exactly one does. */
   otherHome?: { resolvedHome: string; hostId: string; ownHostId: string; pid?: number; home?: string };
   /** This home has no daemon record, and whose daemon answers at its configured address couldn't be checked: it reported
    *  no host id ("daemon"), or this home's own couldn't be read ("home"). It's used as before, with a warning. */
@@ -2323,13 +2323,12 @@ function isRefusedError(err: unknown): boolean {
 
 /** RULING 1ae863d2 — best-effort wrong-home detection: a HOME-MOVED marker in the resolved
  *  home, else a live sibling `.openrig*` home (daemon.json with an alive pid) beside it.
- *  With `pid`, only the sibling whose daemon.json names that pid, and no marker: whose daemon answered.
  *  Never throws — a failed scan just yields no hint. */
-function findSiblingHome(deps: LifecycleDeps, pid?: number): DaemonStatus["siblingHint"] {
+function findSiblingHome(deps: LifecycleDeps): DaemonStatus["siblingHint"] {
   try {
     const home = deps.homeDir ?? OPENRIG_DIR;
     const marker = path.join(home, "HOME-MOVED");
-    if (pid === undefined && deps.exists(marker)) {
+    if (deps.exists(marker)) {
       const target = deps.readFile(marker)?.trim();
       if (target) return { resolvedHome: home, siblingHome: target, moved: true };
     }
@@ -2345,7 +2344,7 @@ function findSiblingHome(deps: LifecycleDeps, pid?: number): DaemonStatus["sibli
       if (!raw) continue;
       try {
         const parsed = JSON.parse(raw) as { pid?: number };
-        if (typeof parsed.pid === "number" && (pid === undefined || parsed.pid === pid) && deps.isProcessAlive(parsed.pid)) {
+        if (typeof parsed.pid === "number" && deps.isProcessAlive(parsed.pid)) {
           return { resolvedHome: home, siblingHome: sibling };
         }
       } catch {
@@ -2382,16 +2381,38 @@ export function pendingStartEndpoint(deps: LifecycleDeps): { pid: number; since?
 
 /** Whose daemon answered at this home's address when this home has no record of one: the /healthz host id against this
  *  home's own, the comparison DaemonClient.localInstanceId makes. The same id is this home's daemon (nothing to add);
- *  another id is another home's (named, when a home beside this one records the PID that answered); an id missing on
- *  either side can't be told. This home's database is read only when the daemon reported an id. */
+ *  another id is another home's (named when one home beside this one holds that id in its own database); an id missing
+ *  on either side can't be told. This home's database is read only when the daemon reported an id. */
 async function noRecordOwner(deps: LifecycleDeps, ev: { selfHostId?: string; pid?: number }): Promise<Pick<DaemonStatus, "otherHome" | "ownerUnread">> {
   if (!ev.selfHostId) return { ownerUnread: "daemon" };
   const own = await resolveOriginSelfHostId(deps).catch(() => undefined);
   if (!own) return { ownerUnread: "home" };
   if (own === ev.selfHostId) return {};
-  const home = ev.pid !== undefined ? findSiblingHome(deps, ev.pid)?.siblingHome : undefined;
+  const home = await siblingHomeWithId(deps, ev.selfHostId);
   return { otherHome: { resolvedHome: deps.homeDir ?? OPENRIG_DIR, hostId: ev.selfHostId, ownHostId: own,
     ...(ev.pid !== undefined ? { pid: ev.pid } : {}), ...(home ? { home } : {}) } };
+}
+
+/** The one home beside this one whose own database holds `hostId`, the id the answering daemon reported: that daemon's
+ *  home, shown by the same identity read as this home's own, and not by a PID that a stale daemon.json may still name. A
+ *  home's database is the one its daemon.json says its last launch used, else its default one. Two or more homes holding
+ *  the id (a copied home, or a shared host.name) name none. Never throws: a failed read just names none. */
+async function siblingHomeWithId(deps: LifecycleDeps, hostId: string): Promise<string | undefined> {
+  if (!deps.listDir) return undefined;
+  try {
+    const { readOriginAt } = await import("./local-origin.js");
+    const home = deps.homeDir ?? OPENRIG_DIR;
+    const parent = path.dirname(home);
+    const holders = deps.listDir(parent).filter((entry) => entry.startsWith(".openrig") && entry !== path.basename(home))
+      .map((entry) => path.join(parent, entry)).filter((sibling) => {
+        let recorded: unknown;
+        try { recorded = (JSON.parse(deps.readFile(path.join(sibling, "daemon.json")) ?? "null") as { db?: unknown } | null)?.db; } catch { /* none */ }
+        return readOriginAt(typeof recorded === "string" && recorded ? path.resolve(sibling, recorded) : path.join(sibling, DEFAULT_DB)) === hostId;
+      });
+    return holders.length === 1 ? holders[0] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function getDaemonStatus(
