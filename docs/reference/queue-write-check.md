@@ -43,6 +43,16 @@ handing its own already-checked staged rows to a receiver), and every writer ins
 these routes (sweeps, the watchdog, workflows, a refused send kept as a queue row). Identity rules are unchanged: an
 unsigned send is still allowed where it was allowed, and the checker sees `signed: false`.
 
+These other queue write routes are not checked either (the check covers only the routes in the table above):
+
+- `POST /api/queue/inbox/drop`, `POST /api/queue/inbox/:id/absorb` (absorbing an inbox entry creates a queue row, and
+  that row is not checked) and `POST /api/queue/inbox/:id/deny`;
+- `POST /api/queue/:id/tags` (a filing correction);
+- `POST /api/queue/:id/clear-timer` and `POST /api/queue/:id/wait-stopped`;
+- `POST /api/queue/erase`;
+- `POST /api/queue/outbox/record`;
+- `POST /api/queue/pull/v2/ack`.
+
 ## The checker's contract
 
 The checker is started with no shell, in its own process group, with stdin, stdout and stderr as pipes.
@@ -98,13 +108,22 @@ The checker does not get the daemon's environment. It gets only `PATH`, `HOME`, 
 - pull accept: the receiver's own normalized values: the source session and return route as attributed to its registry
   entry, the lineage it resolved and its own tags. `forwardedFrom` is `{"entry": "<registry entry id>", "senderHostId":
   "<the sender's own claim>", "hostIdMatches": true|false}`; the entry is the trusted name, the sender's id is data;
-- send: sender, target and the text this daemon will type (after the reply-line correction); broadcast: the sender and
-  target this route derived, and the text.
+- send: sender, target and the text this daemon will type (after the reply-line correction), and for an enveloped send
+  `exactText`, the message alone inside that text; broadcast: the sender and target this route derived, and the text.
+
+`forwardedFrom` is `null` for a write no daemon forwarded. On a write another daemon forwarded (a create or handoff
+successor forwarded here, a send or broadcast with `host`) it is that daemon's host id, as it named itself on the request
+(its relay header, or for a handoff successor the header naming the daemon that minted the successor's id). It is the
+forwarder's own claim, given as data. A forwarded create whose caller had no sender identity carries neither header, so
+its `forwardedFrom` is `null`. A pull accept has the object form above.
 
 ### Size
 
 The whole serialized input is at most 262144 bytes of UTF-8 JSON. When it would be larger, the text fields are cut,
-`body`/`text` first, then `transitionNote`, `summary` and `resolution`, each at a code-point boundary, until the input fits.
+`body` first, then a send's `exactText` and `text`, then `transitionNote`, `summary` and `resolution`, each at a code-point
+boundary, until the input fits. A send's `exactText` is cut before its `text` because the text already holds the message,
+so the text the daemon will type is kept as long as it can be. A large send is checked on its cut input, never refused for
+its size.
 The input then says so: `"truncation": {"limitBytes": 262144, "fields": {"body": {"originalBytes": 900000, "keptBytes":
 261000}}}`. The checker still runs and can refuse a truncated write; size never fails open. When the input can't fit even
 with every such field cut to nothing, the write is refused before anything is written: HTTP 409
@@ -118,9 +137,18 @@ text can be larger than this input.
 - A direct `--host` call (`rig queue update --host`, `rig send --host`, ...) reaches the destination daemon, which checks
   it if it is configured. The local daemon isn't involved.
 - A forwarded write (a create or handoff forwarded to another host, a send or broadcast with `host`) is checked by the
-  forwarding daemon before it forwards or stages, on exactly what it forwards, and by the destination before its own
-  effect, if each is configured. A destination's refusal comes back unchanged: HTTP 409 with `refusedBy` naming the
-  destination. A destination's fail-open advisory is added next to the source's own.
+  forwarding daemon before it forwards or stages, and by the destination before its own effect, if each is configured.
+  The forwarding daemon checks the write's values as it resolved them, before the forward adds its own parts. A
+  destination's refusal comes back unchanged: HTTP 409 with `refusedBy` naming the destination. A destination's fail-open
+  advisory is added next to the source's own.
+- The two checks don't see identical bytes. For a send with `host` (this daemon forwarding a send to a seat on another
+  machine), the forwarding daemon's checker judges the bare message text. The forward then wraps it in the pane envelope
+  (a `From:` line naming the sender with this host, a `Sent:` timestamp and a reply line), and the destination's checker
+  judges that wrapped text, with the bare message beside it as `exactText`. This is acceptable because the added bytes
+  are written by the daemon, not by the caller, and say only what the checker already has: the sender (`actor`,
+  `fields.sender`), the target and the time it was sent. For a forwarded create or handoff successor the forward likewise
+  adds daemon-written parts (the successor's id, the sender named with this host, the cross-host tags), and the
+  destination checks the create as it received it.
 - **A destination refusal can't promise that nothing was forwarded or staged before it.** For a cross-host handoff the
   successor is created first, and a refused successor leaves the source open. A row staged for a pull receiver is checked
   again by the receiver when it accepts it; the sender's approval doesn't stand for the receiver's policy, and a refused
