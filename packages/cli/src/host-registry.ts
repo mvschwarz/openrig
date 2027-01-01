@@ -1,3 +1,4 @@
+import { parseCopyRate } from "./lib/copy-rate.js";
 import { readHostHeaders } from "@openrig/daemon/host-headers";
 import { existsSync, lstatSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
@@ -100,6 +101,9 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  /** The rate `rig file copy` paces a native copy to or from this host at, such as `64KiB/s` (unset: unlimited). A copy's
+   *  --rate-limit overrides it. An OpenRig older than this field drops it when it rewrites the registry. */
+  copy_rate_limit?: string;
   notes?: string;
 }
 
@@ -386,6 +390,9 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (transport !== "ssh" && entry["copy_rate_limit"] !== undefined) {
+      return { ok: false, error: `${prefix}.copy_rate_limit: only an ssh entry takes a copy rate (rig file copy moves files over ssh)` };
+    }
     if (isReverse) {
       // A machine that dials in is never called, so it takes no address; its one bearer is the pairing token (the daemon's twin).
       for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
@@ -453,6 +460,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const pull = queuePullFields(entry, prefix);
       if (!pull.ok) return pull;
+      const copyRate = entry["copy_rate_limit"];
+      if (copyRate !== undefined) {
+        // The daemon twin's copyRateProblem gives the same text.
+        const parsedRate = typeof copyRate === "string" ? parseCopyRate(copyRate)
+          : { ok: false as const, error: `${shownRate(copyRate)} isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.` };
+        if (!parsedRate.ok) return { ok: false, error: `${prefix}.copy_rate_limit: ${parsedRate.error}` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -461,6 +475,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...pull.fields,
+        ...(copyRate !== undefined ? { copy_rate_limit: copyRate as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -699,7 +714,7 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
-  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "copy_rate_limit"],
   http: ["url", "notes", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"],
   pull: ["hostId", "notes"],
   // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
@@ -707,7 +722,7 @@ const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly stri
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off", "copy_rate_limit"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
@@ -844,4 +859,11 @@ export function removeHostEntry(id: string, path: string = defaultHostRegistryPa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry };
+}
+
+/** A copy_rate_limit that isn't text, as a message shows it: a list or a mapping by its kind (never through its own
+ *  toString, which YAML can supply), anything else as written. The daemon twin's copyRateProblem shows it the same way. */
+function shownRate(value: unknown): string {
+  if (value !== null && typeof value === "object") return Array.isArray(value) ? "A list" : "A mapping";
+  return `'${String(value)}'`;
 }

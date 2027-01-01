@@ -38,6 +38,9 @@ export interface SshHostEntry {
   queue_pull?: true;
   /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
   queue_pull_as?: string;
+  /** The rate `rig file copy` paces a native copy to or from this host at, such as `64KiB/s` (unset: unlimited). MIRRORS
+   *  the CLI twin; the daemon only keeps it, so a registry it rewrites keeps it too. */
+  copy_rate_limit?: string;
   notes?: string;
 }
 
@@ -134,6 +137,16 @@ const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "be
 /** #3269: the pull runs over ssh, or over http with the entry's bearer (a paired machine's operator token), so only an
  *  ssh or http entry may opt into pulling from its host. MIRRORS the CLI twin (host-registry.ts). */
 const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
+/** An ssh entry's copy_rate_limit: a whole number with its unit (`64KiB/s`, `2MiB/s`). MIRRORS the CLI's parseCopyRate
+ *  (packages/cli/src/lib/copy-rate.ts); the parity fixtures hold both to one verdict. */
+const COPY_RATE = /^([1-9][0-9]{0,8})(KiB|MiB)\/s$/;
+function copyRateProblem(value: unknown): string | null {
+  if (typeof value === "string" && COPY_RATE.test(value.trim())) return null;
+  // A list or a mapping by its kind, never through its own toString (YAML can supply one). MIRRORS the CLI's shownRate.
+  const shown = value !== null && typeof value === "object" ? (Array.isArray(value) ? "A list" : "A mapping") : `'${String(value)}'`;
+  return `${shown} isn't a rate OpenRig reads: write a whole number and its unit, such as 64KiB/s or 2MiB/s. KiB is 1024 bytes.`;
+}
 
 /** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike. MIRRORS the CLI twin (host-registry.ts). */
 function queuePullFields(entry: Record<string, unknown>, prefix: string):
@@ -303,6 +316,9 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (transport !== "ssh" && entry["copy_rate_limit"] !== undefined) {
+      return { ok: false, error: `${prefix}.copy_rate_limit: only an ssh entry takes a copy rate (rig file copy moves files over ssh)` };
+    }
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
       for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
@@ -370,6 +386,9 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const pull = queuePullFields(entry, prefix);
       if (!pull.ok) return pull;
+      const copyRate = entry["copy_rate_limit"];
+      const rateProblem = copyRate !== undefined ? copyRateProblem(copyRate) : null;
+      if (rateProblem) return { ok: false, error: `${prefix}.copy_rate_limit: ${rateProblem}` };
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -378,6 +397,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...pull.fields,
+        ...(copyRate !== undefined ? { copy_rate_limit: copyRate as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {

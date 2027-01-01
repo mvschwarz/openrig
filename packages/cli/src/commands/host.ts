@@ -623,6 +623,7 @@ function transportCell(h: HostEntry): string {
   const queue = [
     ...(h.queue_delivery === "pull" ? ["queue: pull"] : []),
     ...((h.transport === "ssh" || h.transport === "http") && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
+    ...(h.transport === "ssh" && h.copy_rate_limit ? [`copies at ${h.copy_rate_limit}`] : []),
   ];
   return queue.length > 0 ? `${h.transport} (${queue.join(", ")})` : h.transport;
 }
@@ -680,10 +681,11 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
     .option("--queue-pull", "ssh or http transport: rig queue pull on this machine pulls the queue rows that host staged for it (over http, with the entry's bearer: that host's operator token, which pairing gives)")
     .option("--queue-pull-as <name>", "ssh or http transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
+    .option("--copy-rate-limit <rate>", "ssh transport: the rate rig file copy paces copies to or from this host at, such as 64KiB/s (default: unlimited)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; json?: boolean }) => {
+    .action((opts: { id: string; hostId?: string; transport?: string; target?: string; user?: string; url?: string; bearerEnv?: string; bearerFile?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; copyRateLimit?: string; notes?: string; json?: boolean }) => {
       // A pull receiver (#3269) has no transport: it is never called. Every other entry still needs one.
       if (opts.transport === undefined && opts.queueDelivery !== "pull") {
         console.error("--transport <ssh|http> is required, or pass --queue-delivery pull with no --transport to add a pull receiver");
@@ -707,6 +709,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (opts.queueDelivery !== undefined) rawEntry["queue_delivery"] = opts.queueDelivery;
       if (opts.queuePull) rawEntry["queue_pull"] = true;
       if (opts.queuePullAs !== undefined) rawEntry["queue_pull_as"] = opts.queuePullAs;
+      if (opts.copyRateLimit !== undefined) rawEntry["copy_rate_limit"] = opts.copyRateLimit;
       if (opts.notes !== undefined) rawEntry["notes"] = opts.notes;
 
       const res = addHostEntry(rawEntry);
@@ -839,11 +842,12 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport, or http with that host's operator token as the bearer)")
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
     .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
+    .option("--copy-rate-limit <rate>", "ssh transport: the rate rig file copy paces copies to or from this host at, such as 64KiB/s (empty string clears it: unlimited). An OpenRig older than this option drops the field when it rewrites the registry; rig host list shows it")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value). It covers what goes through this daemon's relay: typing and sends from Studio, and every --host verb to a machine that dials in. A rig send --host (or rig_send with a host) from here to an http entry goes from the CLI straight to that machine's daemon, outside the relay, so this list doesn't stop it; nor does it stop that machine's own users")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
-    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; notes?: string; typingOff?: string; json?: boolean }) => {
+    .action(async (id: string, opts: { hostId?: string; target?: string; user?: string; url?: string; headersFile?: string; queueDelivery?: string; queuePull?: boolean; queuePullAs?: string; copyRateLimit?: string; notes?: string; typingOff?: string; json?: boolean }) => {
       const changes: Record<string, unknown> = {};
       if (opts.hostId !== undefined) changes["hostId"] = opts.hostId;
       if (opts.target !== undefined) changes["target"] = opts.target;
@@ -854,6 +858,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       // --no-queue-pull clears the key, the way an empty string clears a text field.
       if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";
       if (opts.queuePullAs !== undefined) changes["queue_pull_as"] = opts.queuePullAs;
+      if (opts.copyRateLimit !== undefined) changes["copy_rate_limit"] = opts.copyRateLimit;
       if (opts.notes !== undefined) changes["notes"] = opts.notes;
       // typing_off: a list in the registry; an empty string clears it, as for the text fields.
       if (opts.typingOff !== undefined) changes["typing_off"] = opts.typingOff.trim() === "" ? "" : opts.typingOff.split(",").map((s) => s.trim()).filter(Boolean);

@@ -112,6 +112,18 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "invalid: no transport and no queue_delivery", parsed: { hosts: [{ id: "x", target: "x" }] }, ok: false },
   { label: "invalid: id shared by a transport entry and a pull receiver", parsed: { hosts: [{ id: "laptop", transport: "ssh", target: "a" }, { id: "laptop", queue_delivery: "pull" }] }, ok: false },
   { label: "invalid: reserved pull receiver id", parsed: { hosts: [{ id: "host", queue_delivery: "pull" }] }, ok: false },
+  // rig file copy's pacing: one rate on an ssh entry, a whole number with its unit.
+  { label: "valid: ssh entry with copy_rate_limit in KiB/s", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "64KiB/s" }] }, ok: true },
+  { label: "valid: ssh entry with copy_rate_limit in MiB/s", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "2MiB/s" }] }, ok: true },
+  { label: "invalid: copy_rate_limit without its unit", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "64" }] }, ok: false },
+  { label: "invalid: copy_rate_limit as a number", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: 64 }] }, ok: false },
+  { label: "invalid: copy_rate_limit as a mapping whose toString isn't callable", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: { toString: 64 } }] }, ok: false },
+  { label: "invalid: copy_rate_limit as a list", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: ["64KiB/s"] }] }, ok: false },
+  { label: "invalid: copy_rate_limit in decimal kB", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "64KB/s" }] }, ok: false },
+  { label: "invalid: copy_rate_limit unlimited (leave it out instead)", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", copy_rate_limit: "unlimited" }] }, ok: false },
+  { label: "invalid: copy_rate_limit on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", copy_rate_limit: "64KiB/s" }] }, ok: false },
+  { label: "invalid: copy_rate_limit on a reverse entry", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", copy_rate_limit: "64KiB/s" }] }, ok: false },
+  { label: "invalid: copy_rate_limit on a pull receiver", parsed: { hosts: [{ id: "p", queue_delivery: "pull", copy_rate_limit: "64KiB/s" }] }, ok: false },
 ];
 
 describe("hosts-registry reader — CLI/daemon validator parity (shared fixtures)", () => {
@@ -211,6 +223,28 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
 
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);
     expect(daemonRemoveHostEntry("vm-a", pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+  });
+
+  it("an ssh entry's copy rate is set, kept across other edits, and cleared the same way by both writers", () => {
+    const pathA = join(dirA, "hosts.yaml");
+    const pathB = join(dirB, "hosts.yaml");
+    seedBoth(pathA, pathB);
+    expect(cliUpdateHostEntry("vm-a", { copy_rate_limit: "64KiB/s" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("vm-a", { copy_rate_limit: "64KiB/s" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("copy_rate_limit: 64KiB/s");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("vm-a", { notes: "slow uplink" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("vm-a", { notes: "slow uplink" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("copy_rate_limit: 64KiB/s");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("vm-a", { copy_rate_limit: "64" }, pathA).ok).toBe(false);
+    expect(daemonUpdateHostEntry("vm-a", { copy_rate_limit: "64" }, pathB).ok).toBe(false);
+    expect(cliUpdateHostEntry("h1", { copy_rate_limit: "64KiB/s" }, pathA).ok).toBe(false);
+    expect(daemonUpdateHostEntry("h1", { copy_rate_limit: "64KiB/s" }, pathB).ok).toBe(false);
+    expect(cliUpdateHostEntry("vm-a", { copy_rate_limit: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("vm-a", { copy_rate_limit: "" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).not.toContain("copy_rate_limit");
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 
