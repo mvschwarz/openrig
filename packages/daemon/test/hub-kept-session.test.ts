@@ -3,12 +3,13 @@ import { HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "
 
 // The connector used to open a new MCP session for every pass and every look (initialize, initialized, a stream GET, then its
 // calls). keptHubConnect keeps one per hub address and credential. These fix its rules; the mocked SDK below shows one connect for many calls.
-const fixture = vi.hoisted(() => ({ connects: 0, closes: 0, calls: [] as Array<{ name: string; signal: AbortSignal | undefined }>, fail: null as Error | null }));
+const fixture = vi.hoisted(() => ({ connects: 0, closes: 0, calls: [] as Array<{ name: string; signal: AbortSignal | undefined }>, fail: null as Error | null,
+  listTools: null as null | ((options?: { signal?: AbortSignal }) => Promise<unknown>) }));
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
   Client: class {
     connect = async () => { fixture.connects++; };
     close = async () => { fixture.closes++; };
-    listTools = async () => ({ tools: [] });
+    listTools = async (_params?: unknown, options?: { signal?: AbortSignal }) => fixture.listTools ? fixture.listTools(options) : { tools: [] };
     callTool = async (params: { name: string }, _schema: unknown, options?: { signal?: AbortSignal }) => {
       fixture.calls.push({ name: params.name, signal: options?.signal });
       if (fixture.fail) { const e = fixture.fail; fixture.fail = null; throw e; }
@@ -16,7 +17,7 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
     };
   },
 }));
-beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; });
+beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; fixture.listTools = null; });
 afterEach(() => vi.restoreAllMocks());
 
 /** A fake kept-session opener: counts opens and closes, and lets a test make one call fail. */
@@ -51,7 +52,8 @@ it("a call that finds the hub unreachable or the credential refused drops the se
   await expect(pass(connect, url, "t")).rejects.toMatchObject({ kind: "refused" });
   await pass(connect, url, "t");
   expect(state.opens).toBe(1);
-  state.next = new HubError("unavailable", "The hub couldn't be reached");
+  // An answer the hub gave (an MCP error) drops the session, with no retry: the session wasn't what failed.
+  state.next = new HubError("unavailable", "The hub answered with an error: busy", undefined, undefined, { mcpError: true });
   await expect(pass(connect, url, "t")).rejects.toMatchObject({ kind: "unavailable" });
   await settle();
   expect(state.closes).toBe(1);
@@ -135,4 +137,46 @@ it("a connect that waited on another's open opens its own when that one's pass e
   await expect(a).rejects.toMatchObject({ kind: "unavailable" });
   await expect((await b).listOwned("pending", 5)).resolves.toEqual([]);
   expect(opens).toBe(2);
+});
+
+it("one view's end doesn't fail a tool-list read another view shares, nor drop the session", async () => {
+  // As the SDK does, a read given a signal fails when it aborts.
+  let finish!: (page: unknown) => void;
+  fixture.listTools = (options) => new Promise((resolve, reject) => {
+    finish = resolve;
+    options?.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")), { once: true });
+  });
+  const connect = keptHubConnect();
+  const first = new AbortController(), second = new AbortController();
+  const a = await connect("https://hub.example/n/a/mcp", "tok", first.signal);
+  const b = await connect("https://hub.example/n/a/mcp", "tok", second.signal);
+  const readA = a.offers("rig_queue_list"), readB = b.offers("rig_queue_list");
+  first.abort();
+  await expect(readA).rejects.toMatchObject({ kind: "unavailable" });
+  finish({ tools: [{ name: "rig_queue_list", inputSchema: { type: "object" } }] });
+  await expect(readB).resolves.toBe(true);
+  await a.end(); await b.end();
+  expect(connect.size()).toBe(1);
+  expect(fixture.connects).toBe(1); expect(fixture.closes).toBe(0);
+  await connect.closeAll();
+});
+
+it("a call on a reused session the hub let go is made once more on a fresh session; a fresh session's failure isn't retried", async () => {
+  let opens = 0;
+  const gone = () => new HubError("unavailable", "The hub couldn't be reached: Session not found", undefined, undefined, { status: 404 });
+  const open = async () => {
+    const n = ++opens;
+    return { lease: () => ({ listOwned: async () => { if (n === 1 && opens === 1 && used++ > 0) throw gone(); if (n === 3) throw gone(); return [{ n }]; }, end: async () => {} } as unknown as HubSession),
+      close: async () => {} };
+  };
+  let used = 0;
+  const connect = keptHubConnect({ open });
+  await expect(pass(connect, "https://hub.example/n/a/mcp", "t")).resolves.toEqual([{ n: 1 }]);
+  // The second pass reuses session 1, which the hub has let go: its call is answered by session 2.
+  await expect(pass(connect, "https://hub.example/n/a/mcp", "t")).resolves.toEqual([{ n: 2 }]);
+  expect(opens).toBe(2);
+  // A session just opened that fails the same way isn't opened a third time for the same call.
+  await connect.closeAll();
+  await expect(pass(connect, "https://hub.example/n/a/mcp", "t")).rejects.toMatchObject({ kind: "unavailable" });
+  expect(opens).toBe(3);
 });

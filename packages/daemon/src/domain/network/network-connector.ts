@@ -170,7 +170,7 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
     const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
-    // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
+    // The deadline ends a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
     if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
@@ -431,8 +431,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
   const endedByDeadline = (): NetworkPassResult => {
     deps.bindings.recordError(binding.id, opts.signal?.aborted
-      ? "The connector stopped during this pass and closed its connection to the hub."
-      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+      ? "The connector stopped during this pass and ended its calls to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its calls to the hub were ended. The next pass tries again.`);
     return { ...result, error: "unavailable" };
   };
 

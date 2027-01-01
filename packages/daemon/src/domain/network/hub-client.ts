@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 import { stripVTControlCharacters } from "node:util";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { displayLine } from "../text-cut.js";
 
 export interface HubItem {
@@ -337,7 +338,7 @@ function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "une
   return { result: "unreachable", why: message.replace(/^The hub couldn't be reached: /, "").slice(0, 200) };
 }
 
-/** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
+/** `signal` ends any call still waiting on the hub when it aborts: a plain connection is closed, and a kept session's calls end. */
 export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) => Promise<HubSession>;
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
@@ -475,9 +476,17 @@ interface KeptHubSession { lease(signal?: AbortSignal): HubSession; close(): Pro
 async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession>;
 async function openMcpHub(hubUrl: string, token: string, signal: AbortSignal | undefined, kept: true): Promise<KeptHubSession>;
 async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, kept = false): Promise<HubSession | KeptHubSession> {
+  // A kept session's call ends its own HTTP request when its signal aborts. The SDK's own cancel only stops waiting for the answer
+  // (its fetches carry the transport's signal alone), so the call's signal reaches the fetch through this scope.
+  const callScope = new AsyncLocalStorage<AbortSignal>();
+  const scopedFetch = (url: string | URL, init?: RequestInit) => {
+    const own = callScope.getStore();
+    return fetch(url, own ? { ...init, signal: init?.signal ? AbortSignal.any([init.signal, own]) : own } : init);
+  };
   const transport = new StreamableHTTPClientTransport(new URL(hubUrl), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     redirectPolicy: "same-origin",
+    ...(kept ? { fetch: scopedFetch } : {}),
   });
   // Reuse one advertised catalog in this session; MCP's list-changed notification invalidates it.
   let catalog: Array<Promise<{ tools: Tool[]; nextCursor?: string }>> | null = null;
@@ -502,7 +511,7 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
       const params = { name, arguments: args };
-      return parseHubToolResult(await (callSignal ? client.callTool(params, undefined, { signal: callSignal }) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
+      return parseHubToolResult(await (callSignal ? callScope.run(callSignal, () => client.callTool(params, undefined, { signal: callSignal })) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
       throw hubFailure(error, token, hubUrl);
     }
@@ -579,9 +588,10 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
       try {
         let cursor: string | undefined;
         for (let index = 0; ; index++) {
-          pages[index] ??= callSignal ? client.listTools(cursor === undefined ? undefined : { cursor }, { signal: callSignal })
-            : client.listTools(cursor === undefined ? undefined : { cursor });
-          const page = await pages[index]!;
+          // One read of each page for every caller: started outside any caller's signal, so one caller's abort never fails it for another,
+          // and each caller waits for it only as long as its own signal lets it (ownWait).
+          pages[index] ??= callScope.exit(() => client.listTools(cursor === undefined ? undefined : { cursor }));
+          const page = await ownWait(pages[index]!, callSignal);
           // A list-changed notification during the read withdraws this catalog, including positive matches.
           if (catalog !== pages) return false;
           const listed = page.tools.find(entry => entry.name === tool);
@@ -590,7 +600,8 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
           cursor = page.nextCursor;
         }
       } catch (error) {
-        if (catalog === pages) catalog = null;
+        // This caller's own end leaves the catalog as it was; a page that failed is read again next time.
+        if (!callSignal?.aborted && catalog === pages) catalog = null;
         throw hubFailure(error, token, hubUrl);
       }
     },
@@ -598,7 +609,19 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
     end: async () => { if (kept) return; signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
   };
   };
-  return kept ? { lease: view, close: async () => { await client.close().catch(() => {}); } } : view(signal);
+  // A plain session's calls carry no signal of their own: its signal closes the whole connection, as before.
+  return kept ? { lease: view, close: async () => { await client.close().catch(() => {}); } } : view(undefined);
+}
+
+/** `work`, or this caller's end when `signal` aborts first (the work itself goes on for whoever else awaits it). */
+function ownWait<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(new HubError("unavailable", "The pass ended before the hub answered."));
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new HubError("unavailable", "The pass ended before the hub answered."));
+    signal.addEventListener("abort", stop, { once: true });
+    work.then((v) => { signal.removeEventListener("abort", stop); resolve(v); }, (e) => { signal.removeEventListener("abort", stop); reject(e); });
+  });
 }
 
 /** How long a kept hub session is reused before a new one is opened: the hub's tool list is read again then (its list-changed
@@ -626,45 +649,61 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
     if (kept.get(key) === entry) kept.delete(key);
     if (entry.users === 0) closeOf(entry);
   };
-  const connect = ((hubUrl: string, token: string, signal?: AbortSignal) => connectOnce(hubUrl, token, signal, true)) as HubConnect & { closeAll(): Promise<void>; size(): number };
-  const connectOnce = async (hubUrl: string, token: string, signal: AbortSignal | undefined, again: boolean): Promise<HubSession> => {
+  const release = (entry: Entry) => { entry.users--; if (entry.dropped && entry.users === 0) closeOf(entry); };
+  /** A kept session for this hub and token, opened if there's none: -> the entry, and whether this connect opened it. */
+  const acquire = async (key: string, hubUrl: string, token: string, signal: AbortSignal | undefined, again: boolean): Promise<{ entry: Entry; session: KeptHubSession; opened: boolean }> => {
     const at = now();
-    for (const [key, entry] of kept) if (at - entry.openedAt >= maxAgeMs) drop(key, entry);
-    const key = keyOf(hubUrl, token);
-    let entry = kept.get(key);
+    for (const [k, e] of kept) if (at - e.openedAt >= maxAgeMs) drop(k, e);
+    let entry = kept.get(key), opened = false;
     if (!entry) {
       entry = { session: open(hubUrl, token, signal), openedAt: at, users: 0, dropped: false, openedWith: signal };
       kept.set(key, entry);
+      opened = true;
     }
     const mine = entry;
-    let session: KeptHubSession;
-    try { session = await mine.session; } catch (error) {
+    try { return { entry: mine, session: await mine.session, opened }; } catch (error) {
       drop(key, mine);
       // An open the connect that made it cut short (its pass ended) isn't this connect's failure: it opens one of its own, once.
-      if (again && mine.openedWith !== signal && mine.openedWith?.aborted && !signal?.aborted) return connectOnce(hubUrl, token, signal, false);
+      if (again && mine.openedWith !== signal && mine.openedWith?.aborted && !signal?.aborted) return acquire(key, hubUrl, token, signal, false);
       throw error;
     }
-    const view = session.lease(signal);
-    mine.users++;
+  };
+  /** A failure that says the session itself is gone (the hub expired it, or the connection broke), not the hub's answer to the call:
+   *  on a session that was reused, the call is made once more on a fresh one. */
+  const sessionGone = (error: unknown) => error instanceof HubError && error.kind === "unavailable" && !error.answered?.mcpError
+    && error.code === undefined && (error.answered?.status === undefined || error.answered.status === 404);
+  const connect = (async (hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession> => {
+    const key = keyOf(hubUrl, token);
+    let got = await acquire(key, hubUrl, token, signal, true);
+    let view = got.session.lease(signal), current = got.entry, reused = !got.opened;
+    current.users++;
     let ended = false;
-    // Every call of the view: a failure that says the session or its credential is gone drops it, so the next connect opens anew.
-    const guard = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
-      try { return await fn(...args); } catch (error) {
+    const guard = (name: string) => async (...args: unknown[]): Promise<unknown> => {
+      const run = () => (view as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[name]!(...args);
+      try { return await run(); } catch (error) {
         // A call its own caller ended (its pass's deadline, or a look a pass cut short) leaves the session as it was.
-        if (!signal?.aborted && (!(error instanceof HubError) || error.kind !== "refused")) drop(key, mine);
-        throw error;
+        if (signal?.aborted || ended) throw error;
+        // A call the hub refused keeps the session; anything else drops it, so the next connect opens anew.
+        if (error instanceof HubError && error.kind === "refused") throw error;
+        drop(key, current);
+        if (!reused || !sessionGone(error)) throw error;
+        // The hub had let the reused session go (most often after a quiet spell): the call goes once more on a fresh one.
+        got = await acquire(key, hubUrl, token, signal, true);
+        release(current);
+        current = got.entry; current.users++; reused = false;
+        view = got.session.lease(signal);
+        return await run();
       }
     };
     const guarded = Object.fromEntries(Object.entries(view).map(([name, fn]) =>
-      [name, typeof fn === "function" && name !== "end" ? guard(fn as (...args: unknown[]) => Promise<unknown>) : fn])) as unknown as HubSession;
+      [name, typeof fn === "function" && name !== "end" ? guard(name) : fn])) as unknown as HubSession;
     guarded.end = async () => {
       if (ended) return;
       ended = true;
-      mine.users--;
-      if (mine.dropped && mine.users === 0) closeOf(mine);
+      release(current);
     };
     return guarded;
-  };
+  }) as HubConnect & { closeAll(): Promise<void>; size(): number };
   connect.closeAll = async () => {
     const all = [...kept.values()];
     kept.clear();
