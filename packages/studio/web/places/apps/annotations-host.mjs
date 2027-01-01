@@ -119,9 +119,14 @@ export function annotationStore(ctx, signal) {
   // it works, the poll never reloads over them.
   /** @type {Set<string>} */ const unsaved = new Set();
   // The board the layer's list is now: the one whose load began last and has answered. Until a new board's load answers, the layer still
-  // holds the board it came from (the SDK moves its scope before its read replaces its list), so a save naming any other board is refused:
-  // it would write one board's marks into another (KpHtb). A poll's reload of the same board leaves it as it is.
+  // holds the board it came from (the SDK moves its scope before its read replaces its list: app/annotations.js loadSurface), so a save in
+  // that moment names the new board but carries the old board's list (KpHtb). Written as it is, it would copy the old board's marks into
+  // the new one. So it's never written as it is: only the marks the person drew then (ids the old board's list doesn't have) are kept for
+  // the board they were drawn on, pending, and saved there once that board's load answers, in the list the layer then shows. Existing marks
+  // never move between boards, and the person never draws again (Root's (b), 01-01). A poll's reload of the same board leaves it as it is.
   /** @type {string | null} */ let current = null;
+  /** @type {Map<string, unknown[]>} */ const pending = new Map();
+  /** @type {Map<string, { resolve: () => void, reject: (e: unknown) => void }[]>} */ const waiting = new Map();
   let loads = 0;
   // Saves this page made to a board (each accepted save counts), so a load begun before one knows it answers an older board (KpHtY); and
   // the list of the latest save that failed, the page's own marks the board doesn't have yet.
@@ -130,17 +135,51 @@ export function annotationStore(ctx, signal) {
   // The list of the latest save this page began on each board, from the moment it begins: until its answer comes back, held is still the
   // board as last read, so a load answering meanwhile must hand back this list (the desk's F1 on KpHtY).
   /** @type {Map<string, unknown[]>} */ const latest = new Map();
+  /** A list with these marks in it: each replaces the one of its id, or is added at the end. */
+  const withMarks = (/** @type {unknown[]} */ list, /** @type {unknown[]} */ marks) => {
+    const out = copy(list);
+    for (const r of marks) { const k = markId(r), i = out.findIndex((x) => markId(x) === k); if (i >= 0) out[i] = copy([r])[0]; else out.push(copy([r])[0]); }
+    return out;
+  };
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
     const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
     return Array.isArray(r?.records) ? /** @type {unknown[]} */ (r.records) : null;
   };
-  return {
+  const store = {
     load: async (/** @type {string} */ scope) => {
+      loading++;
+      const mine = ++loads;
+      const answer = await answerOf(scope, mine);
+      // Marks drawn for this board while the layer still held another's: they join what the layer now shows, and are saved to this board.
+      return mine === loads && pending.has(scope) ? flush(scope, answer) : answer;
+    },
+    save: (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
+      if (current === null || scope === current) return post(scope, records);
+      // The layer's list is still the board it came from: keep only what the person drew now, for the board it names (see `current`).
+      const was = new Set([held.get(current), latest.get(current), mineUnsaved.get(current)].flatMap((l) => (l ?? []).map(markId)).filter((k) => k !== null));
+      const drawn = records.filter((r) => { const k = markId(r); return k !== null && !was.has(k); });
+      if (!drawn.length) return Promise.resolve();   // nothing new of the person's: no mark goes anywhere
+      pending.set(scope, withMarks(pending.get(scope) ?? [], drawn));
+      unsaved.add(scope);   // truthfully not on its board yet: no poll reloads over it
+      return /** @type {Promise<void>} */ (new Promise((resolve, reject) => { const w = waiting.get(scope) ?? []; w.push({ resolve: () => resolve(undefined), reject }); waiting.set(scope, w); }));
+    },
+    held: (/** @type {string} */ scope) => held.get(scope) ?? null,
+    busy: () => saving > 0,
+    /** Whether a layer's load is under way (its board isn't held yet because it's still being read, not because the read failed). */
+    loading: () => loading > 0,
+    /** Whether this board's latest save failed (or marks drawn for it are still waiting for its load), so the layer holds marks the board
+     *  doesn't yet. */
+    unsaved: (/** @type {string} */ scope) => unsaved.has(scope),
+    /** The marks waiting for this board's load (drawn while the layer still held another board). */
+    pending: (/** @type {string} */ scope) => copy(pending.get(scope) ?? []),
+    read,
+  };
+  /** The board's marks for the layer when its read answers (KpHtY's rules), and `current` moved to it when it's the newest load. */
+  async function answerOf(/** @type {string} */ scope, /** @type {number} */ mine) {
       // A read that failed isn't an empty board: the marks this page last held for it stay shown, and stay its base. Only an answer that
       // says the board is empty is one; a board never read stays without a base.
-      loading++;
-      const mine = ++loads, since = edits.get(scope) ?? 0;
+      const since = edits.get(scope) ?? 0;
       const records = await read(scope).finally(() => { loading--; });
       // The newest load started is the one the layer's list becomes (an older one answering late doesn't move it back).
       if (mine === loads) current = scope;
@@ -156,13 +195,23 @@ export function annotationStore(ctx, signal) {
       unsaved.delete(scope); mineUnsaved.delete(scope); latest.delete(scope);
       held.set(scope, copy(records));
       return records;
-    },
-    // One board's saves go one after another, so each carries the baseline the save before it left: two at once from the same base would
-    // bring back a mark the second removed after the first added it.
-    save: (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
-      // Not the board the layer's list is (another board's load answered last, and this one's is still on its way): refused, never written,
-      // and not an unsaved save either, since the list it carries is another board's. A page that has loaded nothing holds no other board.
-      if (current !== null && scope !== current) return Promise.reject(new Error("This board is still loading: draw again once its marks show."));
+  }
+  /**
+   * The board's pending marks join the layer's list for it and are saved to it now, in the board's own turn. Sent even when its read
+   * failed: the base is then what this page held for it (none, for a board never read), so the host's merge only adds these marks and
+   * removes nothing. A save that fails leaves them the board's unsaved list, still shown. The waiting saves settle with this one.
+   */
+  function flush(/** @type {string} */ scope, /** @type {unknown[]} */ answer) {
+    const list = withMarks(answer, pending.get(scope) ?? []); pending.delete(scope);
+    const w = waiting.get(scope) ?? []; waiting.delete(scope);
+    unsaved.add(scope);
+    const run = post(scope, list);
+    run.then(() => { for (const x of w) x.resolve(); }, (e) => { for (const x of w) x.reject(e); });
+    return list;
+  }
+  // One board's saves go one after another, so each carries the baseline the save before it left: two at once from the same base would
+  // bring back a mark the second removed after the first added it.
+  function post(/** @type {string} */ scope, /** @type {unknown[]} */ records) {
       edits.set(scope, (edits.get(scope) ?? 0) + 1); latest.set(scope, copy(records));
       saving++;
       const run = (saves.get(scope) ?? Promise.resolve()).then(async () => {
@@ -172,15 +221,8 @@ export function annotationStore(ctx, signal) {
       }).finally(() => { saving--; });
       const tail = run.catch(() => {}); saves.set(scope, tail); void tail.then(() => { if (saves.get(scope) === tail) saves.delete(scope); });
       return run;
-    },
-    held: (/** @type {string} */ scope) => held.get(scope) ?? null,
-    busy: () => saving > 0,
-    /** Whether a layer's load is under way (its board isn't held yet because it's still being read, not because the read failed). */
-    loading: () => loading > 0,
-    /** Whether this board's latest save failed, so the layer holds marks the board doesn't yet. */
-    unsaved: (/** @type {string} */ scope) => unsaved.has(scope),
-    read,
-  };
+  }
+  return store;
 }
 
 /**

@@ -751,7 +751,7 @@ function heldApi({ boards = {}, saveOk = true, holdWrites = false } = {}) {
     if (p.startsWith("/api/annotations?scope=")) {
       const scope = decodeURIComponent(p.split("=")[1]);
       let answer; const gate = new Promise((r) => { answer = r; });
-      pending.push({ scope, answer: (records = held.get(scope) ?? []) => answer({ ok: true, scope, records: copy(records) }) });
+      pending.push({ scope, answer: (records = held.get(scope) ?? []) => answer({ ok: true, scope, records: copy(records) }), fail: () => answer({ ok: false, status: 502 }) });
       return gate;
     }
     if (p === "/api/annotations") {
@@ -814,25 +814,95 @@ for (const outcome of ["works", "fails"]) test(`an older load answered while a s
   }
 });
 
-// KpHtb (Major): while the layer moves to another board (a new context), its list is still the old board's. A save in that moment would
-// write the old board's marks into the new one, so it's refused: the page saves a board only once that board's own marks are its list.
-test("a save for a board whose load hasn't answered yet is refused, so the old board's marks never land in the new one", async () => {
+// The SDK layer's own board handling (@openrig/studio 0.9.0-pre.6, app/annotations.js: loadSurface, add and write), over the real store:
+// loadSurface moves state.scope to the new board BEFORE its read replaces state.records, and a mark added meanwhile is written with
+// save(state.scope, state.records), so the new board's name with the old board's list. This drives that exact order.
+function sdkLayer(store) {
+  const state = { scope: null, records: [], loading: 0 };
+  return {
+    state,
+    async loadSurface(scope) { const token = ++state.loading; state.scope = scope; state.records = JSON.parse(JSON.stringify(await store.load(scope))); return token === state.loading; },
+    add(mark) { state.records.push(mark); return store.save(state.scope, JSON.parse(JSON.stringify(state.records))); },
+  };
+}
+
+// KpHtb (Major), Root's (b): a mark drawn while the layer moves to another board is kept for the board it was drawn on, shown there once
+// that board's read answers, and saved there; the old board's marks never move. No second draw.
+test("a mark drawn during a switch to a new board lands on that board, shown without a redraw; the old board's marks never move", async () => {
   const { annotationStore } = await host();
   const old = { id: "old", note: "on the first page" }, drawn = { id: "new", note: "drawn during the switch" };
-  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
-  const first = store.load("board"); await flush(); a.next().answer(); await first;
-  const switching = store.load("board\u0000page-2"); await flush();          // the context changed; its board is still being read
-  await assert.rejects(store.save("board\u0000page-2", [old, drawn]), /still loading/);
-  assert.equal(a.writes.length, 0, "nothing was written");
-  assert.equal(store.unsaved("board\u0000page-2"), false, "a refused save isn't an unsaved one: the layer's list was the old board's");
-  a.next().answer();
-  assert.deepEqual(await switching, [], "the new board's own marks (none), not the old board's");
-  await store.save("board\u0000page-2", [drawn]);
-  assert.deepEqual(a.board("board\u0000page-2"), [drawn], "once loaded, a save lands as drawn");
-  assert.deepEqual(a.board("board"), [old], "the first board is untouched");
-  // Back to a board this page read before: until its load answers, the list is still the other board's.
-  const back = store.load("board"); await flush();
-  await assert.rejects(store.save("board", [drawn]), /still loading/);
-  a.next().answer(); assert.deepEqual(await back, [old]);
-  assert.deepEqual(a.board("board"), [old], "no copy of the other board's mark");
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();   // its read is on its way
+  let settled = false;
+  const saved = layer.add(drawn).then(() => { settled = true; });           // the person draws: save(new board, [old, new])
+  await flush();
+  assert.equal(a.writes.length, 0, "nothing written yet: that list is the old board's");
+  assert.equal(store.unsaved("board\u0000page-2"), true, "truthfully not saved yet");
+  assert.deepEqual(store.pending("board\u0000page-2"), [drawn], "kept for its own board");
+  assert.equal(settled, false);
+  a.next().answer();                                                          // the new board's read answers
+  assert.equal(await switching, true);
+  assert.deepEqual(layer.state.records, [drawn], "the layer shows the new board with the mark, no redraw");
+  await saved;
+  assert.equal(settled, true, "the person's save settles once it's on its board");
+  assert.deepEqual(a.board("board\u0000page-2"), [drawn], "saved to the board it was drawn on");
+  assert.deepEqual(a.board("board"), [old], "the first board keeps its own marks");
+  assert.ok(a.writes.every((w) => !w.records.some((r) => r.id === "old") || w.scope === "board"), "no write ever carried the old board's mark to another board");
+  assert.equal(store.unsaved("board\u0000page-2"), false);
+});
+
+test("a mark drawn while going back to a board read before lands there with that board's own marks; neither board takes the other's", async () => {
+  const { annotationStore } = await host();
+  const a1 = { id: "a1", note: "board A" }, b1 = { id: "b1", note: "board B" }, drawn = { id: "x", note: "drawn going back" };
+  const a = heldApi({ boards: { A: [a1], B: [b1] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  let l = layer.loadSurface("A"); await flush(); a.next().answer(); await l;
+  l = layer.loadSurface("B"); await flush(); a.next().answer(); await l;
+  const back = layer.loadSurface("A"); await flush();
+  const saved = layer.add(drawn); await flush();                              // save(A, [b1, x])
+  a.next().answer(); await back;
+  assert.deepEqual(layer.state.records, [a1, drawn], "A's own mark and the new one");
+  await saved;
+  assert.deepEqual(a.board("A"), [a1, drawn]);
+  assert.deepEqual(a.board("B"), [b1], "B keeps its own marks");
+});
+
+test("a mark drawn during a switch whose read fails is still saved to its board, adding only it; if that save fails it stays shown and unsaved", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" }, there = { id: "there", note: "already on page 2" }, drawn = { id: "new", note: "drawn during the switch" };
+  for (const saveOk of [true, false]) {
+    const a = heldApi({ boards: { board: [old], "board\u0000page-2": [there] }, saveOk }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+    const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+    const switching = layer.loadSurface("board\u0000page-2"); await flush();
+    const saved = layer.add(drawn); await flush();
+    a.next().fail();                                                          // the new board can't be read
+    await switching;
+    assert.deepEqual(layer.state.records, [drawn], "the page keeps showing the mark");
+    if (saveOk) {
+      await saved;
+      assert.deepEqual(a.board("board\u0000page-2"), [there, drawn], "added to its board; the board's own mark stays (a base of none removes nothing)");
+      assert.equal(store.unsaved("board\u0000page-2"), false);
+    } else {
+      await assert.rejects(saved);
+      assert.equal(store.unsaved("board\u0000page-2"), true, "truthfully unsaved, and no poll reloads over it");
+      assert.deepEqual(a.board("board\u0000page-2"), [there], "nothing written");
+    }
+    assert.deepEqual(a.board("board"), [old], "the first board keeps its own marks");
+  }
+});
+
+test("a switch with nothing new drawn writes nothing anywhere; a same-board refresh saves as before", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();
+  await store.save("board\u0000page-2", [old]);                                  // the old list again, nothing new
+  a.next().answer(); await switching;
+  assert.equal(a.writes.length, 0, "nothing written: no mark of the old board moves");
+  assert.deepEqual(layer.state.records, []);
+  // A refresh of the board the layer shows: the normal save.
+  const drawn = { id: "n", note: "on page 2" };
+  await layer.add(drawn);
+  assert.deepEqual(a.board("board\u0000page-2"), [drawn]);
 });
