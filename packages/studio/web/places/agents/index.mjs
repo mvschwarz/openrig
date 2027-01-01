@@ -13,6 +13,7 @@ import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is w
 import { splitRosterName, isTeamLeadLabel, listedName } from "./names.mjs";
 import { kernelNameOf } from "./kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, parseMachineAgent, hhmm } from "./machines.mjs";
+import { DRAFT_CODES } from "./machine-seat.mjs";   // the input-busy and input-changed held reasons
 // The tree, Cards | Table | Graph and a location's page. The old Wall and Everything views became Cards and Table there.
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
@@ -338,6 +339,8 @@ export function rigGroups(agents, lead) {
 // Pins and unsent drafts are kept per workspace in THIS browser (localStorage), so they survive reload, new tabs and the
 // wall's drawer switches. The tab fallback is scoped too; older unscoped values are retained without guessing their workspace.
 export const kept = (ctx) => {
+  // Home and the Conversation use the receiving place's same tab store, even when durable storage is blocked.
+  const tab = ctx.store.forPlace?.("agents") ?? ctx.store;
   // A pending write belongs to the workspace that opened it, even if the shell's live getter changes meanwhile.
   const prefix = `studio:${(ctx.workspaceKey ?? ctx.workspace) || "-"}:agents:`;
   const k = (key) => prefix + key;
@@ -346,14 +349,14 @@ export const kept = (ctx) => {
       try {
         const v = localStorage.getItem(k(key)); if (v !== null) return JSON.parse(v);
         // An untouched recovered draft follows a durable clear, while a failed write still keeps this tab's words.
-        if (missingIsClear && ctx.store.get(k("write-failed:" + key), false) !== true) return d;
+        if (missingIsClear && tab.get(k("write-failed:" + key), false) !== true) return d;
       } catch { /* storage off: the workspace's tab store */ }
-      return ctx.store.get(k(key), d);
+      return tab.get(k(key), d);
     },
     set(key, v) {
       let saved = false;
       try { if (v === "" || v === null || v === undefined) localStorage.removeItem(k(key)); else localStorage.setItem(k(key), JSON.stringify(v)); saved = true; } catch { /* storage off */ }
-      ctx.store.set(k(key), v); ctx.store.set(k("write-failed:" + key), !saved); return saved;
+      tab.set(k(key), v); tab.set(k("write-failed:" + key), !saved); return saved;
     },
   };
 };
@@ -656,15 +659,76 @@ export function foldedHits(t, needle) {
   }
   return out;
 }
-/** At most this many unconfirmed messages are kept per conversation (the newest). */
+/** At most this many non-held unconfirmed messages are kept per conversation (the newest). */
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
 export const UNCONFIRMED_MAX_MS = 6 * 60 * 60_000;
+// Conversion uncertainty starts when the held message is retired, independently of its original matching time.
+const unconfirmedAt = (e) => e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at;
 // A network message whose delivery isn't known (the network module's unknown answer): said under the box, and kept with it across a reload.
 const NET_UNCONFIRMED = "Delivery isn’t confirmed. Check this conversation before sending again.";
 let echoIds = 0;
-/** A queue request filed for a sleeping agent, as Hosted Studio says it. @param {string} name */
-const QUEUED_LINE = (name) => `Added to ${name}'s queue. It picks it up from there.`;
+/** A kept bubble's reference (what it was about when sent), as aboutOf makes it; anything else is none. @param {any} ab */
+const keptAbout = (ab) => (ab && typeof ab === "object" && (typeof ab.item === "string" || (ab.folder && typeof ab.folder.root === "string" && typeof ab.folder.path === "string")) ? ab : null);
+// Live held messages belong to Core until typed or cancelled. A refused conversion is no longer held,
+// so it shares the bounded history with other unconfirmed sends, not the live held messages' places.
+const retainedEchoes = (echoes) => {
+  const recent = new Set(echoes.filter((e) => e.phase !== "held").slice(-UNCONFIRMED_KEPT));
+  return echoes.filter((e) => e.phase === "held" || recent.has(e));
+};
+// A queue request's echo for a sleeping agent (queue: its words went, or may have gone, as one) keeps what it needs to go the same way
+// again: its id and its whole context line (the host's 4,000-character bound, never a shorter cut that dropped a long proposal's reference).
+const wakeId = (/** @type {any} */ e) => typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid);
+const wakeLine = (/** @type {any} */ e) => (typeof e.line === "string" ? e.line.slice(0, 4000) : "");
+const wakeQ = (/** @type {any} */ e) => ((e.queue === true || e.phase === "queued") && wakeId(e) ? { queue: true, wid: e.wid, line: wakeLine(e) } : {});
+const restoredEchoes = (saved) => {
+  const echoes = retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
+          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}),
+          ...(e.noWake === true && wakeId(e) ? { noWake: true, wid: e.wid, line: wakeLine(e) } : {}), ...wakeQ(e) }
+        : e.phase === "queued" && wakeId(e) ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queued", durable: true, ...wakeQ(e) }
+        : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
+          code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
+        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true, ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
+        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true, ...wakeQ(e) });
+  // Older saved conversions lack the marker and may still count toward later identical sends.
+  for (const echo of echoes) if (echo.phase === "queueUnknown" || (echo.phase === "failed" && echo.heldId)) retireEcho(echoes, echo);
+  return echoes;
+};
+const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab, noWake, wid, queue }) => { const q = queue === true && typeof wid === "string" ? { queue: true, wid, line: line ?? "" } : {};
+      return phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
+      : phase === "queued" ? { text, at, before, phase, wid, ...q }
+      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at, noNativeCopy: true } : { text, at, before, ...q }; });
+  drafts.set("unconfirmed:" + key, u.length ? u : ""); };
+/** A send the agent's typing guard is holding, in the person's words: why, and what happens next. */
+export const HELD_WORDS = {
+  label: "Waiting",
+  busy: (/** @type {string} */ name) => `${name}'s terminal input is busy, so this is waiting. It goes once the input is clear and activity settles.`,
+  draft: (/** @type {string} */ name) => `${name} has a half-typed message in its terminal, so this is waiting. It goes once that's sent or cleared.`,
+  // When OpenRig couldn't read the agent's input, or the message waits behind an earlier held one: never "a half-typed message" it doesn't know of.
+  unknown: (/** @type {string} */ name) => `OpenRig couldn't confirm ${name}'s input is free, so this is waiting. It goes once it is.`,
+  behind: (/** @type {string} */ name) => `An earlier message to ${name} is still waiting, so this one waits too. It goes after that one.`,
+  /** The line for Core's reason code (no code: the unknown line, which claims nothing). @param {string | null | undefined} code @param {string} name */
+  why: (code, name) => (code === "draft_input_busy" ? HELD_WORDS.busy(name) : DRAFT_CODES.has(String(code)) ? HELD_WORDS.draft(name) : code === "draft_held_behind_earlier" ? HELD_WORDS.behind(name) : HELD_WORDS.unknown(name)),
+  cancel: "Cancel it", cancelled: "Cancelled: it won't be sent.", gone: "It's not waiting any more. It may have just been sent.",
+  cantCancel: "It couldn't be cancelled just now. Try again.",
+  // The same words as the composer's "Send as a queue request" tick (another machine's agent) and its "Added to <name>'s queue."
+  toQueue: "Send as a queue request instead",
+  queued: (/** @type {string} */ name, /** @type {string | null | undefined} */ code = "draft_input_busy") => (code === "draft_input_changed"
+    ? `Added to ${name}'s queue. It picks it up from there, even with a half-typed message in its terminal.` : `Added to ${name}'s queue. It picks it up from there.`),
+  // A Cancel that found it already sent as a queue request (another tab, or a conversion whose answer was lost), or already taken off.
+  alreadyQueued: (/** @type {string} */ name) => `It was already sent to ${name}'s queue as a request, so it wasn't cancelled. End that request in Work if it shouldn't go.`,
+  taken: "It had already been taken off before you cancelled it, so it won't be typed.",
+  went: (/** @type {string} */ name) => `It already went to ${name}.`,
+  // A Cancel Core refused, by what the message's own record shows: on its way, not sent, or not known.
+  onWay: (/** @type {string} */ name) => `It's not waiting any more, so it can't be cancelled. It may be on its way to ${name} now. Check the conversation in a moment.`,
+  unconfirmed: "We couldn't confirm whether it's still waiting. Check the conversation in a moment, then try again.",
+  maybeQueued: (/** @type {string} */ name) => `We couldn't confirm it went in the queue. Check ${name}'s queue in Work before you send it again.`,
+  cantQueue: "It couldn't be put in the queue just now. Try again.",
+  notQueued: "It wasn't put in the queue, and it won't be typed.",
+  /** A queue request that may have been filed (the answer didn't come back): the words stay, with no way to send them again from here. */
+  queueUnknown: "Not confirmed",
+};
 export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "Not confirmed yet", late: "Not in the conversation yet. It may still be on its way.", again: "Send again",
   // Where a send can't be told apart from a repeat (another machine's agent, until its Core takes a delivery id), the late line says that a
   // second send could arrive twice, and the button says "anyway": never an invitation to double-send.
@@ -679,7 +743,7 @@ export const WORKING_SIGN_MS = 3 * 60_000;
  *  agent isn't offline or waiting at a prompt (the header says those), and either Studio reads it as working or the message is recent.
  *  @param {{ messages: any[], echoes: any[], a: any, now?: number }} o */
 export function workingSign({ messages, echoes, a, now = Date.now() }) {
-  if (echoes.some((e) => e.phase === "failed" || e.phase === "unconfirmed" || e.phase === "sending")) return false;
+  if (echoes.some((e) => e.phase === "failed" || e.phase === "unconfirmed" || e.phase === "sending" || e.phase === "held" || e.phase === "queueUnknown")) return false;
   const st = a?.state, act = a?.about?.activity ?? a?.activity ?? null;
   if (["offline", "stopped", "exited", "detached"].includes(st) || act === "needs-input") return false;
   const sentEcho = echoes.filter((e) => e.phase === "sent").at(-1);
@@ -694,11 +758,19 @@ export function workingSign({ messages, echoes, a, now = Date.now() }) {
  *  @param {any[]} messages @param {string} text */
 export const echoCount = (messages, text) => (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string" && m.text.trim().endsWith(text)).length;
 /** Does the record have the sent message yet? One more match than when it was sent (so an earlier identical message doesn't count).
- *  @param {any[]} messages @param {{ text: string, before: number }} echo */
-export const echoArrived = (messages, echo) => echoCount(messages, echo.text) > echo.before;
+ *  @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
+export const echoArrived = (messages, echo) => !echo.noNativeCopy && echoCount(messages, echo.text) > echo.before;
 /** The record is a sliding window, so an old identical copy can slide out of it. When the count falls below a bubble's
- *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number }} echo */
-export const echoSlide = (messages, echo) => { const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
+ *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
+export const echoSlide = (messages, echo) => { if (echo.noNativeCopy) return false; const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
+/** A confirmed retirement removes one expected native copy, once, even if its queue outcome stays visible.
+ * @param {any[]} echoes @param {any} retired */
+function retireEcho(echoes, retired) {
+  if (retired.noNativeCopy) return;
+  const after = echoes.indexOf(retired) + 1;
+  for (const echo of echoes.slice(after)) if (!echo.noNativeCopy && echo.text === retired.text && echo.before > retired.before) echo.before = Math.max(retired.before, echo.before - 1);
+  retired.noNativeCopy = true;
+}
 // A reply longer than this many lines collapses to 'Show all <n> lines'.
 export const LONG_LINES = 24, SHOW_ALL = (/** @type {number} */ n) => `Show all ${n} lines`;
 /** The conversation's About: a queue item (about=<id>), or a proposed Work slice or release by its folder (folder=<root>:<path>, kind,
@@ -993,6 +1065,12 @@ export function firstSend(el, a, ctx, signal) {
   if (!el) return;
   const holder = globalThis.document?.createElement("div"); if (!holder) return;
   el.append(holder);
+  const key = JSON.stringify([a.id, ""]), drafts = kept(ctx), draftKey = "draft:" + key;
+  const existing = conversations.get(key)?.echoes ?? restoredEchoes(drafts.get("unconfirmed:" + key, null));
+  // A held first message is already a conversation in progress, even before a native record exists.
+  // Use the same bubbles, persistence and controls as the full Conversation.
+  const showConversation = () => { render(nothing, holder); return conversation(holder, a, {}, ctx, signal); };
+  if (existing.length) { void showConversation(); return; }
   // The lead with nothing recorded yet (a brand-new team): the same hello as the Conversation's (HELLO), above this first composer. The button
   // puts the hello in the box and sends it through this form, so it's sent once, as the person, by the same path.
   const hello = ctx.lead && a.id === ctx.lead ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
@@ -1001,7 +1079,6 @@ export function firstSend(el, a, ctx, signal) {
   const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button")), status = /** @type {HTMLElement} */ (form.querySelector("[data-first-status]"));
   // The same kept draft as the full Conversation's composer (conversation()'s key with no item), so words typed here survive the swap to
   // the Conversation once it's recorded, and a reload.
-  const drafts = kept(ctx), draftKey = "draft:" + JSON.stringify([a.id, ""]);
   box.value = drafts.get(draftKey, "");
   const arrival = takeArrival(ctx, a.id);
   if (arrival) { focusEnd(box); if (arrival.kept) status.textContent = ARRIVE_WORDS.kept; }
@@ -1012,12 +1089,27 @@ export function firstSend(el, a, ctx, signal) {
   holder.querySelector("[data-say-hello]")?.addEventListener("click", () => { if (btn.disabled) return; box.value = HELLO.text(a.name); form.requestSubmit(); });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const text = box.value.trim(); if (!text || btn.disabled) { box.focus(); return; }
+    const raw = box.value, text = raw.trim(); if (!text || btn.disabled) { box.focus(); return; }
     btn.disabled = true; status.textContent = "Sending…";
+    const at = Date.now();
     const s = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/send`, { method: "POST", body: { text } }).catch(() => null);
+    const uncertain = !s || s.unknown || (s.ok === false && (!s.status || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean");
+    // Save Core's held result before clearing its draft, including when it settles after navigation.
+    // A newer draft stays in the composer; submitted words belong only to the held bubble.
+    if (!uncertain && s.ok === false && s.held && s.waits) {
+      const state = conversations.get(key), echoes = state?.echoes ?? restoredEchoes(drafts.get("unconfirmed:" + key, null));
+      echoes.push({ id: ++echoIds, text, at, before: echoes.filter((e) => !e.noNativeCopy && e.text === text).length, phase: "held", durable: true,
+        heldId: typeof s.heldId === "string" ? s.heldId : null, code: s.code ?? null, line: "", about: null });
+      if (state) state.echoes = echoes;
+      keepEchoes(drafts, key, echoes);
+      if (box.value === raw) box.value = "";
+      if (drafts.get(draftKey, "") === raw) drafts.set(draftKey, "");
+      if (!signal.aborted) await showConversation();
+      return;
+    }
     if (signal.aborted) return;
     // Not confirmed either way: the words stay and Send stays off until they're edited, so it's never sent twice by a second click.
-    if (!s || s.unknown || (s.ok === false && (!s.status || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")) {
+    if (uncertain) {
       status.textContent = FIRST.unknown(a.name); box.addEventListener("input", () => { btn.disabled = false; }, { once: true }); return;
     }
     if (s.ok === false) {
@@ -1077,6 +1169,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const api = { read: (/** @type {any} */ o) => ctx.api(`${base}/conversation`, o), send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body }),
     // A sleeping agent this computer can't wake from a message yet: the same words as one queue request, which does wake it.
     wakeRequest: /** @type {null | ((text: string, id: string) => Promise<any>)} */ ((text, id) => ctx.api(`${base}/wake-request`, { method: "POST", body: { text, id } })),
+    held: /** @type {null | ((heldId: string, text?: string) => Promise<any>)} */ ((heldId, text) => ctx.api(`${base}/held`, { method: "POST", body: text === undefined ? { heldId } : { heldId, as: "request", text } })),
     sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
     earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${encA(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
     // A page back through the current conversation: its read is the newest window of the agent's native record, and olderFrom says where
@@ -1114,24 +1207,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // the next message never loses them), each with its own bubble and Send again. A refused one is kept too, Not sent with its reason and
   // Retry (the box cleared when it was sent, so the bubble is the only copy of its words). A sending or confirmed one isn't.
   const unconfirmedKey = "unconfirmed:" + key;
-  if (!state.echoes) {
-    const saved = drafts.get(unconfirmedKey, null);
-    // A queue request's echo (queue: its words went, or may have gone, as a queue request) keeps what it needs to go the same way again: its
-    // id and its whole context line (the host's 4,000-character bound, never a shorter cut that dropped a long proposal's reference).
-    const wid = (/** @type {any} */ e) => typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid);
-    const line = (/** @type {any} */ e) => (typeof e.line === "string" ? e.line.slice(0, 4000) : "");
-    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && Date.now() - e.at < UNCONFIRMED_MAX_MS)
-      .slice(-UNCONFIRMED_KEPT).map((e) => { const q = (e.queue === true || e.phase === "queued") && wid(e) ? { queue: true, wid: e.wid, line: line(e) } : {};
-        return e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "",
-          ...(e.noWake === true && wid(e) ? { noWake: true, wid: e.wid, line: line(e) } : {}), ...q }
-        : e.phase === "queued" && wid(e) ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queued", durable: true, ...q }
-        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true, ...q }; });
-  }
-  const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
-    .map(({ text, at, before, phase, why, noWake, wid, line, queue }) => { const q = queue === true && typeof wid === "string" ? { queue: true, wid, line: line ?? "" } : {};
-      return phase === "failed" ? { text, at, before, phase, why: why ?? "", ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
-        : phase === "queued" ? { text, at, before, phase, wid, ...q } : { text, at, before, ...q }; });
-    drafts.set(unconfirmedKey, u.length ? u : ""); };
+  if (!state.echoes) state.echoes = restoredEchoes(drafts.get(unconfirmedKey, null));
+  const keepUnconfirmed = () => keepEchoes(drafts, key, state.echoes);
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
@@ -1268,10 +1345,16 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // record's copy arrives), last in the thread.
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "queued"
     // Sent as a queue request to a sleeping agent: its words stay, dimmed, until the agent picks the request up (its hand-off in the record).
-    ? html`<div class="msg me" data-pending data-queued style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${SLEEP_W.queuedLabel(a.name)}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status">${QUEUED_LINE(a.name)}</span></div>`
+    ? html`<div class="msg me" data-pending data-queued style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${SLEEP_W.queuedLabel(a.name)}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status">${HELD_WORDS.queued(a.name)}</span></div>`
     : e.phase === "failed" && e.noWake
     // Asleep, and this computer can't wake it from a message yet: the way forward first, one queue request (which wakes it). Kept, never lost.
     ? html`<div class="msg me" data-pending data-failed data-no-wake><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why} ${api.wakeRequest ? html`<button class="or-link" type="button" data-wake-request=${e.id}>${SLEEP_W.toQueue}</button>` : nothing}</span></div>`
+    : e.phase === "queueUnknown"
+    // A queue request whose answer didn't come back: it may be in the queue. The words stay, with no button to send them a second time.
+    ? html`<div class="msg me" data-pending data-queue-unknown style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${HELD_WORDS.queueUnknown}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status">${HELD_WORDS.maybeQueued(a.name)}</span></div>`
+    : e.phase === "held"
+    // Held for the agent's own unsent text: why, that it goes by itself, and Cancel (never Retry: Core still has it).
+    ? html`<div class="msg me" data-pending data-held style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${HELD_WORDS.label}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status" data-pending-held>${e.heldLine || HELD_WORDS.why(e.code, a.name)}${e.heldId && api.held ? html` <button class="or-link" type="button" data-request-held=${e.id}>${HELD_WORDS.toQueue}</button> · <button class="or-link" type="button" data-cancel-held=${e.id}>${HELD_WORDS.cancel}</button>` : nothing}</span></div>`
     : e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
     ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
@@ -1784,7 +1867,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const filed = (/** @type {any} */ e) => typeof e.wid === "string" && messages.some((m) => m?.handoff === true && m.qitemId === `qitem-wake-${e.wid}`);
     // A queue request's echo goes on its own hand-off only (its id); the same words from anyone else aren't its arrival (CodeRabbit on #5747).
     const arrived = (/** @type {any} */ e) => (e.queue === true ? filed(e) : echoArrived(messages, e) || filed(e));
-    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !arrived(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued") && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
+    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !arrived(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued" || e.phase === "queueUnknown") && Date.now() - unconfirmedAt(e) >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
@@ -1897,7 +1980,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     state.followSent = true;
     state.pending = true; state.status = "Sending…"; state.statusLink = false; controls();
     // Each bubble waits for its own copy: the record's matches now, plus the bubbles still waiting with the same words.
-    const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => e.text === text).length };
+    const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => !e.noNativeCopy && e.text === text).length, about: about ?? null };
+    // A Retry sends what the message was about when it was first sent (kept with its bubble), never what the page is about now.
+    const sendAbout = again && "about" in again ? again.about : about;
     const wasFailed = again?.phase === "failed";
     Object.assign(echo, { at: Date.now(), phase: "sending" }); if (!again) state.echoes.push(echo);
     // A kept refused message stops being kept while its Retry is on its way: a reload then can't offer Retry for words that may have landed.
@@ -1906,7 +1991,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // that's refused keeps its bubble with Retry, so nothing written is lost.
     clearBox();
     if (!signal.aborted) await draw({ local: true });   // the bubble shows now, before the send answers
-    const s = await api.send({ text, about });
+    const s = await api.send({ text, about: sendAbout ?? undefined });
     state.pending = false;
     echo.phase = "sent";
     const drop = () => { state.echoes = state.echoes.filter((e) => e !== echo); };
@@ -1928,6 +2013,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       echo.phase = "failed"; echo.noWake = true; echo.wid ??= Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, "0")).join("");
       echo.why = SLEEP_W.cantWake(a.name) + (s.update ? ` ${SLEEP_W.updateToWake(hereName(ctx))}` : "");
       state.followSent = false; state.status = "";
+    } else if (s.ok === false && s.held && s.waits) {
+      // Held by the agent's typing guard because it has unsent text in its own input: Core types it by itself once that clears, so the
+      // bubble says so and waits (a Retry would send it twice). It can be cancelled while it waits.
+      echo.phase = "held"; echo.durable = true; echo.heldId = typeof s.heldId === "string" ? s.heldId : null; echo.code = typeof s.code === "string" ? s.code : null;
+      echo.heldLine = typeof s.heldLine === "string" ? s.heldLine : null;   // a paired machine's line, naming that machine
+      echo.line = typeof s.about === "string" ? s.about : "";   // what it's about (an item, file or proposal), for a queue request
+      clearBox(); opts.onSent?.(); state.followSent = false; state.status = "";
     } else if (s.ok === false) {
       if (again && again.phase !== "failed" && again.durable) echo.phase = "unconfirmed";
       else { echo.phase = "failed"; echo.why = `${a.name} couldn't take your message.${s.why ? " " + String(s.why).replace(/[.\s]+$/, "") + "." : ""}`; }
@@ -1937,7 +2029,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       state.status = s.delivered ? `Sent to ${a.name}.` : `Handed to ${a.name}'s terminal.`;
     }
     keepUnconfirmed();
-    if (!signal.aborted) { controls(); await draw(); }
+    // Its new look (Waiting, Not sent, Not confirmed) paints at once from what's here; the full read follows (it can take seconds).
+    if (!signal.aborted) { controls(); await draw({ local: true }); if (!signal.aborted) await draw(); }
   };
   // Ticked "Send as a queue request" (another machine's agent): the words go as a tracked request (its answer shows in Work), not
   // into the conversation. A send that isn't confirmed says so and keeps the words.
@@ -1986,7 +2079,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
       w.busy = false;
       // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, still a queue request.
-      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; state.status = QUEUED_LINE(a.name); }
+      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; state.status = HELD_WORDS.queued(a.name); }
       else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; state.status = ""; }
       else state.status = r?.why || "It couldn't be put in the queue just now. Try again.";
       keepUnconfirmed();
@@ -2000,6 +2093,46 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (wr) {
       const w = state.echoes.find((x) => String(x.id) === wr.getAttribute("data-wake-request") && x.noWake);
       if (w) fileQueue(w);
+      return;
+    }
+    const hc = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-cancel-held],[data-request-held],[data-resend]");
+    const asReq = !!hc && !hc.hasAttribute("data-cancel-held");
+    const hid = hc?.getAttribute(hc.hasAttribute("data-cancel-held") ? "data-cancel-held" : hc.hasAttribute("data-request-held") ? "data-request-held" : "data-resend");
+    // A held message, or one whose conversion to a queue request was refused: its Retry files that same request again (Core takes one request
+    // per held message, so a conversion still on its way from another tab or Studio is never doubled), never an ordinary send.
+    const held = hc ? state.echoes.find((x) => String(x.id) === hid && (x.phase === "held" || (x.phase === "failed" && !!x.heldId && hc.hasAttribute("data-resend")))) : null;
+    // Matched, it's handled here and only here: while its request is on its way (busy) a second tap does nothing, never an ordinary send.
+    if (held?.heldId) {
+      e.preventDefault?.();
+      if (!api.held || held.busy) return;
+      held.busy = true;
+      (async () => {
+        const r = await Promise.resolve(asReq ? api.held(held.heldId, (held.line ?? "") + held.text) : api.held(held.heldId)).catch(() => null);
+        held.busy = false;
+        const drop = (noCopy = false) => {
+          // A confirmed cancellation/conversion removes one expected native copy. Later identical
+          // sends must not keep waiting for it, or mistake an older recorded copy for their own.
+          if (noCopy) retireEcho(state.echoes, held);
+          state.echoes = state.echoes.filter((x) => x !== held);
+        };
+        // Done, or no longer held (it went, or Core let it go): the bubble goes; the record shows it if it was typed.
+        if (r?.ok === true) { drop(true); state.status = asReq ? HELD_WORDS.queued(a.name, held.code) : r.converted ? HELD_WORDS.alreadyQueued(a.name) : r.taken ? HELD_WORDS.taken : HELD_WORDS.cancelled; }
+        else if (r?.went) { drop(); state.status = HELD_WORDS.went(a.name); }
+        // Refused, by what its record shows: maybe on its way (the bubble goes, the record shows it if it lands); anything not final (the bubble
+        // stays, still Waiting: Core's retry may still type it, so no Retry is offered and nothing is dropped on a guess).
+        else if (r?.onWay) { drop(); state.status = HELD_WORDS.onWay(a.name); }
+        else if (r?.status === 409 && r.unknown) state.status = HELD_WORDS.unconfirmed;
+        else if (r?.status === 404 || r?.status === 409) { drop(); state.status = HELD_WORDS.gone; }
+        // Let go but refused by the queue: it won't be typed, so the bubble keeps its words as Not sent, with Retry, which files the same request
+        // again. Maybe filed: the words stay, with no way to send them again from here.
+        else if (r?.retired && r.unknown) { retireEcho(state.echoes, held); held.phase = "queueUnknown"; held.durable = true; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
+        else if (r?.retired) { retireEcho(state.echoes, held); held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
+        else if (asReq && (!r || !r.status || r.status >= 500)) { held.phase = "held"; held.durable = true; held.heldLine = HELD_WORDS.maybeQueued(a.name); state.status = held.heldLine; }
+        else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
+        keepUnconfirmed();
+        if (signal.aborted) return;
+        controls(); await draw({ local: true });
+      })();
       return;
     }
     const b = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-resend]");
@@ -2181,7 +2314,7 @@ export const TMODE = Object.freeze({
   keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
   // An agent that quit (Core's Talk words, the same line), and in it the words that are the page's own Restart.
-  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
+  quitLine: "The agent has quit, so this is now a plain command line. Restart it to talk to it again.",
   restartIt: "Restart it",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
@@ -2192,7 +2325,8 @@ export async function termModeInto(slot, ctx, signal) {
   // then runs on the machine as is); back to Talk needs no ask. Where it makes no changes: the mode in words.
   /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
   const draw = (m, { why = "", asking = false } = {}) => {
-    if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
+    // No Talk on this Core (m.talk false): every terminal is Full terminal, so there's no switch and nothing to say.
+    if (!m?.ok || m.talk === false) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
     const full = m.mode === "full", by = m.byName ?? null;
     const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
     const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;

@@ -5834,6 +5834,31 @@ describe("network connector", () => {
       expect(repo.getById("req-bad")).toBeNull();
     });
 
+    // The network's own notes (notes:read, notes:write): the hub answers them itself, and no agent holds that address. Before
+    // this change Core looked notes:read up as a member and refused it with peer_not_found ("No agent at notes:read"), so a
+    // computer's agent couldn't read or write the project's notes.
+    it("a notes read or write goes to the hub as given, with no team lookup, and its answer comes back", async () => {
+      const b = bind();
+      hub.seats.set("notes:read", "con_network-hub");
+      hub.seats.set("notes:write", "con_network-hub");
+      const lookups = hub.teamCalls.length;
+      const read = await send(b.id, "req-notes-read", "All notes", "notes:read");
+      expect(read.state).toBe("sent");
+      expect(hub.teamCalls.length).toBe(lookups);
+      expect(hub.createDestinations.at(-1)).toBe("notes:read");
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-notes-read")).toEqual({ peer_connection: null });
+      answer(read.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Notes for Launch: none yet." });
+      await pass(b.id);
+      expect(repo.getById("req-notes-read")).toMatchObject({ state: "done", resolution: "Notes for Launch: none yet." });
+      const write = await send(b.id, "req-notes-write", "Note: note-plan\nTitle: Plan\nRevision: 0\n\nShip on Thursday.", "notes:write");
+      expect(write.state).toBe("sent");
+      expect(hub.teamCalls.length).toBe(lookups);
+      expect(hub.createDestinations.at(-1)).toBe("notes:write");
+      // Anything else with a colon is still looked up as a member, and refused there.
+      await expect(send(b.id, "req-notes-bad", "Hi", "notes:delete")).rejects.toMatchObject({ code: "peer_not_found" });
+      expect(repo.getById("req-notes-bad")).toBeNull();
+    });
+
     // The hub's own envelope for an outside contact it can't reach just now (outside_unavailable: paused for recovery, the link
     // not active yet, or the network catching up; "nothing new was sent"): a passing outage, so the request waits and the same id is
     // tried again. An ended connection or a seat that isn't the contact's agent stays a refusal. Read through the real classification.

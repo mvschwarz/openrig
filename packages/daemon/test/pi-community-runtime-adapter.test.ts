@@ -472,7 +472,7 @@ describe("PiCommunityRuntimeAdapter", () => {
         runtime: "omo",
       });
       const sentCmd = f.tmux.sendShellCommand.mock.calls[0]![1];
-      expect(sentCmd).toMatch(/^\/usr\/bin\/wrapped node/);
+      expect(sentCmd.startsWith(`/usr/bin/wrapped ${process.execPath} `)).toBe(true);
     } finally {
       f.cleanup();
     }

@@ -298,7 +298,7 @@ describe("isTerminalSeat — active rig precedence over archived same-name rigs"
       loadHumanRegistry: () => ({ ok: true, entities: [] }),
     });
 
-    expect(unclaimedReminderRecipient(db, queue, "dev-writer@acme", "dev-asker@acme")).toBe("dev-asker@acme");
+    expect(unclaimedReminderRecipient(db, queue, "dev-writer@acme", { qitemId: "qitem-terminal-seat-creator", sourceSession: "dev-asker@acme" })).toBe("dev-asker@acme");
   });
 
   it("works on minimal schemas without rigs.archived_at or rigs.created_at", () => {

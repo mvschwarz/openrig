@@ -46,8 +46,13 @@ test("a conversation that can't be read still shows a message sent meanwhile, th
 
 test("a refused message is kept across a reload, Not sent with its reason; never while its Retry is on its way", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /state\.echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
-  assert.match(src, /return phase === "failed" \? \{ text, at, before, phase, why: why \?\? "", \.\.\.\(noWake \? \{ noWake: true, wid, line: line \?\? "" \} : \{\}\), \.\.\.q \}\s+: phase === "queued" \? \{ text, at, before, phase, wid, \.\.\.q \} : \{ text, at, before, \.\.\.q \}; \}\);/, "a refused one keeps its phase and reason (and a queue request's kind, id and line in every phase)");
+  assert.match(src, /echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
+  // A refused one keeps its phase and reason; a held one its id, code and line; a queue request its kind, id and line in every phase.
+  const keep = src.slice(src.indexOf("const keepEchoes = "), src.indexOf('drafts.set("unconfirmed:" + key'));
+  assert.ok(keep.includes("phase === \"failed\" ? { text, at, before, phase, why: why ?? \"\", about: ab ?? null, ...(heldId ? { heldId, line: line ?? \"\" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? \"\" } : {}), ...q }"), "a refused one: its reason, a held id, and a sleeping agent's queue request");
+  assert.ok(keep.includes("phase === \"queued\" ? { text, at, before, phase, wid, ...q }"), "a queued request keeps its id");
+  assert.ok(keep.includes("phase === \"held\" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? \"\", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) }"), "a held one keeps its id, code and line");
+  assert.ok(keep.includes(": { text, at, before, ...q }; });"), "an unconfirmed one keeps a queue request's kind, id and line");
   assert.match(src, /e\.phase === "failed" \? \{ id: \+\+echoIds, text: e\.text, at: e\.at, before: e\.before, phase: "failed", why:/, "restored as Not sent, with Retry");
   assert.match(src, /const wasFailed = again\?\.phase === "failed";\n\s+Object\.assign\(echo, \{ at: Date\.now\(\), phase: "sending" \}\);[^\n]*\n[^\n]*\n\s+if \(wasFailed\) keepUnconfirmed\(\);/, "while its Retry is on its way it isn't kept");
 });
