@@ -15,6 +15,7 @@ import { REMOVE_WORDS, removeRefusal, refusalError, recordRemoval, removedIds, c
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir, userInfo } from "node:os";
+import { openrigHome as resolveOpenRigHome, userHome } from "./openrig-home.mjs";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -57,6 +58,8 @@ import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
 import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
+import { previewService } from "./preview-service.mjs";
+import { slotsOf } from "./preview-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** Saving or typing a picture has one bounded wait at the host. */
@@ -277,7 +280,7 @@ export function configReloader(cfg, file, { statSync = fs.statSync, readFileSync
 
 /** The config's Files roots, each an absolute folder ("~" is the home folder), as loadConfig reads them and a reload re-reads them. */
 export function rootsOf(c, env = process.env) {
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
@@ -302,7 +305,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
   const c = JSON.parse(fs.readFileSync(file, "utf8"));
   const frontDoor = frontDoorOf(c.frontDoor);
   if (typeof c.localSocket === "string" && c.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   return {
     port: Number(c.port ?? 9440),
@@ -361,6 +364,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     studioDir: c.studioDir ? abs(c.studioDir) : null,
     // The place servers: their data folder, the install's stable id, the Briefing editions folder; the person.
     dataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null,
+    // A standalone config also has a durable preview journal, even when its other optional UI state is transient.
+    previewDataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : path.join(path.dirname(path.resolve(file)), ".runtime", `previews-${path.basename(file)}`),
     daemonId: typeof c.daemonId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(c.daemonId) ? c.daemonId : null,
     home: { editions: c.home?.editions && typeof c.home.editions.root === "string" ? { root: String(c.home.editions.root), path: String(c.home.editions.path ?? "") } : { root: "", path: "project/briefings/" } },
     person: typeof c.person === "string" && c.person ? c.person : null,
@@ -383,6 +388,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
+    // Previews (preview-service.mjs): Core's slot list ({ slots: [{ port, origin, origins }] }); a desk Studio without one gets four.
+    previews: c.previews && typeof c.previews === "object" && !Array.isArray(c.previews) ? c.previews : null,
     // Core's report of what Tailscale Funnel puts on the public internet (written only when something is funneled): the daemon's
     // Tailscale version and each funnel's public origin, its local target and its handler (funnelOf).
     funnel: funnelOf(c.funnel),
@@ -491,7 +498,13 @@ export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
   const h = await mod.default(ctx);
   if (!h || typeof h !== "object" || typeof h.admission?.http !== "function" || typeof h.admission?.upgrade !== "function") throw new Error(`the door ${file}: install() must return { admission: { http, upgrade } }: refusing to start`);
   if (h.close != null && typeof h.close !== "function") throw new Error(`the door ${file}: close must be a function: refusing to start`);
-  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}) };
+  // cookies: the names of the door's own sign-in cookies, so a preview on a host name the door shares never gets, sets or claims them.
+  const COOKIE_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+  if (h.cookies != null && (!Array.isArray(h.cookies) || h.cookies.length > 32 || !h.cookies.every((n) => typeof n === "string" && COOKIE_NAME.test(n)))) {
+    throw new Error(`the door ${file}: cookies must be a list of up to 32 cookie names: refusing to start`);
+  }
+  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}),
+    cookies: h.cookies ? [...h.cookies] : [] };
 }
 /** A principal is any object (the SDK's isPrincipal): next(), next(null) or a non-object admits no one. */
 export const isPrincipal = (p) => p !== null && typeof p === "object";
@@ -1050,9 +1063,10 @@ const SEC = {
   "x-content-type-options": "nosniff", "referrer-policy": "same-origin",
 };
 /** The app page's headers: SEC, with frame-src also admitting the project app's own origin (one https origin from project.json,
- *  checked by projectAppOrigin) so Apps can frame it. Nothing else widens. */
+ *  checked by projectAppOrigin) so Apps can frame it, and each preview slot's origins. Nothing else widens. */
 export function pageSec(cfg, readFile) {
-  const o = [projectAppOrigin(cfg, readFile)].filter(Boolean);
+  // ...and each preview slot's exact origin (preview-gateway.mjs slotsOf: exact scheme, host and port, never a pattern).
+  const o = [projectAppOrigin(cfg, readFile), ...slotsOf({ previews: cfg.previews }, { port: cfg.port, frontDoor: cfg.frontDoor }).flatMap((s) => s.origins ?? [s.origin])].filter(Boolean);
   return o.length ? { ...SEC, "content-security-policy": SEC["content-security-policy"].replace("frame-src 'self'", `frame-src 'self' ${o.join(" ")}`) } : SEC;
 }
 const rosterReadWhy = (r, seat) => r?.why || r?.unread?.find((g) => g.rig === String(seat).split("@")[1])?.why || null;
@@ -1424,7 +1438,7 @@ const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMA
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null, previews: previewsOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
@@ -1448,6 +1462,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   if (theDoor) console.log(`studio-ui: door: ${theDoor.describe}`);
   const doorMs = Number.isFinite(cfg.doorTimeoutMs) && cfg.doorTimeoutMs > 0 ? cfg.doorTimeoutMs : DOOR_TIMEOUT_MS;
   const archive = createArchive(cfg);
+  const previews = previewsOpt ?? previewService(cfg, { reserved: theDoor?.cookies ?? [] });   // the team's running dev servers, each on its own origin (listening starts with the server)
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
   const roots = cfg.roots ?? {};
@@ -2050,7 +2065,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { ok: true, relaunched: out, woke };
   };
   // OPENRIG_HOME is Core's: the network key lives under it.
-  const openrigHome = cfg.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig");
+  const openrigHome = cfg.openrigHome || resolveOpenRigHome();
   // Own computer (studio-reach.mjs): where this Studio answers, sent to each openrig.ai installation it's connected through, so
   // the owner's other Studios and openrig.ai can open it; and /.openrig/reach, which says which installations this Studio is. The reporter
   // starts with the listening server (handler.reach.start()), never in a host built for a test.
@@ -2278,7 +2293,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const PICK = "studio_person", pickRe = /(?:^|;\s*)studio_person=([^;]{1,200})/;
   const pickOf = (req) => { const m = pickRe.exec(String(req.headers.cookie ?? "")); try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; } };
   // A Studio with no sign-in: the funnels Core reports reaching its own listeners (this port; port+1, which Core still reserves though
-  // Files no longer listens there) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
+  // Files no longer listens there; each preview slot) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
   // it admits a loopback Host as the owner, so a TCP forward there reaches the same work), where the marker can't guard. The SDK refuses
   // on its own side too; counting it here closes this page with the same band, so the person sees why. Core restarts Studio when its
   // funnels change, so it's worked out once, at the first request (the port is known by then).
@@ -2286,7 +2301,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sdkPort = (() => { try { const u = new URL(String(cfg.sdkRuntime ?? "")); return u.port ? Number(u.port) : null; } catch { return null; } })();
   const exposed = () => {
     if (exposure) return exposure;
-    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
+    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...((previews?.slots ?? []).map((x) => Number(x?.port))), ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
     if (exposure.length) console.error(`studio-ui: shared on the internet through Tailscale Funnel without a sign-in (${exposure.map((x) => x.origin || "an unreadable funnel").join(", ")}): closed until that's fixed`);
     return exposure;
   };
@@ -4137,6 +4152,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // The team's previews (preview-service.mjs): past the door like every route here, so only an admitted person lists them or gets a
+      // ticket into one (the slot listeners themselves are guarded by that ticket; see handler.previewGuard).
+      if (p.startsWith("/api/studio/previews")) { const r = await previews.route(req, url); if (r) { if (r.html !== undefined) { res.writeHead(r.status, r.headers); return res.end(r.html); } return json(res, r.status, r.body); } }
       // An app's agent (the app skills contract): { seat: <agent's session> | null }. Any admitted person may pick or change it; Core records
       // who did (attribution only) and moves the app's skill from the old agent to the new one. The answer says what moved, for the line.
       const agm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9._-]{0,63})\/agent$/i);
@@ -5070,7 +5088,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (cfg.needsNotify === false && mirrorOn(cfg)) console.error("studio-ui: needsMirror is on but needsNotify is false, so the box's questions aren't copied to the network's Needs you");
     if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), post: (p, b) => daemonPost(p, b), net, prompts: () => promptsOf((p) => daemon(p)), mirror: mirrorOn(cfg) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); notesReminder.stop(); };
+  // The preview slots' own listeners. Note: they are NOT behind the door. A door admits requests to Studio's own origins; a slot is a
+  // separate origin that serves the team's own app. What guards a slot instead: it serves nothing without
+  // its own HttpOnly cookie, which it gives only for a 2-minute HMAC ticket bound to that slot and preview, and a ticket comes only from
+  // /api/studio/previews/<id>/open, which IS behind the door. A slot also listens on 127.0.0.1 only. On top of that, the same Funnel
+  // marker refusal as Studio's, and while Studio is shared through Funnel where the marker can't guard (exposed), nothing at all.
+  handler.previewGuard = (req) => (req.headers?.[FUNNEL_MARKER] !== undefined ? PUBLIC_WORDS.api : exposed().length ? EXPOSED_WORDS.api : null);
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.previews = previews; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); previews.close(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); notesReminder.stop(); };
   return handler;
 }
 
@@ -5853,6 +5877,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     const agents = attachHost(studioServer(), Object.assign(asAgent(handler), { upgrade: asAgent(handler.upgrade), door: async () => true }));
     agents.listen(cfg.agentPort, "127.0.0.1", () => console.log(`studio-ui: agent listener on http://127.0.0.1:${cfg.agentPort}/`));
   }
+  // Preview slots: each its own loopback listener and origin (preview-gateway.mjs); none unless configured or a desk.
+  if (handler.previews.enabled ?? handler.previews.slots.length) { handler.previews.listen(handler.previewGuard); console.log(`studio-ui: previews on ${handler.previews.origins().join(" ")}`); }
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;

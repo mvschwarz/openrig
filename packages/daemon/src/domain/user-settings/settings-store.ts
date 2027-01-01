@@ -18,17 +18,17 @@
 import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
 import { isIP } from "node:net";
+import { getOpenRigHome, userHome } from "../../openrig-compat.js";
 
 const DEFAULT_CONFIG_PATH = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "config.json",
 );
 
 const DEFAULT_WORKSPACE_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "workspace",
 );
 
@@ -36,18 +36,18 @@ const DEFAULT_WORKSPACE_ROOT = path.join(
 // altitude is the TOP of this root: <root>/<CHAIN>.md, then
 // <root>/rigs/<rig>/<CHAIN>.md, then <root>/rigs/<rig>/seats/<seat>/<CHAIN>.md.
 const DEFAULT_TOPOLOGY_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "topology",
 );
 
 // OPR.0.5.9.5 Wave B — canonical addressable context library.
 const DEFAULT_CONTEXT_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "context",
 );
 
 const DEFAULT_SKILLS_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "skills",
 );
 
@@ -61,7 +61,7 @@ const DEFAULT_SKILLS_ROOT = path.join(
  *  fallback and must emit the named advisory when a read resolves here. */
 export function resolveLegacyTopologyRigsRoot(): string {
   const sharedDocsRoot = process.env["OPENRIG_SHARED_DOCS_ROOT"]?.trim()
-    || path.join(os.homedir(), ".openrig", "shared-docs");
+    || path.join(userHome(), ".openrig", "shared-docs");
   return path.join(sharedDocsRoot, "rigs");
 }
 

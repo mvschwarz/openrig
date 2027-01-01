@@ -84,9 +84,19 @@ Don't copy credentials into a project to get around them.
 
 You need Node.js 22 (22.14.0 or newer) or 24 and tmux, on macOS or Linux, and one working Claude
 Code or Codex account: one is enough, since the kernel Operator adapts the
-shipped `starter` team to whichever you have. On Linux, the distribution's own
-Node.js can be older (Ubuntu 24.04's is 18); install a supported version with
-[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`) or NodeSource. Studio, the
+shipped `starter` team to whichever you have. On Linux, a distribution's Node.js
+can be too old (Ubuntu 24.04's is 18). Even with a supported version, `npm install -g`
+can fail with `EACCES` when npm's global folder isn't writable by your account. If
+the failed path is inside the global prefix shown by `npm prefix -g`, install
+Node.js for your own account with [nvm](https://github.com/nvm-sh/nvm)
+(`nvm install 22`, then `nvm alias default 22` if nvm already had another default),
+open a new terminal and run the installer again. For a cache
+path or another location, follow npm's error for that path instead. If you use only
+Claude Code, add `--providers claude`
+(`curl -fsSL https://openrig.dev/install.sh | sh -s -- --providers claude`). Without
+it, setup also installs Codex, and if Codex's sign-in is all that's left,
+`INSTALLED, SETUP NOT COMPLETE` still means OpenRig is installed: run
+`rig setup --providers claude`. Studio, the
 web page OpenRig serves, needs Python 3 (the `python3` command) for signing agents in
 from its Sign-ins, and `ttyd` for its Terminal app's Shell tab ([what Studio needs](studio-local-install.md#what-studio-needs)).
 
@@ -1019,6 +1029,11 @@ default), what is cleared, and the costs below. For a switch to Claude Code it a
 checks, by reading `claude --help`, that the installed Claude Code offers the selected
 permission mode, and names a blocker when it doesn't or can't tell; the real switch
 checks again before it launches. Nothing changes until you run it without `--dry-run`.
+
+Retiring the old occupant can stop work it started, such as a long-running build.
+For a Codex or Claude Code seat, the dry run lists the names and PIDs of child
+processes it can verify. If it can't verify the list, check the terminal before
+switching. An empty list only describes what was running at the time of the check.
 
 Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
 claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state

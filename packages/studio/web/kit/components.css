@@ -421,6 +421,7 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 /* Buttons: 32px, 14px; the primary one orange with dark text, weight 600. */
 :where(openrig-shell, .or-app) .or-btn { min-height: var(--or-target); padding: 0 12px; font-size: var(--or-button-size); line-height: var(--or-button-lh); }
 :where(openrig-shell, .or-app) .or-btn.small { min-height: 28px; padding: 0 10px; font-size: var(--or-meta-size); }
+:where(openrig-shell, .or-app) .or-btn.small:focus-visible { outline-width: 2px; outline-offset: 2px; }   /* small buttons sit 8px apart: the default ring (6px out, 3px thick) would cross into the next one */
 /* The beside drawer is 392px wide in the app (380-400); a phone keeps the full-width sheet. */
 :where(openrig-shell, .or-app) .or-drawer { width: min(var(--or-drawer-w), 100%); }
 @media (max-width: 767px) { :where(openrig-shell, .or-app) .or-drawer { width: 100%; } }
