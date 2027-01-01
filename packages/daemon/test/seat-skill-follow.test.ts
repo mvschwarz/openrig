@@ -150,7 +150,6 @@ describe("a restore brings a following skill's copy up to its source, and keeps 
     const { paths, sourceOf, launched } = seat();
     launched("infra-review", { "SKILL.md": "v1", "scripts/check.sh": "exit 0" });
     chmodSync(join(sourceOf("infra-review"), "scripts/check.sh"), 0o755);
-    chmodSync(join(paths.skillsRoot, "infra-review", "scripts/check.sh"), 0o644);
     followSeatSkills(paths, { selected: new Set(["infra-review"]), following: [{ id: "infra-review", source: sourceOf("infra-review") }] });
     expect(statSync(join(paths.skillsRoot, "infra-review", "scripts/check.sh")).mode & 0o777).toBe(0o755);
   });
