@@ -1247,10 +1247,15 @@ export class PodRigInstantiator {
     const podColdStarts = new Set(rig.nodes
       .map((node) => this.deps.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((saved) => saved.id === podNamespace)?.coldStart)
       .filter((coldStart) => coldStart !== undefined));
+    // The pod's on_demand is its members' default the same way: one stated value is carried, and a member's own flag wins.
+    const podOnDemands = new Set(rig.nodes
+      .map((node) => this.deps.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((saved) => saved.id === podNamespace)?.onDemand)
+      .filter((onDemand) => onDemand !== undefined));
     const rawSpec: Record<string, unknown> = {
       version: "0.2",
       name: rig.rig.name,
       pods: [{ id: podNamespace, label: pod.label, ...(podColdStarts.size === 1 ? { cold_start: [...podColdStarts][0] } : {}),
+        ...(podOnDemands.size === 1 ? { on_demand: [...podOnDemands][0] } : {}),
         members: [memberFragment], edges: [] }],
       edges: [],
     };
@@ -2157,6 +2162,9 @@ export class PodRigInstantiator {
           // #2940: a terminal has no agent spec, so the member's own value is the resolved one.
           keepAlive: member.keepAlive === true,
           pool: memberPoolBlock(member),
+          // The same recipe an agent member stores: it keeps the pod's declared defaults (on_demand, cold_start) for a
+          // later member of the pod, here and after the spec file changes. The terminal itself stays checkpoint-only.
+          launchRecipe: { version: 1, rigRoot, rigSpec },
         });
         recordCreated?.(rigId, node.id);
         return node.id;

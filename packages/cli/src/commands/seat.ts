@@ -117,6 +117,10 @@ interface SeatStatusResponse {
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
+  on_demand?: true;
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
+  reaper_end?: string;
+  reaper_decision?: string;
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
@@ -406,10 +410,32 @@ function printHuman(status: SeatStatusResponse): void {
     console.log(`  Its own last queue action: ${attached.lastOwnQueueActionRead === "unavailable" ? "couldn't be read"
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
-    console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
+    console.log(`Session: ${status.standby_stopped ? "asleep (queued work wakes it)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
       ? "needs attention (its session record is running; rig ps shows it as att)"
       : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
       : display(status.session_status, "unknown")}`);
+    // An on_demand seat sleeps once its work is done: said beside its session, asleep or awake.
+    if (status.on_demand) console.log(`On demand: yes, ${{
+      on: "and it sleeps once its work is done; queued work wakes it into the same conversation",
+      seat_scale_off: "but it doesn't sleep: seat scaling is off (policies.seat_scale.enabled)",
+      observe_only: "but it doesn't sleep: seat scaling only observes (policies.seat_scale.observe)",
+      rig_protected: "but it doesn't sleep: its rig is protected (policies.seat_scale.protected_rigs)",
+      reaper_stopped: `but it doesn't sleep: the seat reaper has stopped (${status.reaper_end ?? "its recorded end"}) until that's cleared; see seat-scaling.md`,
+      unknown: "but whether it sleeps here couldn't be read",
+    }[status.on_demand_sleep ?? "unknown"]}`);
+    // Awake, where it does sleep: why it isn't asleep now, as the reaper last decided.
+    const notYet: Record<string, string> = {
+      "input-not-empty": "its input box has text in it, or couldn't be read",
+      "quiet-window": "it's waiting out its quiet window after its last turn",
+      "pending-work": "it has work to do",
+      "ineligible": "it isn't idle at its prompt, or it's a kind of seat that doesn't sleep (one OpenRig didn't start, a fresh-start restore policy, a pool seat)",
+      "defer-probe-failed": "its activity or conversation couldn't be read",
+      "post-compact-stage-owed": "it owes a post-compaction restore step",
+      "guard-holds": "its typing protection keeps OpenRig from stopping it",
+      "activity-moved": "it started working again just as it was going to sleep",
+    };
+    if (status.on_demand && status.on_demand_sleep === "on" && status.reaper_decision)
+      console.log(`  Not asleep now: ${notYet[status.reaper_decision] ?? status.reaper_decision}.`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
