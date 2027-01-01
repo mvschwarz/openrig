@@ -83,13 +83,14 @@ window.harness.run = async () => {
   const ask = $("[data-tstart]");
   check("Ask names the owner and stays in the card", ask?.textContent === "Ask payments-lead", ask?.textContent);
   const shownBoxes = () => $$(".ask-card.open textarea").filter((t) => t.offsetParent !== null);
-  check("one text box before Ask (own words only)", shownBoxes().length === 1, shownBoxes().length);
+  // One question with options answers in one press: the own words fold under "More ways to answer", so no text box shows before Ask.
+  check("no text box before Ask (own words fold under More ways to answer)", shownBoxes().length === 0 && /More ways to answer/.test($("[data-more-fold]")?.textContent ?? ""), shownBoxes().length);
   ask.click();
   check("the thread opens inside the card", await until(() => $(".ask-card.open .thread textarea[data-tq]")));
   await wait(200);
   const ta = $("textarea[data-tq]");
-  const order = [".why", ".path", ".thread", ".opts", "textarea[data-own]", "[data-decide]"].map((q) => $(".ask-card.open " + q));
-  check("description, path, thread, options, own words, Decide", order.every(Boolean) && order.every((n, k) => !k || (order[k - 1].compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)), order.map((n) => !!n).join());
+  const order = [".why", ".path", ".thread", "[data-press]", "textarea[data-own]", "[data-decide]"].map((q) => $(".ask-card.open " + q));
+  check("description, path, thread, the options to press, then (folded) own words and Decide", order.every(Boolean) && order.every((n, k) => !k || (order[k - 1].compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)), order.map((n) => !!n).join());
   check("focus goes to the question box", document.activeElement === ta, document.activeElement?.tagName);
   ta.value = "Is US$200 safe?"; ta.dispatchEvent(new Event("input", { bubbles: true }));
   $("[data-tsend]").click();
@@ -135,17 +136,14 @@ window.harness.run = async () => {
   const r1 = H.convReads; await wait(12000);
   check("answered and idle: the reads stop", H.convReads <= r1 + 1, `${r1} -> ${H.convReads}`);
   check("the conversation is one click away", !!$(".thread a.lnk"));
-  // Decide right there. A2b first, with nothing picked: a typed answer is what saves, and the line follows it as it's typed (in place:
-  // the caret stays in the box).
+  // More ways to answer, right there. A2b first: a typed answer is what saves, and the line follows it as it's typed (in place: the caret
+  // stays in the box).
+  $("[data-more-fold]").click(); await wait(50);
   const ownA = $("textarea[data-own]"); ownA.focus(); ownA.value = "Only for repeat customers"; ownA.dispatchEvent(new Event("input", { bubbles: true })); await wait(30);
   check("a typed answer shows in 'Saves as' as it's typed, the caret kept", /Saves to Decisions as\s*“Raise the refund limit to US\$200: Only for repeat customers”\s*·\s*Rename/.test($(".dsave").textContent) && document.activeElement === ownA, $(".dsave").textContent);
   ownA.value = ""; ownA.dispatchEvent(new Event("input", { bubbles: true })); await wait(30);
-  $("[data-opt][data-o='a']").click(); await wait(50);
-  check("'Saves as' is the server's own title: the subject without its '?', then the choice", /Saves to Decisions as\s*“Raise the refund limit to US\$200: US\$200”\s*·\s*Rename/.test($(".ask-card.open .dsave")?.textContent ?? ""), $(".dsave")?.textContent);
-  // Once an option is picked, the pick is what Decide sends, so typed words leave the line on the pick (the caret still kept).
-  const ownB = $("textarea[data-own]"); ownB.focus(); ownB.value = "Only for repeat customers"; ownB.dispatchEvent(new Event("input", { bubbles: true })); await wait(30);
-  check("with an option picked, typed words don't change 'Saves as' (the pick is sent), the caret kept", /Saves to Decisions as\s*“Raise the refund limit to US\$200: US\$200”\s*·\s*Rename/.test($(".dsave").textContent) && document.activeElement === ownB, $(".dsave").textContent);
-  ownB.value = ""; ownB.dispatchEvent(new Event("input", { bubbles: true })); await wait(30);
+  // Nothing typed and nothing pressed: "Saves as" is the server's own title, the subject without its '?' (a press is the choice, and sends).
+  check("'Saves as' is the server's own title: the subject without its '?'", /Saves to Decisions as\s*“Raise the refund limit to US\$200”\s*·\s*Rename/.test($(".ask-card.open .dsave")?.textContent ?? ""), $(".ask-card.open .dsave")?.textContent);
   const keep = $("input[data-dkind]");
   check("'Agents follow this from now on' is a switch, off by default for a one-off, with no 'just this once' line; it sits above Decide",
     keep && keep.checked === false && keep.getAttribute("role") === "switch" && /Agents follow this from now on/.test($(".dsave").textContent) && !/just this once/.test($(".dsave").textContent) && !/Applies to/.test($(".dsave").textContent)
@@ -162,25 +160,26 @@ window.harness.run = async () => {
   check("Done closes it on the choice: 'Applies to: Shop · Change'", /Applies to: Shop · Change/.test($(".dsave").textContent) && !$(".dreach"), $(".dsave").textContent);
   $("[data-dedit]").click();
   const dt = await until(() => document.activeElement === $("input[data-dtitle]")) && $("input[data-dtitle]");
-  check("Edit opens 'Decision title', focused, prefilled", dt && /Decision title/.test(dt.closest("label")?.textContent ?? "") && dt.value === "Raise the refund limit to US$200: US$200", dt?.value);
+  check("Edit opens 'Decision title', focused, prefilled", dt && /Decision title/.test(dt.closest("label")?.textContent ?? "") && dt.value === "Raise the refund limit to US$200", dt?.value);
   // An Edit had no way out. Esc (or Cancel) puts the title back; Save (or Enter) keeps the typed one; focus returns to Rename.
   dt.value = "Something else"; dt.dispatchEvent(new Event("input", { bubbles: true }));
   dt.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await wait(30);
-  check("Esc cancels a rename: the title before it, and Rename focused", /“Raise the refund limit to US\$200: US\$200”\s*·\s*Rename/.test($(".dsave").textContent) && !$("input[data-dtitle]") && document.activeElement === $("[data-dedit]"), $(".dsave").textContent);
+  check("Esc cancels a rename: the title before it, and Rename focused", /“Raise the refund limit to US\$200”\s*·\s*Rename/.test($(".dsave").textContent) && !$("input[data-dtitle]") && document.activeElement === $("[data-dedit]"), $(".dsave").textContent);
   $("[data-dedit]").click();
   const dt2 = await until(() => document.activeElement === $("input[data-dtitle]")) && $("input[data-dtitle]");
   check("Rename again: Save and Cancel beside the title", !!dt2 && !!$("[data-dsave]") && !!$("[data-dcancel]"));
   dt2.value = "Refund limit: US$200"; dt2.dispatchEvent(new Event("input", { bubbles: true }));
   $("[data-dsave]").click(); await wait(30);
   check("Save keeps the typed title", /“Refund limit: US\$200”\s*·\s*Rename/.test($(".dsave").textContent) && !$("input[data-dtitle]"), $(".dsave").textContent);
-  $("[data-decide]").click();
+  // A press, with the fold open (the switch seen): held with Undo, then sent with the decision as shown.
+  $("[data-press][data-o='a']").click();
   check("decided from the same card", await until(() => H.answers.length === 1), JSON.stringify(H.answers));
   check("the answer carries decision { title, kind, reach }", JSON.stringify(H.answers[0].decision) === JSON.stringify({ title: "Refund limit: US$200", kind: "standing", reach: "project" }), JSON.stringify(H.answers[0].decision));
   check("the closed card says 'Saved to Decisions →'", await until(() => [...host().querySelectorAll("a.lnk")].some((a) => a.textContent === "Saved to Decisions →")));
   // Deciding moves on to the next card (click through), or brings the list back when none is left.
   check("deciding moves on: the next card opens, or the list comes back", await until(() => !$(".feed.focus") || /"open":"(?!B)/.test(decodeURIComponent(String(H.went ?? "")))), H.went);
   // The last card, then nothing is waiting: the session line.
-  await open(B); $("[data-opt][data-o='b']").click(); await wait(50); $("[data-decide]").click();
+  await open(B); $("[data-press][data-o='b']").click();
   check("the session line when nothing waits", await until(() => /2 decisions · 1 minute · 0 waiting on you/.test(host().textContent)), host().textContent.slice(0, 300));
   return [...out, ...await window.harness.untagged()];   // the gate (e2e harnesses.spec) runs run() only
 };
@@ -197,10 +196,10 @@ window.harness.untagged = async () => {
   await wait(600);   // the previous run's last re-entry
   await open(P);
   await wait(100); await open(P);   // the view is entered again while the names read is out
-  $("[data-opt][data-o='a']")?.click();
+  $("[data-more-fold]")?.click();   // the switch and its reach are under More ways to answer
   check("the untagged Standing card shows its rig-wide reach with nothing typed", await until(() => /Applies to: all of the hosted rig's work/.test($(".dsave")?.textContent ?? ""), 3000), $(".dsave")?.textContent);
-  $("[data-decide]")?.click();
-  check("and its Decide sends Standing with reach 'rig'", await until(() => H.answers.length === 1) && H.answers[0].decision?.kind === "standing" && H.answers[0].decision?.reach === "rig", JSON.stringify(H.answers[0]?.decision));
+  $("[data-press][data-o='a']")?.click();
+  check("and its press sends Standing with reach 'rig'", await until(() => H.answers.length === 1) && H.answers[0].decision?.kind === "standing" && H.answers[0].decision?.reach === "rig", JSON.stringify(H.answers[0]?.decision));
   H.namesMs = 0;
   return out;
 };

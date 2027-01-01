@@ -387,6 +387,18 @@ describe("Rig CRUD routes", () => {
     expect(body.code).toBe("already_bound");
   });
 
+  it("attach-self reports an unfinished rename before an existing binding", async () => {
+    const rig = repo.createRig("pending-route"), node = repo.addNode(rig.id, "dev.new", { runtime: "claude-code" });
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-new@pending-route" });
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-attach-route',?,'dev.old','dev.new','dev-old@pending-route','dev-new@pending-route',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@pending-route" }));
+    const res = await app.request(`/api/rigs/${rig.id}/attach-self`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ logicalId: "dev.new", displayName: "dev-new@pending-route" }) });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "rename_committed_moves_pending", error: expect.stringMatching(/rename-attach-route.*rig seat rename/s) });
+  });
+
   // -- T21: Graph projection endpoint --
 
   it("GET /api/rigs/:id/graph -> RF JSON with correct node/edge counts", async () => {

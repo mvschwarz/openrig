@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -57,10 +58,10 @@ export interface TeardownResult {
    *  here too while it keeps the seat's skills for it. Present only when there was one. */
   released?: string[];
   /** #3901: what the step before the terminals close saw of each Claude Code or Codex seat's agent: `graceful`, it exited
-   *  through its own shutdown (Claude Code on TERM, Codex through /exit) or no agent was left running; `forced`, it was
+   *  through its own shutdown (Claude Code on TERM or Ctrl+Break, Codex through /exit) or no agent was left running; `forced`, it was
    *  seen to end on a signal it doesn't handle or on KILL after the window; `unverified`, its end wasn't seen (it couldn't
    *  be identified, its exit couldn't be checked, KILL wasn't sent, it was still running after KILL, or its pane's
-   *  terminal had changed). `detail` says which, in a sentence. Each says only what this step saw: whether a terminal then
+   *  terminal had changed) or delivery was uncertain. `detail` says which. Each says only what this step saw: whether a terminal then
    *  closed is the stop's own result (`sessionsKilled`, `errors`). Absent with --force (the terminals close at once) and
    *  when no such seat was stopped. */
   runtimeExits?: Array<{ session: string; path: "graceful" | "forced" | "unverified"; detail: string }>;
@@ -143,11 +144,17 @@ export class RigTeardownOrchestrator {
       deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
       ...(opts?.stopScopes ? { scopeStops: [] } : {}),
     };
+    try { if (opts?.delete) this.deps.rigRepo.prepareNodeRemoval(ids); }
+    catch (error) {
+      result.deleteBlocked = opts?.delete === true;
+      result.errors.push(error instanceof Error ? error.message : String(error));
+      return result;
+    }
     const archived = this.db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null };
     // OPR.0.7.0.13: read the seats' storage keys now; a delete removes the node rows. Only a seat whose consumer is
     // confirmed gone has its skills cleaned (settledSkillSeats); the rest keep theirs.
     const skillSeats = rig.nodes.filter((node) => node.runtime === "claude-code" || node.runtime === "codex")
-      .map((node) => ({ id: node.id, logicalId: node.logicalId, runtime: node.runtime as string }));
+      .map((node) => ({ id: node.id, logicalId: node.logicalId, storageKey: seatStorageKey(this.db, node.id), runtime: node.runtime as string }));
     // A live seat can create its guidance while teardown awaits tmux. Resolve
     // file identities only after those waits, immediately before each cleanup.
     const currentLiveGuidanceTargets = () => this.liveGuidanceTargets(rigId);
@@ -475,13 +482,13 @@ export class RigTeardownOrchestrator {
 
   /** OPR.0.7.0.13: once a seat's consumer is confirmed gone, remove the unchanged skill files OpenRig wrote into its
    *  own storage and report what was kept. The records go only with the rig itself, so a restore can rebuild them. */
-  private cleanupSeatSkills(rigId: string, seats: ReadonlyArray<{ id: string; logicalId: string; runtime: string }>, { settled, heldByReleased }: { settled: ReadonlySet<string>; heldByReleased: ReadonlyMap<string, string[]> }, result: TeardownResult, external: ReadonlySet<string> = new Set()): void {
+  private cleanupSeatSkills(rigId: string, seats: ReadonlyArray<{ id: string; logicalId: string; storageKey?: string; runtime: string }>, { settled, heldByReleased }: { settled: ReadonlySet<string>; heldByReleased: ReadonlyMap<string, string[]> }, result: TeardownResult, external: ReadonlySet<string> = new Set()): void {
     const kept: string[] = [];
     for (const seat of seats) {
       // An external seat left running keeps its skills; leftRunning already says so.
       if (external.has(seat.id)) continue;
       if (!settled.has(seat.id)) {
-        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime });
+        const paths = seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seat.storageKey, runtime: seat.runtime });
         if (!fs.existsSync(paths.root)) continue;
         const held = heldByReleased.get(seat.id);
         if (!held) {
@@ -494,7 +501,7 @@ export class RigTeardownOrchestrator {
         continue;
       }
       try {
-        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, runtime: seat.runtime }), { dropRecords: result.deleted });
+        const cleaned = cleanSeatSkills(seatSkillPaths({ rigId, logicalId: seat.logicalId, storageKey: seat.storageKey, runtime: seat.runtime }), { dropRecords: result.deleted });
         kept.push(...cleaned.kept, ...cleaned.refused);
       } catch (err) {
         result.errors.push(`Seat skill cleanup for ${seat.logicalId}: ${(err as Error).message}`);
@@ -683,10 +690,17 @@ export class RigTeardownOrchestrator {
         // An unreadable terminal or marker (a session already gone, say) leaves the seat to the stop below, which reports it.
         const terminal = await tmux.paneTerminal(binding.tmuxPane);
         if (!terminal || terminal.sessionName !== session.sessionName) return null;
-        const marker = await tmux.getSessionEnv(terminal.sessionId, "OPENRIG_NODE_ID").catch(() => null);
+        const sessionAddress = tmux.sessionIdAddress(binding.tmuxPane, terminal.sessionId);
+        const marker = await tmux.getSessionEnv(sessionAddress, "OPENRIG_NODE_ID").catch(() => null);
         if (marker !== session.nodeId) return null;
+        // On psmux (the scoped address), close the terminal directly when the typing guard checks its input first: an agent
+        // that exits leaves a shell prompt, which that check can't read, so the close would be refused.
+        if (sessionAddress !== terminal.sessionId && tmux.deliveryGuard?.needsInputCheck(session.nodeId)) {
+          return { session: session.sessionName, path: "unverified",
+            detail: "Its typing protection checks its input before the terminal closes, so OpenRig didn't ask its agent to exit first." };
+        }
         const outcome = await exitPaneRuntime(tmux, { pane: binding.tmuxPane, inputTarget: tmux.deliveryGuard ? session.nodeId : binding.tmuxPane,
-          runtime: session.runtime, pin: pinTerminal(tmux, terminal), ...(scopes ? {
+          runtime: session.runtime, paneCloses: true, pin: pinTerminal(tmux, terminal), ...(scopes ? {
             onProcessObserved: async (pid: number) => {
               observedRuntime = true;
               scopes.set(session.sessionId, await tmux.captureSeatScope(binding.tmuxPane!, session.nodeId, pid));
@@ -707,10 +721,16 @@ export class RigTeardownOrchestrator {
             : scope ?? { state: "unverified", message: "The native exit could not establish a safe scope capture; other processes left alone." });
         }
         if (!outcome) return null;
+        // Its agent was seen gone, or only its shell ran: the pane now shows that shell, which the guard lets the close below
+        // go past (noteAgentExit). An agent that may still be up (still running after KILL, its end not seen, not reached)
+        // leaves the close as it was: copy mode is left and the input read again, and text or an unreadable input stops it.
+        if (outcome.state === "exited" || outcome.state === "no_runtime") {
+          tmux.deliveryGuard?.noteAgentExit(session.nodeId, binding.tmuxPane);
+        }
         const at = { session: session.sessionName };
         if (outcome.state === "exited") return { ...at, path: outcome.path, detail: outcome.detail };
         if (outcome.state === "no_runtime") return { ...at, path: "graceful", detail: outcome.detail };
-        // Not identified, not verified, still running after KILL, or its terminal changed: this step didn't see it end.
+        // Not identified, not verified, still running after KILL, or its terminal changed: this step couldn't confirm shutdown.
         return { ...at, path: "unverified", detail: outcome.detail };
       } catch (err) {
         if (!prechecksComplete && !scopes) throw err;

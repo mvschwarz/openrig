@@ -45,7 +45,7 @@ test("the local page needs no sign-in; a foreign Host or Origin is still refused
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   // A Studio whose Core has no network bindings route (this fake, or an older Core): its network is unknown, never "No network".
   // home: false: this host has no Files root, so no folder for the Press, and Home stays hidden (network-only).
-  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   assert.equal((await get("/api/studio/agents")).status, 200);
   assert.equal((await get("/api/studio/agents/lead%40team/send", { method: "POST", body: "{}", headers: { origin: "https://evil.example" } })).status, 403);
 });
@@ -60,7 +60,7 @@ test("info names the team's saved time zone, and nothing when none is set or it 
 test("agents and their capabilities come from the backend: no conversation for an agent that isn't running", async (t) => {
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
-  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   const { agents } = await (await get("/api/studio/agents")).json();
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.conversation, a.capabilities.terminal]), [["lead@team", true, true], ["dev-qa@team", false, false]]);
   assert.deepEqual(agents.map((a) => a.conversationWhy ?? null), [null, "not-running"], "no conversation says why, so the tab can");
@@ -96,6 +96,16 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   assert.deepEqual(shown, [["you", "You answered: Choose the cover"], ["Sam", "Sam answered: Choose the review format"],
     ["Someone", "Someone answered: Choose how quotation approval appears"], ["workshop-build", "Pick up the zine"]]);
   assert.ok(!JSON.stringify(shown).includes("cus-example0000002"), "the customer id never reaches the page");
+  // An agent's (a member's) address goes with its name, for its tooltip (CodeRabbit on #5734); a person's @external id never does.
+  const all = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.deepEqual(all.map((m) => m.address ?? null), [null, null, null, "workshop-build@team"]);
+  // A person's address in its relayed form (name@external@<host>, PERSON_FROM's) never reaches the page either (CodeRabbit on #5734).
+  const relayed = { from: "user", text: env("maya@external@host-home", "A note from home"), at: "t5" };
+  const chat2 = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@external" }, messages: [...MSGS, relayed].map((m) => ({ ...m })) }] };
+  const get2 = await serve(t, CFG, { boxChat: chat2, fetchImpl });
+  const withRelayed = (await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.ok(!JSON.stringify(withRelayed.map((m) => m.address ?? "")).includes("@external"), "no person form, relayed or not");
+  assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
 });
 
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {

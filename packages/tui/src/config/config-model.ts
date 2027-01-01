@@ -80,6 +80,7 @@ const LABELS: Record<string, string> = {
   "terminal.history_limit": "tmux scrollback rows",
   "terminal.macos_app": "macOS terminal app",
   "ui.enabled": "Web UI",
+  "press.enabled": "Studio Press",
   "health.context_pressure.warning_percent": "Context warning threshold",
   "health.context_pressure.critical_percent": "Context critical threshold",
   "recovery.auto_drive_provider_prompts": "Drive provider prompts",

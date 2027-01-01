@@ -46,7 +46,7 @@ export function boardTpl(s, o) {
         for (const c of m.slices) if (!order.includes(c.key)) order.push(c.key);
         o.lanes.set(m.id, order);
         const proven = m.slices.filter((/** @type {any} */ c) => c.step === "proven").length;
-        return html`<section class="lb-ms"><header><h3>${m.title}</h3><span class="q">${proven} of ${m.slices.length} slices proven</span></header>
+        return html`<section class="lb-ms"><header><h3>${m.title}</h3><span class="q">${proven} of ${m.slices.length} ${m.slices.length === 1 ? "slice" : "slices"} proven</span></header>
           <div class="lb-lanes" style="--n:${Math.max(1, order.length)}">${repeat(m.slices, (/** @type {any} */ c) => c.key, (/** @type {any} */ c) => {
             const st = cardState(c, now, isLate), open = c.requests.filter((/** @type {any} */ r) => r.st !== "done").length;
             const said = `${c.title}: ${STEPS[stepCol(c.step)][1]}${c.since ? ` since ${new Date(c.since).toLocaleString()}` : ""}. ${open} open of ${c.requests.length}.`;

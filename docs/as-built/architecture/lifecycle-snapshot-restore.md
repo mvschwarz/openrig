@@ -269,14 +269,20 @@ cited here by number with the code that carries them):
   own result (`sessionsKilled`, `errors`).
 - `rig up <rig-name>`: a source with no `/` and no
   `.yaml`/`.yml`/`.rigbundle`/`.rigtopology` extension is a rig name
-  (`packages/daemon/src/domain/up-command-router.ts:49–50`). The CLI refuses
-  a name that matches only archived rigs, with `rig unarchive` guidance
-  (`packages/cli/src/commands/up.ts:256`). It then checks the spec library
-  unless `--existing` is given, and refuses a name that matches both
-  (`up.ts:306–325`); when `first-project` resolves to the built-in `starter`
-  spec, the archived and existing-rig checks also apply to `starter`
-  (`up.ts:314–317`). The daemon finds the rig by name, preferring unarchived
-  rigs (`packages/daemon/src/routes/up.ts:223–226`), and restores from
+  (`packages/daemon/src/domain/up-command-router.ts:49–50`). Unless
+  `--existing` is given, the CLI checks the spec library first
+  (`packages/cli/src/commands/up.ts:433–470`): a library name launches that
+  spec fresh, and names any archived rig of that name with the way to bring
+  it back instead (`up.ts:459–465`); a name that matches both an active rig
+  and a library spec is refused as ambiguous (`up.ts:448`). When
+  `first-project` resolves to the built-in `starter` spec, these checks also
+  apply to `starter` (`up.ts:444`). The daemon gives MCP `rig_up` and other
+  HTTP callers the same library answer
+  (`packages/daemon/src/routes/up.ts:252–264`). Any other name restores the
+  rig of that name: the daemon prefers an active one
+  (`routes/up.ts:288`), refuses several as `ambiguous_name` (`:295`), and
+  unarchives a sole archived one as it restores it, saying so in the answer
+  (`:300–317`). It restores from
   `selectRestoreUsable` (`routes/up.ts:106`), which prefers the newest
   snapshot of an automatic kind (`auto-pre-down`, `auto-periodic`,
   `runtime-switch`, `fresh-launch` or `handover`), even when a manual one is

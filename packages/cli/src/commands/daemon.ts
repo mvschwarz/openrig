@@ -39,8 +39,10 @@ import {
   statusBearerChecks,
   buildDaemonEnv,
   getDaemonPath,
+  addressesAnotherDaemon,
 } from "../daemon-lifecycle.js";
-import type { StartupInstall } from "../daemon-startup.js";
+import type { StartupInstall, StartupRegistration } from "../daemon-startup.js";
+import { installedVersionLine, runningVersionLines } from "../daemon-running-version.js";
 
 interface ProcessAliveDeps {
   signalCheck: (pid: number) => boolean;
@@ -608,9 +610,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .action(async () => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps);
+      // Read once: the upgrade's finish line depends on how the daemon is started, and the startup lines end the output.
+      let registration: StartupRegistration | { unread: unknown } | undefined;
+      if (deps.startupRegistration) {
+        try { registration = await deps.startupRegistration(); } catch (error) { registration = { unread: error }; }
+      }
       const pidSuffix = status.pid !== undefined ? ` (pid ${status.pid})` : "";
       switch (status.state) {
-        case "running":
+        case "running": {
           if (status.healthy === false) {
             // OPR.0.4.3.21 — process-present but unhealthy: name the real
             // cause (wedged control plane), not a bare "healthz failed", and
@@ -632,19 +639,27 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
+          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
+          const interfaces = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces());
+          const read = registration && !("unread" in registration) ? registration : undefined;
+          // rig daemon restart refuses an OPENRIG_URL that names another daemon than this home's record: that one gets no restart advice.
+          const local = interfaces !== undefined && !addressesAnotherDaemon(deps);
+          for (const line of runningVersionLines(status.version, { local, registration: read, restartMayRefuse: status.restartMayRefuse })) console.log(line);
           for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
           console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
           if (warning) console.log(`  ${warning}`);
-          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
-          const exposure = daemonExposure(status.listeners, interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()));
+          const exposure = daemonExposure(status.listeners, interfaces);
           if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
+        }
         case "stopped":
           console.log("Daemon stopped");
+          console.log(installedVersionLine());
           break;
         case "stale":
           console.log("Daemon PID is absent (stale state)");
+          console.log(installedVersionLine());
           break;
         case "unverified":
           // T2: a live start reservation names a launch in progress (listener not up yet).
@@ -685,11 +700,12 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           break;
       }
       // Whatever the daemon's state: whether a launchd agent or systemd user unit starts this install at login.
-      if (deps.startupRegistration) {
+      if (registration) {
         const { startupStatusLines } = await import("../daemon-startup.js");
         try {
+          if ("unread" in registration) throw registration.unread;
           const pid = status.state === "running" ? status.pid : undefined;
-          for (const line of startupStatusLines(await deps.startupRegistration(), currentUser(), { pid })) console.log(line);
+          for (const line of startupStatusLines(registration, currentUser(), { pid })) console.log(line);
         } catch (error) {
           console.log(`Starts at login: unknown (it couldn't be read: ${error instanceof Error ? error.message : String(error)}). This isn't evidence that it isn't set up.`);
         }

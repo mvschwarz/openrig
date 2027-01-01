@@ -30,7 +30,7 @@ test("the send clears the box with the bubble, keeps the box usable, and keeps a
   assert.match(send, /clearBox\(\);\n\s+if \(!signal\.aborted\) await draw\(\{ local: true \}\);   \/\/ the bubble shows now, before the send answers/, "the box clears with the bubble, before the send answers");
   assert.match(send, /else \{ echo\.phase = "failed"; echo\.why = `\$\{a\.name\} couldn't take your message\./, "a refusal keeps the bubble, marked failed");
   assert.match(src, /form\.text\.disabled = !canSend && !onlyRequest;\n\s+form\.querySelector\("button"\)\.disabled = \(!canSend && !onlyRequest\) \|\| state\.pending \|\| requestHeld\(\);/, "the box stays usable while Send waits for the one in flight (and, as a request, where typing is off)");
-  assert.match(src, /data-failed><span class="lab">\$\{chatLabel\(\{ from: "me", by: "you" \}, a\.name\)\} · \$\{ECHO_WORDS\.failed\}<\/span>[\s\S]*?data-resend=\$\{e\.id\}>\$\{ECHO_WORDS\.retry\}<\/button>/);
+  assert.match(src, /data-failed><span class="lab">\$\{chatLabel\(\{ from: "me", by: "you" \}, a\.name\)\} · \$\{ECHO_WORDS\.failed\}<\/span>[\s\S]*?data-resend=\$\{e\.id\}>\$\{canSend \? ECHO_WORDS\.retry : opts\.request \? ECHO_WORDS\.asRequest : ECHO_WORDS\.backToBox\}<\/button>/);
   assert.match(src, /if \(echo\?\.phase === "unconfirmed" \|\| echo\?\.phase === "failed"\) send\(echo\.text, false, echo\);/, "Retry sends that same message");
   assert.equal(ECHO_WORDS.failed, "Not sent."); assert.equal(ECHO_WORDS.retry, "Retry");
 });
@@ -38,7 +38,8 @@ test("the send clears the box with the bubble, keeps the box usable, and keeps a
 test("a conversation that can't be read still shows a message sent meanwhile, then Not sent with Retry (its words were lost)", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const unreadView = \(\) => render\(html`<p class="muted small" data-conv-unread>The conversation isn't available just now\.<\/p>\$\{echoTpl\(\(\) => false\)\}`, cv\);/, "the unread line, with the bubbles under it");
-  assert.match(src, /if \(local && previous === null\) \{ if \(unread\) unreadView\(\); return; \}/, "the bubble shows at once even before any read");
+  assert.match(src, /if \(local && previous === null\) \{ if \(unread\) unreadView\(\); else loadingView\(\); return; \}/, "the bubble shows at once even before any read, under the loading line");
+  assert.match(src, /const thisDraw = local \? drawId : \+\+drawId;/, "a local repaint never makes the read on its way stale (CodeRabbit J228S)");
   assert.match(src, /if \(r\.ok === false\) \{ if \(previous === null && !opts\.seedHtml\) \{ unread = true; unreadView\(\); \} return; \}\n\s+unread = false;/, "after the refusal, the failed bubble with Retry");
   assert.match(src, /const echo = echoTpl\(isLate\);/, "one bubble template for both views");
 });

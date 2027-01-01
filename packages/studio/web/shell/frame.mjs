@@ -36,7 +36,7 @@ export { agoWords };   // the footer's "<2 hours ago>": times.mjs owns the one a
 /** The tool strip: this place's sections (a section the Studio doesn't have isn't passed in), the open one marked, each with its badge. */
 export function toolsHtml(places, cur, badges = {}, icon) {
   // The strip is icons only on a wide screen (it was 1.7-2x a normal tool strip's width); the label is the link's name and shows
-  // beside it on hover or focus (studio.css, .t). A phone's bottom bar still shows it under the icon.
+  // beside it on hover or focus (the kit shell's, 1.33.0: the link's child after its icon). A phone's bottom bar still shows it under the icon.
   return places.map((p) => `<a slot="tools" href="/${esc(p.id)}" data-place="${esc(p.id)}"${cur === p.id ? ' aria-current="page"' : ""}>`
     + `${icon(p.glyph)}<span class="t">${esc(p.label)}</span>${badges[p.id] ? `<span class="badge">${esc(badges[p.id])}</span>` : ""}</a>`).join("");
 }

@@ -1,11 +1,12 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
-import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
+import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
+import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TmuxAdapter } from "./tmux.js";
@@ -29,6 +30,8 @@ export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: tr
   // launch. Attention is not proof of native identity or successful continuity.
   | { ok: false; code: "attention_required"; message: string; evidence?: string;
     appliedLaunch?: AppliedLaunchObservation;
+    /** The launch was kept without proof and without a gate (Claude may still be starting): unverified, not lost. */
+    resumeUnproven?: true;
     /** The launch notes of the launch it retained, as a resumed result carries them (such as rules not applied). */
     warnings?: string[] }
   | { ok: false; code: string; message: string;
@@ -43,6 +46,7 @@ export function isClaudeResumeType(resumeType: string | null | undefined): boole
 }
 
 interface ClaudeResumeOptions {
+  roleMcp?: RoleMcpReader;
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
@@ -118,11 +122,15 @@ export class ClaudeResumeAdapter {
     const effortArg = effort ? ` --effort ${shellQuote(effort)}` : "";
     advisor = advisor?.trim();
     const advisorArg = advisor ? ` --advisor ${shellQuote(advisor)}` : "";
-    const mcpArgs = claudeMcpArgs(claudeMcp);
+    const roleMcp = this.options.roleMcp?.(nodeId, "claude-code") ?? { args: [], warnings: [] };
+    const mcpError = !claudeMcp && claudeRoleMcpLaunchError(roleMcp.args);
+    if (mcpError) return { ok: false, code: "mcp_configuration_too_large", message: mcpError };
+    const mcpArgs = [...claudeMcpArgs(claudeMcp), ...(claudeMcp ? [] : roleMcp.args)];
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const additionArgs = seatLaunchAdditionArgs(launchAdditions);
     const additionArg = seatLaunchAdditionShellArgs(launchAdditions, shellQuote); // each flag bare, each value quoted
-    const defaultWarnings: string[] = [];
+    const defaultWarnings: string[] = claudeMcp ? [] : [...roleMcp.warnings];
+    if (claudeMcp && roleMcp.args.length) defaultWarnings.push("Role MCP servers were not loaded because this seat explicitly selects claude_mcp: none.");
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (selectedPermissionMode !== undefined) {
       try {
@@ -177,15 +185,27 @@ export class ClaudeResumeAdapter {
     // A seat that records Claude rules sends its composed rule lists and permission hook, not the running process's.
     const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
+    // The model captured arguments carry, and which evidence decided it: this launch's own kept model, the running
+    // --model, else the seat's saved one (`model`), else none.
+    const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
-      replacedRosterRules);
+      replacedRosterRules, modelChoice);
+    if (continuation?.args) {
+      const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
+      if (warning) tokenWarnings.push(warning);
+      nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, claudeMcp, continuation.openrigMcpOptOut);
+    }
     const sentNative = !!managed || !!(continuation?.args && executable);
-    if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
-    tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model,
-      sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
-    // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
-    const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs, { openrigHome: this.options.openrigHome, nativeSessionId: resumeToken! });
+    // The captured arguments were what this resume sent; otherwise it sent its ordinary ones, which carry the seat's own
+    // choices, so the continuation's notes don't apply.
+    const sentContinuation = sentNative && !!continuation?.args;
+    if (seatPolicy && sentContinuation && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
+    if (sentContinuation) {
+      tokenWarnings.push(...continuationChoiceNotes(continuation, posture, modelChoice, { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat }));
+    }
+    const packetEnv = { ...compactionPacketLaunchEnv(),
+      ...claudeMcpLaunchEnv(claudeMcp, continuation?.openrigMcpOptOut) };
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
@@ -460,6 +480,7 @@ export class ClaudeResumeAdapter {
           ? "Claude resume could not be verified; launch retained: the pane's shell hasn't read the launch yet (it may still be running its startup files), so Claude may still be starting."
           : "Claude resume could not be verified; launch retained: the pane shows a shell that isn't a proven idle shell, so a launch script may still be starting Claude.",
         evidence: finalContent.split("\n").slice(-12).join("\n"),
+        resumeUnproven: true,
       };
     }
 
@@ -491,6 +512,8 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume could not be verified; launch retained: ${finalProbe.detail}`,
       evidence: finalContent.split("\n").slice(-12).join("\n"),
+      // A known gate (workspace trust, a project MCP server's approval) waits on the person: attention, not an unproven resume.
+      ...(finalProbe.code !== "trust_gate" && finalProbe.code !== "mcp_gate" ? { resumeUnproven: true as const } : {}),
     };
   }
 }

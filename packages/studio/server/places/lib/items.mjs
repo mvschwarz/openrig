@@ -18,6 +18,22 @@ const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 export const itemKey = (id, machine = null) => (machine && machine !== "local" ? `${machine}/${id}` : id);
 const STREAM = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const REF = /^([A-Z]{2,4})-(\d{4,})$/;
+/** What the person reads on an ask apart from its answers: its title, words, kind, questions, detail and addressee, as a short fingerprint
+ *  (cyrb53; plain JS, since the page imports this file). Core's revision moves with every answer, so a step's Done is taken at Core's
+ *  current revision only while this is the one the person saw (CodeRabbit A1 on #5538); otherwise the tick keeps Core's revision check. */
+export function askShape(row) {
+  // The evidence pointer too: the card shows it, and Core's revision covers it (CodeRabbit on #5538). And the agents' relays on the ask:
+  // Core's revision covers them but the answers the page draws don't hold them, so a relay beside a step newly done would otherwise go
+  // unseen (CodeRabbit on #5538). Only the relays: a person's own direct answers and corrections are in the answers, compared by seen.
+  const relays = Array.isArray(row?.relayedAnswers?.relays) && row.relayedAnswers.relays.length ? row.relayedAnswers.relays : null;
+  const s = JSON.stringify([row?.summary ?? null, row?.body ?? null, row?.humanIntent ?? null, row?.humanQuestions ?? null, row?.humanDetail ?? null, row?.destinationSession ?? null, row?.evidenceRef ?? null,
+    ...(relays ? [relays] : [])]);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const ch = s.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return "a1:" + (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
 
 /** Cut text by code points (never inside a surrogate pair). */
 export const cut = (s, n) => { const a = Array.from(String(s ?? "")); return a.length > n ? a.slice(0, n - 1).join("") + "…" : a.join(""); };
@@ -462,11 +478,16 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
       choices: Array.isArray(delegated.choices) ? delegated.choices.map((q) => ({ question: q.question, chosen: q.chosen, options: q.options })) : [],
     } : null,
     revision: typeof row.decisionRevision === "string" && row.decisionRevision ? row.decisionRevision : null,
+    shape: askShape(row),
     urgency: typeof row.priority === "string" && row.priority !== "routine" ? row.priority : null,
     createdAt: typeof row.tsCreated === "string" ? row.tsCreated : null,
     updatedAt: typeof row.tsUpdated === "string" ? row.tsUpdated : null,
     // Whether this row carried Core's answers at all (a compact list row may not): only then can "not answered" be said (work view.mjs).
     answersRead: Array.isArray(row.answers),
+    // A change to a person's Needs you notes they didn't make themselves (Core tags its one update to them person-notes, with the revision):
+    // the card offers Undo, by that revision, and a link to What I bring you.
+    ...(row.humanIntent === "update" && tags.includes("person-notes") && /^[^@\s]+@external$/.test(String(row.destinationSession ?? "")) && notesRevisionOf(tags)
+      ? { notesChange: { person: String(row.destinationSession).slice(0, -"@external".length), revision: notesRevisionOf(tags) } } : {}),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
     // A context repair OpenRig asks about (Core's context-repair:<id> tag): an action with its own record and undo, so its Accept is
@@ -475,6 +496,9 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     layer: layer(row.qitemId, row),
   };
 }
+
+/** The notes revision a person-notes update names (person-notes-revision:<hex>), or null. @param {string[]} tags */
+const notesRevisionOf = (tags) => tagValues(tags, "person-notes-revision").find((v) => /^[0-9a-f]{1,64}$/.test(v)) ?? null;
 
 /** The item's reference: its own ref: tag first (Core, always wins), else the interim map entry for (daemonId, id), else null. */
 export function referenceOf(id, tags, { daemonId = null, map = null } = {}) {

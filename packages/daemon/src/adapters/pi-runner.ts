@@ -1015,7 +1015,11 @@ export function readSessionTailEntryId(
 interface PiManagedEntry {
   frame: PiManagedRequest; acceptance?: Promise<void>; state: "accepting" | "queued" | "writing" | "submitted" | "terminal" | "unavailable";
   reports: Promise<unknown>; nativeAccepted?: boolean; terminalResult?: Record<string, unknown>; wakeOpened?: boolean; contaminated?: boolean; answer?: string[]; stopReason?: string;
-  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean;
+  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean; retryAnswerStart?: number;
+  /** A wake between a `willRetry` end and Pi's retry, with that attempt's ownership to carry over. The retry
+   *  correlation for other runtimes' attention is `retryOpeningPending`. */
+  retryPending?: boolean; retryOwned?: boolean; retryTurnId?: string;
+  /** The invocation that took the prompt. Core never lets it change; a retry's is `retryTurnId`. */
   acceptedTurnId?: string; nativeTurnId?: string;
 }
 
@@ -1536,9 +1540,10 @@ export class RunnerCore {
     const ownershipUnknown = !["started", "handled"].includes(entry.disposition ?? "") || entry.preDispositionEvents === true;
     if (ownershipUnknown) this.managedQuarantined = true;
     const completion = ownershipUnknown || forced && !entry.nativeAccepted ? "unknown" : forced ?? (entry.contaminated || !entry.wakeOpened ? "unknown"
-      : entry.stopReason === "stop" && entry.answer?.some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
+      : entry.stopReason === "stop" && entry.answer?.slice(entry.retryAnswerStart).some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
     entry.state = "terminal";
-    entry.terminalResult = { kind: "wake", ...(entry.nativeTurnId ? { nativeTurnId: entry.nativeTurnId } : {}),
+    const answeringTurnId = entry.retryTurnId ?? entry.nativeTurnId;
+    entry.terminalResult = { kind: "wake", ...(answeringTurnId ? { nativeTurnId: answeringTurnId } : {}),
       completion, answer: completion === "completed" ? entry.answer?.join("\n") ?? "" : null,
       ...(ownershipUnknown ? { ownershipUnknown: true } : {}),
       ...(forced && !entry.nativeAccepted ? { submissionUnknown: true } : {}) };
@@ -2549,15 +2554,21 @@ export class RunnerCore {
       if (event.type === "turn_start") { this.assistantErrorShown = false; this.runEnded = false; }
     }
     const wake = this.managedWake;
+    const retriedWake = event.type === "agent_start" && wake?.retryPending ? wake : null;
     if (wake && wake.disposition === undefined && ["agent_start", "message_end", "agent_end"].includes(String(event.type))) wake.preDispositionEvents = true;
     if (event.type === "agent_start" && wake) {
-      if (wake.wakeOpened) wake.contaminated = true;
+      // Pi's own automatic retry reopens the same invocation.
+      if (wake.wakeOpened && !wake.retryPending) wake.contaminated = true;
+      // Earlier commentary stays in the answer, but the retried run has to add its own text to complete.
+      if (wake.retryPending) wake.retryAnswerStart = wake.answer!.length;
       wake.wakeOpened = true;
+      wake.retryPending = false;
     }
     if (event.type === "message_end" && wake && wake.disposition === "started" && !wake.preDispositionEvents && wake.wakeOpened) {
       const assistant = event.message as { role?: string; content?: Array<{ type: string; text?: string }>; stopReason?: string } | undefined;
       if (assistant?.role === "assistant") {
-        wake.answer!.push(...(Array.isArray(assistant.content) ? assistant.content : []).filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text!));
+        // A failed attempt's partial text is no part of the answer a retry gives.
+        if (assistant.stopReason !== "error") wake.answer!.push(...(Array.isArray(assistant.content) ? assistant.content : []).filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text!));
         wake.stopReason = assistant.stopReason;
       }
     }
@@ -2578,7 +2589,9 @@ export class RunnerCore {
       setImmediate(() => this.pumpManaged());
       this.turn += 1;
       this.epochSteers.clear(); this.personSteers.clear(); this.nativeQueues = null;
-      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: this.pendingManagedStart };
+      // A person who typed during the backoff may have started this run, and their prompt sets pendingManagedStart too.
+      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: !retriedWake?.contaminated && (this.pendingManagedStart || retriedWake?.retryOwned === true) };
+      if (retriedWake) retriedWake.retryTurnId = this.nativeTurn.id;
       this.reportNativeTurn("opened");
       for (const entry of this.pendingNativeInputs) {
         entry.nativeTurnId = this.nativeTurn.id; entry.acceptedTurnId = String(this.turn);
@@ -2610,6 +2623,12 @@ export class RunnerCore {
     // each turn's end and the retry tick follow until the token is stored.
     if (event.type === "message_end" && this.runtime === "pi" && message?.role === "user") this.postSessionIdentity();
     if (event.type === "agent_end" && (this.runtime === "omp" || this.runtime === "pi")) this.postSessionIdentity();
+    // A retry cancelled during its backoff starts no further run. A harness without agent_settled
+    // says so with a failed auto_retry_end.
+    if (wake?.retryPending && (event.type === "agent_settled" || event.type === "auto_retry_end" && event.success === false)) {
+      wake.nativeTerminal = true; this.finishManagedWake(wake);
+      setImmediate(() => this.pumpManaged());
+    }
     if (event.type === "agent_end") {
       // A retry that never reported its end must not outlive the turn it belonged to.
       if (this.paneRetrying) {
@@ -2618,9 +2637,14 @@ export class RunnerCore {
       }
       this.idleRevision = -1;
       this.pendingManagedStart = false;
+      if (wake) wake.retryOwned = this.nativeTurn?.owned;
       this.reportNativeTurn("closed"); this.nativeTurn = null;
       this.finishEndedNativeCancellation();
-      if (wake) { wake.nativeTerminal = true; this.finishManagedWake(wake); }
+      // With `willRetry`, this ends one attempt: the wake waits for the retried run, or agent_settled.
+      if (wake) {
+        wake.retryPending = (event as { willRetry?: unknown }).willRetry === true;
+        if (!wake.retryPending) { wake.nativeTerminal = true; this.finishManagedWake(wake); }
+      }
       setImmediate(() => { this.pumpPersonPrompts(); this.pumpManaged(); });
       // QA RED fold: live events do not reliably carry
       // session-entry ids, so the durable cursor starved (lastEntryId stayed

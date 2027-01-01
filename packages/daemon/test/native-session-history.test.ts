@@ -299,6 +299,42 @@ describe("native session history", () => {
       expect(await (await get("not-a-session")).json()).toMatchObject({ error: "session_not_for_node" });
     });
 
+    it("bounds an earlier session's suffix with untilBytes, and leaves the unbounded answer as it was", async () => {
+      const first = `{"sessionId":"conv-u","type":"user","message":{"role":"user","content":"first"}}\n`;
+      const second = `{"sessionId":"conv-u","type":"user","message":{"role":"user","content":"second"}}\n`;
+      fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
+      fs.writeFileSync(path.join(home, "projects", "-p", "conv-u.jsonl"), first + second);
+      const { row, get } = seat();
+      const u = row("conv-u", "superseded");
+      row("conv-b", "running");
+      const bounded = await get(u, `&sinceBytes=0&untilBytes=${Buffer.byteLength(first)}`);
+      expect(bounded.status).toBe(200);
+      expect(await bounded.json()).toMatchObject({ session: u, suffix: first, truncated: false, untilBytes: Buffer.byteLength(first) });
+      const plain = await (await get(u, "&sinceBytes=0")).json() as Record<string, unknown>;
+      expect(plain).toMatchObject({ suffix: first + second, truncated: false });
+      expect(plain).not.toHaveProperty("untilBytes");
+      const refused = await get(u, "&sinceBytes=4&untilBytes=2");
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: "invalid_until_bytes" });
+    });
+
+    it("leaves an earlier session's omitted line types out as same-offset markers", async () => {
+      const said = `{"sessionId":"conv-o","type":"user","message":{"role":"user","content":"said"}}\n`;
+      const snap = `{"type":"file-history-snapshot","messageId":"m1","snapshot":{"files":"${"x".repeat(300)}"}}\n`;
+      fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
+      fs.writeFileSync(path.join(home, "projects", "-p", "conv-o.jsonl"), said + snap + said);
+      const { row, get } = seat();
+      const o = row("conv-o", "superseded");
+      row("conv-b", "running");
+      const body = await (await get(o, "&sinceBytes=0&omit=file-history-snapshot")).json() as { suffix: string; omit: string[] };
+      expect(body.omit).toEqual(["file-history-snapshot"]);
+      const [first, marker, last] = body.suffix.split("\n");
+      expect(first + "\n").toBe(said);
+      expect(JSON.parse(marker)).toEqual({ type: "openrig.omitted", omittedType: "file-history-snapshot", bytes: Buffer.byteLength(snap) - 1 });
+      expect(last + "\n").toBe(said);
+      expect((await get(o, "&omit=file-history-snapshot")).status).toBe(400);   // omit needs sinceBytes
+    });
+
     it("says a gone record is gone, and refuses a file that names another conversation", async () => {
       fs.mkdirSync(path.join(home, "projects", "-p"), { recursive: true });
       fs.writeFileSync(path.join(home, "projects", "-p", "conv-x.jsonl"), `{"sessionId":"someone-else"}\n`);

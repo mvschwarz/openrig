@@ -556,3 +556,12 @@ it.each(["child-replaced", "child-moved", "pane-replaced", "binding-changed", "o
     expect((await f.reader.readEffectiveModel(f.seat)).ok).toBe(false);
   },
 );
+
+it("a Codex observation's recheck after its thread read still asks the lister for a fresh census, with the slow-observation timing in place", async () => {
+  const f = fixture("codex");
+  const calls: Array<{ fresh?: boolean } | undefined> = [];
+  const lister = vi.fn(async (opts?: { fresh?: boolean }) => { calls.push(opts); return f.processRows; });
+  await f.reader.observeInventory([f.input], lister);
+  expect(f.thread).toHaveBeenCalled();
+  expect(calls).toContainEqual({ fresh: true });
+});

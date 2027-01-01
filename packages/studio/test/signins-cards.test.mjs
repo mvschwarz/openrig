@@ -66,7 +66,7 @@ test("a card per service on the kit's parts: the mark, the name with what it is,
   assert.match(claude, /<div class="acct-title"><h2 id="acct-claude-h">Claude<\/h2><span class="acct-what">Your agents use this Claude account\.<\/span><\/div>/);
   assert.match(claude, /<span class="or-status acct-state ok"><span class="or-dot ok"><\/span>Signed in<\/span>/, "the board's word, not 'Connected'");
   assert.match(claude, /<p>Signed in as rosa@harbor\.invalid since 12 Nov\.<\/p>/, "no comma before since");
-  assert.match(acts(claude), /Sign in again[\s\S]*Sign out[\s\S]*\+ Add another Claude account/);
+  assert.match(acts(claude), /Sign in again[\s\S]*\+ Add another Claude account[\s\S]*Sign out/);
   assert.match(p.of("codex"), /<span class="or-logo md acct-logo" aria-hidden="true"><svg[^>]*fill="currentColor"/, "Codex in the ink");
   assert.match(p.of("op"), /<span class="or-logo or-letter md acct-logo" role="img" aria-label="1Password">1<\/span>/, "no mark in the kit: the tile's letter");
   assert.match(p.of("op"), /acct-state ok"><span class="or-dot ok"><\/span>Connected<\/span>/, "1Password keeps its own word");
@@ -329,14 +329,14 @@ test("a collaborator: every action on every account, and who added each one, as 
   const claude = p.of("claude"), codex = p.of("codex");
   // Claude: the agents use Rosa's account; Sam signs it out or in again all the same.
   assert.match(claude, /<span class="acct-what">Your agents use this Claude account, added by rosa@harbor\.invalid\.<\/span>/);
-  assert.match(acts(claude), /Sign in again[\s\S]*data-act="signout">Sign out<[\s\S]*\+ Add another Claude account/);
+  assert.match(acts(claude), /Sign in again[\s\S]*\+ Add another Claude account[\s\S]*data-act="signout">Sign out</);
   assert.match(rowOf(claude, ROSA), /· used by your agents<\/span> <span class="v2-dim">· added by rosa@harbor\.invalid<\/span>/);
   assert.match(rowOf(claude, "sam.work@"), /· added by you<\/span>/);
   assert.match(rowOf(claude, "sam.work@"), />Use this one<\/button>[\s\S]*data-act="remove">Remove</);
   assert.match(rowOf(claude, "old@"), /· who added it isn't known<\/span>/);
   assert.match(rowOf(claude, "old@"), />Use this one<\/button>[\s\S]*data-act="remove">Remove</, "no adder: anyone's to remove");
   assert.match(codex, /<span class="acct-what">Your agents use Codex with this ChatGPT account, added by you\.<\/span>/);
-  assert.match(acts(codex), /Sign in again[\s\S]*data-act="signout">Sign out<[\s\S]*\+ Add another ChatGPT account/);
+  assert.match(acts(codex), /Sign in again[\s\S]*\+ Add another ChatGPT account[\s\S]*data-act="signout">Sign out</);
   assert.match(rowOf(codex, "Harbor team"), /· added by rosa@harbor\.invalid<\/span>[\s\S]*>Use this one<\/button>[\s\S]*data-act="remove">Remove</);
   // 1Password, Vercel and Tailscale: the same cards and actions as anyone's.
   assert.match(p.of("op"), /STRIPE_SECRET_KEY[\s\S]*Disconnect/); assert.match(p.of("ts"), /Leave your Tailscale network/);
@@ -371,7 +371,7 @@ test("a provider's refusal says its own line as it is (it can start with an e-ma
 test("the other sign-in (set up outside this page) and an account with no adder: anyone signs out or in again; who added it is said as not known", async () => {
   const other = { ...teamIn(SAM, false, { claude: [], codex: [], claudeOther: true }), current: { claude: { signedIn: true }, codex: { signedIn: false } } };
   const p = await draw(collab({ "/api/signin": other }));
-  assert.match(acts(p.of("claude")), /data-act="signout"[\s\S]*\+ Add another Claude account/);
+  assert.match(acts(p.of("claude")), /\+ Add another Claude account[\s\S]*data-act="signout"/);
   const none = teamIn(SAM, false, { ...TEAM_POOL, claude: [{ accountId: "claude-cccccccccccc", label: "old@harbor.invalid", active: true, addedBy: null }] });
   const q = await draw(collab({ "/api/signin": none }));
   assert.match(q.of("claude"), /<span class="acct-what">Your agents use this Claude account\. Who added it isn't known\.<\/span>/);
@@ -383,7 +383,7 @@ test("the owner with the new answer: every action on every account, and who adde
   const p = await draw(world({ "/api/signin": teamIn(ROSA, true) }));
   const claude = p.of("claude");
   assert.match(claude, /Your agents use this Claude account, added by you\./);
-  assert.match(acts(claude), /Sign in again[\s\S]*data-act="signout"[\s\S]*\+ Add another Claude account/);
+  assert.match(acts(claude), /Sign in again[\s\S]*\+ Add another Claude account[\s\S]*data-act="signout"/);
   assert.equal((claude.match(/data-act="remove">Remove</g) || []).length, 2, "both other accounts, Sam's and the unattributed one");
   assert.match(rowOf(claude, "sam.work@"), /· added by sam@harbor\.invalid<\/span>/);
   assert.match(acts(p.of("codex")), /Sign in again[\s\S]*data-act="signout"/, "Sam's account, changed by the owner");

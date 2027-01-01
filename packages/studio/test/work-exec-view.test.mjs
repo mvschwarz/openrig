@@ -87,6 +87,20 @@ test("what a slice waits on reads in Work's words, never a raw address or id", (
   for (const v of ["coord-lead@team-x", "qitem-20261216033131-0000000000000012"]) assert.doesNotMatch(f(v), /@|qitem-/);
 });
 
+test("a slice not in this read is named by its folder, never Core's dotted id", async () => {
+  const { EXEC_WORDS } = await import("../web/places/work/plan.mjs");
+  // Rendered: a slice with work that isn't in this read is named by its folder, never Core's dotted id; one with no folder is "a slice".
+  const ctx = { href: (t) => JSON.stringify(t) };
+  const slices = [{ key: "01-menu", id: "M.1", title: "Menu" }, { key: "03-fonts", id: "M.3", title: "Fonts" }];   // "02-prices" (M.2) isn't here
+  const glanceOf = (execution) => { const h = toHtml(plan.executionHtml({ mission: { id: "m", title: "Menu", project: "p", execution }, slices }, ctx));
+    return h.slice(h.indexOf("wk-xglance"), h.indexOf("</div>", h.indexOf(EXEC_WORDS.now)) + 6).replace(/<[^>]*>/g, " ").replace(/\s+/g, " "); };
+  const x = reduceExecution(ROW);
+  const named = glanceOf(x);
+  assert.match(named, /Prices/i, "by its folder's name"); assert.doesNotMatch(named, /M\.2/, "never the dotted id");
+  const noFolder = glanceOf({ ...x, now: x.now.map((n) => (n.id === "M.2" ? { ...n, dir: undefined } : n)) });
+  assert.match(noFolder, /a slice/); assert.doesNotMatch(noFolder, /M\.2/);
+});
+
 test("a card's After names the slices it comes after, with the id only where the mission has no slice by it", () => {
   const ctx = { href: (t) => JSON.stringify(t) };
   const row = { ...ROW, q2_sequencing: ROW.q2_sequencing.map((s) => (s.dir === "04-launch" ? { ...s, depends_on: ["M.2", "03-fonts", "OTHER.9"] } : s)) };

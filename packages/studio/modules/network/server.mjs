@@ -12,6 +12,8 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { NETWORK_ADDRESS } from "../../web/places/agents/address.mjs";
+import { kernelNameOf } from "../../web/places/agents/kernel-team.mjs";
+import { kernelNetName } from "../../web/places/agents/names.mjs";
 
 /** The hub hosts a binding may name. The network-bound address is /n/<handle>/mcp; the shared one is /mcp. */
 export const ALLOWED_HOSTS = Object.freeze(["network-mcp.openrig.ai"]);
@@ -33,6 +35,14 @@ export const onNetworkAddress = (v, id) => {
 /** A member's join-issued connection: the key that stays the same when its address changes (a rename, a location fix). Opaque: kept
  *  exactly as the hub gave it (today "con" and 26 base32 characters) and never checked against one producer's format, only bounded
  *  (printable, no spaces). null when there's none. */
+/** A network request's key, as the hub names it at the end of its ref (ref-<stamp>-<FNV-1a of the hub's item id, 64 bit, 16 hex>): so a row
+ *  this machine holds for a request can be matched to the same request in an agent's history by the request itself, never by a name or a
+ *  side. The same function as the hub's; it widens nothing (the ref already shows it). @param {string} id */
+export function hubKeyOf(id) {
+  let h = 0xcbf29ce484222325n;
+  for (const b of new TextEncoder().encode(String(id))) { h ^= BigInt(b); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+  return h.toString(16).padStart(16, "0");
+}
 export const memberConnection = (v) => (typeof v === "string" && /^[!-~]{1,256}$/.test(v) ? v : null);
 /** The words beside an agent's name on a row that names it by address alone: the row was recorded before rows carried the agent's
  *  connection, so the address may belong to another agent since. */
@@ -141,6 +151,13 @@ export function readKey(file, { uid = typeof process.getuid === "function" ? pro
 /** An opaque, stable, URL-safe id for a hub value: HMAC with the participant key, so it names no seat, customer or handle. */
 const opaque = (key, kind, value) => crypto.createHmac("sha256", key).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
+/** A member's name: the roster's label, else its fallback. A kernel member is named as the Core network module names one (kernelNetName,
+ *  names.mjs): a real label without whose it is, else "<Name> · <its machine>" or its location, and this Studio's own (own) by its kernel
+ *  name alone. Studio shows a kernel agent's name whole, so it's built here, never parsed later (#5330). */
+const memberName = (/** @type {any} */ s, /** @type {string} */ session, own = false) => {
+  const l = text(s?.label, 200);
+  return (kernelNameOf(session) ? kernelNetName({ ...s, session }, l, own) : null) || l || fallbackName(session);
+};
 // A recorded time, passed only when it parses; anything else is null ("Not known"), never a guess.
 const iso = (v) => (typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : null);
 // A row's summary: the first non-empty candidate, cut at SUMMARY_MAX without splitting a surrogate pair, and summaryTruncated: true only
@@ -199,10 +216,11 @@ export default function createNetwork(cfg, deps = {}) {
   const remember = (key, list) => {
     const k = crypto.createHash("sha256").update(key).digest("hex");
     if (k !== knownKey) { knownNames.clear(); knownKey = k; }
+    const own = ownSeats(), conns = ownConnections();
     for (const s of list) {
       const connection = memberConnection(s?.connection), session = onThisNetwork(s?.session) ? s.session : null;
       if (!connection || !session) continue;
-      knownNames.delete(connection); knownNames.set(connection, text(s.label, 200) || fallbackName(session));
+      knownNames.delete(connection); knownNames.set(connection, memberName(s, session, ownMember(own, conns, session, s.connection)));
     }
     while (knownNames.size > KNOWN_MAX) knownNames.delete(knownNames.keys().next().value);
   };
@@ -316,13 +334,13 @@ export default function createNetwork(cfg, deps = {}) {
       const ownNames = {}, ownConnectionNames = {}, listedNames = new Map();
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
-        if (session && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
+        if (session && !listedNames.has(session)) listedNames.set(session, memberName(s, session, ownMember(own, conns, session, s.connection)));
       }
       names = listedNames; namesKey = crypto.createHash("sha256").update(key).digest("hex"); remember(key, list);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) {
-          ownNames[session] = text(s.label, 200) || fallbackName(session);
+          ownNames[session] = memberName(s, session, true);
           // By its binding's connection too, for a seat listed under an address its binding doesn't hold (About finds it by either).
           const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[session];
         }
@@ -336,7 +354,7 @@ export default function createNetwork(cfg, deps = {}) {
         if (agents.length >= AGENTS_MAX) return finish(true);
         const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
         const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: memberName(s, session), app: participantField(s, "app"), owner: null,
           checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
           connection: CAVEAT_STATES[s.caveat] ?? null,
           // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
@@ -397,7 +415,7 @@ export default function createNetwork(cfg, deps = {}) {
         const answer = shortenAnswer(fullAnswer, Math.min(ANSWER_MAX, answerBudget));
         answerBudget -= answer.length;
         // q.displayText last: the hub's compact display text, so an older unread row isn't blank; no extra show call.
-        out.push({ id: opaque(key, "item", q.qitemId), ...(summaryOf(detail?.summary, q.summary, fullText.split("\n")[0], q.displayText) ?? { summary: "" }),
+        out.push({ id: opaque(key, "item", q.qitemId), hubKey: hubKeyOf(q.qitemId), ...(summaryOf(detail?.summary, q.summary, fullText.split("\n")[0], q.displayText) ?? { summary: "" }),
           ...(detail ? { text: message, textLength, textTruncated: message.length < textLength } : details.tried.has(q.qitemId) ? { textUnavailable: true } : { textNotLoaded: true }),
           state: text(q.state, 40), direction: dir, at: typeof q.tsCreated === "string" ? q.tsCreated : null, claimedAt: iso(q.claimedAt), closureReason: reasonOf(q),
           ...(byAddress(q) ? { addressOnly: true } : {}),
@@ -426,7 +444,7 @@ export default function createNetwork(cfg, deps = {}) {
         if (!session) continue;
         const connection = memberConnection(s.connection);
         if (s.caveat === STUDIO_CAVEAT) { studios.add(session); if (connection) studioConnections.add(connection); continue; }
-        const who = { agentId: memberId(key, s), agentAddress: session, agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app"), connection };
+        const who = { agentId: memberId(key, s), agentAddress: session, agentName: memberName(s, session, ownMember(own, conns, session, s.connection)), agentApp: participantField(s, "app"), connection };
         listed.set(session, who); if (connection) listedConnections.set(connection, who);
       }
       // A row that records its recipient's connection is that agent's: listed, or not on the list now (its last known name, no link). It

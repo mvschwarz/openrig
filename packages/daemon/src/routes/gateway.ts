@@ -9,18 +9,20 @@
 
 import { connectionsProjection } from "../domain/gateway/connections-projection.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import path from "node:path";
 import type { QueueRepository } from "../domain/queue-repository.js";
-import { loadConfig, saveConfig } from "../domain/gateway/slack/config.js";
+import { loadConfig, readConfig, saveConfig, type SlackConnectorConfig } from "../domain/gateway/slack/config.js";
 import { SeenStore } from "../domain/gateway/slack/state-store.js";
 import { makeQueuePorts, seedBacklogAsHistory } from "../domain/gateway/slack/queue-access.js";
 import { postOpenAsks } from "../domain/gateway/slack/open-asks.js";
 import { DispatchBuffer } from "../domain/gateway/dispatch-buffer.js";
 import { OPENRIG_HOME, getOpenRigHome } from "../openrig-compat.js";
 import { cantReadRegistry, loadHumanRegistry, type LoadResult } from "../domain/gateway/human-registry.js";
+import { readPersonNotes, undoPersonNotes, writePersonNotes } from "../domain/gateway/person-notes.js";
+import { personSignals } from "../domain/gateway/person-signals.js";
 import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/participants.js";
 import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
@@ -56,6 +58,18 @@ interface SubsystemHandle {
   connectorStatus?: () => Record<string, unknown>;
   acceptForwarded?: (env: unknown) => Promise<{ status: string; reason?: string } | null>;
   releaseOutboundKey?: (key: string) => void;
+}
+
+/** A notes or signals request for someone the registry doesn't have, in words the CLI prints as they are. */
+const notFoundWords = (entityId: string) => `"${entityId}" isn't a person here. See who is with: rig gateway human list`;
+
+/** The saved Slack config for a write, or a refusal that says what's wrong with the file. */
+function loadSlackConfig(c: Context, home: string): SlackConnectorConfig {
+  try {
+    return loadConfig(home);
+  } catch (e) {
+    throw new HTTPException(503, { res: c.json({ error: "slack_config_unreadable", message: (e as Error).message }, 503) });
+  }
 }
 
 export function gatewayRoutes(opts: {
@@ -201,30 +215,33 @@ export function gatewayRoutes(opts: {
   // configured bot token, which never leaves the daemon. Listing needs a resolvable token, not inbound delivery.
   for (const kind of ["channels", "users"] as const) {
     app.get(`/slack/${kind}`, async (c) => {
-      const cfg = loadConfig(opts.home ?? OPENRIG_HOME);
+      const { cfg, problem } = readConfig(opts.home ?? OPENRIG_HOME);
+      const configProblem = problem ? { configProblem: problem } : {};
       const token = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined, ...(opts.slack?.env ? { env: opts.slack.env } : {}) });
       if (!token) {
-        return c.json({ error: "slack_not_configured", message: "No Slack bot token is configured. Run rig slack setup, or set SLACK_BOT_TOKEN." }, 503);
+        return c.json({ error: "slack_not_configured", message: problem
+          ? `${problem.message}. Without it, no Slack bot token is configured. Fix the file, or set SLACK_BOT_TOKEN.`
+          : "No Slack bot token is configured. Run rig slack setup, or set SLACK_BOT_TOKEN.", ...configProblem }, 503);
       }
       const limit = Number.parseInt(c.req.query("limit") ?? "", 10);
       const page = { cursor: c.req.query("cursor") || undefined, limit: Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 100 };
       const result = kind === "channels"
         ? await listPublicChannels(token, page, opts.slack?.fetchImpl)
         : await listUsers(token, page, opts.slack?.fetchImpl);
-      if (result.ok) return c.json({ ok: true, [kind]: result.items, nextCursor: result.nextCursor });
+      if (result.ok) return c.json({ ok: true, [kind]: result.items, nextCursor: result.nextCursor, ...configProblem });
       const r = result.result;
       if (r.error === "missing_scope") {
         const needed = typeof r.json.needed === "string" ? r.json.needed : null;
         return c.json({ error: "slack_missing_scope", needed,
-          message: `The Slack app lacks ${needed ?? "a scope"} for this list. Add it to the app and reinstall it.` }, 403);
+          message: `The Slack app lacks ${needed ?? "a scope"} for this list. Add it to the app and reinstall it.`, ...configProblem }, 403);
       }
       if (r.status === 429 || r.error === "ratelimited") {
         if (r.retryAfterSeconds) c.header("Retry-After", String(r.retryAfterSeconds));
-        return c.json({ error: "slack_rate_limited", retryAfterSeconds: r.retryAfterSeconds ?? null }, 429);
+        return c.json({ error: "slack_rate_limited", retryAfterSeconds: r.retryAfterSeconds ?? null, ...configProblem }, 429);
       }
       // A transport failure's message can quote the request, Authorization header included, so it never goes back.
-      if (r.status === 0) return c.json({ error: "slack_unreachable", message: "Slack couldn't be reached with the configured bot token. Check the token and the network." }, 502);
-      return c.json({ error: "slack_error", slackError: r.error ?? null }, 502);
+      if (r.status === 0) return c.json({ error: "slack_unreachable", message: "Slack couldn't be reached with the configured bot token. Check the token and the network.", ...configProblem }, 502);
+      return c.json({ error: "slack_error", slackError: r.error ?? null, ...configProblem }, 502);
     });
   }
 
@@ -241,10 +258,10 @@ export function gatewayRoutes(opts: {
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
     const human = registry.entities.find((candidate) => candidate.entityId === entityId);
     if (!human) return c.json({ error: "human_not_found", entityId }, 404);
-    const cfg = loadConfig(home);
+    const { cfg, problem } = readConfig(home);
     const botToken = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined });
     const readiness = await resolveHumanDeliveryReadiness(
-      { human, config: cfg, gatewayState, botToken, home },
+      { human, config: cfg, configProblem: problem, gatewayState, botToken, home },
       { entities: registry.entities },
     );
     return c.json({ ok: true, readiness });
@@ -295,6 +312,97 @@ export function gatewayRoutes(opts: {
     ({ ended: quiet.end(entityId, { endedBy: actor, now: at }) })));
   app.post("/human/:entityId/quiet/clear", quietRoute("clearing quiet hours", ({ quiet, entityId, actor, at }) =>
     ({ cleared: quiet.clear(entityId, { clearedBy: actor, now: at }) })));
+
+  // A person's Needs you notes (person-notes.ts): what OpenRig learned to bring them. Read by anyone (routing, not a wall); written by
+  // the person's own edit (Studio's What I bring you) or a distill (the Operator), and undone one change at a time. Whose edit it is
+  // comes from who's acting, never from the body. A change by anyone but the person tells them once, as an update in Needs you.
+  // The person's own edit (their words, kept verbatim by every distill, and no update to them) needs the person named by the transport
+  // (X-OpenRig-Session, as Studio sends it). Named only in the body, or by a request whose origin isn't known, it's recorded as an
+  // edit in their name, and they're told, so a claim can neither protect lines as their own words nor keep the change from them.
+  const notesRoute = (verb: string, handler: (input: { entityId: string; actor: string; asPerson: boolean; body: Record<string, unknown>; home: string; nameOf: (session: string) => string }) =>
+    ReturnType<typeof writePersonNotes> & { kind?: string }) =>
+    async (c: import("hono").Context) => {
+      const entityId = c.req.param("entityId") ?? "";
+      const home = opts.home ?? OPENRIG_HOME;
+      const registry = readRegistry(home);
+      if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+      if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
+      if (c.req.method === "GET") {
+        const read = readPersonNotes(entityId, home);
+        return read.ok ? c.json(read) : c.json({ ok: false, error: read.code, message: read.error }, read.code === "bad_id" ? 400 : 503);
+      }
+      const body = ((await c.req.json<Record<string, unknown>>().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+      const identity = requireSenderIdentity(c, { verb, bodyClaim: typeof body.actor === "string" ? body.actor : null });
+      if (!identity.ok) return identity.response;
+      const actor = identity.session;
+      const person = `${entityId}@external`;
+      const asPerson = actor === person && identity.provenance === "transport:v1";
+      // Who someone is, in words: a person by their name, anyone else by their seat's name.
+      const nameOf = (session: string) => {
+        const id = /^(.+)@external$/.exec(session)?.[1];
+        return (id && registry.entities.find((e) => e.entityId === id)?.displayName) || session.split("@")[0] || session;
+      };
+      const result = handler({ entityId, actor, asPerson, body, home, nameOf });
+      if (!result.ok) {
+        const status = result.code === "stale" || result.code === "nothing_to_undo" ? 409 : result.code === "too_long" ? 413 : result.code === "bad_id" || result.code === "bad_request" ? 400 : 503;
+        return c.json({ ok: false, error: result.code, message: result.error }, status);
+      }
+      // The update's id; false when it couldn't be filed (the change stands, and the one making it is told to tell them another way);
+      // null when nobody needs telling (the person's own change, or nothing changed).
+      let told: string | false | null = null;
+      if (result.changed && !asPerson) {
+        const queue = c.get("queueRepo" as never) as Pick<QueueRepository, "create"> | undefined;
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.replace(/\s+/g, " ").trim().slice(0, 300) : `${nameOf(actor)} changed what I bring you.`;
+        try {
+          const row = await queue?.create({ sourceSession: actor, destinationSession: person, humanIntent: "update", summary: reason,
+            body: actor === person
+              ? `Changed in your name by a request this machine couldn't confirm came from you. Undo it here, or change it yourself in What I bring you.`
+              : `Changed by ${nameOf(actor)}. Undo it here, or change it yourself in What I bring you.`,
+            tags: ["person-notes", `person-notes-revision:${result.revision}`] });
+          told = row?.qitemId ?? false;
+        } catch { told = false; }
+      }
+      return c.json({ ok: true, entityId, changed: result.changed, revision: result.revision, previous: result.previous, ...(result.kind ? { kind: result.kind } : {}), told });
+    };
+  app.get("/human/:entityId/notes", notesRoute("reading notes", () => { throw new Error("unreachable"); }));
+  app.put("/human/:entityId/notes", notesRoute("writing a person's notes", ({ entityId, actor, asPerson, body, home }) => {
+    // The notes' new text, always said: a body without it (or one that isn't JSON) is a malformed request, never an empty note.
+    // An explicit "" clears them.
+    if (typeof body.text !== "string") return { ok: false, code: "bad_request", error: "Say the notes' text (\"text\", a string; \"\" clears them)." };
+    // The person's own edit only when the person is acting; a distill when the one writing says so (the needs-notes skill's --distill);
+    // anyone else's change is their edit, recorded as theirs.
+    const kind = asPerson ? "person" as const : body.kind === "distill" ? "distill" as const : "edit" as const;
+    return { ...writePersonNotes(entityId, { text: body.text, by: actor, kind,
+      reason: typeof body.reason === "string" ? body.reason : "", expect: typeof body.expect === "string" ? body.expect : undefined,
+      archive: typeof body.archive === "string" ? body.archive : undefined, observed: typeof body.observed === "string" ? body.observed : undefined,
+      observedAfter: typeof body.observedAfter === "string" ? body.observedAfter : undefined }, home), kind };
+  }));
+  app.post("/human/:entityId/notes/undo", notesRoute("undoing a change to a person's notes", ({ entityId, actor, body, home, nameOf }) =>
+    undoPersonNotes(entityId, { of: typeof body.of === "string" ? body.of : "", by: actor, nameOf }, home)));
+
+  // What a person did with their cards (person-signals.ts), for the distill of their notes: since `since`, else since the notes last
+  // changed (what's new since the last distill), else the last 30 days. Titles and the person's own words, never a card's body.
+  app.get("/human/:entityId/signals", (c) => {
+    const entityId = c.req.param("entityId") ?? "";
+    const db = c.get("db" as never) as Database.Database | undefined;
+    if (!db) return c.json({ error: "signals_unavailable", message: "The daemon's database isn't available to this route." }, 503);
+    const home = opts.home ?? OPENRIG_HOME;
+    const registry = readRegistry(home);
+    if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
+    if (!registry.entities.some((candidate) => candidate.entityId === entityId)) return c.json({ error: "human_not_found", entityId, message: notFoundWords(entityId) }, 404);
+    const asked = c.req.query("since");
+    const notes = readPersonNotes(entityId, home);
+    // Where the last distill's review ended (the `through` it saved with); notes from before that was kept: the later of the last change
+    // and the last look.
+    const lastLook = !notes.ok ? undefined : notes.observedThrough
+      ?? [notes.last?.at, notes.observedAt].filter((t): t is string => typeof t === "string").sort().at(-1);
+    const since = asked ?? lastLook ?? new Date(now().getTime() - 30 * 86_400_000).toISOString();
+    // Going on from a read cut at its limit: the last card it held (asked with `since`, else the one the last distill saved with its end).
+    const after = asked !== undefined ? c.req.query("after") || undefined : notes.ok && notes.observedThrough ? notes.observedAfter ?? undefined : undefined;
+    const result = personSignals(db, entityId, { since, ...(after ? { after } : {}), now: now() });
+    if (!result.ok) return c.json({ error: result.code, message: result.error }, 400);
+    return c.json(result);
+  });
 
   // Operating modes for a person: saved modes and the record of applying one. Same person check and actor as quiet
   // hours; applying or ending touches only the person's availability, their quiet window and the modes' own records.
@@ -419,8 +527,9 @@ export function gatewayRoutes(opts: {
     const home = opts.home ?? OPENRIG_HOME;
     const status = subsystem.status();
     const outboundReady = (status.connector as { outboundReady?: unknown } | undefined)?.outboundReady === true;
-    if (!loadConfig(home).enabled || status.state !== "active" || !outboundReady) {
-      return c.json({ error: "slack_not_posting", message: loadConfig(home).enabled
+    const { cfg, problem } = readConfig(home);
+    if (!cfg.enabled || status.state !== "active" || !outboundReady) {
+      return c.json({ error: "slack_not_posting", message: problem ? `${problem.message}, so no ask was shown. Fix the file first, then run this again.` : cfg.enabled
         ? "Slack is enabled here but can't post yet (rig slack status says why), so no ask was shown."
         : "Slack isn't enabled on this machine, so no ask was shown. Run rig slack enable first, then this." }, 409);
     }
@@ -436,10 +545,12 @@ export function gatewayRoutes(opts: {
       before: { enabled: true, active: true },
       run: async () => {
         const value = await postOpenAsks({
-          queueRepo, home, loadHumanRegistry: () => registry, minimumLevelThatPosts: loadConfig(home).minimumLevelThatPosts,
+          queueRepo, home, loadHumanRegistry: () => registry, minimumLevelThatPosts: cfg.minimumLevelThatPosts,
           dispatch: (op, ref, payload, o) => subsystem.dispatch!(op, ref, payload, o), actor: actor.session, waitMs: waitSeconds * 1000,
         });
-        return { value, after: { enabled: loadConfig(home).enabled, active: subsystem.status().state === "active" },
+        // The posts are out by now: a file that broke meanwhile can't turn them into a failure.
+        const enabledNow = (() => { try { return loadConfig(home).enabled; } catch { return undefined; } })();
+        return { value, after: { enabled: enabledNow, active: subsystem.status().state === "active" },
           effect: value.asks.some((a) => a.reshown) ? "applied" as const : "no-op" as const };
       },
     }, home));
@@ -461,7 +572,7 @@ export function gatewayRoutes(opts: {
     if (!subsystem || (operation === "enable" && !queueRepo)) return c.json({ error: "gateway_admin_unavailable" }, 503);
     const home = opts.home ?? OPENRIG_HOME;
     const pending = adminTail.then(async () => {
-      const cfg = loadConfig(home);
+      const cfg = loadSlackConfig(c, home);
       const enabled = operation === "enable";
       const state = () => ({ enabled: loadConfig(home).enabled, active: subsystem.status().state === "active" });
       return runChannelOperation({

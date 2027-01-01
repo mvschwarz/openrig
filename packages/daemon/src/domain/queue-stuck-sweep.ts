@@ -1,3 +1,4 @@
+import { wakingNormally } from "./standby-send.js";
 import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consumer.js";
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, isUntouchedGeneratedTitle, recoveryTag } from "./queue-recovery.js";
@@ -33,20 +34,25 @@ import { reconcilePendingTurnFailureNoticesForSeats } from "./turn-failure-notic
 import { resolveOperatorSeat, resolveRecoveryAgentSeat, resolveSessionNodeId } from "./queue-owner.js";
 import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
+import { queueCreatorAddress as creatorAddress, unattributedSessionAddress } from "./seat-address-identity.js";
 import { retireUnclaimedReminder, unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
-import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, isHandoffKeptState, isTerminalState, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { genuineRelayOf, RELAY_TAG } from "./return-route.js";
+import { retireEndedRelay } from "./relay-retirement.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { allRegistryEntries, loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { stagedPullGroups } from "./queue-pull.js";
 import { describeCheckIn, readWakeOutcome, type MemberCheckIn } from "./connection-contract.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
+import { workflowHumanDestination, type WorkflowHumanDestination } from "./workflow-human-destination.js";
 import type { SeatEvidence } from "./seat-evidence.js";
 
 export const STUCK_SWEEP_INTERVAL_KEY = "queue.stuck_sweep_interval_seconds";
@@ -475,6 +481,9 @@ export interface StuckSweepDeps {
   /** The agent a confirmed-missing session's finding goes to first. Injectable for tests;
    *  default reads agents.operator_session. */
   resolveRecoveryAgentSeat?: () => string | null;
+  /** The registered person a finding goes to when nobody in a seat's own line can take it (workflowHumanDestination, as a
+   *  compaction recovery notice's fallback uses). Injectable for tests; default reads the workspace's person. */
+  resolvePerson?: WorkflowHumanDestination;
   /** Where that finding goes next, before the stuck row's creator: the wake ladder's own
    *  floor. Injectable for tests; default reads workspace.operator_seat_name. */
   resolveOperatorSeat?: () => string | null;
@@ -552,8 +561,11 @@ interface TransitionNoteRow {
  *  union is the complete audit history. */
 export const CUSTODY_VERIFIED_PREFIX = "custody-verified:";
 
-function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[]): Set<string> {
-  const notes = db
+/** `sinceLastReopen` reads only the notes of the row's current closure: those since it was last reopened (a transition to
+ *  an open state right after a closed one). A note that verified an earlier close then doesn't verify a later close toward
+ *  the same target. The cross-host close's own note, written in its transaction just before the close, counts. */
+function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets: readonly string[], { sinceLastReopen = false } = {}): Set<string> {
+  const notes = sinceLastReopen ? custodyNotesSinceLastReopen(db, qitemId) : db
     .prepare(
       `SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ?
        UNION ALL
@@ -573,6 +585,30 @@ function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets:
     }
   }
   return verified;
+}
+
+/** A row's history since it was last reopened (a transition to an open state right after a closed one), from history in
+ *  transition order: the current closure's part, for a row that's closed now. Shared by the retirement's custody read and the
+ *  cross-host close that writes the custody note (routes/queue.ts), so both take the same closure as current. */
+export function sinceLastReopen<T extends { state: string }>(rows: readonly T[]): T[] {
+  const closed = (state: string) => isTerminalState(state) || isHandoffKeptState(state);
+  let from = 0;
+  for (let i = 1; i < rows.length; i++) if (!closed(rows[i]!.state) && closed(rows[i - 1]!.state)) from = i;
+  return rows.slice(from);
+}
+
+/** The row's custody notes since its last reopen, from the active and archived history in order (the LIKE above matches
+ *  the prefix in any ASCII case, and so does this). */
+function custodyNotesSinceLastReopen(db: Database.Database, qitemId: string): TransitionNoteRow[] {
+  const rows = db
+    .prepare(
+      `SELECT transition_id, state, transition_note FROM queue_transitions WHERE qitem_id = ?
+       UNION ALL
+       SELECT transition_id, state, transition_note FROM queue_transitions_archive WHERE qitem_id = ?
+       ORDER BY transition_id`,
+    )
+    .all(qitemId, qitemId) as Array<TransitionNoteRow & { state: string }>;
+  return sinceLastReopen(rows).filter((row) => row.transition_note?.toLowerCase().startsWith(CUSTODY_VERIFIED_PREFIX));
 }
 
 /** Default registry view for the proof-at-write arm: the operator's hosts.yaml, read
@@ -721,7 +757,8 @@ function custodyFindingRoute(db: Database.Database, queueRepo: QueueRepository, 
          AND (state IS NOT previous_state OR closure_reason IS NOT NULL)
        ORDER BY transition_id DESC LIMIT 1`,
   ).get(row.qitemId, row.qitemId) as { actor_session: string } | undefined;
-  for (const session of [closure?.actor_session, row.sourceSession]) {
+  for (const recorded of [closure?.actor_session, row.sourceSession]) {
+    const session = recorded === row.sourceSession ? creatorAddress(db, row) : unattributedSessionAddress(db, recorded ?? null);
     if (!session || isMachinerySession(session)) continue;
     if (!queueRepo.isHumanDestination(session) && queueRepo.acceptsDestination(session)) {
       return session;
@@ -772,7 +809,7 @@ function lastTransitionLine(db: Database.Database, qitemId: string): string {
   const row = db
     .prepare(
       `SELECT ts, transition_note FROM queue_transitions
-        WHERE qitem_id = ? AND actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+        WHERE qitem_id = ? AND actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
         ORDER BY transition_id DESC LIMIT 1`,
     )
     .get(qitemId) as { ts: string; transition_note: string | null } | undefined;
@@ -815,11 +852,18 @@ function isNetworkNotice(item: QueueItem): boolean {
   return isNetworkInstructionsNotice({ qitem_id: item.qitemId, source_session: item.sourceSession });
 }
 
+/** #5310: OpenRig's relay to a person's conversation, telling it that work it handed over is stuck at a seat. The
+ *  conversation reads it on the person's next turn; the stuck work itself keeps its own findings. */
+function isRelayNotice(item: QueueItem): boolean {
+  return genuineRelayOf(item, OPENRIG_SENDER) !== null;
+}
+
 /** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's own
- *  notices that are information, not work: the roster-ready notice, about the team, and a network's standing instructions,
- *  given when a seat joins a network and again when its guidance changes. Any already-owed wake keeps its recovery path. */
+ *  notices that are information, not work: the roster-ready notice, about the team; a network's standing instructions,
+ *  given when a seat joins a network and again when its guidance changes; and a relay to a person's conversation about
+ *  work it handed over. Any already-owed wake keeps its recovery path. */
 function isSweepExempt(item: QueueItem): boolean {
-  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item);
+  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item) || isRelayNotice(item);
 }
 
 /** Without OWNER history a receipt has no recipient/episode key. A simple
@@ -859,6 +903,7 @@ function deliveryResolutionEvidence(
   }
   if (isRosterNotice(row)) return "source is OpenRig's roster-ready notice: information about the team, not work";
   if (isNetworkNotice(row)) return "source is OpenRig's standing instructions for a network: information to read, not work";
+  if (isRelayNotice(row)) return "source is OpenRig's relay to a person's conversation: read on their next turn, not work";
   // An agent's claim/park resolves its failed wake or unclaimed work, not the
   // separate notification owed to a person while that agent is waiting on them.
   if (kind !== "undelivered-human-notice") {
@@ -1032,7 +1077,7 @@ function evidenceBody(db: Database.Database, c: Candidate, personNotice = false,
 }
 
 /** One row a seat's standing notice stands for: its id, when it became actionable, who sent it, and its subject. */
-interface BacklogRow { qitemId: string; since: string; from: string; summary?: string | null }
+interface BacklogRow { qitemId: string; since: string; from: string; creator: string | null; summary?: string | null }
 
 /** The last line of a standing notice's body: every row it stands for, so the sweep knows what it covered. */
 const BACKLOG_ROWS_PREFIX = "Every row this notice stands for: ";
@@ -1302,6 +1347,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       try { retireUnclaimedReminder(deps.queueRepo, notice.qitem_id); }
       catch (error) { deps.log?.(`Parked-owner reminder ${notice.qitem_id} kept: source reconciliation failed: ${String(error)}`); }
     }
+    // #5310: and OpenRig's relays to a person's conversation whose work has ended, by the escalation each one records. The
+    // note on a held relay is a same-state daemon note: bookkeeping, not the holder's response, so its park and wake stand.
+    const openRelays = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+      AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(RELAY_TAG) as Array<{ qitem_id: string }>;
+    for (const relay of openRelays) {
+      if (dueToYield()) await yieldLoop();
+      try {
+        retireEndedRelay(deps.queueRepo, relay.qitem_id, "daemon@system",
+          (workId, target) => custodyVerifiedTargets(deps.db, workId, [target], { sinceLastReopen: true }).has(target));
+      }
+      catch (error) { deps.log?.(`Relay ${relay.qitem_id} kept: its work couldn't be reconciled: ${String(error)}`); }
+    }
     const suppressionMinutes = deps.ladderSuppressionMinutes ?? resolveLadderSuppressionMinutes();
     /** The dedup tags of the candidates the LADDER suppressed in this pass, and only those:
      *  a row the ladder alone would have stopped. A finding for such a row stays open,
@@ -1404,7 +1461,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (isQueueOnlyDeliveryCode(notice.deliveryStatus)) return null;
       const ownerActivity = deps.queueRepo.ownerActivity(row.destinationSession);
       if (ownerActivity?.activity === "working" && !ownerActivity.needsInput.count && notice.deliveryStatus === "ok") return null;
-      return { kind: "unconsumed-wait", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row) ?? row.destinationSession;
+      return { kind: "unconsumed-wait", row, route,
         ageMinutes: minutesSince(notice.at, now), evidenceAt: notice.at, jobId,
         why: `wait notice delivery=${notice.deliveryStatus}; no later owner response; activity=${ownerActivity?.activity ?? "unknown"}; inspect exact blocker ${row.blockedOn}` };
     };
@@ -1428,7 +1486,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // the parked policy's owner-or-state-change rule, leaving other sweep kinds alone.
       if (transitions.some((t, i) => t.transitionId > (failure.transitionId ?? Number.POSITIVE_INFINITY)
         && (t.actorSession === row.destinationSession || t.state !== transitions[i - 1]?.state))) return null;
-      return { kind: "parked-owner-no-input", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row) ?? row.destinationSession;
+      return { kind: "parked-owner-no-input", row, route,
         ageMinutes: minutesSince(failure.ts, now), evidenceAt: failure.ts,
         why: `Automated parked-owner reminder refused before input (${failure.code}); repeated input stopped. Inspect the retained quota/guard or route terminal work to an agent. Original blocker remains ${row.blockedOn}` };
     };
@@ -1452,9 +1511,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // An active repeating reminder of its own that last reached the owner still wakes it, as parked diagnosis counts
       // it; a spent one-shot timer doesn't, so that row stays reportable.
       if (deps.queueRepo.parkWakeServedByOwnReminder(qitemId)) return null;
+      const route = resolveOrch(row.destinationSession, row) ?? creatorAddress(deps.db, row) ?? row.destinationSession;
       if (!loop) {
         const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated);
-        return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+        return { kind: "blocker-loop", row, route,
           ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
           why: `blocked on ${row.blockedOn}; the blocker-loop check couldn't be read, so the finding stays open until it can.` };
       }
@@ -1470,7 +1530,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated, spentTimerAt,
         ...(wake.blockerPath ?? loop).map((id) => lastMeaningfulTransition(deps.db, id)?.at));
       if (initialReport && now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
-      return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+      return { kind: "blocker-loop", row, route,
         ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
         why: `blocked on ${row.blockedOn}, which leads into a blocker loop (${loop.join(" -> ")}): no row in the loop releases ` +
           `the next, so ${row.qitemId} never resumes. Close or re-park one row in the loop, or re-park ${row.qitemId} on other work.` };
@@ -1528,10 +1588,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // delivery problem, and no couldn't-wake finding goes to a seat that's waiting for work. One that stops listening is
       // checked again on a later pass.
       if (!humanNotice && listeningNow(row.destinationSession)) return null;
+      // A seat the reaper put to sleep that's waking inside its wake window, or that woke after this row's wake
+      // attempt, is a normal wake, not an owner that couldn't be woken. A failed or overrun wake is still reported.
+      if (!humanNotice && wakingNormally(deps.db, row, now)) return null;
       const notification = humanNotice ? deps.queueRepo.transitionLog.latestOwnerNotificationForQitem(row.qitemId) : null;
       const resolutionNotice = notification?.ownerNotificationKind === "human-decision-resolved";
       // Match the notification source in slack/queue-access.ts, not the agent wake's escalator.
-      const noticeOwner = row.state === "blocked" || resolutionNotice ? row.destinationSession : row.sourceSession;
+      const noticeOwner = row.state === "blocked" || resolutionNotice ? row.destinationSession : creatorAddress(deps.db, row);
       const noticeRecipient = resolutionNotice ? notification.actorSession : row.state === "blocked" ? row.blockedOn : row.destinationSession;
       // Slack answered 2xx but its body couldn't be read (slack-delivery's POSSIBLY_POSTED_CLASS): it may be in Slack.
       const possiblyPosted = humanNotice && /\bclass=possibly-posted\b/.test(row.deliveryFailureDetail ?? "");
@@ -1560,10 +1623,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (recordSuppression) suppressedTags.add(findingDedupTag("undelivered-wake", row.qitemId));
         return null;
       }
+      const route = (humanNotice ? noticeOwner : null) ?? resolveOrch(row.destinationSession, row) ?? row.destinationSession;
+      if (route === null) return null;
       return {
         kind: humanNotice ? "undelivered-human-notice" : "undelivered-wake",
         row,
-        route: humanNotice ? noticeOwner : resolveOrch(row.destinationSession, row) ?? row.destinationSession,
+        route,
         ageMinutes: minutesSince(row.tsCreated, now),
         evidenceAt: latestIso(row.tsUpdated, row.lastNudgeAttempt),
         why: quiet?.state === "orphaned"
@@ -1854,6 +1919,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         seatSummary(dest),
         seatSummary(source),
         seatSummary(recAgent),
+        // The person fallback (personFor) a group with no live recovery seat is routed by: who, and whether this queue takes
+        // them. A group cached while the person couldn't be resolved is reconsidered once they can be.
+        (() => {
+          try {
+            const person = workflowHumanDestination(deps.resolvePerson);
+            return [person, deps.queueRepo.acceptsDestination(person)];
+          } catch (error) { return ["unresolved", error instanceof Error ? error.message : String(error)]; }
+        })(),
         seatSummary(opSeat),
       ]);
     }
@@ -2083,6 +2156,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return deps.sessionConfirmedMissing ? deps.sessionConfirmedMissing(session) : stoppedReason(session) !== null;
     }
     const signedOutNow = (session: string): boolean => { try { return deps.seatSignedOut?.(session) === true; } catch { return false; } };
+    /** When nobody in a seat's own line can take its finding, its person can, as a compaction recovery notice falls through to
+     *  the registered person (#5110), by the same resolution (workflowHumanDestination). The person, or why it can't be. */
+    const personFor = (c: Candidate): { person: string } | { why: string } => {
+      let person: string | null = null;
+      let unresolved = "";
+      try { person = workflowHumanDestination(deps.resolvePerson); }
+      catch (error) { unresolved = error instanceof Error ? error.message : String(error); }
+      if (person && person !== c.route && deps.queueRepo.acceptsDestination(person)) return { person };
+      return { why: `the registered person ${person ? `(${person}) isn't an address this queue takes` : `couldn't be resolved${unresolved ? ` (${unresolved})` : ""}`}` };
+    };
     const routeAroundMissing = (c: Candidate): void => {
       const missing = sessionMissing(c.route);
       // #331: a claim's owner that can't take its finding (confirmed missing, or a seat stopped on purpose, which only
@@ -2109,11 +2192,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       }
       if (!missing && !stopped && !needsInput && !signedOut) return;
       recoverySeats ??= [(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()];
-      const choices = [...recoverySeats, c.row.sourceSession];
+      const choices = [...recoverySeats, creatorAddress(deps.db, c.row)];
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !sessionMissing(seat) && !signedOutNow(seat));
       const floor = chosen < 0 ? null : choices[chosen]!;
       if (!floor) {
-        c.why += `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset), so this finding stays addressed to it`;
+        const nobody = `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset)`;
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
+          return;
+        }
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       // Name the rule that chose it, so whoever receives the finding knows why, and which setting to change.
@@ -2152,7 +2242,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const terminalSeat = destination.class === "pane-bound" && isBoundTerminalSeat(deps.db, c.row.destinationSession);
       if (!noRoute && !terminalSeat && !(destination.class === "hosted" && !c.row.claimedAt)) return;
       c.noWake = true;
-      const recipient = noWakeRecipient(c.route, c.row.sourceSession);
+      const recipient = noWakeRecipient(c.route, creatorAddress(deps.db, c.row));
       c.why += noRoute
         ? destination.class === "unroutable" && destination.stopped
           ? c.kind === "undelivered-wake" ? "" : `; ${destination.teaching.replace(/\.$/, "")}`
@@ -2191,8 +2281,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     const failedCreates: string[] = [];
     const unknownRig = (err: unknown): boolean => err instanceof QueueRepositoryError && err.code === "unknown_destination_rig";
     const missingRig = (seat: string): boolean => parseSessionName(seat).kind === "canonical" && !deps.queueRepo.acceptsDestination(seat);
-    const sourceAgent = (source: string, destination: string): string | null =>
-      source !== destination && parseSessionName(source).kind === "canonical" && !isHumanSeatSessionRef(source)
+    const sourceAgent = (source: string | null, destination: string): string | null =>
+      source !== null && source !== destination && parseSessionName(source).kind === "canonical" && !isHumanSeatSessionRef(source)
       && !isMachinerySession(source) && deps.queueRepo.acceptsDestination(source) && !sessionMissing(source)
       && !deps.queueRepo.isHumanDestination(source) && !isBoundTerminalSeat(deps.db, source) ? source : null;
     const gapNote = (source: string, destination: string): string =>
@@ -2228,7 +2318,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!row || row.state !== "pending" || row.claimedAt || row.destinationSession !== ref.destination_session || deliveryHeld(row)) continue;
       const kind = perRowKinds.find((kind) => kind === findingKindOf(row)?.replace(/^successor-verification-required$/, "dangling-closure"));
       if (!kind || !isFindingRow(row)) continue;
-      const target = sourceAgent(row.sourceSession, row.destinationSession);
+      const source = creatorAddress(deps.db, row);
+      const target = source === null ? null : sourceAgent(source, row.destinationSession);
       if (target) {
         try {
           const { created } = await deps.queueRepo.handoff({
@@ -2281,17 +2372,27 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // seat (nothing there can claim it, as for the no-wake rule), the operator agent can. A declared
     // route that failed keeps its fallback, and a finding the two re-routes above moved keeps its recipient. A wake that
     // found no route never reached the seat, so a seat launched since keeps its own finding, whose wake is the one it missed.
+    // A parked reminder refused before input uses this same route around the destination that could not hear it.
     // A wake OpenRig pasted with its Enter withheld, standing in the seat's input past the bounded follow-up, is a wake that
     // couldn't wake too: the seat is holding it and what comes after it, so its finding goes around it the same way.
     const routeAroundFailedWake = (c: Candidate): void => {
-      if (c.kind !== "undelivered-wake" || !(startsWithCI(c.row.lastNudgeResult, "failed:") || c.withheldPaste) || c.noWake
+      if (!["undelivered-wake", "parked-owner-no-input"].includes(c.kind) || !(startsWithCI(c.row.lastNudgeResult, "failed:") || c.withheldPaste) || c.noWake
         || c.route !== c.row.destinationSession
         || routeNotes.has(c.row.qitemId) || agentSeatNode(c.route) === null) return;
-      const choices = [c.row.sourceSession, (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)()];
+      const choices = [creatorAddress(deps.db, c.row), (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)()];
       const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !isMachinerySession(seat)
         && !sessionMissing(seat) && deps.queueRepo.acceptsDestination(seat) && !isBoundTerminalSeat(deps.db, seat));
       if (chosen < 0) {
-        c.why += `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes, so this finding stays addressed to it`;
+        const nobody = `; ${c.route} declares no delegation parent or escalates_to, and its creator and the operator agent (agents.operator_session) are each unset, missing, this seat, OpenRig's own machinery, a terminal seat or not an address this queue takes`;
+        // Nobody in the seat's own line can act on it, so its person can (personFor). Only when the person can't be resolved
+        // does it stay with the seat.
+        const fallback = personFor(c);
+        if ("person" in fallback) {
+          c.why += `${nobody}, so this finding goes to the registered person, ${fallback.person}`;
+          c.route = fallback.person;
+          return;
+        }
+        c.why += `${nobody}, and ${fallback.why}, so this finding stays addressed to it`;
         return;
       }
       c.why += `; ${c.route} declares no delegation parent or escalates_to, so this finding goes to ${choices[chosen]}, ${FAILED_WAKE_ROUTE_RULES[chosen]}`;
@@ -2362,12 +2463,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!key) return null;
       return selfRoutedUnclaimed(c) && isUnreachableUnclaimed(c) ? null : key;
     };
-    const unroutableGroups = new Map<string, { source: string; destination: string; rows: Candidate[] }>();
+    const unroutableGroups = new Map<string, { source: string; destination: string; creator: string | null; rows: Candidate[] }>();
     const enqueueUnroutable = (candidate: Candidate): void => {
       const groupKey = `${candidate.row.sourceSession}${UNROUTABLE_NOTICE_SEPARATOR}${candidate.row.destinationSession}`;
       const group = unroutableGroups.get(groupKey);
-      if (group) group.rows.push(candidate);
-      else unroutableGroups.set(groupKey, { source: candidate.row.sourceSession, destination: candidate.row.destinationSession, rows: [candidate] });
+      const creator = creatorAddress(deps.db, candidate.row);
+      if (group) { group.rows.push(candidate); if (group.creator !== creator) group.creator = null; }
+      else unroutableGroups.set(groupKey, { source: candidate.row.sourceSession, destination: candidate.row.destinationSession, creator, rows: [candidate] });
     };
     /** #331: an open finding about a claim that went to its owner moves, once, to the seat that can act when the owner
      *  hasn't answered on the task itself for the bound (the
@@ -2545,7 +2647,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // routes back to a creator (no wake route, a terminal seat, a missing seat) ask the person to act, and stay asks.
         // When the person's address can't be read, the finding is written as before, so it's never lost.
         let noticeTo: string | null = null;
-        if (c.kind === "undelivered-wake" && !now_.verificationTargets && now_.failedWakeToCreator && now_.route === now_.row.sourceSession) {
+        if (c.kind === "undelivered-wake" && !now_.verificationTargets && now_.failedWakeToCreator && now_.route === creatorAddress(deps.db, now_.row)) {
           try {
             const person = isHumanSeatSessionRef(now_.route) ? now_.route : deps.queueRepo.reachablePerson(now_.route);
             noticeTo = person && isHumanSeatSessionRef(person) ? person : null;
@@ -2559,6 +2661,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // The detector is machinery, not a seat: the obligation's own creator is the
           // finding's source (the workflow-exception precedent), except on a person's notice about their own row.
           sourceSession: personNotice ? STUCK_SWEEP_SESSION : c.row.sourceSession,
+          ...(!personNotice ? { creatorQitemId: c.row.qitemId } : {}),
           destinationSession: noticeTo ?? now_.route,
           body: evidenceBody(deps.db, now_, personNotice, seatEvidenceLines(now_.row.destinationSession, deps.seatEvidence, now), guidanceFor(now_))
             + (routeNotes.has(c.row.qitemId) ? `\nescalation route: ${routeNotes.get(c.row.qitemId)}` : ""),
@@ -2609,7 +2712,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (!live || deliveryHeld(live.row) || recoveries.find(c.row.qitemId)) continue;
         routeCandidate(live);
         if (live.route !== now_.route) continue;
-        const target = sourceAgent(live.row.sourceSession, now_.route);
+        const target = sourceAgent(creatorAddress(deps.db, live.row), now_.route);
         if (target) {
           try {
             // To an agent: the finding as it always was, never a person's notice.
@@ -2639,7 +2742,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // rewritten in place; once none is, the sweep closes it. A closed notice, dismissed or resolved, holds back only the
     // rows it stood for, each only until it has newer evidence than the close: any other row files a new notice. It wakes
     // the seat once, when it's filed.
-    const backlogRow = (c: Candidate): BacklogRow => ({ qitemId: c.row.qitemId, since: c.evidenceAt, from: c.row.sourceSession, summary: c.row.summary });
+    const backlogRow = (c: Candidate): BacklogRow => ({ qitemId: c.row.qitemId, since: c.evidenceAt, from: c.row.sourceSession, creator: creatorAddress(deps.db, c.row), summary: c.row.summary });
     const backlogPrefix = unclaimedBacklogTag("");
     const backlogSeats = new Set(unclaimedBacklog.keys());
     for (const { tags } of deps.db.prepare(`SELECT tags FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
@@ -2768,7 +2871,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // A polling member's notice goes where its rows' findings went: the person, else their creator when they share one,
       // else the operator agent. With none, it stays with the member, which reads it when it next checks. A parent's
       // notice uses the same parent/default receiver/person rule as an unclaimed reminder, without a creator override.
-      const recipientFor = (creators: string[]): string | null => {
+      const recipientFor = (creators: Array<string | null>): string | null => {
         try {
           if (parent) return unclaimedReminderRecipient(deps.db, deps.queueRepo, seat, null);
           if (!polled) return seat;
@@ -2782,7 +2885,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         }
       };
       /** Files a notice and wakes its recipient; its id, or null when deferred or when the create failed (reported in failedCreates). */
-      const fileNotice = async (text: { summary: string; body: string }, recipient: string, creators: string[] = []): Promise<string | null> => {
+      const fileNotice = async (text: { summary: string; body: string }, recipient: string, creators: Array<string | null> = []): Promise<string | null> => {
         if (deps.queueRepo.deliveryDrains.holds(seat)) return null;
         try {
           const created = await deps.queueRepo.create({
@@ -2860,11 +2963,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // another creator's row drops it). Without the mark (an operator that is no longer recognized, an older notice,
         // unreadable tags), it carries every unresolved row.
         const readable = backlogRowsOf(last.body);
-        const onlyFrom = markedCreator(last.tags);
-        const stoodFor = readable ?? new Set((deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE destination_session = ?
-            AND state = 'pending' AND claimed_at IS NULL AND (? IS NULL OR source_session = ?)
+        const onlyFrom = markedCreator(last.tags); // Already-resolved notice metadata; never reinterpret it as a creator row.
+        // A released creator spelling cannot filter current creators; rebuild the unreadable list from every unresolved row.
+        const filterCreator = onlyFrom !== null && unattributedSessionAddress(deps.db, onlyFrom) !== null ? onlyFrom : null;
+        const stoodFor = readable ?? new Set((deps.db.prepare(`SELECT qitem_id AS qitemId, source_session AS sourceSession FROM queue_items WHERE destination_session = ?
+            AND state = 'pending' AND claimed_at IS NULL
             AND NOT (json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?))`)
-          .all(seat, onlyFrom, onlyFrom, STUCK_SWEEP_FINDING_TAG) as Array<{ qitem_id: string }>).map((r) => r.qitem_id));
+          .all(seat, STUCK_SWEEP_FINDING_TAG) as Array<Pick<QueueItem, "qitemId" | "sourceSession">>)
+          .filter(row => filterCreator === null || creatorAddress(deps.db, row) === filterCreator).map(row => row.qitemId));
         // #2988: rows this notice lets go of only because something else stands for them now (a finding of their own,
         // another parent's or the seat's own notice, a temporary typing hold, or this pass's route for them). Nothing resolved them, so a notice the
         // sweep closes doesn't hold them back: they leave its list before it closes. Each is kept with the row as read, for a
@@ -2904,7 +3010,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             routedAway.set(id, row);
             continue;
           }
-          still.push({ qitemId: id, since: pendingSince(deps.db, id) ?? row.tsCreated, from: row.sourceSession, summary: row.summary });
+          still.push({ qitemId: id, since: pendingSince(deps.db, id) ?? row.tsCreated, from: row.sourceSession, creator: creatorAddress(deps.db, row), summary: row.summary });
         }
         if (yielded) {
           const noticeNow = deps.db.prepare("SELECT state, body FROM queue_items WHERE qitem_id = ?").get(last.qitem_id) as { state: string; body: string } | undefined;
@@ -2960,10 +3066,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (selectParent && parentRecipient === null) continue;
         if ((parentRecipient !== null && parentRecipient !== parent)
           || (polled && last.destination_session !== seat && !seesAnyRow(last.destination_session)
-            && standsFor.some((r) => r.from !== last.destination_session))) {
-          const recipient = parentRecipient ?? recipientFor(standsFor.map((r) => r.from));
+            && standsFor.some((r) => r.creator !== last.destination_session))) {
+          const creators = standsFor.map((r) => r.creator);
+          const recipient = parentRecipient ?? recipientFor(creators);
           if (recipient === null) continue;
-          const filed = await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from));
+          const filed = await fileNotice(backlogText(standsFor), recipient, creators);
           if (!filed) continue;
           const refiled = parent
             ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; a replacement notice for the rows it currently tracks went to ${recipient}`
@@ -2981,7 +3088,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           continue;
         }
         // A creator's notice that now stands for another creator's row (its recipient sees any row) is no longer creator-only.
-        if (onlyFrom !== null && standsFor.some((r) => r.from !== onlyFrom)) {
+        if (onlyFrom !== null && standsFor.some((r) => r.creator !== onlyFrom)) {
           deps.db.prepare(`UPDATE queue_items SET tags = (SELECT json_group_array(value) FROM json_each(tags)
               WHERE NOT (type = 'text' AND substr(value, 1, length(?)) = ?))
             WHERE qitem_id = ? AND json_valid(tags)`).run(BACKLOG_TO_CREATOR_PREFIX, BACKLOG_TO_CREATOR_PREFIX, last.qitem_id);
@@ -2992,7 +3099,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // would get a new notice. Any other notice lets go of them, as before.
         const routedKept: BacklogRow[] = routedAway.size > 0 && parkedWithLiveWake(last.qitem_id)
           ? [...routedAway.values()].map((row) => ({ qitemId: row.qitemId, since: pendingSince(deps.db, row.qitemId) ?? row.tsCreated,
-            from: row.sourceSession, summary: row.summary }))
+            from: row.sourceSession, creator: creatorAddress(deps.db, row), summary: row.summary }))
           : [];
         const text = backlogText([...standsFor, ...routedKept]);
         let written = text.summary === last.summary && text.body === last.body;
@@ -3028,10 +3135,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         heldBack.set(tag, new Set(current.map((c) => c.row.qitemId)));
         continue;
       }
-      const recipient = recipientFor(current.map((c) => c.row.sourceSession));
+      const creators = current.map(c => creatorAddress(deps.db, c.row));
+      const recipient = recipientFor(creators);
       if (recipient === null) continue;
       const filed = await fileNotice(backlogText(current.map(backlogRow)), recipient,
-        current.map((c) => c.row.sourceSession));
+        creators);
       if (filed && parent) await foldInto(filed, seat, parent, current.map((c) => c.row.qitemId));
     }
 
@@ -3049,8 +3157,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       }
       return true;
     };
-    const unreachableNoticeTarget = (destination: string, source: string | null): string | null =>
-      [source, (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
+    const unreachableNoticeTarget = (destination: string, creator: string | null): string | null =>
+      [creator, (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
         .find((seat) => reachableNoticeTarget(seat, destination)) ?? null;
     const findLatestNonSweepClosedUnroutable = (
       source: string,
@@ -3127,16 +3235,17 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       destination: string,
       groupKey: string,
       tag: string,
+      creator: string | null,
       recordConcurrentRefresh: boolean,
     ): Promise<void> => {
-      const target = unreachableNoticeTarget(destination, source);
+      const target = unreachableNoticeTarget(destination, creator);
       if (target) {
         try {
           const { created } = await deps.queueRepo.handoff({
             qitemId: noticeRow.qitemId,
             fromSession: "stuck-sweep@system",
             toSession: target,
-            body: `${noticeRow.body}\n\nOriginal notice destination ${noticeRow.destinationSession} references a missing rig. This notice was handed off to ${target}.`,
+            body: `${noticeRow.body}\n\nOriginal notice destination ${noticeRow.destinationSession} no longer receives this group's notice. This notice was handed off to ${target}.`,
             summary: noticeRow.summary,
             evidenceRef: noticeRow.evidenceRef,
           });
@@ -3180,7 +3289,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const candidate = consolidated.get(id)!;
         const { sourceSession, destinationSession } = candidate.row;
         const key = `${sourceSession}${UNROUTABLE_NOTICE_SEPARATOR}${destinationSession}`;
-        unroutableGroups.get(key)?.rows.push(candidate);
+        if (unroutableGroups.has(key)) enqueueUnroutable(candidate);
       }
     }
     for (const [groupKey, group] of unroutableGroups) {
@@ -3214,9 +3323,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (openNotice) {
         const noticeRow = indexed(() => deps.queueRepo.getById(openNotice.qitemId, { waiting: false }));
         if (noticeRow && ["pending", "in-progress", "blocked"].includes(noticeRow.state)) {
+          const target = unreachableNoticeTarget(group.destination, group.creator);
+          const creatorChanged = unattributedSessionAddress(deps.db, group.source) === null
+            && target !== null && (!noticeRow.handedOffFrom || noticeRow.sourceSession === "stuck-sweep@system")
+            && noticeRow.destinationSession !== target && !isHumanTarget(noticeRow.destinationSession)
+            && ![(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()]
+              .includes(noticeRow.destinationSession);
           if (noticeRow.state === "pending" && !noticeRow.claimedAt
-            && missingRig(noticeRow.destinationSession) && !deliveryHeld(noticeRow)) {
-            await recoverOrphanedUnroutableNotice(noticeRow, group.source, group.destination, groupKey, tag, true);
+            && (missingRig(noticeRow.destinationSession) || creatorChanged) && !deliveryHeld(noticeRow)) {
+            await recoverOrphanedUnroutableNotice(noticeRow, group.source, group.destination, groupKey, tag, group.creator, true);
             continue;
           }
           refreshUnroutableCount(noticeRow, group.source, group.destination, surviving.length);
@@ -3227,7 +3342,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       }
       const dismissed = findLatestNonSweepClosedUnroutable(group.source, group.destination);
       if (dismissed && !surviving.some((c) => evidenceIsNewer(c.evidenceAt, dismissed.tsUpdated))) continue;
-      const target = unreachableNoticeTarget(group.destination, group.source);
+      const target = unreachableNoticeTarget(group.destination, group.creator);
       if (!target) {
         liveUnroutableTags.add(tag);
         for (const c of surviving) {
@@ -3369,7 +3484,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const livePair = parseUnroutableNoticeTags(liveTags?.tags ?? null);
         if (!livePair || livePair.source !== source || livePair.dest !== dest) return;
         if (!missingRig(noticeRow.destinationSession) || deliveryHeld(noticeRow)) return;
-        await recoverOrphanedUnroutableNotice(noticeRow, source, dest, key, noticeTag, false);
+        const creators = new Set(pendingRows.map(row => indexed(() => deps.queueRepo.getById(row.qitem_id, { waiting: false })))
+          .filter((row): row is QueueItem => row !== null).map(row => creatorAddress(deps.db, row)));
+        await recoverOrphanedUnroutableNotice(noticeRow, source, dest, key, noticeTag,
+          pendingRows.length ? creators.size === 1 ? [...creators][0]! : null : unattributedSessionAddress(deps.db, source), false);
       };
       if (deps.queueRepo.deliveryDrains.holds(dest)) {
         if (pendingRows.length > 0) continue;
@@ -3558,10 +3676,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const current = stagedPullNoticeGroups(deps.db).get(key);
         if (!current) continue;
         const fresh = pullNoticeText(kind, seat, group.receiver, current.count, current.oldestStagedAt, entryExists);
+        const recipient = unattributedSessionAddress(deps.db, seat);
+        if (recipient === null) { findings.push({ kind, qitemId: key, findingQitemId: "", action: "unreported" }); continue; }
         try {
           const created = await deps.queueRepo.create({
             sourceSession: STUCK_SWEEP_SESSION,
-            destinationSession: seat,
+            destinationSession: recipient,
             body: fresh.body,
             summary: fresh.summary,
             evidenceRef: `rig queue staged --for ${group.receiver}`,
@@ -3572,7 +3692,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             // Rechecked at the create decision: the rows read above may have been accepted or erased since (this pass
             // yields between groups). No notice is made for work that no longer waits.
             const still = stagedPullNoticeGroups(deps.db).get(key);
-            if (!still || (kind === "pull-wait" && minutesSince(still.oldestStagedAt, now) < pullAgeMinutes)) {
+            if (unattributedSessionAddress(deps.db, seat) !== recipient || !still || (kind === "pull-wait" && minutesSince(still.oldestStagedAt, now) < pullAgeMinutes)) {
               throw new UnroutableNoticeSkippedError();
             }
           });

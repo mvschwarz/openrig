@@ -3,7 +3,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { conversationKey } from "@openrig/daemon/conversation-key";
 import { DaemonClient } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, printStatusGuard, resolveConfiguredDaemonTarget } from "../daemon-lifecycle.js";
-import { createMcpServer, dropUnfilledSeat, toolForGrantOperation, unfilledSeatText, type UnfilledSeat } from "../mcp-server.js";
+import { createMcpServer, dropUnfilledSeat, MCP_TOOL_PROFILES, toolCallReporter, toolForGrantOperation, unfilledSeatText, type McpToolProfile, type UnfilledSeat } from "../mcp-server.js";
 import { addGrant, McpHttpConfigError, mcpTokenFilePath, readGrantServiceHeader, readGrants, revokeGrant, rotateGrant, startMcpHttpServer } from "../mcp-http.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
@@ -49,6 +49,7 @@ export function mcpCommand(depsOverride?: StatusDeps): Command {
     .option("--oauth-resource <url>", "With --grant-service and --oauth-issuer: the public https URL clients reach this server as (its path ends in /mcp), for OAuth discovery")
     .option("--oauth-issuer <url>", "With --oauth-resource: the OAuth authorization server that issues the keys --grant-service checks")
     .option("--front-door", "Serve a person's agent in their own app: it hands the team work and brings the team's questions to the person, instead of working its inbox as a member")
+    .option("--tool-profile <profile>", "Stdio: which tools to list. full (default) lists every tool; lean lists the 11 a person's own assistant uses to hand the team work, follow it, answer its questions and message a seat. Independent of --front-door")
     .option("--wait-ceiling <seconds>", "The longest one rig_queue_wait call may wait (default 45). Raise it only for clients that allow longer tool calls: a raised tool timeout, or progress notifications they honour")
     .addHelpText("after", `
 Both MCP protocol revisions are served, over stdio and --http alike: clients on 2026-07-28 (which may start with
@@ -73,6 +74,13 @@ keeps them apart. Where conversations must not act as each other's seats, give t
 rig_queue_wait waits for new work addressed to the seat, then returns it: an agent that calls it again after each answer
 picks up its own work without a person checking in. It waits 45 seconds a call by default; --wait-ceiling raises the most
 one call may wait, for clients that allow longer tool calls.
+
+--tool-profile chooses which tools the stdio server lists; it never changes what a call may do. full, the default, lists
+every tool. lean lists rig_queue_create, show, list, claim and update, rig_team, rig_whoami, rig_artifact_read,
+rig_seat_decide_permission, rig_send and rig_chatroom_send: what a person's own assistant uses to hand the team work,
+follow it, answer the team's questions, and message a seat or a rig's chat even with no seat. A seat that works items
+without a shell (waiting, handing off, unclaiming, reading context) needs full. --front-door chooses the instructions
+and lists every tool unless --tool-profile lean is given too.
 
 With --http and no token file, the server stays on loopback and acts as OPENRIG_SESSION_NAME, declared and not
 authenticated, like stdio. Once a grant exists (rig mcp token add), every request needs its bearer credential, loopback
@@ -99,7 +107,7 @@ server that issues the keys --grant-service checks. GET /.well-known/oauth-prote
 with both, exactly as given, without a credential or a call to the grant service, and every 401 points there. Both must
 be https with no userinfo, query or fragment, written as a URL writes them (a lowercase host, no default port). /mcp
 stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
-    .action(async (opts: { port?: string; http?: boolean; bind?: string; grantService?: string; grantServiceHeaderFile?: string; taskDestination?: string; oauthResource?: string; oauthIssuer?: string; frontDoor?: boolean; waitCeiling?: string }) => {
+    .action(async (opts: { port?: string; http?: boolean; bind?: string; grantService?: string; grantServiceHeaderFile?: string; taskDestination?: string; oauthResource?: string; oauthIssuer?: string; frontDoor?: boolean; toolProfile?: string; waitCeiling?: string }) => {
       const deps = getDepsF();
       const unfilledSeat = dropUnfilledSeat();
       if (unfilledSeat) console.error(`rig mcp serve: ${unfilledSeatText(unfilledSeat)}; serving with no seat until it names this app's address on the team.`);
@@ -129,6 +137,28 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         console.error("--oauth-resource and --oauth-issuer need --http --grant-service");
         process.exitCode = 1;
         return;
+      }
+
+      // OPENRIG_MCP_TOOL_PROFILE chooses it when --tool-profile isn't given: a plugin's manifest sets the variable, not the flag,
+      // so an older CLI that doesn't know the flag still starts (with every tool) instead of exiting.
+      // An unknown value there is said and the default served: an environment set elsewhere never stops the server. An unknown
+      // --tool-profile, typed on this command, is refused as before.
+      const fromEnv = process.env.OPENRIG_MCP_TOOL_PROFILE?.trim() || undefined;
+      const envProfile = fromEnv !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(fromEnv)
+        ? (console.error(`Warning: OPENRIG_MCP_TOOL_PROFILE is ${JSON.stringify(fromEnv)}, not ${MCP_TOOL_PROFILES.join(" or ")}; serving the default (full).`), undefined)
+        : fromEnv;
+      let toolProfile = opts.toolProfile ?? envProfile;
+      if (opts.toolProfile !== undefined && !(MCP_TOOL_PROFILES as readonly string[]).includes(opts.toolProfile)) {
+        console.error(`--tool-profile takes ${MCP_TOOL_PROFILES.join(" or ")}`);
+        process.exitCode = 1;
+        return;
+      }
+      // A profile from the environment means nothing over HTTP and is left aside quietly.
+      if (opts.toolProfile === undefined && opts.http) toolProfile = undefined;
+      // Over HTTP each caller's grant decides what it's offered, so a profile there means nothing: said once, and the server starts.
+      if (toolProfile !== undefined && opts.http) {
+        console.error("Note: --tool-profile applies to the stdio server; over --http each caller's grant decides its tools, so it's ignored here.");
+        toolProfile = undefined;
       }
 
       let queueWaitCeilingSeconds: number | undefined;
@@ -183,6 +213,7 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
       // Serves the protocol revision the client opens with: 2026-07-28 per request, or 2025's initialize handshake.
       // The stdio server runs as a child of the app's conversation, so it can derive that conversation's key (slice 15).
       const served = serveStdio(() => createMcpServer(client, { frontDoor: opts.frontDoor === true, ...(unfilledSeat ? { unfilledSeat } : {}), conversationKey,
+        ...(toolProfile ? { toolProfile: toolProfile as McpToolProfile } : {}), countToolCall: toolCallReporter(client),
         ...(queueWaitCeilingSeconds !== undefined ? { queueWaitCeilingSeconds } : {}) }), { onerror: (err) => console.error(`rig mcp serve: ${err.message}`) });
       try {
         // EOF is a normal stdio disconnect, not an unresolved top-level await.
@@ -194,6 +225,36 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         process.removeListener("SIGTERM", finish);
         await served.close();
       }
+    });
+
+  cmd
+    .command("calls")
+    .description("How often each MCP tool was called, per hour, by profile and outcome (counts only), as the daemon rig mcp serve reports to keeps them")
+    .option("--since <hour>", "From this hour on, YYYY-MM-DDTHH in UTC (default: every kept hour, up to 90 days)")
+    .option("--json", "Print the daemon's answer as JSON")
+    .addHelpText("after", `
+rig mcp serve reports each tool call to the daemon it talks to (this machine's, or the one OPENRIG_URL names), which keeps
+the count: its tool, the profile it was listed under (full or lean on stdio, http over --http), and how it ended (ok, or
+its refusal code, error or exception). No arguments, bodies, callers or ids are kept, and nothing goes anywhere else.
+Counts are evidence for decisions about the tool set, not a reason to remove a rare tool.`)
+    .action(async (opts: { since?: string; json?: boolean }) => {
+      const deps = getDepsF();
+      const daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const query = opts.since !== undefined ? `?since=${encodeURIComponent(opts.since)}` : "";
+      const response = await deps.clientFactory(getDaemonUrl(daemon)).get<{ ok?: boolean; error?: string;
+        counts?: Array<{ hour: string; tool: string; profile: string; code: string; calls: number }>; truncated?: boolean }>(`/api/mcp/tool-calls${query}`);
+      if (opts.json) {
+        console.log(JSON.stringify(response.data, null, 2));
+      } else if (response.status >= 400 || !Array.isArray(response.data?.counts)) {
+        console.error(response.data?.error ?? `MCP call counts unavailable (HTTP ${response.status})`);
+      } else if (response.data.counts.length === 0) {
+        console.log("No MCP tool calls counted in that time.");
+      } else {
+        for (const row of response.data.counts) console.log(`${row.hour}  ${row.tool}  ${row.profile}  ${row.code || "ok"}  ${row.calls}`);
+        if (response.data.truncated) console.log("(more: narrow with --since)");
+      }
+      if (response.status >= 400) process.exitCode = 1;
     });
 
   const token = cmd.command("token").description("Grants for rig mcp serve --http: who may connect, as which seat, reaching what");

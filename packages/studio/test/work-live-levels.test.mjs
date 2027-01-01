@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
-import work from "../web/places/work/index.mjs";
+import work, { projectMissionsHtml } from "../web/places/work/index.mjs";
 import { piecesOf, piecesTpl, workspaceTpl, missionModel, missionAt, stoodBy, movesScope, levelLine, rowsTpl, boardTpl, diagramTpl, feedTpl, setPlaces, placeOf, liveParams, holderOf, latestOf, viewOf, sayTpl, agentsTpl, feedRows } from "../web/places/work/live-work.mjs";
 import { stepOf, applyLog, mergeSteps } from "../web/live-log.mjs";
 import { sliceStep, executionHtml } from "../web/places/work/plan.mjs";
@@ -485,4 +485,45 @@ test("the Diagram's own grouping keeps two holders with one short name apart: a 
   // Alone on the page, a dev-build holder needs no rig.
   const one = toHtml(diagramTpl({ missions: [{ id: "m", title: "M", slices: [{ key: "a", title: "A", run: own("dev-build@alpha") }] }], requests: new Map(), ctx }));
   assert.match(one, /data-lw-agent="dev-build"/);
+});
+
+test("a project page keeps a mission whose records can't be read, saying so, with its open requests; none of them reads as not in a mission", () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const steps = [ev({ seq: 1, id: "oven", project: "bakery", mission: "broken", summary: "Fix the oven", createdAt: at }),
+    ev({ seq: 2, id: "flour", project: "bakery", mission: "broken", slice: "stock", summary: "Order flour", createdAt: at }),
+    ev({ seq: 3, id: "bread", project: "bakery", mission: "menu", slice: "draft", summary: "Bake bread", createdAt: at })].map((e) => stepOf(e));
+  const requests = applyLog(steps).requests;
+  const menu = (id) => ({ id, project: "bakery", title: `Menu ${id}`, slices: [{ key: "draft", title: "Draft", run: { open: 1 } }] });
+  const broken = { id: "broken", ok: false, why: "its SPEC.md couldn't be read" };
+  for (const [as, missions] of [["rows", [menu("menu"), broken]], ["board", [menu("menu"), menu("m2"), menu("m3"), menu("m4"), menu("m5"), broken]]]) {
+    const r = { project: "bakery", live: true, ...(as === "board" ? { as } : {}) };
+    const h = toHtml(projectMissionsHtml({ ok: true, missions }, "bakery", ctx, { r, requests, now: Date.now(), live: true }));
+    const words = h.replace(/<[^>]+>/g, " ").replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+    assert.match(words, /broken Can't be read \(its SPEC\.md couldn't be read\)/, `${as}: the mission is there, saying why`);
+    assert.match(h, /title="Fix the oven"/, `${as}: its request in no slice shows with it`);
+    assert.match(h, /title="Order flour"/, `${as}: and its request in a slice it can't read`);
+    assert.doesNotMatch(h, /Not in a mission or service/, `${as}: its requests aren't counted as in no mission`);
+  }
+});
+
+test("an unreadable mission keeps a request labelled with its recorded id (not its folder name), and Agents counts its requests as elsewhere", () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const steps = [ev({ seq: 1, id: "oven", project: "bakery", mission: "kitchen-v2", summary: "Fix the oven", createdAt: at }),
+    ev({ seq: 2, id: "bread", project: "bakery", mission: "menu", slice: "draft", summary: "Bake bread", createdAt: at })].map((e) => stepOf(e));
+  const requests = applyLog(steps).requests;
+  const menu = { id: "menu", project: "bakery", title: "Menu", slices: [{ key: "draft", title: "Draft", run: { open: 1 } }] };
+  // The folder is "kitchen"; the request names the mission's recorded id, which Work could still read (recordedIds).
+  const broken = { id: "kitchen", ok: false, why: "it doesn't list its slices", recordedIds: ["kitchen-v2"] };
+  const words = (h) => h.replace(/<[^>]+>/g, " ").replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const rows = toHtml(projectMissionsHtml({ ok: true, missions: [menu, broken] }, "bakery", ctx, { r: { project: "bakery", live: true }, requests, now: Date.now(), live: true }));
+  assert.match(rows, /title="Fix the oven"/, "its request shows with the mission it can't read, matched by the recorded id");
+  assert.doesNotMatch(words(rows), /Not in a mission or service/);
+  // Agents gets every request: the oven request is outside the readable missions, so the holder's row says it holds work elsewhere.
+  const agents = toHtml(projectMissionsHtml({ ok: true, missions: [menu, broken] }, "bakery", ctx, { r: { project: "bakery", live: true, as: "agents" }, requests, now: Date.now(), live: true, read: "complete" }));
+  assert.match(words(agents), /\b1 slice\b/, "the unreadable mission's request counts as elsewhere, never a dash");
+});
+
+test("Work's feed row for a request says its new title after a summary edit", () => {
+  const steps = mergeSteps([ev({ seq: 1, id: "t", summary: "Old name" }), ev({ seq: 2, id: "t", type: "queue.updated", fromState: "pending", toState: "pending", actorSession: "b@x", summary: "New name" })].map((e) => stepOf(e)).filter(Boolean));
+  assert.equal(latestOf(steps).get("req:t")?.r.title, "New name");
 });

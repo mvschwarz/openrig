@@ -206,7 +206,7 @@ async function realOpenRig(options: { policy?: string; deny?: boolean; legacy?: 
     OPENRIG_OCCUPANT_GENERATION: sessions.currentOccupantTenure(node.id)!.generationUuid } };
 }
 
-function start(openrig: { url: string }, opts: { args?: string[]; model?: string | null; rigPath?: string; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
+function start(openrig: { url: string }, opts: { args?: string[]; model?: string | null; rigPath?: string; nodeAgy?: boolean; env?: NodeJS.ProcessEnv; mcp?: (dir: string) => unknown; mcpRaw?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "agy-example-"));
   const fake = join(dir, "fake-agy.mjs");
   writeFileSync(fake, FAKE_AGY);
@@ -221,7 +221,7 @@ function start(openrig: { url: string }, opts: { args?: string[]; model?: string
   // Windows can't start the stand-in by its shebang (spawn EFTYPE). There it runs as Node's main module: the runner
   // starts `<agy> acp`, so `node acp` loads ./acp.js from the seat's folder, which hands over to the stand-in with the
   // subcommand as the runner spelled it (Node keeps argv[1] as typed).
-  const nodeAgy = process.platform === "win32";
+  const nodeAgy = opts.nodeAgy ?? process.platform === "win32";
   if (nodeAgy) writeFileSync(join(dir, "acp.js"), `import { basename } from "node:path";\nprocess.argv.splice(2, 0, basename(process.argv[1]));\nawait import("./fake-agy.mjs");\n`);
   const args = opts.args ?? ["--agy-home", agyHome, "--agy", nodeAgy ? process.execPath : fake, "--key-file", keyFile,
     ...(opts.model === null ? [] : ["--model", opts.model ?? "gemini-4-neon-high"])];
@@ -949,17 +949,24 @@ describe("the documented agy example runner", () => {
     ] });
   });
 
-  it.each([false, true])("reports the version probe after an exit before handshake (version unavailable: %s)", async (versionFail) => {
-    const seat = start({ url: "http://127.0.0.1:1" }, { env: {
-      FAKE_INITIALIZE_EXIT: "1", ...(versionFail ? { FAKE_VERSION_FAIL: "1" } : {}),
-    }, mcp: () => ({ mcpServers: {} }) });
-    await waitFor(() => seat.out().includes("didn't complete the ACP handshake"), "the handshake failure");
-    expect(await seat.exited).toBe(1);
-    expect(seat.out()).toContain(versionFail ? "version check: no version reported" : "version check: answered 1.5.13");
-    expect(seat.out()).not.toContain(KEY);
-    expect(seat.out()).not.toContain("private-before-handshake-marker");
-    expect(seat.launch()).toBeUndefined();
-  });
+  // Node hosts the stand-in on Windows: --version asks Node, before acp.js or FAKE_VERSION_FAIL can run.
+  // Exercise that launch mode on Unix too; only the direct stand-in can produce the unavailable-version case.
+  for (const nodeAgy of process.platform === "win32" ? [true] : [false, true]) {
+    for (const versionFail of [false, true]) {
+      it.skipIf(nodeAgy && versionFail)(`reports the version probe after an exit before handshake (Node host: ${nodeAgy}, version unavailable: ${versionFail})`, async () => {
+        const seat = start({ url: "http://127.0.0.1:1" }, { nodeAgy, env: {
+          FAKE_INITIALIZE_EXIT: "1", ...(versionFail ? { FAKE_VERSION_FAIL: "1" } : {}),
+        }, mcp: () => ({ mcpServers: {} }) });
+        await waitFor(() => seat.out().includes("didn't complete the ACP handshake"), "the handshake failure");
+        expect(await seat.exited).toBe(1);
+        const version = nodeAgy ? process.versions.node : "1.5.13";
+        expect(seat.out()).toContain(versionFail ? "version check: no version reported" : `version check: answered ${version}`);
+        expect(seat.out()).not.toContain(KEY);
+        expect(seat.out()).not.toContain("private-before-handshake-marker");
+        expect(seat.launch()).toBeUndefined();
+      });
+    }
+  }
 
   it("withholds native session diagnostics that reflect connector headers", async () => {
     const secret = "fake-reflected-credential";

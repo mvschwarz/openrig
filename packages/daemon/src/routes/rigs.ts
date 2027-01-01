@@ -449,6 +449,9 @@ rigsRoutes.delete("/:id", async (c) => {
 
   try {
     const remove = async () => {
+      // Recovery acknowledges filesystem moves outside the deletion transaction; a later conflict must not undo them.
+      try { repo.prepareNodeRemoval(repo.getRig(rigId)?.nodes.map(node => node.id) ?? []); }
+      catch (error) { return c.json({ ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }, 409); }
       const persistedEvent = txn();
       eventBus.notifySubscribers(persistedEvent);
       return c.body(null, 204);
@@ -550,6 +553,7 @@ rigsRoutes.post("/:id/release", async (c) => {
     case "rig_not_found":
       return c.json(result, 404);
     case "contains_launched_nodes":
+    case "seat_path_move_pending":
       return c.json(result, 409);
     default:
       return c.json(result, 500);
@@ -621,6 +625,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
       return c.json(result, 404);
     case "runtime_required":
       return c.json(result, 400);
+    case "rename_committed_moves_pending":
     case "address_conflict":
     case "already_bound":
     case "duplicate_logical_id":
@@ -945,6 +950,7 @@ rigsRoutes.delete("/:rigId/pods/:podRef", async (c) => {
       : result.code === "fallback_not_running" ? 409
       : result.code === "fallback_in_target" ? 409
       : result.code === "kill_failed" ? 409
+      : result.code === "seat_path_move_pending" ? 409
       : 500;
     return c.json(result, status);
   }
