@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SpecLibraryService } from "../src/domain/spec-library-service.js";
@@ -152,6 +152,26 @@ describe("SpecLibraryService", () => {
       ok: true, entry: { id: entry.id, sourcePath: entry.sourcePath, name: "builder" },
     });
     expect(lib.get(entry.id)?.yaml).toContain("# local guidance");
+  });
+
+  it("rename moves a nested file with a name of its own, unless the new name is taken", () => {
+    const folder = join(tmpDir, "agents", "impl");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "custom.yaml"), VALID_AGENT_YAML);
+    const lib = createLibrary();
+    lib.scan();
+    const entry = lib.list()[0]!;
+
+    writeFileSync(join(folder, "builder.yaml"), "taken");
+    expect(lib.rename(entry.id, "builder")).toMatchObject({ ok: false, code: "conflict" });
+    expect(existsSync(join(folder, "custom.yaml"))).toBe(true);
+
+    rmSync(join(folder, "builder.yaml"));
+    expect(lib.rename(entry.id, "builder")).toMatchObject({
+      ok: true, entry: { name: "builder", sourcePath: join(folder, "builder.yaml") },
+    });
+    expect(readFileSync(join(folder, "builder.yaml"), "utf-8")).toMatch(/^name: builder$/m);
+    expect(existsSync(join(folder, "custom.yaml"))).toBe(false);
   });
 
   it("rename leaves other fields that reuse the name through a YAML alias", () => {

@@ -1,8 +1,11 @@
 import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, relative, dirname, extname } from "node:path";
+import { basename, join, relative, dirname, extname } from "node:path";
 import { createHash } from "node:crypto";
 import { isMap, isScalar, parse as parseYaml, parseDocument, visit } from "yaml";
 import { SpecReviewService } from "./spec-review-service.js";
+
+/** The filenames a folder's own spec can have. The same list as ROOT_SPEC_FILES in the CLI's specs.ts. */
+const FOLDER_SPEC_FILES = new Set(["rig.yaml", "rig.yml", "agent.yaml", "agent.yml"]);
 
 export interface SpecLibraryEntry {
   id: string;
@@ -254,10 +257,11 @@ export class SpecLibraryService {
 
     const extension = extname(entry.sourcePath) || ".yaml";
     const fileSafeName = trimmedName.replace(/[^A-Za-z0-9._-]+/g, "-");
-    // References and refresh look up directory entrypoints by filename.
-    const nextPath = dirname(entry.relativePath) === "."
-      ? join(dirname(entry.sourcePath), `${fileSafeName}${extension}`)
-      : entry.sourcePath;
+    // References and refresh find a folder's spec by its filename, so that file stays where it is.
+    const isFolderSpec = dirname(entry.relativePath) !== "." && FOLDER_SPEC_FILES.has(basename(entry.sourcePath));
+    const nextPath = isFolderSpec
+      ? entry.sourcePath
+      : join(dirname(entry.sourcePath), `${fileSafeName}${extension}`);
     if (nextPath !== entry.sourcePath) {
       try {
         statSync(nextPath);
