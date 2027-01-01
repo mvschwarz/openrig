@@ -1,5 +1,11 @@
 # OpenRig UI kit: changelog
 
+## 1.40.3 (2027-01-01)
+
+- **A failed wake reads as one again (`agent-state.mjs` seatSleepOf):** Core reports a sleeping seat's wake beside `standbyStopped` in
+  `wakeState` and `wakeReason`; the kit read only `lifecycleState`, so a failed wake showed as plain "Asleep" and dropped out of Stuck and
+  Needs a look. Core's wake fields are read first, and an older Core's lifecycle fields are the fallback.
+
 ## 1.40.2 (2026-12-31)
 
 - **A menu's typeahead finds an item named by a label (`menu.mjs` itemName):** an item's typeahead name is its `aria-label`, else the
