@@ -16,6 +16,7 @@ import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
+import { pointSeatRigLinks } from "./seat-rig-links.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -160,7 +161,7 @@ export function pairedRigCliPath(): string | null {
 }
 
 /** The rig link a seat launch makes in OpenRig home `home` for the CLI at `cli` (a real path), as rigBin names it: one
- *  folder per CLI, so a later install's launches never retarget an earlier one's link. */
+ *  folder per CLI. Where it leads now can differ: the home's daemon points the links OpenRig made at its own CLI. */
 export function seatRigLinkPath(home: string, cli: string, platform: string = process.platform): string {
   return path.join(rigAliasDirectory(home, cli, process.cwd(), platform), "rig");
 }
@@ -354,8 +355,8 @@ export class SeatLaunchEnvironment {
     accessSync(cli, constants.X_OK);
     const instanceHome = readPlatformEnv(this.sessionEnv, "OPENRIG_HOME", this.launchPlatform === "win32" ? "win32" : "linux");
     if (!statSync(cli).isFile() || !instanceHome) throw new Error("Paired CLI or instance home unavailable");
-    // Separate aliases for concurrent installed versions; never retarget another
-    // daemon's link. Only rig is exposed, not the other tools in a shared bin.
+    // One folder per CLI, named for it; only rig is exposed, not the other tools in a shared bin. The home's daemon points
+    // every folder OpenRig made at its own CLI when it starts (seat-rig-links), so a seat it keeps running follows it.
     const bin = rigAliasDirectory(instanceHome, cli, this.daemonCwd, this.launchPlatform);
     mkdirSync(bin, { recursive: true });
     if (this.launchPlatform === "win32") {
@@ -381,6 +382,9 @@ export class SeatLaunchEnvironment {
     const link = path.join(bin, "rig");
     try { symlinkSync(cli, link); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    // A link OpenRig pointed at another install's CLI (a later daemon's start, then this install again) comes back to
+    // this one; anything else in the folder, or a link changed by something else, is left and this launch falls back.
+    if (readlinkSync(link) !== cli) pointSeatRigLinks(path.resolve(this.daemonCwd, instanceHome), cli, { only: bin });
     if (readlinkSync(link) !== cli || readdirSync(bin).some(name => name !== "rig")) throw new Error("Seat bin is not rig-only");
     return bin;
   }

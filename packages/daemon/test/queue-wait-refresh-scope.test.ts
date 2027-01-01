@@ -28,6 +28,47 @@ describe("a queue event refreshes only the waits blocked on its row", () => {
       wakeAfterSeconds: 300, wakeMaxSeconds: 2400, wakeMessage: `wait ${n}` });
     return { blocker: blocker.qitemId, waiter: waiter.qitemId, job: queue.getParkWakeStatus(waiter.qitemId)!.ref };
   }
+  function recordNetworkRequest(id: string) {
+    db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at)
+      VALUES (?, 'binding-fixture', 'node-fixture', 'https://hub.invalid', 'worker@network', 'peer@network', ?, 'sha', ?)`)
+      .run(id, `hub-${id}`, new Date().toISOString());
+  }
+
+  it("a recorded custom network request wakes its repeating wait on pickup change and clear, not an unchanged observation", async () => {
+    recordNetworkRequest("pickup-custom");
+    const custom = await wait(11, "pickup-custom"), ordinary = await wait(12);
+    const ordinaryBefore = jobs.getById(ordinary.job)!;
+    await queue.update({ qitemId: custom.blocker, actorSession: "daemon@kernel", transitionNote: "Network request pickup changed: working" });
+    const changed = jobs.getById(custom.job)!;
+    const firstTransition = JSON.parse(changed.specYaml).context.queue_wait.blockerTransition;
+    expect(firstTransition).toBeTypeOf("number");
+    expect(changed.lastEvaluationAt).toBe(new Date(0).toISOString());
+    expect(JSON.parse(changed.specYaml).context.queue_wait.eventPending).toBe(true);
+    expect(jobs.getById(ordinary.job)).toEqual(ordinaryBefore);
+    queue.recordWatchdogWakeAttempt(custom.job, "ok");
+    const delivered = jobs.getById(custom.job)!;
+    queue.reconcileWaitReminders();
+    expect(jobs.getById(custom.job)).toEqual(delivered);
+    await queue.update({ qitemId: custom.blocker, actorSession: "daemon@kernel", transitionNote: "Network request pickup cleared" });
+    const cleared = jobs.getById(custom.job)!;
+    expect(JSON.parse(cleared.specYaml).context.queue_wait.blockerTransition).toBeGreaterThan(firstTransition);
+    expect(JSON.parse(cleared.specYaml).context.queue_wait.eventPending).toBe(true);
+    expect(cleared.lastEvaluationAt).toBe(new Date(0).toISOString());
+    expect(jobs.getById(ordinary.job)).toEqual(ordinaryBefore);
+  });
+
+  it("custom rows without a request record and person or typed gate references keep their own routes", async () => {
+    const isPerson = queue.isPersonAddress.bind(queue);
+    vi.spyOn(queue, "isPersonAddress").mockImplementation(id => id === "person@rig" || isPerson(id));
+    for (const [n, id, recorded] of [[21, "ordinary-custom", false], [22, "auth:mail", true],
+      [23, "person@external", true], [24, "person@rig", true], [25, "external:network-request-local/hub-fixture", true]] as const) {
+      if (recorded) recordNetworkRequest(id);
+      const item = await wait(n, id), before = jobs.getById(item.job)!;
+      await queue.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: "An unrelated observation" });
+      expect(jobs.getById(item.job), id).toEqual(before);
+    }
+  });
+
   const waitParses = (spy: ReturnType<typeof vi.spyOn>) =>
     spy.mock.calls.filter(([text]) => typeof text === "string" && text.includes("\"queue_wait\"")).length;
 

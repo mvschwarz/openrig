@@ -180,6 +180,10 @@ delete process.env["CLAUDE_CONFIG_DIR"];
 if (!realCodexTest) {
   const userHome = `${fixtureHome}-user-home`;
   fs.mkdirSync(userHome, { recursive: true });
+  // Windows finds a user's own folders (AppData) under USERPROFILE, which is this home now. A program a test starts, such
+  // as Windows PowerShell, gets an empty path for a folder that doesn't exist, and then writes its files (PowerShell's
+  // `Microsoft\Windows\PowerShell\...` cache) into the test's working folder, inside the checkout. Here they exist.
+  if (process.platform === "win32") for (const dir of ["Local", "Roaming"]) fs.mkdirSync(path.join(userHome, "AppData", dir), { recursive: true });
   Object.assign(process.env, fixtureUserHomeEnv(userHome));
   delete process.env["CODEX_HOME"];
   for (const [key, suffix] of Object.entries({

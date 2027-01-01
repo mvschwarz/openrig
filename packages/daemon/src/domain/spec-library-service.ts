@@ -1,8 +1,11 @@
-import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, relative, dirname, extname } from "node:path";
-import { createHash } from "node:crypto";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { chmodSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join, relative, dirname, extname } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isMap, isScalar, parse as parseYaml, parseDocument, visit } from "yaml";
 import { SpecReviewService } from "./spec-review-service.js";
+
+/** The filenames a folder's own spec can have. The same list as ROOT_SPEC_FILES in the CLI's specs.ts. */
+const FOLDER_SPEC_FILES = new Set(["rig.yaml", "rig.yml", "agent.yaml", "agent.yml"]);
 
 export interface SpecLibraryEntry {
   id: string;
@@ -234,15 +237,31 @@ export class SpecLibraryService {
     }
 
     const yaml = readFileSync(entry.sourcePath, "utf-8");
-    const raw = parseYaml(yaml) as Record<string, unknown> | null;
-    if (!raw || typeof raw !== "object") {
+    const doc = parseDocument(yaml);
+    if (doc.errors.length || !isMap(doc.contents)) {
       return { ok: false, code: "invalid_spec", error: `Spec '${entry.name}' could not be parsed for rename.` };
     }
-    raw["name"] = trimmedName;
+    // Setting an anchored name changes its aliases too, so give each of them the old value first.
+    const oldName = doc.get("name", true);
+    if (isScalar(oldName) && oldName.anchor) {
+      visit(doc, {
+        Alias: (_, alias) => {
+          if (alias.resolve(doc) !== oldName) return undefined;
+          const { comment, commentBefore, spaceBefore } = alias;
+          return Object.assign(doc.createNode(oldName.value), { comment, commentBefore, spaceBefore });
+        },
+      });
+      delete oldName.anchor;
+    }
+    doc.set("name", trimmedName);
 
     const extension = extname(entry.sourcePath) || ".yaml";
     const fileSafeName = trimmedName.replace(/[^A-Za-z0-9._-]+/g, "-");
-    const nextPath = join(dirname(entry.sourcePath), `${fileSafeName}${extension}`);
+    // References and refresh find a folder's spec by its filename, so that file stays where it is.
+    const isFolderSpec = dirname(entry.relativePath) !== "." && FOLDER_SPEC_FILES.has(basename(entry.sourcePath));
+    const nextPath = isFolderSpec
+      ? entry.sourcePath
+      : join(dirname(entry.sourcePath), `${fileSafeName}${extension}`);
     if (nextPath !== entry.sourcePath) {
       try {
         statSync(nextPath);
@@ -252,9 +271,19 @@ export class SpecLibraryService {
       }
     }
 
-    const nextYaml = stringifyYaml(raw);
+    const nextYaml = doc.toString({ lineWidth: 0 });
     if (nextPath === entry.sourcePath) {
-      writeFileSync(entry.sourcePath, nextYaml, "utf-8");
+      // This is the only copy of the spec, so replace it in one step. The scan doesn't read `.tmp` files.
+      const target = realpathSync(entry.sourcePath);
+      const staged = `${target}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(staged, nextYaml, "utf-8");
+        chmodSync(staged, statSync(target).mode);
+        renameSync(staged, target);
+      } catch (err) {
+        rmSync(staged, { force: true });
+        throw err;
+      }
     } else {
       writeFileSync(nextPath, nextYaml, "utf-8");
       unlinkSync(entry.sourcePath);

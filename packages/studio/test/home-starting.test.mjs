@@ -10,6 +10,7 @@ import path from "node:path";
 import http from "node:http";
 import { createHost, loadConfig } from "../server/host.mjs";
 import home, * as homeMod from "../web/places/home/index.mjs";
+import { kept, takeArrival } from "../web/places/agents/index.mjs";
 const { todayTpl, TWORDS } = homeMod;
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
@@ -244,7 +245,7 @@ test("Home stops following the starting lead when the page is left, and a failed
 });
 
 test("Home's Ask, once the box appears, sends the person's words once to the Advisor and opens its Conversation once", async (t) => {
-  const { s, el, open } = startingHome(t);
+  const { s, el, c, open } = startingHome(t);
   await open();
   s.roster = ready;
   t.mock.timers.tick(5000); await flush();
@@ -254,8 +255,12 @@ test("Home's Ask, once the box appears, sends the person's words once to the Adv
   const submit = () => el.onsubmit({ target: { closest: (/** @type {string} */ q) => (q === "[data-today-ask]" ? form : null) }, preventDefault() {} });
   submit(); submit();
   assert.deepEqual(s.gone, [`/agents/${ADVISOR}?tab=conv`], "one navigation for two presses");
-  assert.equal(s.store.get(`draft:${JSON.stringify([ADVISOR, ""])}`), "Find out why sign-up fails", "the words, for the Advisor");
-  assert.equal(s.store.get(`arrive:${ADVISOR}`)?.send, true);
+  // Home and the Conversation share the workspace-scoped store, including when localStorage is unavailable.
+  const key = `draft:${JSON.stringify([ADVISOR, ""])}`;
+  assert.equal(kept(c).get(key, ""), "Find out why sign-up fails", "the words as the Advisor's Conversation reads them");
+  assert.equal(kept({ ...c, workspace: "Other workspace" }).get(key, ""), "", "another workspace gets none of this Ask");
+  assert.deepEqual(takeArrival(c, ADVISOR), { kept: false, send: true, words: "Find out why sign-up fails" });
+  assert.equal(takeArrival(c, ADVISOR), null, "opening the Conversation again cannot send this Ask twice");
 });
 
 test("followReady skips reads while the page is hidden and reads at once when it's shown again", async (t) => {

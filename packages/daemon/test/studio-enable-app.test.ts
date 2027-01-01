@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as enableApp from "../src/domain/studio-enable-app.js";
-import { checkShippedAppPage, readStudioConfig, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
+import { announceTurningOn, checkShippedAppPage, readStudioConfig, TURN_ON_NOTICE_MS, restartRefusal, shippedStudioApp, shippedStudioApps, StudioAppIncomplete, StudioAppNotShipped, turnOnInStudioConfig } from "../src/domain/studio-enable-app.js";
 import { runtimeReport } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
@@ -167,5 +167,34 @@ describe("checks before a turn-on is queued, and the report while it runs (CodeR
     entry = { state: "starting" };
     expect(await enableApp.reportWhileStudioRuns(() => entry, poll)).toEqual({ state: "pending" });
     expect(polled, "never polled while Studio isn't running").toBe(0);
+  });
+});
+
+describe("what a person sees while a turn-on restarts Studio", () => {
+  it("lists each app's own one-line summary when its manifest has one, and none when it doesn't", () => {
+    const workspace = studio({
+      observatory: { id: "observatory", name: "Observatory", summary: "Watch a team of agents work, live.", surface: { entry: "index.html" } },
+      herdr: { id: "herdr", name: "Herdr", summary: "  ", surface: { entry: "index.html" } },
+      notes: { id: "notes", name: "Notes", summary: 7, surface: { entry: "index.html" } },
+    }, { apps: [], profileKeep: [] });
+    expect(shippedStudioApps(workspace)).toEqual([
+      { id: "herdr", name: "Herdr", on: false },
+      { id: "notes", name: "Notes", on: false },
+      { id: "observatory", name: "Observatory", on: false, summary: "Watch a team of agents work, live." },
+    ]);
+  });
+  it("says a turn-on is about to restart Studio, on the event stream open pages hear, then waits so they hear it before Studio stops", async () => {
+    const order: string[] = [];
+    const emitted: unknown[] = [];
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false },
+      (event) => { emitted.push(event); order.push("emit"); },
+      async (ms) => { order.push(`wait ${ms}`); });
+    expect(emitted).toEqual([{ type: "studio.app_turning_on", id: "observatory", name: "Observatory" }]);
+    expect(order).toEqual(["emit", `wait ${TURN_ON_NOTICE_MS}`]);
+    expect(TURN_ON_NOTICE_MS).toBe(1_000);
+    // An event that can't be recorded never stops the turn-on: the pages then say only that Studio isn't answering.
+    order.length = 0;
+    await announceTurningOn({ id: "observatory", name: "Observatory", on: false }, () => { throw new Error("db busy"); }, async (ms) => { order.push(`wait ${ms}`); });
+    expect(order).toEqual([`wait ${TURN_ON_NOTICE_MS}`]);
   });
 });

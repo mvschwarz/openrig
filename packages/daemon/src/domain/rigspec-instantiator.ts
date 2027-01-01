@@ -1,3 +1,5 @@
+import { buildSessionIdentityAction } from "./session-identity-action.js";
+import { seatStorageKey } from "./seat-storage-key.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
 import { appAssignedTo } from "./studio-app-skills.js";
@@ -204,6 +206,7 @@ export class RigInstantiator {
     const allFailed = nodeResults.every((n) => n.status === "failed");
     if (allFailed && nodeResults.length > 0) {
       const cleanup = async () => {
+        this.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             const stopped = await this.tmuxAdapter.killSession(sessionName);
@@ -281,7 +284,6 @@ import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type Resolu
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { withSeatNotesPointer } from "./seat-notes-pointer.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
@@ -1371,7 +1373,7 @@ export class PodRigInstantiator {
 
     // A fork's launch additions go only into the seat just validated and created above (OPR.0.7.0.9).
     const launchAdditions = opts?.launchAdditionsFrom && member.runtime === "claude-code"
-      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, runtime: member.runtime }))
+      ? carrySeatLaunchAdditions(opts.launchAdditionsFrom, seatSkillPaths({ rigId, logicalId: qualifiedId, storageKey: this.deps.rigRepo.getRig(rigId)?.nodes.find(n => n.logicalId === qualifiedId)?.seatStorageKey, runtime: member.runtime }))
       : undefined;
 
     // 9. The shared launch effect owns startup projection + delivery +
@@ -2013,6 +2015,7 @@ export class PodRigInstantiator {
     if (allTerminal) {
       let serviceCleanupError: string | undefined;
       const cleanup = async () => {
+        this.deps.rigRepo.prepareNodeRemoval(Object.values(nodeIdMap));
         if (this.deps.tmuxAdapter) {
           for (const sessionName of launchedSessionNames) {
             if (this.deps.tmuxAdapter.probeSession) {
@@ -2504,12 +2507,31 @@ export class PodRigInstantiator {
     if (!resolved.ok) return resolved;
     const skills = resolved.config.selectedResources.skills;
     const selected = new Set(skills.map((skill) => skill.effectiveId));
+    const loadoutIds = new Set((resolved.config.skillLoadout?.entries ?? []).map((entry) => entry.id));
     return { ok: true, selection: {
       selected,
       following: skills.filter((skill) => (skill.resource as SkillResource).onRestore === "follow_source").map((skill) => ({
         id: skill.effectiveId,
         source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
       })),
+      // `rig skill loadout --seat <seat> --apply` (discussion #5420): every skill the spec declares today, the agent spec's own
+      // resources and the managed loadout, read as a launch reads them.
+      declared: skills.filter((skill) => !loadoutIds.has(skill.effectiveId)).map((skill) => ({
+        id: skill.effectiveId,
+        source: nodePath.resolve(skill.sourcePath, (skill.resource as SkillResource).path),
+      })),
+      ...(resolved.config.skillLoadout ? { loadout: resolved.config.skillLoadout } : {}),
+      // The startup files a launch installs as skills, each in the folder its source's own folder names (the adapters'
+      // skill_install target), so `rig skill loadout --seat` counts them as declared. A startup file whose content decides
+      // (`auto`) and that couldn't be read is still declared, never dropped: a skill by its name alone (a SKILL.md), or maybe
+      // one, which only its content could say. Reading it as no skill would let an apply remove its saved copy.
+      startupSkills: resolved.startupFiles().flatMap((file): NonNullable<SeatSkillSelection["startupSkills"]>[number][] => {
+        const id = nodePath.basename(nodePath.dirname(file.absolutePath));
+        if (file.deliveryHint === "skill_install") return [{ id, source: file.absolutePath }];
+        if (file.deliveryHint !== "auto") return [];
+        if (resolveConcreteHint(file.path, "", file.orientation) === "skill_install") return [{ id, source: file.absolutePath, unread: "skill" }];
+        return resolveConcreteHint(file.path, "# SKILL", file.orientation) === "skill_install" ? [{ id, source: file.absolutePath, unread: "maybe" }] : [];
+      }),
       // OpenRig's own packaged plugin skills follow the packaged source by default, so an upgrade's copy comes back.
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
@@ -2556,11 +2578,19 @@ export class PodRigInstantiator {
     if (runtimeSource === "current" && node.runtime !== null) member.runtime = node.runtime;
     const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
     if (!resolved.ok) return { ok: false as const, reason: resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error };
+    // The rig's startup layers (its culture file and rig startup), as the launch resolves the seat (withRigStartupLayers),
+    // so this resolution is the launch's own.
+    const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
     const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
-      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod, rig: recipe.rigSpec,
+      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod,
+      rig: this.withRigStartupLayers(recipe.rigSpec, layers),
       skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
     if (!config.ok) return { ok: false as const, reason: config.errors.join("; ") };
-    return { ok: true as const, config: config.config, collisions: resolved.collisions };
+    return { ok: true as const, config: config.config, collisions: resolved.collisions,
+      // The startup files a launch of this seat delivers, built as the launch builds them; read only when asked. One whose
+      // hint is `auto` and that can't be read keeps that hint here (a launch sends it as text), so a reader can tell it apart.
+      startupFiles: () => this.buildResolvedStartupFiles(resolved.resolved.spec, specStartupRoot(resolved.resolved),
+        resolved.resolved.spec.profiles[member.profile], layers, recipe.rigRoot, context.pod, member, { keepUnreadableAuto: true }) };
   }
 
   /** Whether a persisted recipe contains enough validated source to attempt a fresh launch. */
@@ -2759,6 +2789,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const resolveResult = input.resolveResult ?? resolveAgentRef(input.member.agentRef, input.rigRoot, this.deps.fsOps);
     if (!resolveResult.ok) {
       const msg = resolveResult.code === "validation_failed"
@@ -2823,7 +2855,7 @@ export class PodRigInstantiator {
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
     const seatRuntime = configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" ? configResult.config.runtime : undefined;
-    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, runtime: seatRuntime }) : undefined;
+    const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, storageKey: seatStorageKey(this.deps.rigRepo.db, input.nodeId), runtime: seatRuntime }) : undefined;
     let loadoutReceipts = 0;
     if (seatSkills && seatRuntime === "claude-code") {
       keptSkillWarnings.push(...ensureSeatSkillPlugin(seatSkills));
@@ -3223,7 +3255,7 @@ export class PodRigInstantiator {
       resolvedStartupFiles: finalResolvedStartupFiles,
       startupActions: [
         ...configResult.config.startup.actions,
-        this.buildSessionIdentityAction({
+        buildSessionIdentityAction({
           rigName: input.rigSpec.name,
           pod: input.pod,
           member: input.member,
@@ -3323,6 +3355,8 @@ export class PodRigInstantiator {
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingTerminalMember(input));
     }
+    try { this.deps.nodeLauncher.finishPendingSeatRename(input.nodeId); }
+    catch (error) { return { status: "failed", code: "seat_path_move_pending", error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
     const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
     const startup = resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
       rigCultureFile: terminalRigLayers.cultureFile, rigStartup: terminalRigLayers.startup,
@@ -3545,6 +3579,7 @@ export class PodRigInstantiator {
     rigRoot: string,
     pod: RigSpecPod,
     member: RigSpecPodMember,
+    opts: { keepUnreadableAuto?: boolean } = {},
   ): ResolvedStartupFile[] {
     const files: ResolvedStartupFile[] = [];
     // nodePath imported at top level (ESM)
@@ -3629,7 +3664,7 @@ export class PodRigInstantiator {
       );
     }
 
-    return this.resolveAutoHints(files);
+    return this.resolveAutoHints(files, opts.keepUnreadableAuto === true);
   }
 
   private dedupeProjectedManagedStartupFiles(
@@ -3649,48 +3684,13 @@ export class PodRigInstantiator {
     });
   }
 
-  private buildSessionIdentityAction(input: {
-    rigName: string;
-    pod: RigSpecPod;
-    member: RigSpecPodMember;
-    runtime: string;
-    sessionName: string;
-    resolvedSpecName?: string | null;
-  }): StartupAction {
-    const lines = [
-      input.sessionName,
-      "OpenRig session identity:",
-      `- rig: ${input.rigName}`,
-      `- pod: ${input.pod.id}`,
-      `- pod_label: ${input.pod.label}`,
-      `- member: ${input.member.id}`,
-      input.member.label ? `- member_label: ${input.member.label}` : null,
-      `- logical_id: ${input.pod.id}.${input.member.id}`,
-      input.resolvedSpecName ? `- agent_spec: ${input.resolvedSpecName}` : null,
-      `- runtime: ${input.runtime}`,
-      `- session: ${input.sessionName}`,
-      "This is your startup identity hint. For durable identity recovery after compaction, run:",
-      "  rig whoami --json",
-      "That command returns your full topology context: rig, pod, peers, edges, and transcript path.",
-      "If its peersNote says some peers are not shown, rig whoami --json --all-peers lists them all.",
-    ].filter((line): line is string => Boolean(line));
-
-    return {
-      type: "send_text",
-      value: withSeatNotesPointer(lines.join("\n"), input),
-      phase: "after_ready",
-      appliesOn: ["fresh_start", "restore"],
-      idempotent: true,
-      builtin: "session_identity",
-    };
-  }
-
   /**
    * Resolve any remaining 'auto' delivery hints to concrete hints at plan time.
    * Uses the shared resolveConcreteHint resolver (single source of truth).
-   * After this, no file should have deliveryHint === 'auto'.
+   * After this, no file should have deliveryHint === 'auto', except an unreadable one when `keepUnreadable` (a reader of
+   * the seat's declared skills, never a launch).
    */
-  private resolveAutoHints(files: ResolvedStartupFile[]): ResolvedStartupFile[] {
+  private resolveAutoHints(files: ResolvedStartupFile[], keepUnreadable = false): ResolvedStartupFile[] {
     return files.map((f) => {
       if (f.deliveryHint !== "auto") return f;
       try {
@@ -3698,7 +3698,7 @@ export class PodRigInstantiator {
         return { ...f, deliveryHint: resolveConcreteHint(f.path, content, f.orientation) };
       } catch {
         // If file can't be read, default to send_text (safest — delivered after harness ready)
-        return { ...f, deliveryHint: "send_text" as const };
+        return keepUnreadable ? f : { ...f, deliveryHint: "send_text" as const };
       }
     });
   }
