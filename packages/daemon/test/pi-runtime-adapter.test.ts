@@ -473,6 +473,22 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     if (!result.ok) expect(result.error).toMatch(/native_id/);
   });
 
+  it("types nothing when the pending record can't replace an earlier unused final (#5224)", async () => {
+    const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+    const before = JSON.stringify({ ready: false, launchId: "old", updatedAt: "t",
+      final: { launchId: "old", generation: "g", origin: "fresh", outcome: "unused", signal: "SIGTERM", runnerPid: 1, at: "t" } });
+    const fsOps = memFs({ [statePath]: before });
+    fsOps.writeFile = () => { throw new Error("EROFS"); };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const result = await adapterWith(fsOps, mockTmux({ sendShellCommand, sendText }))
+      .launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      .catch((error: Error) => ({ ok: false as const, error: error.message }));
+    expect(result).toMatchObject({ ok: false });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   it("reports attention_required with pane evidence when the runner exits before ready", async () => {
     const fs = memFs();
     const sendShellCommand = vi.fn(async (_t: string, text: string) => {

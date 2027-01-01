@@ -100,8 +100,9 @@ it("reads an older stored reap-cap terminal reason as a rolling pause", async ()
 });
 
 it("terminates after three consecutive failed workspace passes", async () => {
-  // Given a consistently failed git probe.
+  // Given a consistently failed shared-workspace probe, which gates the whole rig.
   const f = fixture(); f.workspace("defer-probe-failed");
+  f.db.prepare("UPDATE rigs SET workspace_json=?").run(JSON.stringify({ workspaceRoot: "/shared", repos: [{ path: "/shared" }] }));
   // When three scheduled passes fail.
   await f.tick(); await f.tick(); await f.tick(); await f.tick();
   // Then a durable terminal receipt ends the job.

@@ -31,7 +31,7 @@ import { nodeExecutorConfirmedStopped } from "../domain/node-inventory.js";
 import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
-import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, hookOutsidePane, listNativeProcesses, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -809,6 +809,10 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
     const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
+    // One read of the process table per report, shared by every check below that needs it.
+    const lister = (c.get("listProcesses" as never) as NativeProcessLister | undefined) ?? listNativeProcesses;
+    let processTable: ReturnType<NativeProcessLister> | null = null;
+    const listProcesses: NativeProcessLister = () => (processTable ??= lister());
     // After that first hook: a hook that moves the conversation (`/clear`, an in-process `/resume`) may come from the
     // process the launch recorded, whose argv still names the launch's token. Read only when the conversation changes.
     const later = !armed && runtime === "claude-code" && currentGeneration && validation.ok
@@ -820,9 +824,26 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
       const target = binding?.tmuxPane ?? binding?.tmuxSession;
       if (target) {
-        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid,
-          listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid, listProcesses });
       }
+    }
+    // A Claude report that would move an established resume target is read against the seat's terminal: one whose own
+    // process runs outside the seat's pane (another Claude that carries the seat's settings, such as one started elsewhere
+    // from an environment that inherited them) doesn't move it. Only a positive read decides: an unreadable process table,
+    // a seat with no pane, or native Windows (whose console processes don't follow the pane) keep today's write.
+    let outsideSeat = false;
+    if (runtime === "claude-code" && hookPid && tmux && validation.ok
+      && !(tmux as { isNativeWindows?: boolean }).isNativeWindows
+      && sessionRegistry.hasResumeTarget(resolved.sessionId)
+      && !sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token)) {
+      try {
+        const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+        const target = binding?.tmuxPane ?? binding?.tmuxSession;
+        const panePid = target ? await tmux.getPanePid(target) : null;
+        if (panePid) {
+          outsideSeat = hookOutsidePane(await listProcesses(), hookPid, panePid) === true;
+        }
+      } catch { /* unreadable: today's write */ }
     }
     // #3484: a Codex hook of the current occupant that reports a different conversation than the stored one is read against
     // the process table, which the daemon reads itself. A rotation is recorded only when its own process is the one the
@@ -922,6 +943,13 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         return c.json({
           ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "identity_superseded",
           detail: "A newer report of this seat's Claude conversation was recorded while this one waited, so this older one was not.",
+        });
+      }
+      // A report from outside the seat's terminal doesn't move its resume target: hook_outside_seat.
+      if (outsideSeat) {
+        return c.json({
+          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "hook_outside_seat",
+          detail: "This report came from a Claude running outside the seat's terminal, so the seat keeps its resume target.",
         });
       }
       const persistHook = (type: string, token: string): boolean => {

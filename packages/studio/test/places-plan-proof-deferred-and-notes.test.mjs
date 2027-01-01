@@ -3,6 +3,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 import {handle} from '../server/places/work.mjs';import {parseSpec,evidenceTarget,noteLinks} from '../server/places/lib/planproof.mjs';
 import {slicePage,missionMap,stageWords,countWords,deferredHtml} from './browser/work-plan-static.mjs';import { whoHtml as whoTpl, titleHtml as titleTpl } from '../web/places/work/view.mjs';import { toHtml as htmlString } from './browser/tpl-string.mjs';const whoHtml=(...a)=>htmlString(whoTpl(...a)),titleHtml=(...a)=>htmlString(titleTpl(...a));
 import {_closeStores,_resetAgents} from '../server/places/lib/context.mjs';
+const NOW = new Date(2026, 11, 4, 12); // The file timestamps and rendering clock share a fixture day.
 const dirs=[];test.afterEach(()=>{_closeStores();_resetAgents();for(const d of dirs.splice(0))fs.rmSync(d,{recursive:true,force:true});});
 const spec=(id,status)=>`---\nid: ${id}\n${status?`status: ${status}\n`:''}---\n# Slice ${id}\n## Requirements\n- R1 Keep the photo.\n  Observable: the photo is still there.\n- R2 Print it.\n  Observable: it prints.\n`;
 const proof=(result)=>`# Proof\n## R1\nVerdict: Not yet\nHow: see [First assessment](notes.md), [gone](missing.md) and [escape](../../../../../../../../etc/passwd).\nAgainst: [the log](https://e.test/log)\n## R2\nVerdict: Not yet\n${result?`## Result\n${result}\n`:''}`;
@@ -13,7 +14,7 @@ function fixture(extra={}){const root=fs.mkdtempSync(path.join(os.tmpdir(),'read
   'alpha/missions/photos/slices/a/SPEC.md':spec('S.1','deferred'),'alpha/missions/photos/slices/a/PROOF.md':proof(RESULT),
   'alpha/missions/photos/slices/b/SPEC.md':'---\nid: S.2\nstatus: complete\n---\n# Browser photo sheet\n\nBuild the sheet.\n','alpha/missions/photos/slices/b/result.md':'# Result\nReady to try.\n',
   'alpha/missions/photos/slices/c/SPEC.md':spec('S.3','draft'),'alpha/missions/photos/slices/c/PROOF.md':proof('Deferred: maybe later, says the prose.'),'alpha/missions/photos/slices/c/notes.md':'# Notes\n',...extra};
-  for(const[p,s]of Object.entries(files)){fs.mkdirSync(path.dirname(path.join(root,p)),{recursive:true});fs.writeFileSync(path.join(root,p),s);}return{cfg:{daemon:'http://invented',dataDir:path.join(root,'.data'),daemonId:'invented-reader-notes',roots:{work:root}}};}
+  for(const[p,s]of Object.entries(files)){fs.mkdirSync(path.dirname(path.join(root,p)),{recursive:true});fs.writeFileSync(path.join(root,p),s);fs.utimesSync(path.join(root,p),NOW,NOW);}return{cfg:{daemon:'http://invented',dataDir:path.join(root,'.data'),daemonId:'invented-reader-notes',roots:{work:root}}};}
 const row=(id,slice,state)=>({qitemId:'qitem-notes-'+id,summary:'Invented '+id,state,tags:['project:alpha','mission:M.1','slice:'+slice],destinationSession:'impl@invented',tsUpdated:'2026-11-16T00:00:00Z'});
 async function get(cfg,rows,q){let body;await handle({method:'GET',url:'http://x/api/places/work/plan?'+q},{},{path:'/plan',viewer:{owner:true,entityId:'maya'},cfg,json:(_r,_s,b)=>{body=b;return true;},daemon:async p=>{const u=new URL(p,'http://fake');if(u.pathname==='/api/queue/list'){let r=rows;for(const t of u.searchParams.getAll('tag'))r=r.filter(x=>x.tags.includes(t));return{status:200,body:r};}const qid=/^\/api\/queue\/(qitem-[\w-]+)$/.exec(u.pathname)?.[1];if(qid&&FOUND.has(qid))return{status:200,body:{qitemId:qid,summary:'Invented review',state:'done',tags:[]}};return{status:200,body:[]};}});return body;}
 // An evidence item counts only when Core finds it; these invented items are the ones this Core knows.
@@ -46,9 +47,12 @@ test('the mission map counts Deferred, and its box has no proven count',async()=
   const a=b.slices.find(s=>s.key==='a');assert.equal(a.stage.key,'deferred');const html=missionMap(b,ctx);assert.ok(html.includes('Deferred'));assert.ok(!/Deferred · \d+ of \d+/.test(html));});
 
 // ---- A slice without numbered promises is Notes (in place of "Earlier format") ----
-test('a slice with no Requirements section is Notes: chip, purpose, updated, its files, its result, never judged',async()=>{const{cfg}=fixture();const b=await slice(cfg,[],'b');
+test('a slice with no Requirements section is Notes: chip, purpose, updated, its files, its result, never judged',async(t)=>{const{cfg}=fixture();const b=await slice(cfg,[],'b');
   assert.ok(b.slice.notes);assert.match(b.slice.notes.result.file.path,/slices\/b\/result\.md$/);assert.equal(stageWords(b.slice),'Notes');assert.equal(countWords(b.slice),'');
   assert.deepEqual(b.slice.notes.files.map(f=>f.name),['result.md','SPEC.md']);assert.ok(Date.parse(b.slice.notes.updated));
+  assert.equal(b.slice.notes.updated, NOW.toISOString(), "the reader preserves the fixture mtime");
+  // Match the fixture file timestamps, independently of the machine date.
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
   const html=slicePage(b,ctx);assert.ok(html.includes('<span class="chip">Notes</span>'));assert.match(html,/Updated today/);
   assert.ok(html.includes('>SPEC.md</a>')&&html.includes('result.md</a>'));assert.ok(html.includes("Studio doesn't track promises in this slice. Its plans and results are in its files."));assert.ok(html.indexOf('Result: ')<html.indexOf('>SPEC.md</a>'),'the result leads, before the files');
   for(const w of ['Not known',"Requirements aren't numbered",'No plan basis recorded','Out of scope not recorded','Earlier format','Plan and proof'])assert.ok(!html.includes(w),w);});

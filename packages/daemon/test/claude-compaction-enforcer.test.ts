@@ -223,7 +223,8 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenLastCalledWith(
       "claude-seat@rig",
       expect.stringContaining("OpenRig automatic compaction preparation is now required"),
-      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+        wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
     );
     expect(send.mock.calls[0]![1]).toContain("Current context usage is 80%; configured compaction threshold is 80%");
     expect(send.mock.calls[0]![1]).toContain("Operator pre-compaction instruction");
@@ -610,6 +611,41 @@ describe("ClaudeCompactionEnforcer", () => {
           observedGeneration: { live: "gen-2", when: "poll" } });
         // The closing reason says what the poll saw: the generation change.
         expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("OpenRig found on a poll that the seat's occupant generation changed from gen-1 to gen-2");
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant is adopted again (same process, a no-launch adopt) keeps going: nothing is replaced", async () => {
+      // gen-2 is an adopt tenure after gen-1: the registry's continuation rule says it's the same occupant.
+      const f = await withQueue({ sameOccupantByAdoption: (_s: string, a: string, b: string) => [a, b].sort().join() === "gen-1,gen-2" });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        expect(before.status).not.toBe("stopped");
+        f.swap("gen-2");
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
+      } finally { f.db.close(); }
+    });
+
+    // One read of the relation decides a poll's reconciliation: a reader whose answers differ between two reads (here "the same
+    // occupant", then "can't tell") can't make the attempt stop as replaced, since neither read showed a replacement.
+    it("a poll reads the occupant relation once: two reads that disagree can't end the attempt as replaced", async () => {
+      let swapped = false;
+      let reads = 0;
+      const f = await withQueue({ sameOccupantByAdoption: () => (!swapped ? true : reads++ % 2 === 0 ? true : null) });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        f.swap("gen-2");
+        swapped = true;
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
       } finally { f.db.close(); }
     });
 
@@ -1619,6 +1655,47 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send.mock.calls[3]![1]).toContain("/tmp/openrig-extra-restore.md");
   });
 
+  it("seat freshness runs once just before /compact, and the restore request says what it changed", async () => {
+    const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
+    const { transport, send } = makeSessionTransport();
+    const told = (nodeId?: string) =>
+      `OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for ${nodeId}.`;
+    const seatFreshnessBeforeCompact = vi.fn((seat: { sessionName: string; nodeId?: string }) => told(seat.nodeId));
+    const seatFreshnessDelivered = vi.fn();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME, seatFreshnessBeforeCompact, seatFreshnessDelivered });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    // /compact is sent, but the restore request isn't yet: nothing is told.
+    expect(seatFreshnessDelivered).not.toHaveBeenCalled();
+    for (const used of [0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    // Told once the restore request carrying it is delivered.
+    expect(seatFreshnessDelivered).toHaveBeenCalledTimes(1);
+    expect(seatFreshnessDelivered).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }), told("node-1"));
+    expect(seatFreshnessDelivered.mock.invocationCallOrder[0]!).toBeGreaterThan(send.mock.invocationCallOrder[3]!);
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }));
+    const compactCall = send.mock.calls.findIndex((call) => String(call[1]).startsWith("/compact"));
+    expect(compactCall).toBeGreaterThan(-1);
+    expect(seatFreshnessBeforeCompact.mock.invocationCallOrder[0]!).toBeLessThan(send.mock.invocationCallOrder[compactCall]!);
+    const restore = send.mock.calls[3]![1] as string;
+    expect(restore).toContain("After the restore, take this in too. Just before this compaction:");
+    expect(restore).toContain("- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for node-1.");
+  });
+
+  it("a seat freshness step that throws never stops the /compact, and its restore request carries nothing extra", async () => {
+    const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME,
+      seatFreshnessBeforeCompact: () => { throw new Error("guidance file unreadable"); } });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95, 0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    expect(send.mock.calls.some((call) => String(call[1]).startsWith("/compact"))).toBe(true);
+    expect(send.mock.calls[3]![1]).toContain("Please respond to this normal user message now by restoring");
+    expect(send.mock.calls[3]![1]).not.toContain("Just before this compaction");
+  });
+
   it("post-compact restore prompt falls back to configured instruction file when inline is empty", async () => {
     const settings = makeSettingsStore({
       ...POLICY_ENABLED_AT_80,
@@ -1755,7 +1832,8 @@ describe("ClaudeCompactionEnforcer", () => {
         expect(send).toHaveBeenCalledWith(
           "claude-seat@rig",
           expect.stringContaining("OpenRig automatic compaction preparation"),
-          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+            wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
         );
 
         const compact = await enforcer.maybeAutoCompact({

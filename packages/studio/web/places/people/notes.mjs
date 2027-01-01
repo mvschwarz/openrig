@@ -1,13 +1,14 @@
 // @ts-check
-// Settings › What I bring you: a person's Needs you notes, what OpenRig learned to bring them from what they did with their cards (the
+// People › What I bring you: a person's Needs you notes, what OpenRig learned to bring them from what they did with their cards (the
 // Operator's daily update), in plain words with the evidence for each line. Agents read them before asking the person anything; the
 // person's own policy always wins. The person edits their own here, sees each change (who made it, when and why) and undoes the newest;
-// anyone here reads anyone's. Server: places/settings.mjs (GET /notes[/<id>], POST /notes/save, /notes/undo).
+// anyone here reads anyone's. It sits beside each person's page in People (/people/<id>/notes; moved from Settings).
+// Server: places/people.mjs (GET /notes[/<id>], POST /notes/save, /notes/undo).
 import { html, render, nothing, mount, trusted } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";
 
 export const BRING_WORDS = Object.freeze({
-  title: "What I bring you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
+  title: "What I bring you", notesLab: "Needs you", titleOf: (/** @type {string} */ name) => `What OpenRig brings ${name}`, side: "What I bring you", you: "You",
   lede: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything, and the daily update never changes what you write here yourself. Change anything, and undo the latest change. Anyone here can change it too; you're told each time and can undo it.",
   // Their own notes, viewed as them on a Studio that acts as someone else: readable, not changeable.
   ledeMineReadOnly: "What OpenRig learned from what you did with your cards: what to bring you, how, and what not to. Agents read this before asking you anything.",
@@ -94,16 +95,19 @@ export function bringTpl(d, st) {
 export async function bringMain(el, route, ctx, signal) {
   const root = mount(el);
   render(html`<div class="v2-page">${trusted(waiting(BRING_WORDS.reading))}</div>`, root);
-  const url = route.notes && route.notes !== true ? `/api/places/settings/notes/${encodeURIComponent(route.notes)}` : "/api/places/settings/notes";
+  // /people/you/notes is one's own (People's key for your card); someone's is /people/m:<id>/notes, as their card's key, so a person whose
+  // id is "you" is m:you and never read as the viewer. A bare id (an older link) still opens that person.
+  const id = route.who && route.who !== "you" ? (route.who.startsWith("m:") ? route.who.slice(2) : route.who) : "";
+  const url = id ? `/api/places/people/notes/${encodeURIComponent(id)}` : "/api/places/people/notes";
   const load = () => Promise.resolve(ctx.api(url, { signal })).catch(() => null);
   let d = await load(); if (signal.aborted) return;
   /** The revision the draft started from (base): a save is made from it, never from a newer one the person hasn't seen. */
   /** @type {{ editing: boolean, busy: boolean, said: { text: string, bad?: boolean } | null, draft: string | null, base?: string, open: Set<string>, href: (id: string) => string }} */
-  const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ settings: { notes: id } }) };
+  const st = { editing: false, busy: false, said: null, draft: null, base: undefined, open: new Set(), href: (id) => ctx.href({ people: { who: `m:${id}`, notes: true } }) };
   const draw = () => { if (!signal.aborted) render(bringTpl(d, st), root); };
   const who = String(d?.person?.id ?? "");
   // A change's read-back is of the person it changed, by address: another tab's "Viewing as" can't swap the person under the draft.
-  const loadWho = () => (who ? Promise.resolve(ctx.api(`/api/places/settings/notes/${encodeURIComponent(who)}`, { signal })).catch(() => null) : load());
+  const loadWho = () => (who ? Promise.resolve(ctx.api(`/api/places/people/notes/${encodeURIComponent(who)}`, { signal })).catch(() => null) : load());
   // A draft from before a reload: back in Edit with its words, from the version it started on (a newer one is shown first).
   const kept = d?.ok && d.canEdit && who ? readDraft(who) : null;
   if (kept) { st.editing = true; st.draft = kept.text; st.base = kept.base; }
@@ -149,9 +153,9 @@ export async function bringMain(el, route, ctx, signal) {
     else if ("bringSave" in ds) {
       const text = /** @type {HTMLTextAreaElement | null} */ (root.querySelector("[data-bring-text]"))?.value ?? "";
       st.draft = text;   // kept if the save is refused (a newer version came in): the person's words stay in the box
-      void send("/api/places/settings/notes/save", { person: d.person.id, text, expect: st.base ?? d.notes?.revision ?? "" }, BRING_WORDS.saved);
+      void send("/api/places/people/notes/save", { person: d.person.id, text, expect: st.base ?? d.notes?.revision ?? "" }, BRING_WORDS.saved);
     }
-    else if (ds.bringUndo) void send("/api/places/settings/notes/undo", { person: d.person.id, of: ds.bringUndo }, BRING_WORDS.undone);
+    else if (ds.bringUndo) void send("/api/places/people/notes/undo", { person: d.person.id, of: ds.bringUndo }, BRING_WORDS.undone);
     else if (ds.bringShow) { if (st.open.has(ds.bringShow)) st.open.delete(ds.bringShow); else st.open.add(ds.bringShow); draw(); }
   });
   draw();

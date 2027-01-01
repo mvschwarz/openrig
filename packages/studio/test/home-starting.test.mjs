@@ -10,6 +10,7 @@ import path from "node:path";
 import http from "node:http";
 import { createHost, loadConfig } from "../server/host.mjs";
 import home, * as homeMod from "../web/places/home/index.mjs";
+import { kept, takeArrival } from "../web/places/agents/index.mjs";
 const { todayTpl, TWORDS } = homeMod;
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
@@ -244,7 +245,7 @@ test("Home stops following the starting lead when the page is left, and a failed
 });
 
 test("Home's Ask, once the box appears, sends the person's words once to the Advisor and opens its Conversation once", async (t) => {
-  const { s, el, open } = startingHome(t);
+  const { s, el, c, open } = startingHome(t);
   await open();
   s.roster = ready;
   t.mock.timers.tick(5000); await flush();
@@ -254,8 +255,12 @@ test("Home's Ask, once the box appears, sends the person's words once to the Adv
   const submit = () => el.onsubmit({ target: { closest: (/** @type {string} */ q) => (q === "[data-today-ask]" ? form : null) }, preventDefault() {} });
   submit(); submit();
   assert.deepEqual(s.gone, [`/agents/${ADVISOR}?tab=conv`], "one navigation for two presses");
-  assert.equal(s.store.get(`draft:${JSON.stringify([ADVISOR, ""])}`), "Find out why sign-up fails", "the words, for the Advisor");
-  assert.equal(s.store.get(`arrive:${ADVISOR}`)?.send, true);
+  // Home and the Conversation share the workspace-scoped store, including when localStorage is unavailable.
+  const key = `draft:${JSON.stringify([ADVISOR, ""])}`;
+  assert.equal(kept(c).get(key, ""), "Find out why sign-up fails", "the words as the Advisor's Conversation reads them");
+  assert.equal(kept({ ...c, workspace: "Other workspace" }).get(key, ""), "", "another workspace gets none of this Ask");
+  assert.deepEqual(takeArrival(c, ADVISOR), { kept: false, send: true, words: "Find out why sign-up fails" });
+  assert.equal(takeArrival(c, ADVISOR), null, "opening the Conversation again cannot send this Ask twice");
 });
 
 test("followReady skips reads while the page is hidden and reads at once when it's shown again", async (t) => {
@@ -467,4 +472,31 @@ test("control: with every agents read failing outright, the line still says 'Che
   assert.doesNotMatch(h.el.innerHTML, /Checking on your team|no team lead/);
   t.mock.timers.tick(15100); await flush();
   assert.match(h.el.innerHTML, /data-today-checking>Checking on your team…/);
+});
+
+// Opened while a general lead is starting, the first roster read is empty, so the page had no name for the lead. The readiness answer that
+// follows names it, and the page's lines take that name (the workstream line: "Ask Ada to start one"), never the seat id's prefix.
+test("Home opened while a general lead starts takes the lead's name from the readiness answer for its lines, never the seat id", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const GENERAL = "ada-lead@my-team";
+  let roster = { agents: [], why: "The Studio's team couldn't be read.", leadUp: false };
+  const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
+  const ac = new AbortController(); t.after(() => ac.abort());
+  const c = { lead: GENERAL, workspace: "Bench", href: ctx.href, live() {}, has: () => false, go() {}, store: { get: (_k, d) => d, set() {} },
+    api: async (/** @type {string} */ u) => {
+      const p = String(u);
+      if (p.startsWith("/api/places/home/press")) return { ok: true, empty: true, groups: [], firstDue: { post: { lead: GENERAL, at: new Date(Date.now() + 3_600_000).toISOString() }, front: null, tz: "UTC" } };
+      if (p === "/api/studio/agents") return roster;
+      if (p === "/api/places/needs/badge") return { count: 0 };
+      if (p === "/api/places/needs/workstreams") return { streams: [], known: true };
+      return {};
+    } };
+  await home.main(el, {}, c, ac.signal); await flush();
+  roster = { agents: [{ id: GENERAL, name: "Ada", rig: "my-team", state: "running" }], leadUp: true };
+  t.mock.timers.tick(5000); await flush();
+  assert.match(el.innerHTML, /Ask Ada to start one\./);
+  assert.doesNotMatch(el.innerHTML, /Ask ada-lead to start one/);
+  // The first post's line (who writes it) names the lead the same way, once the roster names it.
+  assert.match(el.innerHTML, /Ada/);
+  assert.doesNotMatch(el.innerHTML, /ada-lead(?!@)/, "never the seat id's prefix as a name");
 });

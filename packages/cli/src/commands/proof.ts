@@ -521,13 +521,13 @@ checkboxes do not accept an item under the selected proof policy.
         const defaultName = `${opts.artifactType}-${opts.verdict}-${new Date().toISOString().replace(/[:.]/g, "-")}.md`;
         const fileName = opts.name ?? (opts.file ? `${path.parse(opts.file).name}.md` : defaultName);
         // rev1-r2 BLOCKING fix (a7dedd93 review): --name is a FILENAME, never
-        // a path. Reject separators / dot-dot / absolute shapes BEFORE any
+        // a path. Reject separators / '.' / '..' / absolute shapes BEFORE any
         // filesystem effect, so the drop can only land inside proof/ (the
         // FR-8 contract) — a traversal name like ../README.md must not reach
         // slice control files.
-        if (fileName.includes("/") || fileName.includes("\\") || fileName.startsWith("..") || path.isAbsolute(fileName)) {
+        if (fileName.includes("/") || fileName.includes("\\") || fileName === "." || fileName === ".." || path.isAbsolute(fileName)) {
           throw new ScopeCliError({
-            fact: `--name '${fileName}' is not a plain filename (path separators, '..', and absolute paths are rejected).`,
+            fact: `--name '${fileName}' is not a plain filename (path separators, '.', '..', and absolute paths are rejected).`,
             consequence: "The artifact was NOT dropped — proof drops land inside the slice proof/ dir only (FR-8).",
             action: "Pass a bare filename like qa-clear.md; the drop path owns the directory.",
           });

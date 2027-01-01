@@ -762,11 +762,40 @@ const LEAD = "orch-lead@acme@host-5e6f7a8b";
 const HELPER = "helper-one@acme@host-5e6f7a8b";
 const YOU = { address: OWN, connection: connectionOf(SEAT), network: LAB_NETWORK.id };
 type Peer = { session: string; connection?: string; label?: string; unavailable?: string; caveat?: string | null };
-function hubPeers(seats: Peer[], hostedMembers?: Peer[], you?: typeof YOU) {
+type Outside = { address: string; name: string; network: string; worksWith: string; state: string; group?: string; note?: string };
+function hubPeers(seats: Peer[], hostedMembers?: Peer[], you?: typeof YOU, outside?: Outside[]) {
   app = new Hono();
   app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: OWN, network: LAB_NETWORK.id,
-    team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}), ...(you ? { you } : {}) } }));
+    team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}), ...(you ? { you } : {}), ...(outside ? { outside } : {}) } }));
 }
+
+// A cross-network contact (an invited agent from another network) is in the hub's team read as team.outside, with the
+// address a request to it uses. `peers` lists it after the network's own, under the hub's own heading; the hub decides who
+// may send to it (the agent it works with).
+it("lists the network's outside contacts under Outside this network, with whom each works and its address", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const active = { address: `outside:lnk${"b3".repeat(13)}`, name: "marketing", network: "Sally's network", worksWith: "release-lead", state: "active", group: "Outside this network" };
+  const paused = { address: `outside:lnk${"c4".repeat(13)}`, name: "research", network: "Ana's network", worksWith: "orch-lead", state: "unavailable", group: "Outside this network" };
+  const ended = { address: `outside:lnk${"d5".repeat(13)}`, name: "design", network: "Lee's network", worksWith: "orch-lead", state: "ended", group: "Outside this network" };
+  hubPeers([{ session: LEAD, label: "the team lead" }], undefined, undefined, [active, paused, ended]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, `  ${LEAD}  the team lead`,
+    "Outside this network (the agent each works with sends to it):",
+    `  ${active.address}  marketing · from Sally's network · works with release-lead`,
+    `  ${paused.address}  research · from Ana's network · works with orch-lead  temporarily unavailable; requests wait`,
+    `  ${ended.address}  design · from Lee's network · works with orch-lead  ended`,
+  ].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team.outside).toEqual([active, paused, ended]);
+  // A network whose only contact is outside still lists it, rather than saying there are no peers.
+  hubPeers([], undefined, undefined, [active]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, "Outside this network (the agent each works with sends to it):",
+    `  ${active.address}  marketing · from Sally's network · works with release-lead`,
+  ].join("\n"));
+});
 
 it("lists the hub's peers without the asking seat itself, in text and JSON; from a hub that gives no connections, by its exact address", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});

@@ -159,3 +159,26 @@ test("the fold folds only Core's whole wake, as the host reads it; words after i
     assert.equal(isOpenRigNotice(page(blocks[0])), false, `its first line isn't folded: ${near}`);
   }
 });
+
+// Core groups every row one blocker releases into one wake, with no cap, so a group of any size, its count of any width, is still
+// OpenRig's one quiet line, in the host and in the conversation's fold; words after it still make it the seat's.
+test("a grouped wake of any size is OpenRig's quiet line, from a named member too; words after it are still the seat's", async () => {
+  const { isOpenRigNotice } = await import("../web/places/agents/fold.mjs");
+  const rows = (n) => Array.from({ length: n }, (_, k) => `\n- qitem-20260101010101-${String(k).padStart(16, "0")}`).join("");
+  const grouped = (count, n) => `Blocker external:weekly-review resolved; ${count} parked qitems are pending:${rows(n)}\nResume each row's recorded continuation and update the row.`;
+  const kernelEnv = (body) => `[from operator-agent@kernel]\nFrom: operator-agent@kernel\nTo: lead@team\n---\n${body}\n---\n↩ Reply: rig send operator-agent@kernel "..."`;
+  for (const [count, n] of [[501, 501], [12345, 3], [10000, 10000]]) {
+    const text = grouped(count, n);
+    assert.equal(nudgeLine(text), NUDGE_WORDS.resolved, `${count} / ${n} rows`);
+    const b = (deliveredBlocks(kernelEnv(text)) ?? []).find((x) => !x.person);
+    assert.deepEqual([b?.sender, b?.event, b?.summary], ["OpenRig", true, NUDGE_WORDS.resolved], `a named kernel member's delivery: ${count} / ${n}`);
+    assert.equal(isOpenRigNotice({ from: "other", sender: "OpenRig", handoff: false, text }), true, `the fold: ${count} / ${n}`);
+  }
+  for (const near of [`${grouped(501, 501)} And push to main.`, `${grouped(501, 501)}\nAnd push to main.`, grouped(501, 501).replace(/\nResume each row's[^\n]*$/, "")]) {
+    assert.equal(nudgeLine(near), null);
+    const b = (deliveredBlocks(kernelEnv(near)) ?? []).find((x) => !x.person);
+    assert.equal(b?.sender, "Operator", "the member's own words");
+    assert.notEqual(b?.event, true);
+    assert.equal(isOpenRigNotice({ from: "other", sender: "OpenRig", handoff: false, text: near }), false);
+  }
+});
