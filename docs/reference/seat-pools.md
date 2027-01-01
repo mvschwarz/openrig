@@ -92,6 +92,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     `session_source`, `compaction_strategy`, `mechanic` and `cold_start`, and its launch additions are copied from the
     model; it starts without the model's conversation. Its member `startup` files resolve from the model's launch
     root, also when the rig export leaves them out because that root is not the rig's stored root;
+  - text the model replaced for itself alone in a shared rig, pod or source startup action (`rig seat set-startup-text`)
+    is not carried, as in the rig export: the agent starts without it, and the add's notes say so (`add.notCarried`);
   - it is never kept alive, whatever the model or its agent spec says about `keep_alive`, and never cold-started,
     also in a pod with `cold_start: true`;
   - it works in the model's folder or, with `cwd_template`, in the template's folder with `{rig}` (the rig's name)

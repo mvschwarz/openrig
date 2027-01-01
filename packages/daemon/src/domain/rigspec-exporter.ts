@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 import { RigNotFoundError } from "./errors.js";
 import { seatLaunchAdditionsForLaunch, seatLaunchAdditionsForNode } from "./seat-launch-additions.js";
+import { hasSeatStartupText } from "./seat-startup-text.js";
 import { isAbsolute, normalize } from "node:path";
 import { validateSafePath } from "./path-safety.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
@@ -114,10 +115,7 @@ export class RigSpecExporter {
   seatStartupTextNotCarried(rigId: string): string[] {
     const rig = this.exportableNodes(rigId);
     if (!rig) return [];
-    return rig.nodes.filter(node => {
-      const recipe = this.rigRepo.getNodeLaunchRecipe(node.id);
-      return (recipe?.startupTextOverrides?.length ?? 0) > 0 || (recipe?.startupTextPrivateLayers?.length ?? 0) > 0;
-    }).map(node => node.logicalId).sort();
+    return rig.nodes.filter(node => hasSeatStartupText(this.rigRepo.getNodeLaunchRecipe(node.id))).map(node => node.logicalId).sort();
   }
 
   /** Member declarations that cannot be honestly represented by this rig's single export root. */

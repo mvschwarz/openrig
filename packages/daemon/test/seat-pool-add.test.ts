@@ -28,6 +28,7 @@ import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { convergeOp, type ConvergeResult } from "../src/domain/topology-converge.js";
 import { readClaudeAutoModeForLaunch } from "../src/domain/claude-auto-mode.js";
 import { readClaudePermissionRules } from "../src/domain/claude-permission-rules.js";
+import { editSavedStartupText } from "../src/domain/seat-startup-text.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
@@ -174,9 +175,9 @@ function addWorld(opts: { agentYaml?: string } = {}) {
 
   type Model = { rigId: string; nodeId: string; logicalId: string; session: string };
   /** The model member, materialized and launched through the instantiator, with its job. */
-  const model = async (opts: { member?: Record<string, unknown>; pool?: Record<string, unknown>; pod?: Record<string, unknown> } = {}) => {
+  const model = async (opts: { member?: Record<string, unknown>; pool?: Record<string, unknown>; pod?: Record<string, unknown>; rig?: Record<string, unknown> } = {}) => {
     const spec = stringifyYaml({
-      version: "0.2", name: RIG,
+      version: "0.2", name: RIG, ...opts.rig,
       pods: [{ id: "dev", label: "Dev", edges: [], ...opts.pod, members: [{
         id: "impl", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: modelCwd,
         pool: opts.pool ?? { max: 3, min: 1 }, ...opts.member,
@@ -598,5 +599,41 @@ describe("seat-pool add: the model's member startup (#3395 Piece 1)", () => {
     expect(w.correlations()).toEqual([]);
     const exported = w.exporter.exportRig(m.rigId) as { pods: Array<{ members: Array<{ id: string; startup?: unknown }> }> };
     expect(exported.pods[0]!.members.find((entry) => entry.id === "impl")!.startup).toBeUndefined();
+  });
+});
+
+describe("seat-pool add: the model's seat-specific startup text", () => {
+  it("A model with startup text of its own (a shared rig action replaced for that seat alone) still gives a new pool agent, which starts with the shared text, and the add's notes say the seat-specific text is not carried.", async () => {
+    const w = addWorld();
+    const m = await w.model({ rig: { startup: { files: [], actions: [{ type: "send_text", value: "shared rig text", idempotent: true }] } } });
+    const savedActions = (nodeId: string) => (JSON.parse((w.db.prepare("SELECT startup_actions_json FROM node_startup_context WHERE node_id = ?")
+      .get(nodeId) as { startup_actions_json: string }).startup_actions_json) as Array<{ value: string }>).map((action) => action.value);
+    // The model's own text, as `rig seat set-startup-text` records it: in its copy of the rig layer, not in the rig's.
+    const request = { nodeId: m.nodeId, logicalId: m.logicalId, layer: "rig" as const, recipeIndex: 0,
+      contextIndex: savedActions(m.nodeId).indexOf("shared rig text"), value: "model only text" };
+    const preview = editSavedStartupText(w.db, request);
+    if (!preview.ok) throw new Error(JSON.stringify(preview));
+    expect(editSavedStartupText(w.db, { ...request, expectedRevision: preview.revision }).ok).toBe(true);
+    // the rig export names the same seat as not carried
+    expect(w.exporter.seatStartupTextNotCarried(m.rigId)).toEqual(["dev.impl"]);
+
+    const notes = await w.notesOf(m.jobId);
+    await w.executor.idle();
+    // the add went ahead as it does without the text
+    expect(w.converge).toHaveBeenCalledTimes(1);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(agent).toBeDefined();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.nodeId])).toEqual([[1, "live", agent.id]]);
+    // the agent starts with the shared text; the model keeps its own
+    expect(savedActions(agent.id)).toContain("shared rig text");
+    expect(savedActions(agent.id)).not.toContain("model only text");
+    expect(savedActions(m.nodeId)).toContain("model only text");
+    // and the add's notes say so, as the export does
+    expect(notes.add).toEqual({
+      issued: [{ slotNumber: 1, logicalId: "dev.impl-s1", attempt: expect.objectContaining({ status: "in_flight" }) }],
+      notCarried: "not carried: the model's seat-specific startup text; a new pool agent starts without it",
+    });
+    const recorded = w.history.listForJob(m.jobId)[0]?.evaluationNotes as Record<string, unknown> | undefined;
+    expect((recorded?.add as { notCarried?: string } | undefined)?.notCarried).toBe((notes.add as { notCarried: string }).notCarried);
   });
 });
