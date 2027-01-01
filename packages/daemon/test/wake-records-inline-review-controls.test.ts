@@ -67,8 +67,8 @@ describe("wake records: inline review controls", () => {
     db = cloneAllMigrationsTestDb();
     const plan = db.prepare(
       `EXPLAIN QUERY PLAN UPDATE wake_attempts SET fact = ? WHERE outbox_id = ? AND fact = 'queued-not-started'
-         AND route = 'hook-bridge'`,
-    ).all("not-delivered", "o-1") as Array<{ detail: string }>;
+         AND route = 'hook-bridge' AND decided_at <= ?`,
+    ).all("not-delivered", "o-1", at(0).toISOString()) as Array<{ detail: string }>;
     expect(plan.map((row) => row.detail).join(" ")).toContain("idx_wake_attempts_outbox");
   });
 
@@ -107,20 +107,31 @@ describe("wake records: inline review controls", () => {
     expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(deposit)).toEqual({ fact: "not-delivered" });
   });
 
-  it("an entry's one bridge end settles its deposit whenever the attempt was decided, since an ended entry is never deposited again (M4)", async () => {
-    db = cloneAllMigrationsTestDb();
-    let clock = 0;
-    const attempts = new WakeAttemptsStore(db, { deferWrites: false });
-    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
-    const first = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" }).attemptId;
-    gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
-    clock = 5;
-    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
-    // A repeat decided after the end, whose send observed the same entry (reported as its deposit), reads the same end.
-    clock = 6;
-    const repeat = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1", explicit: true }).attemptId;
-    gate.complete(repeat, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
-    expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all()).toEqual([{ fact: "accepted" }, { fact: "accepted" }]);
+  it("an entry reopened after its end and deposited again reads its own later end, not the earlier one (F1)", async () => {
+    for (const deferWrites of [false, true]) {
+      db = cloneAllMigrationsTestDb();
+      let clock = 0;
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const first = gate.consider(ask).attemptId;
+      gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      // The typed fallback ends the entry retained, and the held entry is then reopened and deposited again.
+      clock = 5;
+      gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+      await eventTurn();
+      clock = 6;
+      const second = gate.consider({ ...ask, explicit: true }).attemptId;
+      gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+      expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+      clock = 8;
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all(), `deferWrites=${deferWrites}`)
+        .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+      db.close();
+    }
   });
 
   it("a hold's first attribution starts that occupant's backoff from zero, not from the unattributed checks", () => {
