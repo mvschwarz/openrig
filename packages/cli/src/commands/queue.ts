@@ -470,7 +470,7 @@ async function withClient<T>(
   }
 }
 
-/** `withClient` for a command that only reads. Panels show a failed command's last stderr line, so it must be the cause. */
+/** `withClient` for a command that only reads: a failure says nothing was changed and gives no write-outcome warning. */
 function withReadClient<T>(
   deps: QueueDeps,
   fn: (client: DaemonClient) => Promise<T>,

@@ -108,6 +108,25 @@ describe("queue transport failures warn about a write only for a write", () => {
     }
   }
 
+  // #275: a connection this machine blocked keeps its own explanation and step; only the write wording goes.
+  for (const json of [[], ["--json"]]) {
+    const blocked = () => new DaemonConnectionError("connect EPERM", "EPERM");
+    it(`a blocked read keeps the blocked-connection help (${json[0] ?? "plain"})`, async () => {
+      const text = await run(["list", ...json], blocked());
+      expect(text).toContain("This machine blocked the connection");
+      expect(text).toContain("the help guide");
+      expect(text).toContain("This command only reads, so nothing was changed.");
+      expect(text).not.toMatch(/safe to repeat|Reconcile|write (failed|was applied)/);
+    });
+
+    it(`a blocked write keeps its advice (${json[0] ?? "plain"})`, async () => {
+      const text = await run(["claim", "qitem-1", ...json], blocked());
+      expect(text).toContain("This machine blocked the connection");
+      expect(text).toContain("the help guide");
+      expect(text).not.toContain("only reads");
+    });
+  }
+
   it("a write that gets no answer still says its outcome is unknown, through the same entry point", async () => {
     const text = await run(["claim", "qitem-1"], new DaemonTimeoutError("no answer within 5000ms"));
     expect(text).toContain("The command's outcome is UNKNOWN");
