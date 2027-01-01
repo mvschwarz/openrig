@@ -129,12 +129,11 @@ describe("TalkGate", () => {
 
   // Claude Code's slash menu completes "/exi" to /exit at Enter, and while it's open Core's composer reader can't
   // read the box (state unknown), so a /exit brought back from history passed too.
-  it("refuses a line the slash menu would complete to /exit or /quit, and reads the prompt row itself while the menu is open", async () => {
-    for (const typed of ["/exi", "/e", "/q", "/exit now", "/quit"]) {
+  it("refuses only a bare /exit or /quit; a message that starts with one, or a prefix, goes; reads the prompt row itself while the menu is open", async () => {
+    for (const typed of ["/exit", "/quit", "/EXIT", "  /quit  "]) {
       expect(await new TalkGate(probe()).admit({ type: "text", text: `${typed}\r` })).toMatchObject({ ok: false, why: "leave" });
     }
-    expect(await new TalkGate(probe()).admit({ type: "text", text: "/exi\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
-    for (const fine of ["/export", "/", "/help", "/exits are documented", "hello /exit"]) {
+    for (const fine of ["/exi", "/e", "/q", "/exit now", "/exit is broken, look at the log", "/e see above", "/q about the build", "/export", "/", "/help", "/exits are documented", "hello /exit"]) {
       expect(await new TalkGate(probe()).admit({ type: "text", text: `${fine}\r` })).toEqual({ ok: true });
     }
     // History: the viewer's line is unknown, the composer reader says unknown (null), and the screen shows /exit with the menu open.
@@ -291,15 +290,38 @@ describe("TalkGate", () => {
     expect(clearLine(c)).toContain("left it as it is");
   });
 
-  it("a message refused as leave by its first word comes back to the viewer in the notice when it's cleared", async () => {
+  it("a message that starts with /exit is a person's words: typed key by key, its Enter goes, and nothing is cleared", async () => {
     let box = "";
     const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${box}`), composer: async () => ({ text: box, at: box.length }) });
     const message = "/exit is broken, look at the log from this morning";
     for (const ch of message) { await g.admit({ type: "text", text: ch }); box += ch; }
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+
+  it("clear() re-reads before every key: another viewer's typing between rounds is left as it is, and nothing more is sent", async () => {
+    let box = "";
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${box}`), composer: async () => (box === null ? null : { text: box, at: box.length }) });
+    for (const ch of "/exit") { await g.admit({ type: "text", text: ch }); box += ch; }
     expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
-    const c = await g.clear(async (keys) => { if (keys.includes("C-u")) box = ""; }, { settleMs: 0 });
-    expect(c).toEqual({ cleared: true, text: message });
-    expect(clearLine(c)).toBe(`That line is cleared from the agent's input: "${message}". If you meant it as a message, send it again from Full terminal.`);
+    const sent: string[][] = [];
+    // The first End/Ctrl-U clears /exit; before the next read, another viewer types a draft of their own.
+    const c = await g.clear(async (keys) => { sent.push(keys); if (keys.includes("C-u")) box = "keep my draft"; }, { settleMs: 0 });
+    expect(c).toEqual({ cleared: false, left: "changed", text: "keep my draft" });
+    expect(sent).toEqual([["C-e", "C-u"]], "no Backspace or Ctrl-U into their draft");
+    expect(box).toBe("keep my draft");
+    expect(clearLine(c)).toBe(`The agent's input holds something else now: "keep my draft", so Talk left it as it is. The next message would be added to it.`);
+  });
+
+  it("clear() stops when the input can't be read after a partial clear: nothing more is sent, and it isn't said as cleared", async () => {
+    let lines: string[] | null = ["first line\\", "/exit"];
+    const text = () => (lines === null ? null : lines.join("\n"));
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${lines?.at(-1) ?? ""}`), composer: async () => { const t = text(); return t === null ? null : { text: t, at: t.length }; } });
+    for (const ch of "/exit") await g.admit({ type: "text", text: ch });
+    (g as unknown as { refused: string }).refused = text()!;
+    const sent: string[][] = [];
+    const c = await g.clear(async (keys) => { sent.push(keys); if (keys.includes("C-u")) lines = null; }, { settleMs: 0 });
+    expect(c).toEqual({ cleared: false, left: "unread", text: "first line\\\n/exit" });
+    expect(sent).toEqual([["C-e", "C-u"]]);
   });
 
   it("clear() never says cleared when it can't tell: an unreadable input sends nothing; an empty prompt row alone isn't an empty input", async () => {
@@ -326,11 +348,25 @@ describe("TalkGate", () => {
     expect((await n.clear(async (keys) => { if (keys.includes("C-u")) box = ""; }, { settleMs: 0 })).cleared).toBe(false);
   });
 
-  it("a fresh viewer (a reconnect) whose Enter is refused on a line already in the input gets the clear too", async () => {
-    let box = "/exit";   // left in the input before this viewer opened
+  it("a fresh viewer (a reconnect) whose Enter is refused on a line already in the input: told it's there, and it isn't cleared (not typed here)", async () => {
+    const box = "/exit";   // left in the input before this viewer opened
     const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${box}`), composer: async () => ({ text: box, at: box.length }) });
     expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
-    expect(await g.clear(async (keys) => { if (keys.includes("C-u")) box = ""; }, { settleMs: 0 })).toEqual({ cleared: true, text: "/exit" });
+    const sent: string[][] = [];
+    const c = await g.clear(async (keys) => { sent.push(keys); }, { settleMs: 0 });
+    expect(c).toEqual({ cleared: false, left: "changed", text: "/exit", untyped: true });
+    expect(sent).toEqual([]);
+    expect(clearLine(c)).toBe(`The agent's input holds a line that wasn't typed here: "/exit", so Talk left it as it is. The next message would be added to it.`);
+  });
+
+  it("Codex's shell mode read from the screen (a \"!\" that didn't start this viewer's line): refused, and left as it is, never cleared", async () => {
+    const screen = ["› earlier", "", "! touch /tmp/x", "", "  model · ~/p", `${" ".repeat(52)}Shell mode`].join("\n");
+    const g = new TalkGate({ foreground: async () => "codex", screen: async () => screen, composer: async () => ({ text: "touch /tmp/x", at: 12 }) });
+    await g.admit({ type: "keys", keys: ["Up"] });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang", clear: true });
+    const sent: string[][] = [];
+    expect(await g.clear(async (keys) => { sent.push(keys); }, { settleMs: 0 })).toEqual({ cleared: false, left: "changed", text: "touch /tmp/x", untyped: true });
+    expect(sent).toEqual([]);
   });
 
   it("clear() empties a draft of several lines: each round clears a line, and Backspace joins the line before it", async () => {
