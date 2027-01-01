@@ -2405,6 +2405,7 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
     expect(result.result.rigResult).toBe("partially_restored");
     expect(result.result.warnings).toContain("Restore: dev.impl's session ended while this restore was starting, so restore didn't start it. Restore the rig again to bring it back.");
+    expect(result.result.notStarted).toEqual([{ nodeId: seat.id, logicalId: "dev.impl", reason: "ended" }]);
     expect(result.result.warnings.join("\n")).not.toContain("nothing needed restoring");
     expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(seatSession.id)).toEqual({ status: "detached" });
   });
@@ -2484,6 +2485,7 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
     expect(result.result.rigResult).toBe("partially_restored");
     expect(result.result.warnings).toContain("Restore: dev.impl's liveness probe failed, and its delivery guard wouldn't let restore write to it (its input is present or couldn't be read), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.");
+    expect(result.result.notStarted).toEqual([{ nodeId: seat.id, logicalId: "dev.impl", reason: "guard_refused" }]);
     expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(seatSession.id)).toEqual({ status: "running" });
   });
 

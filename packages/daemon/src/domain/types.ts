@@ -679,6 +679,17 @@ export interface RestoreResult {
    *  don't count in `rigResult`. A live session isn't proof its agent runs, so they aren't counted as restored or running.
    *  Present only when there is one. */
   leftInPlace?: RestoreLeftInPlaceNode[];
+  /** Seats this restore left down without starting, because they changed under their lease through its last lease choice
+   *  (restore-orchestrator.ts, endedBeforeLease), outside `nodes`: each with why. Present only when there is one. */
+  notStarted?: RestoreNotStartedNode[];
+}
+
+export interface RestoreNotStartedNode {
+  nodeId: string;
+  logicalId: string;
+  /** `ended`: its session ended while the restore was starting. `probe_failed`: its liveness couldn't be checked.
+   *  `guard_refused`: its liveness couldn't be checked and its delivery guard wouldn't let restore write to it. */
+  reason: "ended" | "probe_failed" | "guard_refused";
 }
 
 export interface RestoreLeftInPlaceNode {

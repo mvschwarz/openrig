@@ -186,6 +186,7 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
         snapshotSelection?: { snapshotId: string; mode: string; kind: string; ageMs: number; rationale: string } | null;
         originalResult?: { rigResult: string; warnings?: string[]; keptDown?: Array<{ logicalId: string; reason: string }> };
         leftInPlace?: Array<{ logicalId: string; reason: string; sessionName?: string }>;
+        notStarted?: Array<{ logicalId: string; reason: string }>;
         currentIntendedSetVerdict?: string;
         intendedRoster?: unknown[];
         excludedNodes?: Array<{ logicalId?: string; reason?: string }>;
@@ -217,14 +218,25 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
       const skipped = excluded.filter((node) => node.reason === "current_seat_not_in_intended_roster");
       // A seat left in place (its session was live) is its own outcome, not a failure.
       const leftInPlace = res.data.leftInPlace ?? [];
+      // A seat the restore left down without starting has its own words, and counts as unresolved, never as failed.
+      const notStarted = res.data.notStarted ?? [];
       console.log(`Intended: ${res.data.intendedRoster?.length ?? 0}; excluded historical: ${excluded.length - skipped.length}; skipped current seats: ${skipped.length}; `
-        + `${leftInPlace.length ? `left in place: ${leftInPlace.length}; ` : ""}unresolved: ${res.data.unresolvedIntendedSeats?.length ?? 0}`);
+        + `${leftInPlace.length ? `left in place: ${leftInPlace.length}; ` : ""}unresolved: ${(res.data.unresolvedIntendedSeats?.length ?? 0) + notStarted.length}`);
       for (const node of leftInPlace) console.log(`  ${node.logicalId}: left in place — ${node.reason}${node.sessionName ? ` (${node.sessionName})` : ""}`);
+      for (const node of notStarted) console.log(`  ${node.logicalId}: not started — ${notStartedWords(node.reason)}`);
       for (const node of skipped) console.log(`  ${node.logicalId ?? "unknown"}: skipped — not in this restore's roster`);
       for (const node of res.data.unresolvedIntendedSeats ?? []) console.log(`  ${node.logicalId}: ${node.status}`);
     });
 
   return cmd;
+}
+
+/** Why a restore left a seat down without starting it, in a person's words. */
+function notStartedWords(reason: string): string {
+  return reason === "ended" ? "its session ended while the restore was starting; restore the rig again to bring it back"
+    : reason === "guard_refused" ? "its liveness couldn't be checked and its delivery guard wouldn't let restore write to it; check it with rig ps, then restore the rig again"
+    : reason === "probe_failed" ? "its liveness couldn't be checked; check it with rig ps, then restore the rig again"
+    : `${reason}; check it with rig ps`;
 }
 
 interface RestoreBlocker {

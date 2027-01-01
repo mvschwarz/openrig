@@ -213,6 +213,8 @@ async function renderExistingRestore(
     keptDown: result.result.keptDown,
     // Seats whose session was confirmed live, left as they are, outside `nodes` and the rig result.
     leftInPlace: result.result.leftInPlace,
+    // Seats it left down without starting (they changed under their lease), each with why, outside `nodes`.
+    notStarted: result.result.notStarted,
     warnings: [...joinedWarning, ...(capturedCurrentState
       ? [staleSnapshot
           ? "The selected restore snapshot did not match current occupant state; captured current DB state as auto-rehydrate snapshot for reboot recovery."

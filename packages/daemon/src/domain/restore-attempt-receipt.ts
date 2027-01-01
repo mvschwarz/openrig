@@ -3,6 +3,7 @@ import type {
   RestoreExcludedNode,
   RestoreLeftInPlaceNode,
   RestoreNodeResult,
+  RestoreNotStartedNode,
   RestoreResult,
   RestoreRigResult,
   RestoreSnapshotSelection,
@@ -31,6 +32,10 @@ export interface RestoreAttemptReceipt {
   /** Seats the restore left in place (their session was live): their own outcome, outside `currentNodes` and the unresolved
    *  seats, so never read as failed. */
   leftInPlace: RestoreLeftInPlaceNode[];
+  /** Seats the restore left down without starting (they changed under their lease), each with why: their own record,
+   *  outside `currentNodes`, not a failure with no outcome, but not restored either: still unresolved, and the rig isn't
+   *  read as fully restored while one is. An attempt recorded before this field has none. */
+  notStarted: RestoreNotStartedNode[];
   unresolvedIntendedSeats: RestoreNodeResult[];
   currentIntendedSetVerdict: RestoreRigResult;
 }
@@ -94,7 +99,8 @@ export function deriveRestoreAttemptReceipt(
     const keptDown = new Set((originalResult.keptDown ?? []).map((node) => node.logicalId));
     // A seat left in place (its session was live) has no node result on purpose too: its own outcome, not a failure.
     const leftInPlace = originalResult.leftInPlace ?? [];
-    const untouched = new Set([...keptDown, ...leftInPlace.map((node) => node.logicalId)]);
+    const notStarted = originalResult.notStarted ?? [];
+    const untouched = new Set([...keptDown, ...leftInPlace.map((node) => node.logicalId), ...notStarted.map((node) => node.logicalId)]);
     const currentNodes = intendedRoster.filter((intended) => !untouched.has(intended.logicalId)).map((intended) => {
       const node = originalByNode.get(intended.nodeId) ?? {
         nodeId: intended.nodeId,
@@ -119,10 +125,13 @@ export function deriveRestoreAttemptReceipt(
       reconciliations,
       currentNodes,
       leftInPlace,
+      notStarted,
       unresolvedIntendedSeats,
-      // Every intended seat kept down or left in place leaves no node to roll up (the empty rollup is `failed`): the attempt's
-      // own verdict stands, a restore that launched nothing on purpose or one that failed before any seat (a service boot).
+      // Every intended seat kept down, left in place or not started leaves no node to roll up (the empty rollup is `failed`):
+      // the attempt's own verdict stands, a restore that launched nothing on purpose or one that failed before any seat (a
+      // service boot). A seat not started keeps the rest from reading whole.
       currentIntendedSetVerdict: currentNodes.length === 0 && untouched.size > 0 ? originalResult.rigResult
+        : notStarted.length > 0 && rollupRestoreRigResult(currentNodes) === "fully_restored" ? "partially_restored"
         : rollupRestoreRigResult(currentNodes),
     };
   } catch (error) {

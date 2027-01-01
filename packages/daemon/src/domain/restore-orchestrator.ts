@@ -70,6 +70,7 @@ import type {
   RestoreExcludedNode,
   RestoreKeptDownNode,
   RestoreLeftInPlaceNode,
+  RestoreNotStartedNode,
   RestoreValidationBlocker,
   NodeInventoryEntry,
 } from "./types.js";
@@ -686,6 +687,10 @@ export class RestoreOrchestrator {
       return node ? [node.logicalId] : [];
     }))];
     const withLeftInPlace = leftInPlace.length > 0 ? { leftInPlace } : {};
+    // The seats this restore leaves down without starting are recorded per seat, with why, as well as named in a warning.
+    const notStarted: RestoreNotStartedNode[] = endedBeforeLease.map(node => ({ nodeId: node.id, logicalId: node.logicalId,
+      reason: unknownNodeIds.has(node.id) ? (guardRefusedIds.has(node.id) ? "guard_refused" : "probe_failed") : "ended" }));
+    const withNotStarted = notStarted.length > 0 ? { notStarted } : {};
     // Recheck the interrupted attempt with the seat leases held, before any restore mutation.
     let kernelRecovery: KernelRestoreWitness | undefined;
     if (opts?.interruptedKernelRestore) {
@@ -832,6 +837,7 @@ export class RestoreOrchestrator {
           excludedNodes,
           ...withKeptDown,
           ...withLeftInPlace,
+          ...withNotStarted,
         };
         return {
           ok: false,
@@ -891,6 +897,7 @@ export class RestoreOrchestrator {
               // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
               ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
               ...withLeftInPlace,
+              ...withNotStarted,
             };
             this.eventBus.emit({
               type: "restore.completed",
@@ -985,6 +992,7 @@ export class RestoreOrchestrator {
         excludedNodes,
         ...withKeptDown,
         ...withLeftInPlace,
+        ...withNotStarted,
       };
       const notice = await this.noticeBareShells(rigId, `restore attempt ${attemptId}`, nodeResults, restoreWarnings);
       if (notice) restoreResult.harnessNotStarted = notice;
