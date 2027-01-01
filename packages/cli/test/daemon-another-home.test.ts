@@ -7,7 +7,7 @@
 //    whose it is and how to reach this home's own daemon. `rig up` doesn't try to start a second daemon on the taken port, and rig daemon status
 //    and rig daemon start's port check say whose daemon holds it.
 // 3. It can't be told (no id from the daemon, or none readable here): used as before, with a warning that says so.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -38,6 +38,10 @@ function seed(file: string, id: string): void {
   db.prepare("INSERT INTO self_host_identity VALUES (1, ?)").run(id);
   db.close();
 }
+
+// The cells run the whole CLI in a fresh module graph. Load it once first, under the hook's own time limit, so the first
+// cell doesn't spend its 20 s compiling the CLI on a busy machine.
+beforeAll(async () => { await import("../src/index.js"); }, 120_000);
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), "openrig-another-home-"));
