@@ -207,7 +207,7 @@ export function streamRoutes(): Hono {
       });
 
       try {
-        const initial = store.list({ limit: 50 });
+        const initial = store.list({ limit: 50, direction: "latest" });
         const sentIds = new Set<string>();
         for (const item of initial) {
           await stream.writeSSE({ id: item.streamItemId, data: JSON.stringify(item) });

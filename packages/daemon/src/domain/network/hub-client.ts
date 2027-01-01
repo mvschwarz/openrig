@@ -44,11 +44,10 @@ export interface HubItem {
   holderPickup?: HubHolderPickup;
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
-  /** When the hub last changed it (its tsUpdated), when the hub says: an unchanged item needn't be read again soon. */
-  updatedAt?: string | null;
   /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
   humanAnswers?: Record<string, unknown> | null;
-  /** When the hub last changed the item (its answer, for a closed one). */
+  /** When the hub last changed the item (its answer, for a closed one; its tsUpdated on a list row): an unchanged watched item needn't
+   *  be read again soon (report-watch.ts). */
   updatedAt?: string | null;
   /** rig_queue_show's: the person who answered, by the id this machine registered them under (only to the machine that did). */
   answeredByPersonId?: string | null;
@@ -425,6 +424,10 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
       ? "unavailable" : "refused";
     throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
   }
+  // A result's own answer is its first text part. A hub may add parts after it (messages it carries to the caller, in their own part and
+  // in structuredContent), which are never part of the answer's JSON.
+  const own = content.find((part) => part.type === "text")?.text ?? "";
+  try { return JSON.parse(own); } catch { /* an answer split over parts reads whole, as before */ }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
@@ -464,9 +467,8 @@ const item = (value: unknown): HubItem => {
     ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
-    ...(typeof row.tsUpdated === "string" && row.tsUpdated ? { updatedAt: row.tsUpdated } : {}),
     ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
-    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
+    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : typeof row.tsUpdated === "string" && row.tsUpdated ? { updatedAt: row.tsUpdated } : {}),
   };
 };
 
