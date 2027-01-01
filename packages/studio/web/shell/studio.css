@@ -870,6 +870,9 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .st-mmode{padding:2px 8px 8px}
 .st-mmode small{font-size:var(--or-tag-size)}
 .st-mnote{margin:0;padding:4px 8px 8px;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+.st-mswitch{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}
+.st-mswitch:focus-within{background:var(--or-panel)}
+.st-mswitch span{font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans)}
 /* Files: one browser. The kit's crumbs, table and tree; only the row's name link and the file view are laid out here. */
 .fl-page{max-width:1040px}
 .fl-crumbs{margin-bottom:-6px}
@@ -907,7 +910,9 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-offsec{margin-top:24px}
 .ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
-.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offtext{flex:1 1 24ch;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ap-offname{min-width:0;font-weight:600}
+.ap-offsum{color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .ap-offrow > .ap-msg{flex-basis:100%}
 .ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}

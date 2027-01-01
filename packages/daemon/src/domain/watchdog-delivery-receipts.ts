@@ -24,12 +24,66 @@ type Receipt = { attempts: number; retryAt?: string; message: string; nextAction
   /** A scheduled duty's occurrence: when it was due, its interval, and the end of its service day (the first regular due
    *  time after its first try). Past its regular tries it stays owed until then. */
   dueAt?: string; owedUntil?: string; everySeconds?: number;
+  /** A recurring reminder's occurrence window, recorded at its first try for every such reminder, a scheduled duty or not (one
+   *  attached to live work has no service day above): when it was due, the regular due time after its first try, and its
+   *  interval. A cover recorded for it (recordOccurrenceFulfillment) keeps the schedule counting from this window. */
+  schedule?: { dueAt: string; owedUntil: string; everySeconds: number };
   /** It missed its seat (its regular tries were used up, or its day ended), so its person is told. */
   missed?: boolean;
   /** It ended after a try whose input may have reached the seat. */
   unconfirmed?: boolean;
   /** Its latest report for the person, kept until a notice records it (watchdog-missed-duty.ts), and the reports recorded. */
-  notice?: MissedDutyPhase; told?: Array<MissedDutyPhase["phase"]> };
+  notice?: MissedDutyPhase; told?: Array<MissedDutyPhase["phase"]>;
+  /** An operator recorded that this occurrence's duty was done elsewhere (recordOccurrenceFulfillment): a work fact, never a delivery. */
+  fulfilled?: OccurrenceFulfillment };
+
+/** Whether an operator recorded this occurrence's duty as done elsewhere (recordOccurrenceFulfillment). */
+export function occurrenceFulfilledElsewhere(db: Database.Database, occurrenceId: string): boolean {
+  const row = db.prepare("SELECT json_extract(guard_delivery,'$.watchdog.fulfilled') AS f FROM outbox_entries WHERE outbox_id=?")
+    .get(PREFIX + occurrenceId) as { f: string | null } | undefined;
+  return !!row?.f;
+}
+
+/** That one scheduled occurrence's duty was done elsewhere: who recorded it, the cover's evidence, why, and when the duty was done. */
+export type OccurrenceFulfillment = { actor: string; evidence: string; reason: string; completedAt: string; recordedAt: string };
+export type OccurrenceFulfillmentResult =
+  | { ok: true; recorded: OccurrenceFulfillment; already: boolean; deliveryState: string; destinationSession: string; attempts: number;
+    message: string; everySeconds?: number }
+  | { ok: false; code: "occurrence_not_found" | "occurrence_not_this_job"; message: string };
+
+/**
+ * Record that one occurrence of a watchdog job was fulfilled elsewhere, on its own receipt, so its retries stop and the
+ * engine accounts its phase once (reconcile reads it). It changes nothing else: the outbox row keeps its state and its
+ * attempts (a refused or uncertain try stays as it was, and a delivery that happened stays delivered), and the job is not
+ * touched (a stopped or paused job stays so, and its schedule is the engine's to advance). A repeat returns the first record.
+ * A send in flight isn't refused or recalled: the record is kept beside it, and that send's own result (delivered, refused or
+ * uncertain) is recorded as it comes; the occurrence isn't tried again or counted twice.
+ */
+export function recordOccurrenceFulfillment(db: Database.Database, input: { jobId: string; occurrenceId: string;
+  fulfillment: Omit<OccurrenceFulfillment, "recordedAt">; now?: () => Date }): OccurrenceFulfillmentResult {
+  const id = PREFIX + input.occurrenceId.replace(new RegExp(`^${PREFIX}`), "");
+  return db.transaction((): OccurrenceFulfillmentResult => {
+    const row = db.prepare("SELECT audit_pointer, delivery_state, destination_session, guard_delivery FROM outbox_entries WHERE outbox_id = ?").get(id) as
+      { audit_pointer: string | null; delivery_state: string; destination_session: string; guard_delivery: string | null } | undefined;
+    const receipt = row?.guard_delivery ? (JSON.parse(row.guard_delivery) as { watchdog?: Receipt }).watchdog : undefined;
+    if (!row || !receipt) return { ok: false, code: "occurrence_not_found", message: `No watchdog occurrence ${id} is recorded.` };
+    if (row.audit_pointer !== input.jobId) return { ok: false, code: "occurrence_not_this_job", message: `Occurrence ${id} belongs to another job.` };
+    const facts = { deliveryState: row.delivery_state, destinationSession: row.destination_session, attempts: receipt.attempts, message: receipt.message,
+      ...(receipt.everySeconds ? { everySeconds: receipt.everySeconds } : {}) };
+    if (receipt.fulfilled) return { ok: true, recorded: receipt.fulfilled, already: true, ...facts };
+    // A send in flight (`sending`) settles on its own: the record is kept beside it, and that send's result (delivered, refused
+    // or uncertain) is recorded as it comes. Nothing claims the send was recalled.
+    const recorded: OccurrenceFulfillment = { ...input.fulfillment, recordedAt: (input.now ?? (() => new Date()))().toISOString() };
+    // Its retries end with it; whatever its tries showed (refused, uncertain, delivered, held) stays on the receipt and the row.
+    // Its report the person wasn't told yet (no one to tell, or a write that failed) is settled with it: told now, it would say
+    // OpenRig keeps trying an occurrence that's done. Its tries stay as they were; a newer occurrence's report is its own.
+    const next: Receipt = { ...receipt, fulfilled: recorded, notice: undefined,
+      ...(["pending", "failed", "indeterminate"].includes(row.delivery_state) ? { ended: true, retryAt: undefined } : {}) };
+    db.prepare("UPDATE outbox_entries SET guard_delivery=json_set(COALESCE(guard_delivery,'{}'),'$.watchdog',json(?)) WHERE outbox_id=?")
+      .run(JSON.stringify(next), id);
+    return { ok: true, recorded, already: false, ...facts };
+  })();
+}
 
 const receiptOf = (db: Database.Database, occurrenceId: string): Receipt | undefined => {
   const row = db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(PREFIX + occurrenceId) as { guard_delivery: string | null } | undefined;
@@ -115,9 +169,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
    *  move), and owed until the next regular due time after its first try: one interval later when it's tried on time, and
    *  the next point on its schedule when it's tried late (a daemon that was down), so a late first try isn't born expired.
    *  Null for anything else. */
-  const serviceDay = (jobId: string): { dueAt: string; owedUntil: string; everySeconds: number } | null => {
+  const occurrenceWindow = (jobId: string): { dueAt: string; owedUntil: string; everySeconds: number } | null => {
     try {
-      if (!wakes.isScheduledDuty(jobId)) return null;
       const job = outbox.db.prepare("SELECT last_evaluation_at, registered_at, interval_seconds FROM watchdog_jobs WHERE job_id=?")
         .get(jobId) as { last_evaluation_at: string | null; registered_at: string; interval_seconds: number } | undefined;
       const base = job ? Date.parse(job.last_evaluation_at ?? job.registered_at) : NaN;
@@ -126,6 +179,9 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       const windows = Math.floor(Math.max(0, now().getTime() - due) / every) + 1;
       return { dueAt: new Date(due).toISOString(), owedUntil: new Date(due + windows * every).toISOString(), everySeconds: job.interval_seconds };
     } catch { return null; }
+  };
+  const serviceDay = (jobId: string): { dueAt: string; owedUntil: string; everySeconds: number } | null => {
+    try { return wakes.isScheduledDuty(jobId) ? occurrenceWindow(jobId) : null; } catch { return null; }
   };
   /** A missed duty occurrence's pace for the rest of its service day (MISSED_DUTY_TRIES_PER_DAY). */
   const dutyEvery = (receipt: Receipt): number =>
@@ -140,6 +196,16 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     if (!Number.isFinite(due) || !(every > 0) || (reached && receipt.attempts <= 1)) return undefined;
     const passed = Math.floor((now().getTime() - due) / every);
     return new Date(due + Math.max(0, reached ? passed : passed - 1) * every).toISOString();
+  };
+  /** Where the schedule counts from for an occurrence recorded as done elsewhere: its own window, never the reconcile's or the
+   *  send's. That is the regular due time that opened its window (the one before owedUntil), else its due time, so a late
+   *  reconcile or a late send leaves the next window owed, not consumed by this cover. Receipts from before `schedule` was
+   *  recorded use their service day. */
+  const fulfilledAnchor = (receipt: Receipt): string | undefined => {
+    const window = receipt.schedule ?? receipt;
+    const every = (window.everySeconds ?? dutyEvery(receipt)) * 1000, until = Date.parse(window.owedUntil ?? ""), due = Date.parse(window.dueAt ?? "");
+    return every > 0 && Number.isFinite(until) ? new Date(until - every).toISOString()
+      : Number.isFinite(due) ? new Date(due).toISOString() : undefined;
   };
   /** A reconciled duty occurrence's accounting, as its own attempt gave it: the notice's phase once one was opened, and the
    *  due time the schedule keeps. */
@@ -163,16 +229,27 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     const selected = members(source);
     if (!selected.length) return null;
     const entries = selected.map(m => outbox.getById(m.id));
+    // Its duty was done elsewhere, as an operator recorded (recordOccurrenceFulfillment): no missed duty to report, and its
+    // schedule keeps the occurrence's own window (fulfilledAnchor), whatever its tries showed. A delivery or a hold that
+    // happened stays as it was.
+    const fulfilledReceipt = selected.length === 1 && entries[0] ? read(selected[0]!.id) : undefined;
+    const fulfilled = fulfilledReceipt?.fulfilled ? fulfilledAnchor(fulfilledReceipt) : undefined;
+    const coverAccounting = fulfilledReceipt?.fulfilled ? (fulfilled ? { scheduleAnchor: fulfilled } : {}) : null;
     if (entries.every(e => e?.deliveryState === "delivered")) {
       const first = read(selected[0]!.id);
       return { status: "ok", occurrenceTracked: true, reconciled: true, outboxIds: selected.map(m => m.id), sentMessage: first?.message,
         targetSession: entries[0]?.destinationSession,
         ...(first?.queueOnly ? { code: first.queueOnly.code, ...(first.queueOnly.qitemId ? { queuedQitemId: first.queueOnly.qitemId } : {}) } : {}),
-        ...dutyAccounting(selected[0]!.occurrenceId, first, "delivered", entries[0]?.deliveredAt ?? now().toISOString()) };
+        ...(coverAccounting ?? dutyAccounting(selected[0]!.occurrenceId, first, "delivered", entries[0]?.deliveredAt ?? now().toISOString())) };
     }
     if (entries.every(e => e?.deliveryState === "retained" || e?.deliveryState === "retired")) {
       return { status: "retained", occurrenceTracked: true, reconciled: true, targetSession: entries[0]?.destinationSession,
-        outboxIds: [...new Set(selected.flatMap(m => [m.id, ...(read(m.id)?.heldIds ?? [])]))] };
+        outboxIds: [...new Set(selected.flatMap(m => [m.id, ...(read(m.id)?.heldIds ?? [])]))], ...(coverAccounting ?? {}) };
+    }
+    // Otherwise it's complete, never delivered.
+    if (coverAccounting) {
+      return { status: "failed", occurrenceTracked: true, occurrenceComplete: true, fulfilledElsewhere: true,
+        targetSession: entries[0]?.destinationSession, outboxIds: [selected[0]!.id], ...coverAccounting };
     }
     // A duty occurrence whose service day ended (its next regular occurrence is due) is never sent late, whether or not it
     // was kept owed: it ends here as missed, with nothing typed, even when no tick ran at its last try (a stopped daemon, a
@@ -333,7 +410,9 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
             body: activeRequest.message, auditPointer: member.jobId });
           // A scheduled duty's occurrence records its service day at its first try, before anything moves the job.
           const day = selected.length === 1 ? serviceDay(member.jobId) : null;
-          save(member.id, { attempts: 0, message: request.message, ...(day ?? {}) });
+          // Every recurring reminder's occurrence records its window too, for a cover recorded later (fulfilledAnchor).
+          const window = selected.length === 1 && source.policy === "periodic-reminder" ? occurrenceWindow(member.jobId) : null;
+          save(member.id, { attempts: 0, message: request.message, ...(day ?? {}), ...(window ? { schedule: window } : {}) });
         } else if (["pending", "failed"].includes(existing.deliveryState) && existing.destinationSession !== activeRequest.targetSession) {
           // No input started for this receipt. Carry the same owed occurrence to the current recipient before claiming it;
           // an in-flight or uncertain row is never redirected or replayed here.
@@ -349,6 +428,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         save(member.id, { attempts: receipt.attempts + 1, message: request.message,
           ...(receipt.ignoreLimitThrough ? { ignoreLimitThrough: receipt.ignoreLimitThrough } : {}), ...(queueOnlyTarget ? { queueOnlyTarget } : {}),
           ...(receipt.dueAt && receipt.owedUntil ? { dueAt: receipt.dueAt, owedUntil: receipt.owedUntil, ...(receipt.everySeconds ? { everySeconds: receipt.everySeconds } : {}) } : {}),
+          ...(receipt.schedule ? { schedule: receipt.schedule } : {}),
           ...(receipt.missed ? { missed: true } : {}), ...(receipt.notice ? { notice: receipt.notice } : {}), ...(receipt.told ? { told: receipt.told } : {}) });
       }
       return true;
@@ -410,7 +490,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
           && !(Date.parse(receipt.ignoreLimitThrough ?? "") >= Date.parse(limit.asOf));
         // A draft-aware refusal writes no input. With the current limit hook, the same owed park wake
         // uses #3508's reset retry instead of ending as a retained occurrence without a retry.
-        const status = result.status === "retained" && currentLimit ? "failed" : result.status;
+        // An occurrence recorded as done elsewhere during this send keeps the hold it got: no reset retry for it.
+        const status = result.status === "retained" && currentLimit && !receipt.fulfilled ? "failed" : result.status;
         const state = status === "ok" ? "delivered" : status === "retained" ? "retained"
           : noInput ? "failed" : "indeterminate";
         if (status === "retained") {
@@ -444,16 +525,29 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
             nextAction = `Inspect outbox ${member.id} and the recipient before any manual replay; input is unconfirmed. This occurrence ends; the next regular cycle is a new occurrence.`;
           }
         }
-        const ended = status === "failed" && (!noInput || unavailable || exhausted);
+        // Recorded as done elsewhere while this send was in flight: its result stays (a refusal, an uncertain try, a hold or a
+        // delivery, with its try), but it's complete. Nothing says it's still owed or promises a retry, here, in its history or
+        // to the queue's wake accounting.
+        if (receipt.fulfilled) {
+          retryAt = undefined; usageLimit = undefined; error = result.error;
+          if (status === "failed" && noInput && !terminalReason) {
+            nextAction = `Recorded as done elsewhere while this send was in flight; the send was refused before any input and isn't tried again. Inspect outbox ${member.id}.`;
+          }
+        }
+        const ended = status === "failed" && (!noInput || unavailable || exhausted || !!receipt.fulfilled);
         // It ended on a try whose input may have reached the seat.
         const unconfirmed = ended && !noInput;
         if (state === "delivered" && receipt.dueAt) missedDuty = { ...dutyPhase("delivered"), late: !!receipt.missed };
         // An owed occurrence that ended for another reason still settles its notice, with why, and says when its input may
         // have landed.
         if (ended && receipt.missed && !missedDuty) missedDuty = { ...dutyPhase("missed"), ...(unconfirmed ? { unconfirmed: true } : {}) };
+        // Done elsewhere: no missed-duty report for it, whatever the send showed.
+        if (receipt.fulfilled) missedDuty = undefined;
         // A duty's occurrence keeps the schedule once it finishes (dutyAnchor). A retained wake under a current usage limit
-        // isn't finished: it retries at the limit's reset, as `status` says.
-        const scheduleAnchor = ended || status !== "failed" ? dutyAnchor(receipt, status !== "failed" || unconfirmed) : undefined;
+        // isn't finished: it retries at the limit's reset, as `status` says. A cover recorded during the send keeps the
+        // occurrence's own window (fulfilledAnchor), as its reconcile does.
+        const scheduleAnchor = receipt.fulfilled ? fulfilledAnchor(receipt)
+          : ended || status !== "failed" ? dutyAnchor(receipt, status !== "failed" || unconfirmed) : undefined;
         outbox.finalizeDelivery(member.id, state);
         save(member.id, { ...receipt, ...(usageLimit ? { usageLimit, error } : {}), ...(ended ? { ended: true, error, ...(unconfirmed ? { unconfirmed: true } : {}) } : {}),
           ...(result.status === "retained" ? { heldIds: result.outboxIds ?? [] } : {}),

@@ -433,6 +433,21 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
 });
 
+// A paired agent's read that never reached this Studio (status 0, a restart to add an
+// app) or that a gateway answered for (unreached) says so, as a local agent's does, so the Conversation's line stays blank under the band.
+test("pairedConversationApi read: a no-answer or an unreached answer is forwarded as one; another failure keeps its words only", async () => {
+  const { readLine } = await import("../web/places/agents/index.mjs");
+  const typing = [/only=typing/, { typing: "on" }];
+  const down = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 0, why: "This machine isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual(down, { ok: false, why: "This machine isn't answering.", status: 0, unreached: false });
+  assert.equal(readLine(down), "", "the band says it; the line doesn't");
+  const gw = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 502, unreached: true, why: "Studio isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual([gw.status, gw.unreached, readLine(gw)], [502, true, ""]);
+  const refused = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 409, why: "Build VM refused the read." }], typing]), pairedWho).read({});
+  assert.deepEqual(refused, { ok: false, why: "Build VM refused the read." }, "a paired machine that answered, and refused: its reason, as before");
+  assert.equal(readLine(refused), "The conversation couldn't be read: Build VM refused the read.");
+});
+
 test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {
   const ctx = { api: async (/** @type {string} */ p) => (/\/current$/.test(p) ? { ok: false, why: "The link to that machine is too slow to read this conversation just now. Trying again…", error: "conversation_too_slow" } : { ok: true, typing: "off" }) };
   const api = pairedConversationApi(ctx, { machine: "studio-mac", seat: "lead@team", agent: "lead", machineName: "Studio Mac" });

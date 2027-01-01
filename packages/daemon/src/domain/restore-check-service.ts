@@ -1,4 +1,5 @@
 import { selectedCorePluginDir, pluginPathsOf } from "./claude-core-plugin-env.js";
+import { conversationRecordLine, type PiRestoreForecast } from "./pi-conversation-record.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { deriveRelayEvents, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { claudeActivityRelayPath } from "./claude-activity-hooks.js";
@@ -252,8 +253,9 @@ export interface RestoreCheckDeps {
       notRestoredNodeIds?: string[] }
     | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string> };
   /** #5224: whether a tokenless seat's latest occupant is a built-in Pi one whose own launch named a session file Pi has
-   *  written (pi-written-conversation.ts), which restore resumes. Absent, such a seat stops as restore's rule says. */
-  writtenPiConversation?: (node: NodeInventoryEntry) => boolean;
+   *  written (pi-written-conversation.ts), which restore resumes, and otherwise what its conversation record says
+   *  (pi-conversation-record.ts). Absent, such a seat stops as restore's rule says. */
+  writtenPiConversation?: (node: NodeInventoryEntry) => PiRestoreForecast;
   /** Probe daemon health: returns { healthy: boolean; evidence: string } */
   probeDaemonHealth: () => { healthy: boolean; evidence: string };
   /** Filesystem probes */
@@ -971,13 +973,15 @@ export class RestoreCheckService {
   /** What restore does with a seat that isn't running and ready: leaves it as it is, brings it back (saved startup context,
    *  or a resume), can't be told because restore's inputs couldn't be read, or none of these (null). */
   private restoreFate(node: NodeInventoryEntry, roster: Set<string> | null | undefined, inputsUnknown: boolean):
-    { leaves: string } | { brings: string } | { unknown: string } | null {
+    { leaves: string } | { brings: string } | { unknown: string } | { record: string } | null {
     const leaves = this.restoreLeaves(node, roster);
     if (leaves) return { leaves };
     if (inputsUnknown) return { unknown: "restore's inputs couldn't be read, so what restore does with this seat is unknown" };
     if (restoreStopsWithoutResumeToken(node)) {
       // #5224, as restore does: a built-in Pi occupant whose own launch named a session file Pi has written resumes it.
-      return this.deps.writtenPiConversation?.(node) ? { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" } : null;
+      const pi = this.deps.writtenPiConversation?.(node);
+      if (pi?.written) return { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" };
+      return pi?.record ? { record: conversationRecordLine(pi.record) } : null;
     }
     if (node.nodeId && this.deps.getStartupContext(node.nodeId).status === "ok") return { brings: "restore brings it back from its saved startup context" };
     if (seatResumes(node)) return { brings: "restore tries its saved conversation" };
@@ -1063,7 +1067,8 @@ export class RestoreCheckService {
       return {
         check,
         status: "red",
-        evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}`,
+        evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}`
+          + (fate && "record" in fate ? `. ${fate.record}` : ""),
         remediation: "Restore or relaunch the seat, then rerun rig restore-check",
         remediationSafe: false,
       };
@@ -1146,7 +1151,7 @@ export class RestoreCheckService {
         // #5224, as restore does: a tokenless built-in Pi seat whose own launch named a session file Pi has written resumes
         // that file the same way, with no saved startup plan either. Only where restore takes that path, under the resume
         // policy, as restoreFate reads it (restoreStopsWithoutResumeToken).
-        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node);
+        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node).written;
         if ((seatResumes(node) || writtenFile) && notRestored?.has(node.nodeId)) {
           return {
             check: {

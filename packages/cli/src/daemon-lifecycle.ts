@@ -1,3 +1,4 @@
+import { CLI_VERSION } from "./version.js";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -12,6 +13,8 @@ import { observeStartReservation, type DaemonStartLock, type ReservationMark } f
 import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
+import { REQUIRE_HOME_DAEMON_ENV } from "./cross-host-executor.js";
+import { assertSelectedEndpoint, SelectedEndpointError, selectedRecordUnusable } from "./selected-endpoint.js";
 import { wantsJsonOutput } from "./cli-error.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
 // instance is initialized, so a command that only talks to the daemon never loads it.
@@ -288,7 +291,10 @@ export function daemonNotRunningError(): DaemonNotRunningError {
   return {
     fact: "Daemon not running.",
     consequence: "This command needs a running daemon.",
-    action: "Run 'rig up' (it auto-starts the daemon), or 'rig daemon start'.",
+    // Names the daemon a start runs: this install's. While OpenRig is being upgraded, the install a command runs from may be
+    // the one being replaced, and starting it leaves the older daemon running under the new CLI.
+    action: `Run 'rig up' (it auto-starts the daemon), or 'rig daemon start': either starts this install's daemon, ${CLI_VERSION}. `
+      + "If OpenRig is being upgraded right now, let the upgrade start its daemon instead.",
   };
 }
 
@@ -682,6 +688,9 @@ export function getDaemonPath(): string {
 }
 
 function readState(deps: LifecycleDeps): DaemonState | null {
+  // #5755: a selected home's command whose daemon.json is there but can't be used runs on that home's config endpoint
+  // (selected-home.ts). The record isn't read again, so it can't crash a step, name an invalid port or block on a FIFO.
+  if (selectedRecordUnusable()) return null;
   const stateFile = resolveLifecycleFile(deps, "daemon.json");
   if (!deps.exists(stateFile)) return null;
   const raw = deps.readFile(stateFile);
@@ -698,6 +707,10 @@ function readState(deps: LifecycleDeps): DaemonState | null {
 function resolveLifecycleFile(deps: LifecycleDeps, filename: "daemon.json" | "daemon.log"): string {
   const primary = filename === "daemon.json" ? STATE_FILE : LOG_FILE;
   if (deps.exists(primary)) return primary;
+
+  // #5755: a command an ssh entry ran for its selected home uses that home's own files only. The login user's legacy
+  // ~/.rigged record belongs to another installation, so it is never read for such a command (selected-home.ts).
+  if (process.env[REQUIRE_HOME_DAEMON_ENV] === "1") return primary;
 
   const legacy = filename === "daemon.json" ? LEGACY_STATE_FILE : LEGACY_LOG_FILE;
   if (deps.exists(legacy)) return legacy;
@@ -722,6 +735,7 @@ async function checkPid(state: DaemonState, deps: LifecycleDeps, knownLiveness?:
     // Any response (ok or not) means something is listening on our port → OpenRig
     return "openrig";
   } catch (err) {
+    if (err instanceof SelectedEndpointError) throw err;
     if (err instanceof HealthProbeTimeoutError) return "unresponsive";
     const code = connectionErrorCode(err);
     if (isBlockedConnectionCode(code)) return { blocked: code };
@@ -2389,6 +2403,7 @@ export async function getDaemonStatus(
         ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
       };
     } catch (err) {
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       if (!isRefusedError(err)) return { state: "unverified", ...endpoint, ...probeErrorCodeOf(err) };
       // #2860: a loopback URL that is this home's recorded daemon is judged like the record: a refusal
@@ -2428,6 +2443,8 @@ export async function getDaemonStatus(
         ...(ev.version ? { version: ev.version } : {}),
       };
     } catch (err) {
+      // #5755: a selected home's command whose record went away stops here, never probing the configured or default daemon.
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: the resolved home has NO daemon state — before asserting anything,
       // look for a live sibling home / HOME-MOVED marker (the wrong-home class).
       const siblingHint = findSiblingHome(deps);
@@ -2470,6 +2487,7 @@ export async function getDaemonStatus(
         ...(ev.listeners && (ev.pid === undefined || ev.pid === state.pid) ? { listeners: ev.listeners } : {}),
         ...(ev.version ? { version: ev.version } : {}), ...describedBearerChecks(state, ev.pid) };
     } catch (err) {
+      if (err instanceof SelectedEndpointError) throw err;
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       // T2: unless a live start reservation says a launch is in progress.
       if (isRefusedError(err)) {
@@ -2506,6 +2524,7 @@ export async function getDaemonStatus(
     version = ev.version;
     bearerChecks = describedBearerChecks(state, ev.pid);
   } catch (err) {
+    if (err instanceof SelectedEndpointError) throw err;
     if (err instanceof SandboxProxyError) {
       return { state: "unverified", port: state.port, host, pid: state.pid, ...probeErrorCodeOf(err) };
     }
@@ -2595,6 +2614,20 @@ async function readHealthEvidence(
   return { healthy: true };
 }
 
+/** The build one recorded daemon reports, read from its own /healthz (its record's host and port), never the daemon an
+ *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read:
+ *  the build, or why there's none (it didn't answer or couldn't be read, or it answered with no version stamp). */
+export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<
+  { build: DaemonBuild } | { unread: "unreachable" | "no_stamp" }> {
+  try {
+    const res = await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`, STATUS_PROBE_DEADLINE_MS);
+    if (!res.ok || !res.json) return { unread: "unreachable" };
+    const build = readDaemonBuild(await res.json());
+    // It answered, with no version stamp the CLI can read (an unstamped or older daemon, or one it doesn't recognize).
+    return build ? { build } : { unread: "no_stamp" };
+  } catch { return { unread: "unreachable" }; }
+}
+
 /** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */
 function readDaemonBuild(body: unknown): DaemonBuild | undefined {
   const { semver, commit, dirty } = (body ?? {}) as { semver?: unknown; commit?: unknown; dirty?: unknown };
@@ -2652,6 +2685,8 @@ export function terminalsDegradedLine(terminals: DaemonTerminalsEvidence | undef
 }
 
 async function fetchDaemonProbe(deps: LifecycleDeps, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; frontDoor?: boolean; json?: () => Promise<unknown> }> {
+  // #5755: a selected home's command probes no other daemon, such as the configured or default one after its record is gone.
+  assertSelectedEndpoint(url);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -2750,6 +2785,7 @@ async function probeHealthzWithSettle(deps: LifecycleDeps, url: string, headers?
     } catch (err) {
       lastErr = err;
       if (err instanceof SandboxProxyError) throw err; // no daemon-down evidence, and no retry of a proxy refusal
+      if (err instanceof SelectedEndpointError) throw err; // no request was made, so nothing to retry or judge
       if (err instanceof HealthProbeTimeoutError) break; // deadline spent — do not re-allocate a new window
       if (attempt < STATUS_PROBE_MAX_ATTEMPTS && Date.now() + STATUS_PROBE_RETRY_DELAY_MS < deadline) {
         await sleep(STATUS_PROBE_RETRY_DELAY_MS);
